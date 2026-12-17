@@ -195,6 +195,8 @@ mod openai_tool_parse;
 #[cfg(feature = "openai-agentic-loop")]
 #[cfg(feature = "store-sqlite")]
 mod openshell_sandboxed_coding_clients;
+#[cfg(feature = "policy-engine")]
+mod policy_model_authorization;
 mod project_state_owner_headers;
 mod prompt_enrichment;
 #[cfg(feature = "policy-engine")]
