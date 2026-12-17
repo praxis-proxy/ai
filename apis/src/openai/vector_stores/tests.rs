@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Conformance checks for the Vector Stores contract.
+//! Conformance and domain checks for the Vector Stores contract.
 //!
 //! Each `conformance_vector_stores_*` test ends with the sentinel line that
 //! `cargo xtask openai-conformance` requires in its output.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, error::Error as _};
 
 use serde_json::{Value, json};
 
 use super::{
+    Change, CreateStore, NonEmptyList, Operation, RequestedChunking, ServiceError, UpdateStore,
     contracts::{
         AttributeValue, DeleteVectorStoreFileResponse, DeleteVectorStoreResponse, ListVectorStoreFilesResponse,
         ListVectorStoresResponse, VectorStoreFileAttributes, VectorStoreFileContentItem,
@@ -361,4 +362,37 @@ fn response_matcher_enforces_score_bounds() {
         payload["data"][0]["score"] = json!(score);
         assert_eq!(schema_matches_value(&spec, schema, &payload), accepted, "score {score}");
     }
+}
+
+#[test]
+fn store_requests_preserve_omission_and_explicit_clear() {
+    let create = CreateStore::default();
+    assert_eq!(create.chunking, RequestedChunking::Auto);
+    assert!(create.file_ids.is_empty());
+
+    let update = UpdateStore {
+        name: Change::Clear,
+        metadata: Change::Set(BTreeMap::new()),
+        ..UpdateStore::default()
+    };
+    assert_eq!(update.name, Change::Clear);
+    assert_eq!(update.metadata, Change::Set(BTreeMap::new()));
+    assert_eq!(update.expiration, Change::Unchanged);
+}
+
+#[test]
+fn search_queries_require_at_least_one_item_and_preserve_order() {
+    assert!(NonEmptyList::<String>::new(Vec::new()).is_none());
+    let queries = NonEmptyList::new(vec![String::from("first"), String::from("second")]).unwrap();
+    assert_eq!(queries.as_slice(), ["first", "second"]);
+}
+
+#[test]
+fn backend_errors_retain_their_source_without_displaying_it() {
+    let error = ServiceError::Backend {
+        operation: Operation::ListVectorStores,
+        cause: "private detail".into(),
+    };
+    assert_eq!(error.source().unwrap().to_string(), "private detail");
+    assert!(!error.to_string().contains("private detail"));
 }
