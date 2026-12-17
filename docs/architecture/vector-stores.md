@@ -169,7 +169,13 @@ struct NewAttachment { file_id: FileId, attributes: Option<Attributes>, chunking
 struct IngestionInput { owner: StateOwner, key: AttachmentKey, chunking: ChunkSizes, profile: EmbeddingProfile }
 struct IngestionClaim { generation: GenerationKey, lease: LeaseToken, input: IngestionInput }
 struct CleanupClaim { generation: GenerationKey, lease: LeaseToken }
-enum IngestionOutcome { Publish { usage_bytes: UInt64 }, RetryAfter(Duration), Fail(IngestionFailure) }
+struct ContentManifest { chunk_count: UInt, parsed_text_bytes: UInt64 }
+enum IngestionOutcome {
+    Publish { usage_bytes: UInt64, manifest: ContentManifest }
+    RetryAfter(Duration)
+    Fail(IngestionFailure)
+}
+struct PublishedContent { generation: GenerationKey, manifest: ContentManifest }
 struct PreparedSearch { scope: SearchScope, profile: EmbeddingProfile }
 enum OnRevisionChange { Retry, ReturnCurrentlyEligible }
 
@@ -190,7 +196,7 @@ trait VectorStoreCatalog {
     claim_ingestion(lease_for: Duration) -> CatalogResult<Option<IngestionClaim>>
     renew_ingestion(claim: &IngestionClaim, lease_for: Duration) -> CatalogResult<()>
     finish_ingestion(claim: &IngestionClaim, outcome: IngestionOutcome) -> CatalogResult<()>
-    published_content(owner, key) -> CatalogResult<GenerationKey>
+    published_content(owner, key) -> CatalogResult<PublishedContent>
 
     prepare_search(owner, store, filter: Option<&AttributeFilter>) -> CatalogResult<PreparedSearch>
     finish_search(owner, scope: &SearchScope, hits: Set<GenerationKey>, on_change: OnRevisionChange)
@@ -295,7 +301,7 @@ trait VectorIndex {
 struct IndexedUsage { bytes: UInt64 }
 
 object ContentAssembler {
-    assemble(chunks: Stream<Chunk, IndexError>) -> Stream<TextPart, ServiceError>
+    assemble(chunks: Stream<Chunk, IndexError>, manifest: ContentManifest) -> Stream<TextPart, ServiceError>
 }
 ```
 
@@ -312,29 +318,34 @@ the entire text without gaps. Overlapping ranges contain identical bytes.
    outcome require the current, unexpired lease.
 2. **Stream the file.** The worker calls [`FilesHttpClient::get_content`](#files-http-download)
    with the claim's owner and file ID and passes the byte stream to `FileParser::parse`.
-   It initializes `Chunker` with the claim's chunk sizes and profile tokenizer,
-   then calls `push` with each part's text. Each source token counts once, before
-   chunk overlap, against the 5,000,000-token limit.
+   It initializes `Chunker` with the claim's chunk sizes and profile tokenizer.
+   For each text part, it adds the UTF-8 byte length to `parsed_text_bytes`
+   before calling `push`. Each source token counts once, before chunk overlap,
+   against the 5,000,000-token limit.
    [Retrieval limits](https://developers.openai.com/api/docs/guides/retrieval#limits)
 3. **Embed and index as chunks arrive.** As `push` returns chunks, the worker sends
    bounded batches of their text to `Embedder::embed` with the claim's profile. It checks for
    one finite vector of the configured dimensions per input, pairs vectors with
    chunks in input order, and calls `VectorIndex::put_chunks` under the same generation.
    Once both the download and parser streams end successfully, the worker calls
-   `Chunker::finish` and handles any remaining chunks the same way.
+   `Chunker::finish` and handles any remaining chunks the same way. The worker
+   increments `chunk_count` once per chunk returned by `push` or `finish`.
+   Retrying a write leaves the count unchanged.
 4. **Seal the index.** After all writes succeed, including the final batch, the worker
    calls `VectorIndex::seal`. A repeated write at the same ordinal must match the
    original offset, text, and vector. The sealed generation is durable, immutable,
    and ready for both ordered reads and similarity search. Sealing returns usage
    for indexed chunk text and embeddings. Repeating a seal returns the same result.
    [Vector store storage](https://developers.openai.com/api/docs/guides/retrieval#pricing)
-5. **Publish once.** After the seal succeeds, `finish_ingestion(Publish)` checks the
-   current lease, live attachment instance, visible source, and store deadline. One
-   transaction records the outcome, publishes the generation, updates counts and usage,
-   and advances the search revision. An exact replay of an accepted outcome returns
-   success, even after the lease was released. A conflicting replay preserves the
-   recorded outcome. If the commit reply is lost, retry the same claim and outcome. A
-   stale claim with no accepted outcome returns `LeaseLost`.
+5. **Publish once.** After sealing, the worker submits both counts in a
+   `ContentManifest` alongside the indexed usage. `finish_ingestion(Publish)` checks
+   the current lease, live attachment instance, visible source, and store deadline.
+   One catalog transaction records the outcome, publishes the generation and its
+   manifest, updates file counts and indexed usage, and advances the search revision.
+   An exact replay of an accepted outcome returns success, even after the lease
+   was released. A conflicting replay preserves the recorded outcome. If the commit
+   reply is lost, retry the same claim and outcome. A stale claim with no accepted
+   outcome returns `LeaseLost`.
    This also fences an old worker after a detach and reattach of the same file.
    [Files completion precedent](../../store/src/files/catalog.rs#L65)
 6. **Retire and clean up.** Retry retires the attempt and schedules a new claim. Terminal
@@ -371,37 +382,51 @@ catalog retires the generation for cleanup.
 
 ### Streaming parsed content
 
-`VectorStoreService::content` resolves the generation with `published_content(owner, key)`
-and calls `VectorIndex::open_chunks` before returning `ContentPage`. The index
-streams every chunk of that sealed generation once in ascending ordinal order.
-It reads only `ordinal`, `start_byte`, and `text` without loading embeddings.
-An empty sealed generation opens successfully and yields an empty `data` array.
+`VectorStoreService::content` calls `published_content(owner, key)` to read the
+generation and its manifest together from the catalog. It calls
+`VectorIndex::open_chunks` before returning `ContentPage`. The index streams every
+chunk of that sealed generation once in ascending ordinal order. It reads only
+`ordinal`, `start_byte`, and `text` without loading embeddings.
 
-An open reader may finish after a concurrent detach. If cleanup wins before
-open, the service resolves visibility again. It returns the current missing,
-expired, or unready error, or opens the replacement generation. A missing
-generation that is still published is a backend error.
+If cleanup wins before open, the service resolves visibility again. It returns
+the current missing, expired, or unready error, or opens the replacement generation
+and uses its manifest. A missing generation that is still published is a backend error.
 
-The service wraps the reader with `ContentAssembler::assemble` to produce
-`ContentPage.parts`. All index backends share this adapter. It consumes chunks
-on demand and retains no prior text. Each stream starts at ordinal zero with
-`next_byte = 0`, the number of bytes emitted. For every chunk, the assembler
-checks and advances the expected ordinal, then computes
-`end = start_byte + text.len()` in bytes with checked arithmetic.
+Once the reader opens, the index must preserve the reader's view of that generation
+across concurrent `discard` or report a read error. Cleanup must never cause a
+premature clean EOF.
+
+The service passes the chunk stream and the opened generation's manifest to
+`ContentAssembler::assemble` to produce `ContentPage.parts`. All index backends
+share this adapter. It consumes chunks on demand and retains no prior text.
+Concatenating the returned parts reproduces the parsed text exactly, even
+when part boundaries differ from the parser's original boundaries.
+
+Each stream starts with `expected_ordinal = 0` and `next_byte = 0`. For every
+chunk, the assembler checks and advances the expected ordinal, then computes
+`end = start_byte + text.len()` in bytes with checked arithmetic. `next_byte`
+tracks the number of bytes emitted.
 
 - If `start_byte > next_byte`, the text has a gap. Fail the stream.
 - If `end <= next_byte`, the entire chunk is already covered. Emit nothing.
 - Otherwise emit `text[next_byte - start_byte..]` as one `TextPart` and set
   `next_byte = end`.
 
-For example, `"café"` at byte 0 advances `next_byte` to 5. The next chunk
-`"é noir"` at byte 3 contributes only `" noir"`. Concatenating the returned
-parts reproduces the parsed text exactly. Part boundaries can differ from
-the parser's original boundaries.
+At EOF, the assembler requires `expected_ordinal == manifest.chunk_count` and
+`next_byte == manifest.parsed_text_bytes`. An empty sealed generation opens
+successfully. An empty stream yields an empty `data` array only when both
+manifest counts are zero.
 
-An unexpected ordinal, offset overflow, invalid UTF-8 slice boundary, gap, or
-index read failure is a backend error. After HTTP headers have been sent, the
-handler terminates the body on error without closing the JSON page.
+For example, `"café"` at byte 0 advances `next_byte` to 5. The next chunk
+`"é noir"` at byte 3 contributes only `" noir"`. For a generation published
+with two chunks and 10 parsed bytes, ending after `"café"` fails both checks.
+Returning `"é noi"` as the second chunk passes the chunk count check but
+fails the byte count check.
+
+An unexpected ordinal, offset overflow, invalid UTF-8 slice boundary, gap,
+count mismatch, or index read failure is a backend error. After HTTP headers
+have been sent, the handler terminates the body on error without closing the
+JSON page.
 
 ## Search
 

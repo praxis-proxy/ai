@@ -6,9 +6,10 @@ Each diagram shows the operations its caller uses. See the
 ## VectorStoreService
 
 HTTP handlers pass a trusted `StateOwner`. For [parsed content](vector-stores.md#streaming-parsed-content),
-the service resolves the published generation through the catalog and opens
-an ordered stream of chunks without embeddings. The shared `ContentAssembler`
-turns that stream into non-overlapping text parts with per-read state.
+the catalog returns the published generation and its `ContentManifest`.
+The service opens an ordered stream of chunks without embeddings. The shared
+`ContentAssembler` emits non-overlapping text parts and checks the chunk count
+and parsed byte length against the manifest at EOF.
 The service delegates search to `Searcher` with the same owner, store ID, and
 request. [Service and response pages](vector-stores.md#service-and-response-pages)
 
@@ -46,7 +47,7 @@ classDiagram
         +list_attachments()
         +replace_attributes()
         +hide_attachment()
-        +published_content()
+        +published_content(owner, key) PublishedContent
     }
 
     class VectorIndex {
@@ -55,7 +56,7 @@ classDiagram
     }
 
     class ContentAssembler {
-        +assemble(chunks)
+        +assemble(chunks, manifest)
     }
 
     class Searcher {
@@ -127,9 +128,10 @@ classDiagram
 The worker calls [`FilesHttpClient`](vector-stores.md#files-http-download) with
 the claim's owner and file ID, then passes the response byte stream to `FileParser`.
 One `Chunker` assigns each chunk an ordinal and `start_byte` across successive
-text parts. The worker embeds and indexes bounded batches, including any chunks
-returned by `finish()`. It submits a publish outcome to the catalog after sealing
-the index.
+text parts. The worker counts parsed bytes and chunks as it processes the file,
+including chunks returned by `finish()`. It embeds and indexes bounded batches.
+The worker groups both counts in a `ContentManifest`. After sealing the index,
+it submits the manifest and indexed usage to the catalog for publication.
 [Ingestion protocol](vector-stores.md#ingestion-and-content)
 
 ```mermaid
@@ -142,7 +144,7 @@ classDiagram
         <<interface>>
         +claim_ingestion()
         +renew_ingestion()
-        +finish_ingestion()
+        +finish_ingestion(claim, outcome)
     }
 
     class FilesHttpClient {
@@ -191,6 +193,8 @@ transition as `update_store`.
 `Reaper` claims retired generations separately. Each claim carries the generation
 key and a cleanup lease token. The worker acknowledges the claim after the
 index discards the generation and fences future writes and seals.
+During discard, the index must preserve each [open reader's view](vector-stores.md#streaming-parsed-content)
+or report a read error.
 [Retirement and cleanup](vector-stores.md#ingestion-and-content)
 
 ```mermaid

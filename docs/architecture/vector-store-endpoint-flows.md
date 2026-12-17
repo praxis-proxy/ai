@@ -294,12 +294,14 @@ sequenceDiagram
     Note over K: Track ordinal and start_byte across parser parts.
     loop Each text part and one final flush
         alt Next text part
+            W->>W: Add UTF-8 byte length to parsed_text_bytes
             W->>K: push(part.text)
             K-->>W: Zero or more chunks
         else Download and parser both ended successfully
             W->>K: finish()
             K-->>W: Any remaining chunks
         end
+        W->>W: Add number of returned chunks to chunk_count
         loop Each bounded batch of chunks
             W->>E: embed(profile, texts)
             E-->>W: Vectors in input order
@@ -310,11 +312,13 @@ sequenceDiagram
     opt Download, parsing, chunking, embedding and writes succeeded
         W->>I: seal(generation)
         I-->>W: Indexed usage bytes
+        W->>W: Build ContentManifest from chunk_count<br/>and parsed_text_bytes
+        W->>W: Build Publish with usage_bytes and manifest
     end
     W->>D: finish_ingestion with outcome
     alt Index sealed and publish accepted
         D->>D: Verify current lease, live membership,<br/>source readiness and store deadline
-        D->>D: Atomically publish generation and mark completed<br/>with counts, usage and search revision updated
+        D->>D: Atomically publish generation and manifest,<br/>mark completed and update file counts, usage and search revision
     else Retry or terminal failure accepted
         D->>D: Retire generation and schedule retry<br/>or mark failed with last_error
     else Lease lost
@@ -427,19 +431,19 @@ sequenceDiagram
     H->>S: content with attachment key
     S->>D: published_content(owner, key)
     D->>D: Check store deadline before attachment lookup,<br/>then check source visibility and publication
-    D-->>S: Published generation or current error
+    D-->>S: PublishedContent with generation and manifest<br/>or current error
     opt Published generation found
         loop Open the generation and retry if a replacement is found
             S->>I: open_chunks(generation)
             I-->>S: Ordered chunk stream without embeddings<br/>or missing generation
             opt Generation missing before open
                 S->>D: published_content(owner, key)
-                D-->>S: Current error, same generation or replacement
+                D-->>S: Current error, same generation<br/>or replacement with its own manifest
             end
         end
     end
     alt Chunk stream is open
-        S->>A: assemble(chunks)
+        S->>A: assemble(chunks, manifest)
         A-->>S: Stream of text parts
         S-->>H: ContentPage with streaming parts
         H-->>C: 200 vector_store.file_content.page<br/>with opening of data array
@@ -451,10 +455,15 @@ sequenceDiagram
                 H-->>C: Stream text item into data array
             end
         end
-        alt Stream completes
+        opt Index stream ends cleanly
+            A->>A: Check expected_ordinal against manifest.chunk_count<br/>and next_byte against manifest.parsed_text_bytes
+        end
+        alt Stream ends and both counts match
+            A-->>H: End of text parts
             H-->>C: Finish JSON with has_more false and next_page null
-        else Late read or assembly failure
-            H-->>C: Terminate response body
+        else Count mismatch, read error or assembly failure
+            A-->>H: Backend error
+            H-->>C: Terminate response body without closing JSON
         end
     else Reader unavailable
         S-->>H: Current service error<br/>or backend error if still published
@@ -462,7 +471,8 @@ sequenceDiagram
     end
 ```
 
-An open reader can finish after detach. Before headers, a missing store or
-attachment returns 404, and an expired store or unready attachment returns 400.
+After open, concurrent cleanup must preserve the reader's view or cause a read
+error. Before headers, a missing store or attachment returns 404, and an expired
+store or unready attachment returns 400.
 See [streaming parsed content](vector-stores.md#streaming-parsed-content) for
 the overlap rules and an example.
