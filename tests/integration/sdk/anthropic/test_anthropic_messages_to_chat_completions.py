@@ -117,6 +117,8 @@ class RecordingBackend(BaseHTTPRequestHandler):
     reasoning_stream_once = False
     fragmented_stream_once = False
     fragmented_finish_gate = threading.Event()
+    bom_stream_once: tuple[bytes, int, str] | None = None
+    bom_finish_gate = threading.Event()
     usage_first_chunk_stream_once = False
     late_usage_stream_once = False
     cleared_cache_stream_once = False
@@ -195,7 +197,11 @@ class RecordingBackend(BaseHTTPRequestHandler):
                 self.wfile.flush()
             return
         if body.get("stream"):
-            if RecordingBackend.mid_stream_error_once is not None:
+            if RecordingBackend.bom_stream_once is not None:
+                options = RecordingBackend.bom_stream_once
+                RecordingBackend.bom_stream_once = None
+                self._send_bom_stream(*options)
+            elif RecordingBackend.mid_stream_error_once is not None:
                 error = RecordingBackend.mid_stream_error_once
                 RecordingBackend.mid_stream_error_once = None
                 self._send_mid_stream_error(error)
@@ -280,6 +286,30 @@ class RecordingBackend(BaseHTTPRequestHandler):
         self.send_header("content-length", str(len(reply)))
         self.end_headers()
         self.wfile.write(reply)
+
+    def _send_bom_stream(self, prefix: bytes, split: int, ending: str):
+        """Gate completion until the SDK receives the first BOM-prefixed event."""
+        delimiter = ending * 2
+        first_chunk = stub_stream_chunk({"role": "assistant", "content": "First"}, None)
+        ignored_chunk = stub_stream_chunk({"content": "discarded"}, None)
+        last_chunk = stub_stream_chunk({"content": "\ufeff Second"}, "stop")
+        first = f"data: {json.dumps(first_chunk)}{delimiter}".encode()
+        later_field = f"\ufeffdata: {json.dumps(ignored_chunk)}{delimiter}"
+        later_text = f"data: {json.dumps(last_chunk)}{delimiter}"
+        terminal = (later_field + later_text + f"data: [DONE]{delimiter}").encode()
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("content-length", str(len(prefix) + len(first) + len(terminal)))
+        self.end_headers()
+        if split:
+            self.wfile.write(prefix[:split])
+            self.wfile.flush()
+            time.sleep(0.01)
+        self.wfile.write(prefix[split:] + first)
+        self.wfile.flush()
+        if RecordingBackend.bom_finish_gate.wait(timeout=10):
+            self.wfile.write(terminal)
+            self.wfile.flush()
 
     def _send_reasoning_stream(self):
         outcomes = [
@@ -1658,6 +1688,44 @@ class TestResponseValidation:
 
 
 class TestStreamingResponseValidation:
+    @pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
+    @pytest.mark.parametrize(
+        "prefix,split", [(b"", 0), *[(b"\xef\xbb\xbf", split) for split in range(4)]]
+    )
+    def test_leading_bom_preserves_text_before_completion(self, anthropic_client, prefix, split, ending):
+        RecordingBackend.bodies.clear()
+        RecordingBackend.bom_finish_gate.clear()
+        RecordingBackend.bom_stream_once = (prefix, split, ending)
+        try:
+            with anthropic_client.messages.stream(
+                model=MODEL, max_tokens=64,
+                messages=[{"role": "user", "content": "hello"}],
+            ) as stream:
+                events = []
+                for event in stream:
+                    events.append(event)
+                    if event.type == "content_block_delta" and event.delta.type == "text_delta":
+                        assert event.delta.text == "First", (
+                            "the opening text must arrive before upstream completion"
+                        )
+                        RecordingBackend.bom_finish_gate.set()
+                        break
+                events.extend(stream)
+                text = "".join(
+                    event.delta.text for event in events
+                    if event.type == "content_block_delta" and event.delta.type == "text_delta"
+                )
+                message = stream.get_final_message()
+            assert text == "First\ufeff Second", "only the opening BOM may be removed"
+            assert events[0].type == "message_start"
+            assert events[-1].type == "message_stop"
+            assert message.stop_reason == "end_turn"
+            [upstream] = RecordingBackend.bodies
+            assert upstream["stream"] is True
+        finally:
+            RecordingBackend.bom_finish_gate.set()
+            RecordingBackend.bom_stream_once = None
+
     def test_fragmented_utf8_crlf_stream(self, anthropic_client):
         """The SDK must receive the translated text before the upstream finishes."""
         RecordingBackend.fragmented_finish_gate.clear()

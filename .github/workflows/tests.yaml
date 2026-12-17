@@ -47,6 +47,19 @@ jobs:
       - name: Test CI and GPU qualification reporting
         run: python3 -m unittest discover -s tests/qualification
 
+  real-epp-harness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the real-EPP harness
+        run: python3 -B -m unittest discover -s tests/environment/real_epp
+
   # ----------------------------------------------------------------------------
   # Lint (fmt + clippy)
   #

@@ -55,6 +55,9 @@ const OPENAI_DONE_SENTINEL: &str = "[DONE]";
 /// not carry a `Content-Encoding` header.
 /// No `response_conditions` configuration is needed.
 ///
+/// Accepts one leading UTF-8 byte order mark, including when its bytes
+/// span chunks. Later U+FEFF characters are preserved.
+///
 /// # YAML
 ///
 /// ```yaml
@@ -220,6 +223,9 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsStreamFilter {
 /// Reassemble incomplete UTF-8 bytes from the previous chunk, extract
 /// the valid prefix, buffer any trailing incomplete sequence, and
 /// run SSE processing on the valid portion.
+/// Discards one leading UTF-8 BOM per [SSE section 9.2.6].
+///
+/// [SSE section 9.2.6]: https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation
 fn decode_and_process_chunk(
     state: &mut StreamState,
     bytes: &Bytes,
@@ -228,19 +234,8 @@ fn decode_and_process_chunk(
     max_tool_blocks: usize,
 ) -> Result<Option<Bytes>, FilterError> {
     let combined = combine_pending_utf8(state, bytes);
-    let Some(valid_up_to) = valid_utf8_prefix_len(state, combined.as_slice(), end_of_stream) else {
-        // Never mix raw upstream bytes into an Anthropic event stream.
-        return Err(FilterError::from(
-            "anthropic_messages_to_chat_completions_stream: upstream SSE contains malformed UTF-8",
-        ));
-    };
-    let Some(valid_bytes) = combined.as_slice().get(..valid_up_to) else {
-        return Ok(None);
-    };
-    let Some(chunk_str) = std::str::from_utf8(valid_bytes).ok() else {
-        return Ok(None);
-    };
-
+    let chunk_str = decode_valid_utf8_prefix(state, combined.as_slice(), end_of_stream)?;
+    let chunk_str = strip_leading_bom(state, chunk_str);
     if chunk_str.is_empty() && !end_of_stream {
         return Ok(None);
     }
@@ -258,6 +253,34 @@ fn decode_and_process_chunk(
         output = Bytes::from(buf);
     }
     Ok(Some(output))
+}
+
+/// Validates the UTF-8 prefix, retaining any incomplete trailing bytes for the
+/// next chunk, and returns the valid prefix as a `&str`.
+fn decode_valid_utf8_prefix<'a>(
+    state: &mut StreamState,
+    combined: &'a [u8],
+    end_of_stream: bool,
+) -> Result<&'a str, FilterError> {
+    let Some(valid_up_to) = valid_utf8_prefix_len(state, combined, end_of_stream) else {
+        return Err(FilterError::from(
+            "anthropic_messages_to_chat_completions_stream: upstream SSE contains malformed UTF-8",
+        ));
+    };
+    Ok(combined
+        .get(..valid_up_to)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .unwrap_or_default())
+}
+
+/// Strips a leading UTF-8 BOM from the first non-empty chunk.
+fn strip_leading_bom<'a>(state: &mut StreamState, chunk: &'a str) -> &'a str {
+    if matches!(state.bom, BomProgress::Waiting) && !chunk.is_empty() {
+        state.bom = BomProgress::Resolved;
+        chunk.strip_prefix('\u{feff}').unwrap_or(chunk)
+    } else {
+        chunk
+    }
 }
 
 /// Prefix any incomplete UTF-8 bytes retained from the previous chunk.
@@ -378,9 +401,21 @@ enum StreamProgress {
     Failed,
 }
 
+/// Progress of the leading UTF-8 BOM check.
+#[derive(Default)]
+enum BomProgress {
+    /// No decoded character has arrived.
+    #[default]
+    Waiting,
+    /// The stream start has been consumed, with or without a BOM.
+    Resolved,
+}
+
 /// Private state owned by one pipeline filter instance.
 #[derive(Default)]
 struct StreamState {
+    /// Leading UTF-8 BOM processing.
+    bom: BomProgress,
     /// Incremental SSE framing state.
     buffer: EventBuffer,
     /// Client stop sequences used to validate an upstream match.
@@ -1877,6 +1912,148 @@ mod tests {
                 assert!(ctx.get_filter_state::<StreamState>().is_none());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn leading_bom_preserves_text_at_every_byte_boundary() {
+        for ending in ["\n", "\r\n", "\r"] {
+            for prefix in ["", "\u{feff}"] {
+                let wire = format!(
+                    "{prefix}data: {{\"id\":\"fixed\",\"choices\":[{{\"delta\":{{\"content\":\"Firsté🌍\"}}}}]}}{ending}{ending}data: {{\"choices\":[{{\"delta\":{{\"content\":\" Second\"}}}}]}}{ending}{ending}data: [DONE]{ending}{ending}"
+                );
+                for split in 0..=wire.len() {
+                    let events = translate_bom_chunks(&[
+                        b"",
+                        wire.as_bytes().get(..split).unwrap(),
+                        b"",
+                        wire.as_bytes().get(split..).unwrap(),
+                    ])
+                    .await;
+                    let text: String = events
+                        .iter()
+                        .filter_map(|event| event.pointer("/delta/text").and_then(Value::as_str))
+                        .collect();
+                    assert_eq!(
+                        text, "Firsté🌍 Second",
+                        "prefix {prefix:?}, split {split}, ending {ending:?}"
+                    );
+                    assert_eq!(events.first().unwrap()["type"], "message_start");
+                    assert_eq!(events.last().unwrap()["type"], "message_stop");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn leading_bom_is_removed_only_once_at_stream_start() {
+        let content = b"data: {\"choices\":[{\"delta\":{\"content\":\"First\"}}]}\n\n";
+        let events = translate_bom_chunks(&[
+            b"",
+            b"\xef",
+            b"",
+            b"\xbb",
+            b"\xbf",
+            content,
+            b"\xef\xbb\xbfdata: {\"choices\":[{\"delta\":{\"content\":\"lost\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\u{feff} Second\"}}]}\n\n".as_bytes(),
+            b"data: [DONE]\n\n",
+        ])
+        .await;
+        let text: String = events
+            .iter()
+            .filter_map(|event| event.pointer("/delta/text").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            text, "First\u{feff} Second",
+            "only the opening BOM is discarded; later fields and text stay literal"
+        );
+
+        let events = translate_bom_chunks(&[b"\xef\xbb\xbf\xef\xbb\xbf", content, b"data: [DONE]\n\n"]).await;
+        assert!(
+            events.iter().all(|event| event.pointer("/delta/text").is_none()),
+            "a second consecutive BOM must remain part of the first field name"
+        );
+    }
+
+    #[tokio::test]
+    async fn leading_bom_text_is_delivered_before_upstream_completion() {
+        let (filter, mut ctx) = make_filter_and_context();
+        for prefix in [b"".as_slice(), b"\xef", b"", b"\xbb", b"\xbf"] {
+            let mut body = Some(Bytes::copy_from_slice(prefix));
+            drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+            assert!(body.unwrap().is_empty(), "a BOM alone emits no client events");
+        }
+        let mut body = Some(Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"First\"}}]}\n\n",
+        ));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
+        assert_first_text_delta(output, "First");
+        assert!(
+            !output.contains("message_stop"),
+            "content must arrive before completion"
+        );
+
+        let mut body = Some(Bytes::from_static(b"data: [DONE]\n\n"));
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
+        assert!(
+            std::str::from_utf8(body.as_ref().unwrap())
+                .unwrap()
+                .contains("message_stop")
+        );
+        assert!(
+            ctx.get_filter_state::<StreamState>().is_none(),
+            "EOF releases the per-response BOM state"
+        );
+    }
+
+    #[tokio::test]
+    async fn leading_bom_does_not_consume_the_partial_event_budget() {
+        let (filter, mut ctx) = make_filter_and_context_from_yaml("max_partial_event_bytes: 8");
+        let mut body = Some(Bytes::from_static(b"\xef\xbb\xbfdata: {"));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        assert!(
+            body.unwrap().is_empty(),
+            "an incomplete event remains buffered within its limit"
+        );
+
+        let mut body = Some(Bytes::from_static(b"}\n\ndata: [DONE]\n\n"));
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
+        assert!(
+            std::str::from_utf8(body.as_ref().unwrap())
+                .unwrap()
+                .contains("message_stop")
+        );
+    }
+
+    #[tokio::test]
+    async fn leading_bom_state_is_isolated_per_filter_instance() {
+        let (first_filter, mut ctx) = make_filter_and_context();
+        let mut body = Some(Bytes::from_static(b"\xef"));
+        drop(first_filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        assert!(body.unwrap().is_empty());
+
+        let second_filter = make_filter();
+        ctx.current_filter_id = Some(1);
+        ctx.insert_filter_state(StreamState::default());
+        let mut body = Some(Bytes::from_static(
+            b"\xef\xbb\xbfdata: {\"choices\":[{\"delta\":{\"content\":\"Second\"}}]}\n\ndata: [DONE]\n\n",
+        ));
+        drop(second_filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
+        let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
+        assert_first_text_delta(output, "Second");
+
+        ctx.current_filter_id = Some(0);
+        let mut body = Some(Bytes::from_static(
+            b"\xbb\xbfdata: {\"choices\":[{\"delta\":{\"content\":\"First\"}}]}\n\ndata: [DONE]\n\n",
+        ));
+        drop(first_filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
+        let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
+        assert_first_text_delta(output, "First");
+        assert!(
+            ctx.filter_state.is_empty(),
+            "both instances release their independent stream state"
+        );
     }
 
     #[tokio::test]
@@ -3923,6 +4100,42 @@ mod tests {
     }
 
     // Test Utilities
+
+    /// Assert the first emitted text fragment without unchecked JSON indexing.
+    fn assert_first_text_delta(output: &str, expected: &str) {
+        assert_eq!(
+            event_data(output, "content_block_delta")
+                .pointer("/delta/text")
+                .and_then(Value::as_str),
+            Some(expected)
+        );
+    }
+
+    /// Translate upstream fragments and collect the resulting Anthropic events.
+    async fn translate_bom_chunks(chunks: &[&[u8]]) -> Vec<Value> {
+        let (filter, mut ctx) = make_filter_and_context();
+        let mut output = Vec::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let mut body = Some(Bytes::copy_from_slice(chunk));
+            drop(
+                filter
+                    .on_response_body(&mut ctx, &mut body, index == chunks.len().saturating_sub(1))
+                    .await
+                    .unwrap(),
+            );
+            output.extend_from_slice(body.as_ref().unwrap());
+        }
+        assert!(
+            ctx.get_filter_state::<StreamState>().is_none(),
+            "stream state is released at EOF"
+        );
+        std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect()
+    }
 
     fn assert_many_tool_block_indices(output: &str, event_type: &str, action: &str) {
         assert_eq!(

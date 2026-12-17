@@ -1262,6 +1262,7 @@ mod tests {
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
+                vec!["messages_to_chat_completions"],
                 vec!["messages_native_passthrough"],
                 vec!["messages_native_passthrough"],
                 vec!["messages_native_passthrough"],
@@ -1281,6 +1282,7 @@ mod tests {
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
+                vec!["responses_agentic_loop", "openai_responses_to_chat_completions"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
@@ -1400,6 +1402,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
@@ -1408,6 +1411,7 @@ mod tests {
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1502,9 +1506,9 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 129, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 98, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 103, "manifest recording inventory count");
+        assert_eq!(report.features_total, 131, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 100, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 105, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1524,6 +1528,7 @@ mod tests {
                 "messages/image-input",
                 "messages/image-text-only",
                 "messages/invalid-tool-id",
+                "messages/leading-bom-stream",
                 "messages/malformed-success",
                 "messages/malformed-tool-arguments",
                 "messages/mcp-model-tool-stream",
@@ -1557,6 +1562,7 @@ mod tests {
                 "responses/chat-basic-nonstream",
                 "responses/chat-basic-stream",
                 "responses/chat-file-search",
+                "responses/chat-file-search-null-filters",
                 "responses/chat-malformed-compaction",
                 "responses/chat-multi-choice-nonstream",
                 "responses/chat-null-tool-choice",
@@ -1608,7 +1614,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 129, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 131, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1706,6 +1712,10 @@ mod tests {
                 (
                     &"messages.streaming.usage_first_chunk".to_owned(),
                     &vec!["messages/first-chunk-usage-stream".to_owned()]
+                ),
+                (
+                    &"messages.streaming.leading_bom".to_owned(),
+                    &vec!["messages/leading-bom-stream".to_owned()]
                 ),
                 (
                     &"messages.error.upstream".to_owned(),
@@ -1846,6 +1856,10 @@ mod tests {
                 (
                     &"responses.chat.file_search".to_owned(),
                     &vec!["responses/chat-file-search".to_owned()]
+                ),
+                (
+                    &"responses.file_search.nullable_filters".to_owned(),
+                    &vec!["responses/chat-file-search-null-filters".to_owned()]
                 ),
                 (
                     &"responses.agentic.parallel_tool_calls".to_owned(),
@@ -2293,6 +2307,9 @@ mod tests {
                 "responses.chat.web_search" => Some(
                     "Replay covers the private Chat tool shape. You.com optional result fields are covered by tests/integration/sdk/test_you_web_search.py through buffered and streaming OpenAI and Anthropic proxy loops; independent search callouts are outside the one-exchange replay model.",
                 ),
+                "responses.file_search.nullable_filters" => Some(
+                    "Replay covers acceptance and public echo of nullable file-search filters. Strict local vector-store fan-out in buffered and streaming Responses loops is covered by tests/integration/sdk/openai/test_openai_responses_vllm.py; independent search callouts are outside the one-exchange replay model.",
+                ),
                 "model_selection.respect_client" => Some(
                     "This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. Production classifier and cancellation coverage are pending.",
                 ),
@@ -2368,6 +2385,13 @@ mod tests {
                 "message_delta",
                 "message_stop",
             ],
+        );
+        let leading_bom =
+            WireFixture::load(&root.join("recordings/synthetic/messages/leading-bom-stream.json")).unwrap();
+        let leading_bom_wire = leading_bom.turns[0].upstream.response.body.render().unwrap();
+        assert!(
+            leading_bom_wire.starts_with(b"\xef\xbb\xbfdata: "),
+            "the fixture must retain the raw opening BOM rather than canonicalize it into SSE frames"
         );
         let error = InferenceScenario::load(&root.join("scenarios/messages/upstream-error.yaml")).unwrap();
         assert_scenario(
