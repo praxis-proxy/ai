@@ -130,7 +130,8 @@ make test-environment-real-epp
 ```
 
 Requires Linux amd64 with AVX2, Podman, kubectl, curl 7.84 or later, and
-Python 3.10 or later. Use [kind v0.33.0] to match CI. Network access is
+Python 3.10 or later. Use [kind v0.33.0] or later; CI runs the suite with the
+runner's preinstalled kind and records its version. Network access is
 required for the build dependencies, CRDs, images and model.
 Use a host with at least 4 CPUs. The two workers together request 2.5 CPUs
 and 10 GiB of memory. Allow additional memory for Kubernetes, the gateway
@@ -148,6 +149,10 @@ The ordinary-worker chat requests use the same Praxis route, configured with
 `status_on_error: 503` and `status_on_required_failure: 503` from the routing
 example. The suite checks real worker selection and prefix-cache reuse on
 both workers. During scale-down, a stale pick may produce a bounded 502.
+The suite follows worker logs before scaling down so it can check them after
+pod deletion. It accepts a 500 only when the response echoes the request ID
+and carries vLLM's engine-dead error, and the terminating worker logs a 500
+for that request after engine shutdown starts.
 Once Kubernetes and EPP both see an empty pool, the suite requires EPP's
 503 with the no-endpoints reason. It checks worker ingress during an EPP
 outage and for both EPP queue rejections, then verifies routing after each
@@ -165,7 +170,10 @@ This is a header and route-contract test; it does not claim NIXL or
 external-KV transfer.
 Rollouts have separate deadlines and report their elapsed time. Failures
 print pod state, image IDs, restart details, events and a bounded tail of
-current and previous container logs before cleanup.
+current and previous container logs before cleanup. Scale-down and
+empty-pool failures also print up to 16 KiB of captured logs per worker,
+including workers whose pods have already been deleted, and report any
+log follower exit status observed before cleanup.
 
 [workload manifest]: ../../tests/environment/real_epp/workloads.yaml
 [P/D simulator manifest]: ../../tests/environment/real_epp/pd_workers.yaml

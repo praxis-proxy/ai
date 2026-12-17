@@ -1331,6 +1331,7 @@ mod tests {
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
+                vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["messages_to_chat_completions"],
                 vec!["anthropic_messages_to_vertexai_anthropic"],
                 vec!["anthropic_messages_to_vertexai_anthropic"],
@@ -1494,11 +1495,12 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 126, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 95, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 100, "manifest recording inventory count");
+        assert_eq!(report.features_total, 127, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 96, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 101, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1596,10 +1598,11 @@ mod tests {
                 "vertex/cached-usage",
                 "vertex/fallback-response-id",
                 "vertex/invalid-content",
+                "vertex/no-argument-tool-call",
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 126, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 127, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -2047,6 +2050,10 @@ mod tests {
                 (
                     &"vertex.gemini.streaming.tool_slot_limit".to_owned(),
                     &vec!["vertex/bounded-stream-limits".to_owned()]
+                ),
+                (
+                    &"vertex.gemini.streaming.no_argument_tool_call".to_owned(),
+                    &vec!["vertex/no-argument-tool-call".to_owned()]
                 ),
                 (
                     &"messages.error.malformed_success_status".to_owned(),
