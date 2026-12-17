@@ -8,8 +8,8 @@ a test lane, Make test target, or test workflow, update this page in the
 same pull request. Toolchain setup and the local
 aggregate targets are in [development setup](getting-started.md#test).
 
-"PR (scoped)" means the workflow runs on pull requests only when the change
-touches the paths in its `paths:` filter or its `changes` job.
+"(scoped)" means the workflow runs only when the change touches the paths in
+its `paths:` filter or its `changes` job.
 
 ## Every pull request
 
@@ -24,40 +24,46 @@ touches the paths in its `paths:` filter or its `changes` job.
 | Unicode safety | No hidden or bidirectional Unicode in the diff | none | `unicode-safety.yaml` | PR, merge queue |
 | Rustdoc | Docs build with `-D warnings` | `make doc` | `documentation.yaml` | PR, push, merge queue |
 | Supply chain | `cargo audit` and `cargo deny` | `make audit` | `supply-chain.yaml` | PR, push, merge queue |
-| FIPS | The FIPS image builds, passes its compliance scan, and runs its suites on a FIPS-mode host | `make test-fips-host` | `fips.yaml` | PR, push, merge queue, weekly |
+| FIPS image | The FIPS image builds and passes its compliance report and scan | `make fips-check`, `make container-fips`, `make fips-scan` | `fips.yaml` | PR, push, merge queue, weekly |
+| FIPS host | The FIPS suites pass on a RHEL 9 host in FIPS mode | `make test-fips-host` | `fips.yaml` | PR when the `run-fips-host` label is added, release tags, weekly, manual |
 
 ## Scoped pull request lanes
 
 | Lane | Checks | Make target | Workflow | Runs on |
 | --- | --- | --- | --- | --- |
-| Schema | Configuration schema validation | `make test-schema` | `integration.yaml` | PR (scoped), push |
-| Integration | Proxy binary end to end against mock backends, including every example config | `make test-integration` (CI: `test-integration-core`, `test-integration-experimental`) | `integration.yaml` | PR (scoped), push |
-| Inference fixtures | Recorded provider traffic replayed through the translation filters | `make test-inference-fixtures` (CI: `test-inference-fixtures-core`, `test-inference-xtask`) | `integration.yaml` | PR (scoped), push |
-| Responses features | Experimental Responses and agentic loop gates stay off by default | `make test-responses-features` | `integration.yaml` | PR (scoped), push |
-| SDK clients | OpenAI, Anthropic, Agents SDK, and provider SDKs through the proxy | `make test-anthropic-sdk`; other SDK jobs call `uv run` directly | `integration.yaml` | PR (scoped), push |
-| CLI harnesses on CPU | Codex, OpenCode, and Pi through the proxy | none | `integration.yaml` | PR (scoped), push |
-| llm-d environment | ext-proc and environment crates, and the llmd-ext-proc suite | `make test-environment`, `make test-environment-suite` | `integration.yaml` | PR (scoped), push |
+| Schema | Configuration schema validation | `make test-schema` | `integration.yaml` | PR (scoped), push, merge queue |
+| Integration | Proxy binary end to end against mock backends, including every example config | `make test-integration` (CI: `test-integration-core`, `test-integration-experimental`) | `integration.yaml` | PR (scoped), push, merge queue |
+| Inference fixtures | Recorded provider traffic replayed through the translation filters | `make test-inference-fixtures` (CI: `test-inference-fixtures-core`, `test-inference-xtask`) | `integration.yaml` | PR (scoped), push, merge queue |
+| Responses features | Experimental Responses and agentic loop gates stay off by default | `make test-responses-features` | `integration.yaml` | PR (scoped), push, merge queue |
+| SDK clients | OpenAI, Anthropic, Agents SDK, and provider SDKs through the proxy | `make test-anthropic-sdk`; other SDK jobs call `uv run` directly | `integration.yaml` | PR (scoped), push, merge queue |
+| CLI harnesses on CPU | Codex, OpenCode, and Pi through the proxy | none | `integration.yaml` | PR (scoped), push, merge queue |
+| llm-d environment | ext-proc and environment crates, and the llmd-ext-proc suite | `make test-environment`, `make test-environment-suite` | `integration.yaml` | PR (scoped), push, merge queue |
 | Real EPP | Proxy against a real llm-d endpoint picker | `make test-environment-real-epp` | `real-epp.yaml` | PR (scoped) |
-| OpenAI conformance | Proxy against the OpenAI conformance suite and its reference report | `make openai-conformance` | `openai-conformance.yaml` | PR (scoped), push |
-| OpenResponses conformance | Responses translation and acceptance | `make test-responses-conformance` | `openresponses-conformance.yaml` | PR (scoped), push |
-| PostgreSQL store | Response and Conversations stores against PostgreSQL containers, including mTLS | `make test-postgres-unit`, `make test-postgres-integration` | `postgres.yaml` | PR (scoped), push |
-| RustFS S3 | Files API store against a RustFS S3 container | `make test-s3-file-store` | `rustfs.yaml` | PR (scoped), push |
-| Valkey | Token rate limit budgets shared across gateway replicas through Valkey | `make test-token-rate-limit-valkey-unit`, `make test-token-rate-limit-valkey-integration` | `valkey.yaml` | PR (scoped), push |
+| OpenAI conformance | Proxy against the OpenAI conformance suite and its reference report | `make openai-conformance` | `openai-conformance.yaml` | PR (scoped), push, merge queue |
+| OpenResponses conformance | Responses translation and acceptance | `make test-responses-conformance` | `openresponses-conformance.yaml` | PR (scoped), push, merge queue |
+| PostgreSQL store | Response and Conversations stores against PostgreSQL containers, including mTLS | `make test-postgres-unit`, `make test-postgres-integration` | `postgres.yaml` | PR (scoped), push, merge queue |
+| RustFS S3 | Files API store against a RustFS S3 container | `make test-s3-file-store` | `rustfs.yaml` | PR (scoped), push, merge queue |
+| Valkey | Token rate limit budgets shared across gateway replicas through Valkey | `make test-token-rate-limit-valkey-unit`, `make test-token-rate-limit-valkey-integration` | `valkey.yaml` | PR (scoped), push, merge queue |
 | Sentinel | Token rate limit failover through a Valkey or Redis Sentinel topology | `make test-token-rate-limit-sentinel-integration` | `token-rate-limit-sentinel.yaml` | PR (scoped), push |
-| Kuadrant | Per-user MCP authorization through the Kuadrant MCP Gateway | `make test-kuadrant-acceptance` | `kuadrant.yaml` | PR (scoped), push |
-| vLLM containers | Proxy against vLLM CPU and GPU containers | none | `vllm-cpu-container.yaml`, `vllm-gpu-container.yaml` | PR (scoped), push |
+| Kuadrant | Per-user MCP authorization through the Kuadrant MCP Gateway | `make test-kuadrant-acceptance` | `kuadrant.yaml` | PR (scoped), push, merge queue |
+| vLLM containers | Proxy against vLLM CPU and GPU containers | none | `vllm-cpu-container.yaml`, `vllm-gpu-container.yaml` | PR (scoped), push, merge queue |
 
 ## Scheduled lanes
 
 | Lane | Checks | Workflow | Schedule | Owner page |
 | --- | --- | --- | --- | --- |
 | Nightly | `make lint`, `make test-unit`, and `make doc` on main | `nightly.yaml` | Daily | none |
-| GPU suite | SDK and CLI client paths against vLLM on GPU | `vllm-integration.yaml`, `anthropic-vllm-vision.yaml` | Daily; on PRs with the `vllm-full-suite` label | [GPU testing](gpu-nightly-suite.md) |
+| GPU suite | SDK and CLI client paths against vLLM on GPU | `vllm-integration.yaml`, `anthropic-vllm-vision.yaml` | Daily; on PRs, see below | [GPU testing](gpu-nightly-suite.md) |
 | vLLM embeddings | Embeddings qualification on CPU | `vllm-embeddings.yaml` | Daily, and on scoped PRs | [vLLM qualification](vllm-qualification.md#cpu-embeddings) |
 | Hosted passthrough | Native forwarding to hosted OpenAI, Bedrock Runtime, and Anthropic | `hosted-passthrough-nightly.yaml` | Daily and weekly | [Hosted passthrough nightly](hosted-passthrough-nightly.md) |
 | Hosted translation | Translation to hosted providers | `hosted-translation-nightly.yaml` | Daily and weekly | [Hosted translation nightly](hosted-translation-nightly.md) |
 | Claude Code latest | The latest stable Claude Code release, outside the pinned lanes | `claude-code-latest.yaml` | Weekly | none |
 | Codex candidate | A Codex candidate checkpoint on GPU | `codex-candidate-qualification.yaml` | Weekly | [GPU testing](gpu-nightly-suite.md#qualifying-a-codex-candidate-checkpoint) |
+
+On a pull request, `vllm-integration.yaml` runs its GPU jobs only when the
+`vllm-full-suite` label is added. Commits pushed later do not rerun them, so
+remove and re-add the label to test a new commit. `anthropic-vllm-vision.yaml`
+also reruns on each push while the label is present.
 
 Run `bedrock-runtime-smoke.yaml`, `oidc-smoke.yaml`, and
 `vllm-dev-endpoint.yaml` manually; they have no schedule or pull request
