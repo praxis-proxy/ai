@@ -3681,8 +3681,6 @@ async fn expect_output_checks(
 async fn capture_log_output(run: impl Future<Output = ()>) -> String {
     use std::sync::{Arc, Mutex};
 
-    use tracing::instrument::WithSubscriber as _;
-
     struct LogBuffer(Arc<Mutex<Vec<u8>>>);
 
     impl std::io::Write for LogBuffer {
@@ -3697,11 +3695,12 @@ async fn capture_log_output(run: impl Future<Output = ()>) -> String {
 
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let writer = Arc::clone(&bytes);
-    let subscriber = tracing_subscriber::fmt()
+    let layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
-        .with_writer(move || LogBuffer(Arc::clone(&writer)))
-        .finish();
-    run.with_subscriber(subscriber).await;
+        .with_writer(move || LogBuffer(Arc::clone(&writer)));
+    let guard = crate::test_utils::capture_thread_tracing(Arc::new(layer));
+    run.await;
+    drop(guard);
     String::from_utf8(Arc::into_inner(bytes).unwrap().into_inner().unwrap()).unwrap()
 }
 
