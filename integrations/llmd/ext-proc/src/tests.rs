@@ -2829,6 +2829,7 @@ fn make_ctx(req: &praxis_filter::Request) -> HttpFilterContext<'_> {
         filter_results: HashMap::new(),
         filter_state: HashMap::new(),
         health_registry: None,
+        job_handle: None,
         id_generator: &TEST_ID_GENERATOR,
         kv_stores: None,
         session_stores: None,

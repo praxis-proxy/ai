@@ -290,6 +290,7 @@ mod tests {
             admission_state: AdmissionState::NewAndExisting,
             cluster: Arc::from("provider-a"),
             credential: None,
+            decision: crate::routing::descriptor::uncredentialed_decision("provider-a", "stable-a"),
             fresh: true,
             kind: CapabilityKind::InferenceModel,
             name: Arc::from("model-a"),
