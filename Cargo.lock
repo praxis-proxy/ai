@@ -1974,8 +1974,6 @@ version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
- "allocator-api2",
- "equivalent",
  "foldhash 0.1.5",
 ]
 
@@ -4033,7 +4031,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy"
 version = "0.9.0-beta"
-source = "git+https://github.com/araujof/praxis?branch=feat%2Fcredential_injection#d533f5c85ce905b2c46f7cc03fe9a1b2717ac568"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#f117067c69559d31c7d107d70d16d4398bb24c78"
 dependencies = [
  "cargo_metadata",
  "clap",
@@ -4054,7 +4052,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-core"
 version = "0.9.0-beta"
-source = "git+https://github.com/araujof/praxis?branch=feat%2Fcredential_injection#d533f5c85ce905b2c46f7cc03fe9a1b2717ac568"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#f117067c69559d31c7d107d70d16d4398bb24c78"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4081,7 +4079,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-filter"
 version = "0.9.0-beta"
-source = "git+https://github.com/araujof/praxis?branch=feat%2Fcredential_injection#d533f5c85ce905b2c46f7cc03fe9a1b2717ac568"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#f117067c69559d31c7d107d70d16d4398bb24c78"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4116,7 +4114,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-protocol"
 version = "0.9.0-beta"
-source = "git+https://github.com/araujof/praxis?branch=feat%2Fcredential_injection#d533f5c85ce905b2c46f7cc03fe9a1b2717ac568"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#f117067c69559d31c7d107d70d16d4398bb24c78"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4147,7 +4145,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-tls"
 version = "0.9.0-beta"
-source = "git+https://github.com/araujof/praxis?branch=feat%2Fcredential_injection#d533f5c85ce905b2c46f7cc03fe9a1b2717ac568"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#f117067c69559d31c7d107d70d16d4398bb24c78"
 dependencies = [
  "arc-swap",
  "notify",
@@ -4683,7 +4681,7 @@ dependencies = [
  "arrayvec 0.7.8",
  "async-channel",
  "flurry",
- "hashbrown 0.15.5",
+ "hashbrown 0.16.1",
  "log",
  "parking_lot 0.13.0",
  "rand",

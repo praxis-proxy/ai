@@ -351,10 +351,3 @@ private_doc_tests = "allow"
 
 [patch.crates-io]
 praxis-policy = { git = "https://github.com/praxis-proxy/policy", branch = "main" }
-
-[patch."https://github.com/praxis-proxy/praxis"]
-praxis-proxy-core = { git = "https://github.com/araujof/praxis", branch = "feat/credential_injection" }
-praxis-proxy-filter = { git = "https://github.com/araujof/praxis", branch = "feat/credential_injection" }
-praxis-proxy-protocol = { git = "https://github.com/araujof/praxis", branch = "feat/credential_injection" }
-praxis-proxy-tls = { git = "https://github.com/araujof/praxis", branch = "feat/credential_injection" }
-praxis-proxy = { git = "https://github.com/araujof/praxis", branch = "feat/credential_injection" }
