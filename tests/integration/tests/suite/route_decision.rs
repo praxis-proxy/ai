@@ -123,6 +123,24 @@ fn a_management_path_reaches_its_cluster_without_a_binding_reader() {
 }
 
 #[test]
+fn a_fallback_policy_binds_its_provider_under_the_parent_binding() {
+    let primary = StatefulCapturingBackend::new(vec![(503, "{}".to_owned())]).start_with_shutdown();
+    let anthropic = StatefulCapturingBackend::new(vec![(200, "{}".to_owned())]).start_with_shutdown();
+    let secrets = provider_secrets();
+    let yaml = fallback_policy_chain(&write_policy(&secrets), primary.port(), anthropic.port());
+    let proxy = praxis_test_utils::start_proxy(&Config::from_yaml(&yaml).expect("the chain must parse"));
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/chat/completions", r#"{"model":"claude-sonnet","messages":[]}"#),
+    );
+
+    assert_eq!(parse_status(&raw), 200, "{raw}");
+    assert_eq!(primary.requests().len(), 1, "the bound primary is tried first");
+    assert_eq!(credentials(&anthropic), [["x-api-key: sk-anthropic"]]);
+}
+
+#[test]
 fn a_filter_with_its_own_upstream_credential_is_refused() {
     let injectors = [
         (
@@ -284,6 +302,56 @@ insecure_options:
   allow_private_endpoints: true
 "#,
         listener = free_port(),
+    )
+}
+
+/// A chain that binds `primary`, then falls back to a step that routes to
+/// Anthropic and sets its key with `policy`.
+fn fallback_policy_chain(policy: &Path, primary: u16, anthropic: u16) -> String {
+    format!(
+        r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{listener}"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: router
+        routes: [{{ path_prefix: /, cluster: primary }}]
+      - filter: iterative_request_router
+        initial_step: primary
+        steps:
+          - name: primary
+            filters:
+              - filter: load_balancer
+                cluster_source: bound_upstream
+                clusters: [{{ name: primary, endpoints: ["127.0.0.1:{primary}"] }}]
+            on_result: [{{ status: [503], next: fallback }}, {{ default: true, done: true }}]
+          - name: fallback
+            filters:
+              - filter: model_to_header
+                header: X-Model
+              - filter: intelligent_route
+                local_site: site-a
+                candidates:
+                  - kind: inference_model
+                    name: claude-sonnet
+                    site: site-a
+                    cluster: anthropic
+                    credential:
+                      strategy: apikey
+                      secretRef: {{ name: anthropic-provider, namespace: grid, key: api-key }}
+              - filter: policy
+                config_path: {policy}
+              - filter: load_balancer
+                clusters: [{{ name: anthropic, endpoints: ["127.0.0.1:{anthropic}"] }}]
+            on_result: [{{ default: true, done: true }}]
+insecure_options:
+  allow_private_endpoints: true
+"#,
+        listener = free_port(),
+        policy = policy.display(),
     )
 }
 
