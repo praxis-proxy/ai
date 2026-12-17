@@ -155,10 +155,11 @@ stateless profile a catalog that includes an aged listing is returned with
 `ttlMs: 0`. The other servers are unaffected. Each failure is logged and
 counted in `praxis_ai_mcp_broker_discovery_failures_total{server, reason}`.
 
-The cache holds at most `discovery.max_entries` listings, evicting the least
-recently read. Each new credential is a new caller, so a client that rotates
-tokens can fill the cache: size `max_entries` with the 4 MiB per-listing bound
-in mind. The cache is per filter instance, so a reload starts empty. Refresh on
+Each filter instance caps the discovery cache by entry count
+(`discovery.max_entries`) and serialized tool size (`discovery.max_cache_bytes`).
+The cache evicts the least recently read entries as needed. A listing larger
+than the byte limit is served to the caller and removes any previous listing
+for that caller and server. Reloading starts with an empty cache. Reacting to
 `notifications/tools/list_changed` and dropping tools of unhealthy servers are
 tracked in #2191.
 

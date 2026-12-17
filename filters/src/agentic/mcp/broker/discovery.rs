@@ -36,7 +36,10 @@ use praxis_ai_apis::mcp_session::{
     MAX_LISTING_RESPONSE_BYTES, McpListingError, McpListingLimits, McpToolPage, paginate_tools,
 };
 use praxis_core::subrequest::SubRequestClient;
-use praxis_filter::FilterPipeline;
+use praxis_filter::{
+    FilterPipeline,
+    json_size::{JsonSizeError, serialized_len},
+};
 use tracing::{debug, warn};
 
 use super::{
@@ -88,6 +91,41 @@ impl CatalogCaller {
 
 /// One server's tools as one caller sees them, in listing order.
 pub(crate) type ServerTools = Arc<[CatalogTool]>;
+
+/// Borrowed `tools/list` tool object. Match `catalog_tool_to_json` in the broker.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogToolJson<'a> {
+    /// Exposed tool name, including the configured prefix.
+    name: &'a str,
+    /// Optional description after overrides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    /// MCP input schema.
+    input_schema: &'a serde_json::Value,
+    /// Optional tool annotations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    annotations: Option<&'a serde_json::Value>,
+    /// Remaining MCP tool fields served unchanged.
+    #[serde(flatten)]
+    extra: &'a serde_json::Map<String, serde_json::Value>,
+}
+
+/// Measure the compact JSON size of the tool objects without copying them.
+fn listing_bytes(tools: &ServerTools) -> Result<usize, JsonSizeError> {
+    tools.iter().try_fold(0_usize, |total, tool| {
+        let view = CatalogToolJson {
+            name: &tool.exposed_name,
+            description: tool.description.as_deref(),
+            input_schema: &tool.input_schema,
+            annotations: tool.annotations.as_ref(),
+            extra: &tool.extra,
+        };
+        total
+            .checked_add(serialized_len(&view)?)
+            .ok_or(JsonSizeError::LengthOverflow)
+    })
+}
 
 /// A catalog tool that keeps its server's listing alive.
 pub(crate) struct ToolRef {
@@ -224,6 +262,8 @@ struct CacheEntry {
     /// The last good listing; `None` when no discovery has succeeded or a
     /// backend refused the caller.
     tools: Option<ServerTools>,
+    /// Serialized size of `tools`, or zero for a failure without tools.
+    bytes: usize,
     /// Reason the last discovery failed; `None` after a success.
     failure: Option<&'static str>,
 }
@@ -235,6 +275,17 @@ struct CacheInner {
     entries: HashMap<(CatalogCaller, usize), CacheEntry>,
     /// Last sweep of unusable entries.
     last_sweep: Instant,
+    /// Total serialized bytes held by the entries.
+    total_bytes: usize,
+}
+
+impl CacheInner {
+    /// Remove an entry and release its bytes.
+    fn remove(&mut self, key: (CatalogCaller, usize)) {
+        if let Some(entry) = self.entries.remove(&key) {
+            self.total_bytes -= entry.bytes;
+        }
+    }
 }
 
 /// A cached listing and whether it needs rediscovery.
@@ -258,9 +309,9 @@ pub(crate) struct Cached {
 /// request. A failed rediscovery defers the next attempt by
 /// [`FAILURE_RETRY_INTERVAL`], at most `max_age`, and keeps serving the
 /// listing until [`STALE_GRACE`] past `max_age`. Entries that can no longer be
-/// served or retried are swept. Inserting into a full cache drops the least
-/// recently read listing. The cache is per filter instance, so a reload
-/// starts empty.
+/// served or retried are swept. Inserting evicts the least recently read
+/// entries as needed to meet both the entry and byte caps. The cache is per
+/// filter instance, so a reload starts empty.
 #[derive(Debug)]
 pub(crate) struct DiscoveryCache {
     /// Entries and sweep bookkeeping.
@@ -269,18 +320,22 @@ pub(crate) struct DiscoveryCache {
     max_age: Duration,
     /// Maximum number of entries.
     max_entries: usize,
+    /// Maximum serialized bytes held by the entries.
+    max_cache_bytes: usize,
 }
 
 impl DiscoveryCache {
     /// Create an empty cache.
-    pub(crate) fn new(max_entries: usize, max_age: Duration) -> Self {
+    pub(crate) fn new(max_entries: usize, max_cache_bytes: usize, max_age: Duration) -> Self {
         Self {
             inner: Mutex::new(CacheInner {
                 entries: HashMap::new(),
                 last_sweep: Instant::now(),
+                total_bytes: 0,
             }),
             max_age,
             max_entries,
+            max_cache_bytes,
         }
     }
 
@@ -310,20 +365,36 @@ impl DiscoveryCache {
         Some(cached)
     }
 
-    /// Replace the caller's listing for `server`.
+    /// Replace the caller's listing for `server` if it fits the byte cap.
     pub(crate) fn store(&self, caller: CatalogCaller, server: usize, tools: ServerTools, now: Instant) {
-        let mut inner = self.lock();
-        self.make_room(&mut inner, (caller, server), now);
-        inner.entries.insert(
-            (caller, server),
-            CacheEntry {
-                discovered_at: now,
-                last_used: now,
-                retry_at: None,
-                tools: Some(tools),
-                failure: None,
+        let max_cache_bytes = self.max_cache_bytes;
+        let bytes = match listing_bytes(&tools) {
+            Ok(bytes) if bytes <= max_cache_bytes => Some(bytes),
+            Ok(bytes) => {
+                warn!(bytes, max_cache_bytes, "mcp discovery listing exceeds byte cap");
+                None
             },
-        );
+            Err(error) => {
+                warn!(%error, "could not measure mcp tool listing for the discovery cache");
+                None
+            },
+        };
+        let key = (caller, server);
+        let mut inner = self.lock();
+        self.sweep(&mut inner, now);
+        inner.remove(key);
+        let Some(bytes) = bytes else { return };
+        self.make_room(&mut inner, bytes);
+        let entry = CacheEntry {
+            discovered_at: now,
+            last_used: now,
+            retry_at: None,
+            tools: Some(tools),
+            bytes,
+            failure: None,
+        };
+        inner.entries.insert(key, entry);
+        inner.total_bytes += bytes;
     }
 
     /// Record a failed discovery and defer the caller's next attempt for
@@ -333,36 +404,56 @@ impl DiscoveryCache {
         let revoked = error.revokes();
         let retry_at = now.checked_add(FAILURE_RETRY_INTERVAL.min(self.max_age));
         let mut inner = self.lock();
-        self.make_room(&mut inner, (caller, server), now);
-        let entry = inner.entries.entry((caller, server)).or_insert(CacheEntry {
+        let key = (caller, server);
+        self.sweep(&mut inner, now);
+        if !inner.entries.contains_key(&key) {
+            self.make_room(&mut inner, 0);
+        }
+        let entry = inner.entries.entry(key).or_insert(CacheEntry {
             discovered_at: now,
             last_used: now,
             retry_at: None,
             tools: None,
+            bytes: 0,
             failure: None,
         });
         entry.retry_at = retry_at;
         entry.failure = Some(error.reason());
         if revoked {
             entry.tools = None;
+            let bytes = std::mem::take(&mut entry.bytes);
+            inner.total_bytes -= bytes;
         }
         drop(inner);
     }
 
-    /// Sweep unusable entries, then free one entry when `key` is new and the
-    /// cache is full, dropping the least recently read listing.
-    fn make_room(&self, inner: &mut CacheInner, key: (CatalogCaller, usize), now: Instant) {
-        self.sweep(inner, now);
-        if inner.entries.contains_key(&key) || inner.entries.len() < self.max_entries {
+    /// Evict the least recently read entries until one more entry fits.
+    fn make_room(&self, inner: &mut CacheInner, bytes: usize) {
+        let byte_headroom = self.max_cache_bytes - bytes;
+        let fits = |cache: &CacheInner| cache.entries.len() < self.max_entries && cache.total_bytes <= byte_headroom;
+        if fits(inner) {
             return;
         }
-        let oldest = inner
+        let initial_count = inner.entries.len();
+        let initial_bytes = inner.total_bytes;
+        let mut candidates: Vec<_> = inner
             .entries
             .iter()
-            .min_by_key(|(_, entry)| entry.last_used)
-            .map(|(key, _)| *key);
-        if let Some(oldest) = oldest {
-            inner.entries.remove(&oldest);
+            .map(|(key, entry)| (*key, entry.last_used))
+            .collect();
+        candidates.sort_unstable_by_key(|(_, last_used)| *last_used);
+        for (key, _) in candidates {
+            inner.remove(key);
+            if fits(inner) {
+                break;
+            }
+        }
+        if initial_bytes > byte_headroom {
+            debug!(
+                entries_evicted = initial_count - inner.entries.len(),
+                bytes_freed = initial_bytes - inner.total_bytes,
+                "mcp discovery cache evicted entries to meet the byte cap"
+            );
         }
     }
 
@@ -370,6 +461,12 @@ impl DiscoveryCache {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.lock().entries.len()
+    }
+
+    /// Serialized bytes of the cached listings.
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.lock().total_bytes
     }
 
     /// Drop entries that can no longer be served and defer no retry, at
@@ -380,9 +477,14 @@ impl DiscoveryCache {
         }
         inner.last_sweep = now;
         let served_for = self.max_age.saturating_add(STALE_GRACE);
+        let total_bytes = &mut inner.total_bytes;
         inner.entries.retain(|_, entry| {
-            entry.retry_at.is_some_and(|retry_at| now < retry_at)
-                || (entry.tools.is_some() && now.saturating_duration_since(entry.discovered_at) < served_for)
+            let keep = entry.retry_at.is_some_and(|retry_at| now < retry_at)
+                || (entry.tools.is_some() && now.saturating_duration_since(entry.discovered_at) < served_for);
+            if !keep {
+                *total_bytes -= entry.bytes;
+            }
+            keep
         });
     }
 
@@ -772,7 +874,7 @@ impl Discovery {
         fallback_client: Option<SubRequestClient>,
     ) -> Self {
         Self {
-            cache: DiscoveryCache::new(settings.max_entries, settings.max_age),
+            cache: DiscoveryCache::new(settings.max_entries, settings.max_cache_bytes, settings.max_age),
             #[cfg(test)]
             cache_clock: None,
             limits: McpListingLimits {
@@ -1337,9 +1439,116 @@ mod tests {
     }
 
     #[test]
+    fn listing_bytes_matches_the_served_json() {
+        let tools = build_server_tools(
+            WEATHER,
+            &settings(),
+            vec![
+                json!({"name": "plain", "inputSchema": {"type": "object"}}),
+                json!({
+                    "name": "get",
+                    "description": "Weather in \"Zürich\"\n",
+                    "inputSchema": {"type": "object"},
+                    "annotations": {"readOnlyHint": true},
+                    "outputSchema": {"type": "object"},
+                    "title": "Get weather"
+                }),
+            ],
+        )
+        .unwrap();
+        let expected: usize = tools
+            .iter()
+            .map(|tool| {
+                serde_json::to_vec(&super::super::catalog_tool_to_json(tool))
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        assert_eq!(listing_bytes(&tools).unwrap(), expected);
+        assert_eq!(listing_bytes(&listing(0, "s", &[])).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_byte_cap_evicts_the_least_recently_read_listings() {
+        let small = listing(0, "s", &["a"]);
+        let cap = 4 * listing_bytes(&small).unwrap();
+        let cache = DiscoveryCache::new(8, cap, Duration::from_secs(60));
+        let start = Instant::now();
+        let a = caller("Bearer a");
+        let b = caller("Bearer b");
+        let c = caller("Bearer c");
+        let d = caller("Bearer d");
+        cache.store(a, 0, small, start);
+        cache.store(b, 0, listing(0, "s", &["b"]), start + Duration::from_secs(1));
+        cache.store(c, 0, listing(0, "s", &["c"]), start + Duration::from_secs(2));
+        cache.get(a, 0, start + Duration::from_secs(3)).unwrap();
+
+        let at = start + Duration::from_secs(4);
+        cache.store(d, 0, listing(0, "s", &["d", "e", "f"]), at);
+        assert!(cache.get(a, 0, at).is_some(), "the entry just read survives");
+        assert!(cache.get(b, 0, at).is_none(), "the oldest entry is evicted");
+        assert!(cache.get(c, 0, at).is_none(), "the next oldest entry is evicted");
+        assert!(cache.get(d, 0, at).is_some(), "the new entry fits");
+        assert_eq!(cache.bytes(), cap);
+    }
+
+    #[test]
+    fn a_listing_larger_than_the_cap_is_not_cached_and_drops_the_older_one() {
+        let small = listing(0, "s", &["a"]);
+        let small_bytes = listing_bytes(&small).unwrap();
+        let cap = 2 * small_bytes;
+        let cache = DiscoveryCache::new(8, cap, Duration::from_secs(60));
+        let start = Instant::now();
+        let a = caller("Bearer a");
+        let b = caller("Bearer b");
+        cache.store(a, 0, small, start);
+        cache.store(b, 0, listing(0, "s", &["b"]), start);
+
+        let at = start + Duration::from_secs(1);
+        cache.store(a, 0, listing(0, "s", &[&"x".repeat(cap)]), at);
+        assert!(cache.get(a, 0, at).is_none(), "neither version stays in the cache");
+        assert!(cache.get(b, 0, at).is_some(), "no other entry is evicted");
+        assert_eq!(cache.bytes(), small_bytes);
+    }
+
+    #[test]
+    fn removed_listings_release_their_bytes() {
+        let max_age = Duration::from_secs(60);
+        let cache = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, max_age);
+        let start = Instant::now();
+        let a = caller("Bearer a");
+        let small = listing(0, "s", &["a"]);
+        let small_bytes = listing_bytes(&small).unwrap();
+
+        cache.store(a, 0, listing(0, "s", &["a", "b"]), start);
+        assert_eq!(cache.bytes(), 2 * small_bytes);
+        cache.store(a, 0, Arc::clone(&small), start);
+        assert_eq!(cache.bytes(), small_bytes, "replacing releases the previous listing");
+
+        cache.defer(a, 0, &DiscoveryError::Backend(McpBackendError::Timeout), start);
+        assert_eq!(cache.bytes(), small_bytes, "a transient failure retains the listing");
+        cache.defer(
+            a,
+            0,
+            &DiscoveryError::Backend(McpBackendError::Rejected { status: 401 }),
+            start,
+        );
+        assert_eq!(cache.bytes(), 0, "a refusal releases the listing");
+        assert_eq!(cache.len(), 1, "the retry record stays");
+
+        cache.store(a, 0, small, start);
+        assert!(
+            cache.get(a, 0, start + max_age + STALE_GRACE).is_none(),
+            "the expired entry is swept"
+        );
+        assert_eq!(cache.bytes(), 0, "the sweep releases the listing");
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
     fn a_listing_that_outlives_its_grace_during_a_failed_rediscovery_is_dropped() {
         let max_age = Duration::from_secs(1);
-        let cache = DiscoveryCache::new(8, max_age);
+        let cache = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, max_age);
         let start = Instant::now();
         cache.store(caller("Bearer a"), 0, listing(0, "s", &[]), start);
         let read_at = start + max_age + STALE_GRACE - Duration::from_millis(100);
@@ -1364,7 +1573,7 @@ mod tests {
 
     #[test]
     fn cache_is_per_caller_and_serves_an_aged_listing_only_within_the_grace() {
-        let cache = DiscoveryCache::new(8, Duration::from_secs(60));
+        let cache = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, Duration::from_secs(60));
         let start = Instant::now();
         cache.store(caller("Bearer a"), 0, listing(0, "s", &["a"]), start);
         assert!(
@@ -1400,7 +1609,7 @@ mod tests {
 
     #[test]
     fn a_failure_defers_the_next_attempt_and_keeps_the_listing_within_the_grace() {
-        let cache = DiscoveryCache::new(8, Duration::from_secs(60));
+        let cache = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, Duration::from_secs(60));
         let start = Instant::now();
         cache.defer(
             caller("Bearer a"),
@@ -1438,7 +1647,7 @@ mod tests {
             .unwrap();
         assert!(past.tools.is_none(), "a deferred retry does not extend the grace");
 
-        let short = DiscoveryCache::new(8, Duration::from_secs(5));
+        let short = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, Duration::from_secs(5));
         short.defer(
             caller("Bearer a"),
             0,
@@ -1455,7 +1664,7 @@ mod tests {
 
     #[test]
     fn a_refusal_drops_the_listing_at_once() {
-        let cache = DiscoveryCache::new(8, Duration::from_secs(60));
+        let cache = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, Duration::from_secs(60));
         let start = Instant::now();
         cache.store(caller("Bearer a"), 0, listing(0, "s", &["a"]), start);
         cache.defer(
@@ -1482,7 +1691,7 @@ mod tests {
 
     #[test]
     fn unusable_entries_are_swept_and_the_least_recently_read_is_evicted() {
-        let cache = DiscoveryCache::new(2, Duration::from_secs(10));
+        let cache = DiscoveryCache::new(2, MAX_LISTING_RESPONSE_BYTES, Duration::from_secs(10));
         let start = Instant::now();
         cache.store(caller("Bearer a"), 0, listing(0, "s", &["a"]), start);
         cache.store(
