@@ -44,7 +44,7 @@ use rmcp::{
     transport::{
         common::http_header::{HEADER_LAST_EVENT_ID, HEADER_SESSION_ID},
         streamable_http_client::{
-            AuthRequiredError, InsufficientScopeError, StreamableHttpClient, StreamableHttpError,
+            AuthRequiredError, HttpStatusError, InsufficientScopeError, StreamableHttpClient, StreamableHttpError,
             StreamableHttpPostResponse,
         },
     },
@@ -1134,12 +1134,13 @@ impl McpSubrequestClient {
         Ok(headers)
     }
 
-    /// Classify a GET stream response into an rmcp SSE stream or a hard rejection.
+    /// Classify a GET stream response into an rmcp SSE stream or a typed rejection.
     ///
     /// For the `200 text/event-stream` forward path, the body is moved into the
-    /// SSE adapter and ownership transfers to the returned stream. For every other
-    /// classification (405, 404, any non-SSE success), the body is cancelled
-    /// before the error is returned.
+    /// SSE adapter and ownership transfers to the returned stream. Transient HTTP
+    /// failures (429 / 5xx) become [`HttpStatusError`] so rmcp can reconnect.
+    /// Unsupported GET (405 / 404 / non-SSE success) stays terminal
+    /// `ServerDoesNotSupportSse`. Non-forward paths cancel the body first.
     #[expect(
         clippy::too_many_lines,
         reason = "response classification mirrors the rmcp reference client"
@@ -1174,6 +1175,20 @@ impl McpSubrequestClient {
             return Err(StreamableHttpError::InsufficientScope(InsufficientScopeError::new(
                 header, None,
             )));
+        }
+
+        // Match rmcp's reqwest client: 429 / 5xx stay retryable for SSE reconnect.
+        // Mapping them to ServerDoesNotSupportSse terminates resumption permanently.
+        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            if let Some(mut body) = body {
+                body.cancel().await;
+            }
+            let retry_after = response
+                .headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            return Err(HttpStatusError::new(status.as_u16(), retry_after).into());
         }
 
         let is_sse = status.is_success() && content_type.is_some_and(is_event_stream_content_type);
@@ -3705,6 +3720,29 @@ mod tests {
         assert!(
             cancelled.load(std::sync::atomic::Ordering::SeqCst),
             "the body is cancelled"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_stream_503_is_retryable_http_status() {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let body: Box<dyn StreamingResponseBody> = Box::new(
+            crate::mcp_client::sse_adapter::FakeStreamingBody::from_chunks([], Arc::clone(&cancelled)),
+        );
+        let response = sub_response(503, None, b"");
+        let result = client()
+            .classify_get_stream_response(response, Some(body), test_signal().into())
+            .await;
+        match result {
+            Err(StreamableHttpError::HttpStatus(error)) => {
+                assert_eq!(error.status, 503, "transient GET must keep the HTTP status");
+            },
+            Err(_) => panic!("expected retryable HttpStatus for GET 503"),
+            Ok(_) => panic!("expected an error for GET 503, not an SSE stream"),
+        }
+        assert!(
+            cancelled.load(std::sync::atomic::Ordering::SeqCst),
+            "non-forward branch cancels the body"
         );
     }
 }
