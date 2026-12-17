@@ -1260,6 +1260,7 @@ mod tests {
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
+                vec!["messages_to_chat_completions"],
                 vec!["messages_native_passthrough"],
                 vec!["messages_native_passthrough"],
                 vec!["messages_native_passthrough"],
@@ -1278,6 +1279,8 @@ mod tests {
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
+                vec!["openai_responses_to_chat_completions"],
+                vec!["responses_agentic_loop", "openai_responses_to_chat_completions"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
@@ -1314,6 +1317,7 @@ mod tests {
                 vec!["openai_chat_completions_to_azureai_chat_completions"],
                 vec!["openai_chat_completions_to_azureai_chat_completions"],
                 vec!["openai_chat_completions_to_azureai_chat_completions"],
+                vec!["openai_chat_completions_to_azureai_chat_completions"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["chat_completions_to_bedrock_converse"],
@@ -1322,6 +1326,7 @@ mod tests {
                 vec!["messages_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
+                vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
@@ -1393,30 +1398,13 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
-                CoverageStatus::LiveCovered,
-                CoverageStatus::LiveCovered,
-                CoverageStatus::LiveCovered,
-                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
+                CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
@@ -1438,8 +1426,30 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
+                CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1492,13 +1502,14 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 124, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 94, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 99, "manifest recording inventory count");
+        assert_eq!(report.features_total, 129, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 98, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 103, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
                 "azure/annotation-stream",
+                "azure/annotation-stream-preserved",
                 "azure/error-status-event-stream",
                 "azure/request-preservation",
                 "bedrock/basic-nonstream",
@@ -1511,6 +1522,7 @@ mod tests {
                 "messages/image-input",
                 "messages/image-text-only",
                 "messages/invalid-tool-id",
+                "messages/leading-bom-stream",
                 "messages/malformed-success",
                 "messages/malformed-tool-arguments",
                 "messages/mcp-model-tool-stream",
@@ -1544,6 +1556,7 @@ mod tests {
                 "responses/chat-basic-nonstream",
                 "responses/chat-basic-stream",
                 "responses/chat-file-search",
+                "responses/chat-file-search-null-filters",
                 "responses/chat-malformed-compaction",
                 "responses/chat-multi-choice-nonstream",
                 "responses/chat-null-tool-choice",
@@ -1591,10 +1604,11 @@ mod tests {
                 "vertex/cached-usage",
                 "vertex/fallback-response-id",
                 "vertex/invalid-content",
+                "vertex/no-argument-tool-call",
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 124, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 129, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1684,6 +1698,10 @@ mod tests {
                 (
                     &"messages.streaming.usage_first_chunk".to_owned(),
                     &vec!["messages/first-chunk-usage-stream".to_owned()]
+                ),
+                (
+                    &"messages.streaming.leading_bom".to_owned(),
+                    &vec!["messages/leading-bom-stream".to_owned()]
                 ),
                 (
                     &"messages.error.upstream".to_owned(),
@@ -1800,6 +1818,13 @@ mod tests {
                     ]
                 ),
                 (
+                    &"responses.chat.usage.missing_total".to_owned(),
+                    &vec![
+                        "responses/chat-basic-nonstream".to_owned(),
+                        "responses/chat-basic-stream".to_owned(),
+                    ]
+                ),
+                (
                     &"responses.chat.multi_choice_rejected".to_owned(),
                     &vec!["responses/chat-multi-choice-nonstream".to_owned()]
                 ),
@@ -1817,6 +1842,10 @@ mod tests {
                 (
                     &"responses.chat.file_search".to_owned(),
                     &vec!["responses/chat-file-search".to_owned()]
+                ),
+                (
+                    &"responses.file_search.nullable_filters".to_owned(),
+                    &vec!["responses/chat-file-search-null-filters".to_owned()]
                 ),
                 (
                     &"responses.agentic.parallel_tool_calls".to_owned(),
@@ -1969,6 +1998,10 @@ mod tests {
                     &vec!["azure/annotation-stream".to_owned()]
                 ),
                 (
+                    &"azure.chat.response.content_filter_metadata".to_owned(),
+                    &vec!["azure/annotation-stream-preserved".to_owned()]
+                ),
+                (
                     &"azure.chat.response.error_status_event_stream".to_owned(),
                     &vec!["azure/error-status-event-stream".to_owned()]
                 ),
@@ -2031,6 +2064,10 @@ mod tests {
                 (
                     &"vertex.gemini.streaming.tool_slot_limit".to_owned(),
                     &vec!["vertex/bounded-stream-limits".to_owned()]
+                ),
+                (
+                    &"vertex.gemini.streaming.no_argument_tool_call".to_owned(),
+                    &vec!["vertex/no-argument-tool-call".to_owned()]
                 ),
                 (
                     &"messages.error.malformed_success_status".to_owned(),
@@ -2256,8 +2293,11 @@ mod tests {
                 "responses.chat.web_search" => Some(
                     "Replay covers the private Chat tool shape. You.com optional result fields are covered by tests/integration/sdk/test_you_web_search.py through buffered and streaming OpenAI and Anthropic proxy loops; independent search callouts are outside the one-exchange replay model.",
                 ),
+                "responses.file_search.nullable_filters" => Some(
+                    "Replay covers acceptance and public echo of nullable file-search filters. Strict local vector-store fan-out in buffered and streaming Responses loops is covered by tests/integration/sdk/openai/test_openai_responses_vllm.py; independent search callouts are outside the one-exchange replay model.",
+                ),
                 "model_selection.respect_client" => Some(
-                    "This replay covers stock respect-client behavior. Controlled HTTP tests verify respect-client forwarding of unrepresentable numeric extensions and auto-route token preservation with an injected selector; parsed JSON fixture comparisons cannot establish these properties.",
+                    "This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. Production classifier and cancellation coverage are pending.",
                 ),
                 "responses.native.request" => Some(
                     "Native request ordering also has controlled local Files API and SDK evidence; independent file callouts are outside the one-exchange replay model.",
@@ -2331,6 +2371,13 @@ mod tests {
                 "message_delta",
                 "message_stop",
             ],
+        );
+        let leading_bom =
+            WireFixture::load(&root.join("recordings/synthetic/messages/leading-bom-stream.json")).unwrap();
+        let leading_bom_wire = leading_bom.turns[0].upstream.response.body.render().unwrap();
+        assert!(
+            leading_bom_wire.starts_with(b"\xef\xbb\xbfdata: "),
+            "the fixture must retain the raw opening BOM rather than canonicalize it into SSE frames"
         );
         let error = InferenceScenario::load(&root.join("scenarios/messages/upstream-error.yaml")).unwrap();
         assert_scenario(
@@ -2598,6 +2645,7 @@ mod tests {
                 "responses.chat.shared_controls",
                 "responses.chat.text_format_defaults",
                 "responses.chat.access_programs",
+                "responses.chat.usage.missing_total",
             ]
         );
         assert_eq!(responses_chat.turns.len(), 2);
@@ -2821,7 +2869,11 @@ mod tests {
         assert_eq!(responses_chat_stream.upstream_authority, "127.0.0.1:3001");
         assert_eq!(
             responses_chat_stream.features,
-            ["responses.chat.request", "responses.chat.response.text"]
+            [
+                "responses.chat.request",
+                "responses.chat.response.text",
+                "responses.chat.usage.missing_total",
+            ]
         );
         assert_eq!(responses_chat_stream.turns.len(), 1);
         let turn = &responses_chat_stream.turns[0];

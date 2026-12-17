@@ -30,7 +30,7 @@ LINT_FMT_CARGO = PATH="$$(dirname "$$(rustup which --toolchain nightly cargo)"):
 # Basic Auth is exposed by praxis-ai-proxy and forwarded by the integration-test
 # crate; it is not a praxis-ai-filters feature.
 FILTER_EXPERIMENTAL_FEATURES := complexity-policy,azure-ad-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
-INTEGRATION_EXPERIMENTAL_FEATURES := complexity-policy,azure-ad-filter,basic-auth-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
+INTEGRATION_EXPERIMENTAL_FEATURES := complexity-policy,llmd-ext-proc,azure-ad-filter,basic-auth-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
 # Experimental praxis-ai-apis features, whose unit tests live in that crate.
 APIS_EXPERIMENTAL_FEATURES := vertex-anthropic,anthropic-mcp-connector
 # Release and container builds exclude experimental Responses and agents.
@@ -69,6 +69,7 @@ endif
 	test-responses-features \
 	test-s3-file-store test-s3-file-store-unit test-s3-file-store-e2e \
 	test-postgres-unit test-postgres-integration test-environment test-environment-suite \
+	test-environment-real-epp \
 	test-token-rate-limit-valkey-unit test-token-rate-limit-valkey-integration \
 	test-token-rate-limit-sentinel-integration \
 	test-kuadrant-acceptance \
@@ -419,10 +420,16 @@ test-environment:
 	cargo test -p praxis-ai-llmd-ext-proc $(_NOCAPTURE)
 	cargo test -p praxis-tests-environment --features llmd-ext-proc $(_NOCAPTURE)
 
+test-environment-real-epp:
+	python3 -B -m unittest discover -s tests/environment/real_epp
+	python3 tests/environment/real_epp/run.py
+
 # The llmd-ext-proc integration suite is the heaviest compile in this group;
 # split into its own parallel CI job so it no longer serializes behind the
 # ext-proc and environment crates.
 test-environment-suite:
+	cargo build -p praxis-ai-proxy --bin praxis-ai --features llmd-ext-proc
+	PRAXIS_AI_BIN=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) \
 	cargo test -p praxis-tests-integration --features llmd-ext-proc llmd_ext_proc $(_NOCAPTURE)
 
 # -------------------------------------------------------------------
@@ -1088,6 +1095,7 @@ help:
 	@echo "  test-kuadrant-acceptance Kuadrant MCP Gateway per-user authz acceptance (needs container engine, kubectl, uv)"
 	@echo "  test-environment          llm-d ext_proc environment tests"
 	@echo "  test-environment-suite    llmd-ext-proc integration suite"
+	@echo "  test-environment-real-epp live llm-d EPP and vLLM tests (Podman + kind)"
 	@echo "  openai-conformance   compare registered API areas with OpenAI's OpenAPI spec"
 	@echo "  check-openai-conformance-reference  verify the pinned complete OpenAI reference"
 	@echo "  test-responses-conformance  Run OpenResponses suite against the translation filter (needs bun, uv, vLLM)"

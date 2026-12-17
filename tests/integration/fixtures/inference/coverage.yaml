@@ -22,7 +22,7 @@ features:
     scopes:
       - model_selection
     status: synthetic_only
-    reason: This replay covers stock respect-client behavior. Controlled HTTP tests verify respect-client forwarding of unrepresentable numeric extensions and auto-route token preservation with an injected selector; parsed JSON fixture comparisons cannot establish these properties.
+    reason: This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. Production classifier and cancellation coverage are pending.
     scenarios:
       - routing/respect-client
     providers:
@@ -196,6 +196,15 @@ features:
     status: synthetic_only
     scenarios:
       - messages/first-chunk-usage-stream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.streaming.leading_bom
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/leading-bom-stream
     providers:
       synthetic:
         status: synthetic_only
@@ -414,6 +423,16 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: responses.chat.usage.missing_total
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-basic-nonstream
+      - responses/chat-basic-stream
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: responses.chat.multi_choice_rejected
     scopes:
       - openai_responses_to_chat_completions
@@ -452,6 +471,17 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: responses.file_search.nullable_filters
+    scopes:
+      - responses_agentic_loop
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-file-search-null-filters
+    providers:
+      synthetic:
+        status: synthetic_only
+    reason: Replay covers acceptance and public echo of nullable file-search filters. Strict local vector-store fan-out in buffered and streaming Responses loops is covered by tests/integration/sdk/openai/test_openai_responses_vllm.py; independent search callouts are outside the one-exchange replay model.
   - id: responses.agentic.parallel_tool_calls
     scopes:
       - responses_agentic_loop
@@ -775,6 +805,15 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: azure.chat.response.content_filter_metadata
+    scopes:
+      - openai_chat_completions_to_azureai_chat_completions
+    status: synthetic_only
+    scenarios:
+      - azure/annotation-stream-preserved
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: azure.chat.response.error_status_event_stream
     scopes:
       - openai_chat_completions_to_azureai_chat_completions
@@ -917,6 +956,15 @@ features:
     status: synthetic_only
     scenarios:
       - vertex/bounded-stream-limits
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: vertex.gemini.streaming.no_argument_tool_call
+    scopes:
+      - openai_chat_completions_to_vertexai_gemini
+    status: synthetic_only
+    scenarios:
+      - vertex/no-argument-tool-call
     providers:
       synthetic:
         status: synthetic_only

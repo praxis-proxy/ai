@@ -7,7 +7,6 @@ authorization). The Praxis process uses the canonical
 `examples/configs/openai/responses/full-flow-agentic.yaml`, retargeted to local
 fixtures. A deterministic passing NeMo endpoint keeps the full-flow tool-result
 guardrails active; the model and MCP backend are also deterministic fixtures.
-See the design and plan under `docs/superpowers/`.
 
 This is **acceptance** of already-delivered Praxis behavior: there are **no Praxis
 product-code changes**.

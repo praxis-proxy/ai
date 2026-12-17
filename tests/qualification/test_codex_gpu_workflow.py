@@ -43,10 +43,10 @@ class CodexGpuScheduleTest(unittest.TestCase):
         self.assertIn("uses: ./.github/workflows/vllm-integration.yaml", candidate)
         self.assertIn("scheduled_codex_candidate: true", candidate)
         start = " ".join(job_body("gpu-start-runner").split())
+        self.assertIn("github.event_name == 'schedule' ||", start)
         self.assertIn(
-            "if: | github.repository_owner == 'praxis-proxy' && "
-            "(github.event_name == 'schedule' ||",
-            start,
+            "github.event_name == 'schedule' && !inputs.scheduled_codex_candidate",
+            " ".join(job_body("gpu-start-suite-runner").split()),
         )
         self.assertIn("inputs.scheduled_codex_candidate && 'g6e.12xlarge'", start)
         for job in ("vllm-responses", "vllm-live-cpu", "vllm-responses-postgres"):
@@ -58,7 +58,7 @@ class CodexGpuScheduleTest(unittest.TestCase):
         self.assertIn("github.event_name == 'schedule'", pins_condition)
         self.assertNotIn("!inputs.scheduled_codex_candidate", pins_condition)
         for job in ("vllm-gpu-claude-acceptance", "vllm-gpu-opencode-acceptance",
-                    "vllm-gpu-pi-acceptance", "vllm-gpu-full-suite"):
+                    "vllm-gpu-pi-acceptance"):
             with self.subTest(job=job):
                 condition = " ".join(job_body(job).split("    steps:", 1)[0].split())
                 self.assertIn("github.event_name == 'schedule' && !inputs.scheduled_codex_candidate", condition)
@@ -93,6 +93,56 @@ class CodexGpuScheduleTest(unittest.TestCase):
         )
 
 
+class GpuRunnerSplitTest(unittest.TestCase):
+    def test_full_suite_and_acceptance_run_independently(self):
+        suite = "vllm-gpu-full-suite"
+        self.assertIn("!cancelled() && needs.gpu-start-suite-runner.result == 'success'",
+                      job_body(suite).split("    steps:", 1)[0])
+        clients = ("vllm-gpu-claude-acceptance", CODEX_JOB,
+                   "vllm-gpu-opencode-acceptance", "vllm-gpu-pi-acceptance")
+        for launch, stop, jobs in (
+            ("gpu-start-suite-runner", "gpu-stop-suite-runner", (suite,)),
+            ("gpu-start-runner", "gpu-stop-runner", clients),
+        ):
+            with self.subTest(launch=launch):
+                start_header = job_body(launch).split("    steps:", 1)[0]
+                self.assertIn("needs: [gpu-validate-dispatch]", start_header)
+                self.assertIn("needs.gpu-validate-dispatch.result == 'success'", start_header)
+                teardown = job_body(stop)
+                self.assertIn("always() &&", teardown)
+                for output in ("label", "ec2-instance-id", "ec2-instance-region"):
+                    self.assertIn(f"needs.{launch}.outputs.{output}", teardown)
+                for name in (suite, *clients):
+                    if name in jobs:
+                        header = job_body(name).split("    steps:", 1)[0]
+                        self.assertIn(f"runs-on: ${{{{ needs.{launch}.outputs.label }}}}", header)
+                        self.assertIn(name, teardown)
+                        if name != suite:
+                            self.assertNotIn(suite, header)
+                    else:
+                        self.assertNotIn(name, teardown)
+
+    def test_client_builds_survive_checkout_between_full_suite_jobs(self):
+        for client in ("claude", "codex", "opencode", "pi"):
+            with self.subTest(client=client):
+                job = job_body(f"vllm-gpu-{client}-acceptance")
+                self.assertIn("needs.gpu-start-runner.outputs.shared-builds == 'true'", job)
+                self.assertIn("format('{0}/../gpu-acceptance-target', github.workspace)", job)
+                self.assertIn("cache-target: ${{ needs.gpu-start-runner.outputs.shared-builds != 'true' }}", job)
+        claude_build = step_script("vllm-gpu-claude-acceptance", "Build Praxis and acceptance test")
+        self.assertIn('praxis_binary="$CARGO_TARGET_DIR/debug/praxis-ai"', claude_build)
+        self.assertIn('test -x "$praxis_binary"', claude_build)
+        self.assertIn('echo "PRAXIS_AI_BIN=$praxis_binary" >> "$GITHUB_ENV"', claude_build)
+
+    def test_responses_runner_only_launches_for_full_qualification(self):
+        header = " ".join(job_body("gpu-start-suite-runner").split("    steps:", 1)[0].split())
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.run_live_vllm", header)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", header)
+        self.assertIn("github.event.pull_request.user.login != 'dependabot[bot]'", header)
+        self.assertNotIn("inputs.run_compaction_only", header)
+        self.assertNotIn("inputs.run_codex_acceptance", header)
+
+
 class CodexGpuDispatchTest(unittest.TestCase):
     def validate(self, **overrides):
         env = {
@@ -111,7 +161,7 @@ class CodexGpuDispatchTest(unittest.TestCase):
             **overrides,
         }
         return subprocess.run(
-            ["bash", "-c", step_script("gpu-start-runner", "Validate Codex dispatch")],
+            ["bash", "-c", step_script("gpu-validate-dispatch", "Validate Codex dispatch")],
             env=env, capture_output=True, text=True, check=False,
         )
 

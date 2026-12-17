@@ -64,6 +64,7 @@ for how these are authored and regenerated.
 | [mcp-session-broker.yaml](configs/mcp-session-broker.yaml) | MCP broker for stateful backends with runtime tool discovery |
 | [mcp-stateless-broker.yaml](configs/mcp-stateless-broker.yaml) | Configurable stateless MCP broker using the final MCP 2026-07-28 stateless profile |
 | [model-catalog.yaml](configs/model-catalog.yaml) | Serve GET /v1/models from the proxy in the OpenAI or Anthropic format, built from what the upstream clusters serve and filtered by the caller |
+| [model-selection-guardrails.yaml](configs/model-selection-guardrails.yaml) | Screen inference requests after selecting the public model |
 | [model-selection.yaml](configs/model-selection.yaml) | Run with small and reasoning-large OpenAI-compatible backends on 3000/3001. A reasoning prompt with model: small still routes to small |
 | [model-to-header-routing.yaml](configs/model-to-header-routing.yaml) | Routes LLM API requests to different backends based on the "model" field in the JSON request body |
 | [model-to-header-trust-existing.yaml](configs/model-to-header-trust-existing.yaml) | Routes on a model header that a trusted hop in front of Praxis has already set, skipping the filter entirely when the header is present |
@@ -120,6 +121,7 @@ for how these are authored and regenerated.
 
 | File | Description |
 | ------ | ------------- |
+| [chat-completions-preserve-content-filter.yaml](configs/azure/chat-completions-preserve-content-filter.yaml) | Proxies standard Chat Completions requests to an Azure OpenAI deployment and forwards Azure content-filter metadata to clients. `preserve_content_filter_metadata: true` keeps `prompt_filter_results` and per-choice `content_filter_results`, `content_filter_offsets`, and `content_filter_raw` in JSON and streaming responses |
 | [chat-completions-to-openai-fixture.yaml](configs/azure/chat-completions-to-openai-fixture.yaml) | Proxies Chat Completions requests to a local Azure replay backend at 127.0.0.1:3000 |
 | [chat-completions-to-openai.yaml](configs/azure/chat-completions-to-openai.yaml) | Proxies standard Chat Completions requests to an Azure OpenAI deployment |
 
@@ -144,6 +146,7 @@ for how these are authored and regenerated.
 | [conversations.yaml](configs/openai/conversations/conversations.yaml) | Local /v1/conversations endpoints for conversation lifecycle, backed by the ConversationItemStore |
 | [decisions.yaml](configs/openai/decisions.yaml) | Routes OpenAI Decisions API traffic (`POST /v1/decisions`) to a dedicated backend |
 | [embeddings-routing.yaml](configs/openai/embeddings/embeddings-routing.yaml) | Routes OpenAI Embeddings API requests to a dedicated Embeddings API backend |
+| [download.yaml](configs/openai/files/download.yaml) | Streams a seeded binary file through the Files filter with a trusted owner assertion |
 | [operation-classifier.yaml](configs/openai/operation-classifier.yaml) | Identifies supported AI operations from the request head — method, normalized path, and protocol headers — and publishes the result so a pipeline can branch on a proxy-owned fact instead of a path prefix |
 | [prompts-routing.yaml](configs/openai/prompts/prompts-routing.yaml) | Routes OpenAI Prompts API requests to a dedicated Prompts API backend |
 | [agentic-loop-deferred-mcp-fixture.yaml](configs/openai/responses/agentic-loop-deferred-mcp-fixture.yaml) | Minimal agentic-loop pipeline that sanitizes deferred MCP connectors on the first inference round. `defer_loading: true` skips `tools/list`, so replay never opens an independent MCP callout |

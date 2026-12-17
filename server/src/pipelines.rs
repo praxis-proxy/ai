@@ -21,10 +21,34 @@ use praxis_tls::ClientCertMode;
 mod complexity_policy;
 #[cfg(feature = "complexity-policy")]
 pub use complexity_policy::validate_complexity_policy_pipeline;
+mod semantic;
 
 // -----------------------------------------------------------------------------
 // Pipeline Resolution
 // -----------------------------------------------------------------------------
+
+/// Build a Core filter pipeline with the AI model-selection lifecycle checks.
+///
+/// # Errors
+/// Returns a configuration error for invalid filter configuration or ordering.
+pub fn build_listener_pipeline(
+    entries: &mut [FilterEntry],
+    registry: &FilterRegistry,
+    chains: &HashMap<&str, &[FilterEntry]>,
+    config: &Config,
+    listener: &str,
+) -> Result<FilterPipeline, praxis_filter::FilterError> {
+    #[cfg(feature = "complexity-policy")]
+    validate_complexity_policy_pipeline(entries, chains, listener)?;
+    semantic::validate(entries, chains, listener)?;
+    let build = |entries: &mut [FilterEntry]| {
+        FilterPipeline::build_with_chains(entries, registry, chains, &config.insecure_options, &config.clusters)
+    };
+    let pipeline = build(entries)?;
+    semantic::validate_policy_phase(&pipeline, listener)?;
+    semantic::validate_guardrail_writers(entries, &pipeline, listener, build)?;
+    Ok(pipeline)
+}
 
 /// Build a [`FilterPipeline`] for each listener by resolving named chains.
 ///
@@ -232,8 +256,6 @@ fn build_listener_pipelines(
         #[cfg(feature = "token-rate-limit-filter")]
         validate_shared_token_quota_pipeline(&entries, &chains, &listener.name)?;
         #[cfg(feature = "llmd-ext-proc")]
-        validate_endpoint_picker_runtime(&entries, &chains, &listener.name, config.runtime.work_stealing)?;
-        #[cfg(feature = "llmd-ext-proc")]
         validate_endpoint_picker_response_order(
             &entries,
             &registry,
@@ -243,15 +265,7 @@ fn build_listener_pipelines(
             &listener.name,
         )?;
         validate_token_count_auto_pipeline(&entries, &listener.name)?;
-        #[cfg(feature = "complexity-policy")]
-        validate_complexity_policy_pipeline(&entries, &chains, &listener.name)?;
-        let mut pipeline = FilterPipeline::build_with_chains(
-            &mut entries,
-            &registry,
-            &chains,
-            &config.insecure_options,
-            &config.clusters,
-        )?;
+        let mut pipeline = build_listener_pipeline(&mut entries, &registry, &chains, config, &listener.name)?;
         configure_pipeline(
             &mut pipeline,
             config,
@@ -274,39 +288,6 @@ fn build_listener_pipelines(
     }
 
     Ok(ListenerPipelines::new(pipelines))
-}
-
-/// Require the runtime needed by the Endpoint Picker Protocol response bridge.
-///
-/// The profile reports response-body chunks through an async gRPC exchange from
-/// a synchronous response hook. Its bounded bridge uses `block_in_place`,
-/// which Tokio permits only on a multi-thread runtime. `work_stealing: false`
-/// selects a current-thread runtime, so reject that configuration while the
-/// complete listener pipeline is still available to inspect.
-#[cfg(feature = "llmd-ext-proc")]
-fn validate_endpoint_picker_runtime(
-    entries: &[FilterEntry],
-    chains: &HashMap<&str, &[FilterEntry]>,
-    listener_name: &str,
-    work_stealing: bool,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if work_stealing {
-        return Ok(());
-    }
-
-    let is_endpoint_picker =
-        |entry: &FilterEntry| entry.filter_type == "ext_proc" && config_bool(entry, "endpoint_picker_protocol");
-    let enabled = entries.iter().any(&is_endpoint_picker)
-        || direct_irr_step_contains(entries, &is_endpoint_picker)?
-        || branch_contains(entries, chains, &mut HashSet::new(), &is_endpoint_picker);
-    if enabled {
-        return Err(format!(
-            "listener '{listener_name}': ext_proc endpoint_picker_protocol requires runtime.work_stealing: true"
-        )
-        .into());
-    }
-
-    Ok(())
 }
 
 /// Require Endpoint Picker Protocol `ext_proc` to observe the worker's response.
@@ -336,11 +317,7 @@ fn validate_endpoint_picker_response_order(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     validate_endpoint_picker_response_conditions(entries, listener_name)?;
 
-    let Some((picker, _)) = entries
-        .iter()
-        .enumerate()
-        .find(|(_, entry)| entry.filter_type == "ext_proc" && config_bool(entry, "endpoint_picker_protocol"))
-    else {
+    let Some((picker, _)) = entries.iter().enumerate().find(|(_, entry)| is_picker(entry)) else {
         return Ok(());
     };
     for entry in entries.iter().skip(picker + 1) {
@@ -398,11 +375,7 @@ fn validate_endpoint_picker_response_conditions(
     entries: &[FilterEntry],
     listener_name: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let conditional_epp = |entry: &FilterEntry| {
-        entry.filter_type == "ext_proc"
-            && config_bool(entry, "endpoint_picker_protocol")
-            && !entry.response_conditions.is_empty()
-    };
+    let conditional_epp = |entry: &FilterEntry| is_picker(entry) && !entry.response_conditions.is_empty();
     if entries.iter().any(&conditional_epp) || direct_irr_step_contains(entries, &conditional_epp)? {
         return Err(format!(
             "listener '{listener_name}': ext_proc with endpoint_picker_protocol requires empty response_conditions"
@@ -445,34 +418,6 @@ fn direct_irr_step_contains(
     }
 
     Ok(false)
-}
-/// Check a reloaded configuration against the runtime the process started with.
-///
-/// `runtime.work_stealing` is read once at startup. A reload that sets it keeps
-/// the old runtime, so the candidate's own value cannot vouch for the Endpoint
-/// Picker Protocol bridge.
-///
-/// # Errors
-///
-/// Returns an error when a listener enables the profile and the process
-/// started with `work_stealing: false`.
-#[cfg(feature = "llmd-ext-proc")]
-pub(crate) fn validate_endpoint_picker_startup_runtime(
-    config: &Config,
-    startup_work_stealing: bool,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if startup_work_stealing {
-        return Ok(());
-    }
-
-    let expanded_chains = ExpandedFilterChains::new(&config.filter_chains);
-    let chains = expanded_chains.as_slices();
-    for listener in &config.listeners {
-        let entries = expanded_chains.for_listener(listener)?;
-        validate_endpoint_picker_runtime(&entries, &chains, &listener.name, false)
-            .map_err(|error| format!("{error} at startup; restart the process to change it"))?;
-    }
-    Ok(())
 }
 
 /// Validate the single-source response chain used by shared quota enforcement.
@@ -588,24 +533,19 @@ fn filter_indices(entries: &[FilterEntry], filter_type: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Identify a filter using the llm-d endpoint-picker protocol.
+fn is_picker(entry: &FilterEntry) -> bool {
+    entry.filter_type == "ext_proc" && config_bool(entry, "endpoint_picker_protocol")
+}
+
 /// Read one boolean from a filter's flattened configuration mapping.
-#[cfg(any(feature = "token-rate-limit-filter", feature = "llmd-ext-proc"))]
 fn config_bool(entry: &FilterEntry, field: &str) -> bool {
-    entry
-        .config
-        .as_mapping()
-        .and_then(|mapping| mapping.get(serde_yaml::Value::String(field.to_owned())))
-        .and_then(serde_yaml::Value::as_bool)
-        .unwrap_or(false)
+    entry.config.get(field).and_then(serde_yaml::Value::as_bool) == Some(true)
 }
 
 /// Read one string from a filter's flattened configuration mapping.
 fn config_str<'a>(entry: &'a FilterEntry, field: &str) -> Option<&'a str> {
-    entry
-        .config
-        .as_mapping()
-        .and_then(|mapping| mapping.get(serde_yaml::Value::String(field.to_owned())))
-        .and_then(serde_yaml::Value::as_str)
+    entry.config.get(field).and_then(serde_yaml::Value::as_str)
 }
 
 /// Clone `registry` and hand it the proxy's shared sub-request `connector` as
@@ -1057,12 +997,17 @@ fn required_peer_identity_trust<'a>(
     Ok(peer)
 }
 
+/// Whether the filter always runs and propagates failure.
+fn unconditional_closed(entry: &FilterEntry) -> bool {
+    entry.conditions.is_empty() && entry.failure_mode == FailureMode::Closed
+}
+
 /// Require a security-boundary filter to execute unconditionally and fail closed.
 fn validate_unconditional_closed(
     listener_name: &str,
     entry: &FilterEntry,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if entry.failure_mode != FailureMode::Closed || !entry.conditions.is_empty() {
+    if !unconditional_closed(entry) {
         return Err(format!(
             "listener '{listener_name}': {} must be unconditional and fail-closed for the provider boundary",
             entry.filter_type
@@ -1137,7 +1082,53 @@ mod tests {
 
     #[cfg(feature = "llmd-ext-proc")]
     #[test]
-    fn resolve_pipelines_rejects_endpoint_picker_without_work_stealing() {
+    fn deferred_guardrails_must_precede_selected_body_writers() {
+        let config = Config::from_yaml(
+            "
+listeners: [{name: inference, address: '127.0.0.1:8080', filter_chains: [main]}]
+filter_chains:
+  - name: main
+    filters:
+      - filter: ext_proc
+        target: http://127.0.0.1:50051
+        defer_request_processing: true
+        processing_mode: {request_body_mode: full_duplex_streamed}
+      - filter: ai_guardrails
+        defer_request_processing: true
+        provider: {type: nemo, endpoint: 'http://127.0.0.1:3001/v1/checks'}
+",
+        )
+        .unwrap();
+        let registry = crate::build_full_registry(&test_client());
+        let mut entries = config.filter_chains[0].filters.clone();
+        let build = |entries: &mut [FilterEntry]| {
+            build_listener_pipeline(entries, &registry, &HashMap::new(), &config, "inference")
+        };
+        let error = build(&mut entries.clone())
+            .err()
+            .expect("writer before deferred screening must fail at startup");
+        assert!(
+            error
+                .to_string()
+                .contains("selected-upstream body writer 'ext_proc' must follow deferred ai_guardrails"),
+            "{error}"
+        );
+        entries.reverse();
+        build(&mut entries.clone())
+            .expect("a selected-upstream writer may translate the screened body after the guardrail");
+        entries.push(entries[0].clone());
+        let error = build(&mut entries)
+            .err()
+            .expect("a writer between deferred guardrails must fail at startup");
+        assert!(
+            error.to_string().contains("selected-upstream body writer 'ext_proc'"),
+            "{error}"
+        );
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
+    fn resolve_pipelines_accepts_endpoint_picker_without_work_stealing() {
         let config = Config::from_yaml(
             r#"
 runtime:
@@ -1162,7 +1153,7 @@ filter_chains:
         let client = test_client();
         let registry = crate::build_full_registry(&client);
 
-        let error = resolve_pipelines(
+        resolve_pipelines(
             &config,
             &registry,
             &empty_health_registry(),
@@ -1170,15 +1161,7 @@ filter_chains:
             &empty_inflight_registry(),
             &client,
         )
-        .err()
-        .expect("endpoint picker must reject a current-thread runtime");
-
-        assert!(
-            error
-                .to_string()
-                .contains("endpoint_picker_protocol requires runtime.work_stealing: true"),
-            "unexpected error: {error}"
-        );
+        .expect("async endpoint picker should support a current-thread runtime");
     }
 
     #[cfg(feature = "llmd-ext-proc")]
@@ -1410,18 +1393,19 @@ filter_chains:
     response_header_mode: send
     response_body_mode: full_duplex_streamed
 - filter: openai_file_resolve
-  files_api_url: http://files-api:8321
+  cluster: files-api
   allow_pre_security_callout: true
 "#;
         let client = test_client();
         let registry = crate::build_full_registry(&client);
         let entries: Vec<FilterEntry> = serde_yaml::from_str(yaml).expect("entries should parse");
+        let cluster = serde_yaml::from_str("name: files-api\nendpoints: [files-api:8321]").unwrap();
         validate_endpoint_picker_response_order(
             &entries,
             &registry,
             &HashMap::new(),
             &InsecureOptions::default(),
-            &[],
+            &[cluster],
             "inference",
         )
         .expect("a filter that binds an outbound chain and does not rewrite response bodies must be accepted");
@@ -2250,6 +2234,9 @@ insecure_options:
   skip_pipeline_validation: true
 body_limits:
   max_request_bytes: 1048576
+clusters:
+  - name: files-api
+    endpoints: [files-api:8321]
 listeners:
   - name: web
     address: "127.0.0.1:8080"
@@ -2258,7 +2245,7 @@ filter_chains:
   - name: main
     filters:
       - filter: openai_file_resolve
-        files_api_url: "http://files-api:8321"
+        cluster: files-api
         allow_pre_security_callout: true
         outbound_chain:
           name: files-api-outbound

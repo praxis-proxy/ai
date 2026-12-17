@@ -779,6 +779,7 @@ fn endpoint_picker_request_body_response_allows_unrelated_edits() {
 fn error_logging_filter() -> ExtProcFilter {
     ExtProcFilter {
         defer_request_processing: false,
+        required_pool: None,
         endpoint: Endpoint::from_static("http://127.0.0.1:50051"),
         lazy_channel: std::sync::OnceLock::new(),
         message_timeout: Duration::from_millis(DEFAULT_MESSAGE_TIMEOUT_MS),
@@ -9166,7 +9167,7 @@ async fn response_body_session_releases_when_epp_closes_cleanly_during_response_
     assert!(matches!(outcome, ResponseBodyOutcome::Released));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn full_duplex_endpoint_picker_reuses_exchange_when_epp_replies_after_response_eos() {
     type ResponseBodyChunks = std::sync::Arc<tokio::sync::Mutex<Vec<(Vec<u8>, bool)>>>;
 
@@ -9398,6 +9399,7 @@ processing_mode:
     let mut first_response_chunk = Some(Bytes::from_static(b"first token"));
     let action = filter
         .on_response_body(&mut ctx, &mut first_response_chunk, false)
+        .await
         .unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
@@ -9418,7 +9420,10 @@ processing_mode:
         "the first chunk must be reported on its own, not held until EOS"
     );
     let mut response_eos = Some(Bytes::from_static(b"second token"));
-    let action = filter.on_response_body(&mut ctx, &mut response_eos, true).unwrap();
+    let action = filter
+        .on_response_body(&mut ctx, &mut response_eos, true)
+        .await
+        .unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
         response_eos,
@@ -9593,7 +9598,10 @@ processing_mode:
 
     let mut response_body = Some(Bytes::from_static(b"{\"input_tokens\": 12}"));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut response_body, true).unwrap(),
+        filter
+            .on_response_body(&mut ctx, &mut response_body, true)
+            .await
+            .unwrap(),
         FilterAction::Continue
     ));
     assert_eq!(response_body, Some(Bytes::from_static(b"{\"input_tokens\": 12}")));
@@ -9605,7 +9613,7 @@ processing_mode:
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn response_body_on_current_thread_runtime_rejects_without_panicking() {
+async fn response_body_without_exchange_rejects_with_status_on_error() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
 target: "http://127.0.0.1:50051"
@@ -9625,11 +9633,12 @@ processing_mode:
 
     let action = filter
         .on_response_body(&mut ctx, &mut body, true)
-        .expect("an unsupported Tokio runtime must fail closed rather than panic");
+        .await
+        .expect("missing exchange state should fail closed");
 
     assert!(
         matches!(action, FilterAction::Reject(Rejection { status: 503, .. })),
-        "current-thread runtime should use status_on_error, got {action:?}"
+        "missing exchange state should use status_on_error, got {action:?}"
     );
 }
 

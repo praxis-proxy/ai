@@ -324,7 +324,7 @@ impl HttpFilter for AnthropicMessagesToVertexaiAnthropicFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -994,7 +994,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             br#"{"error":{"code":429,"message":"Quota exceeded.","status":"RESOURCE_EXHAUSTED"}}"#,
         ));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         let translated: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
         assert_eq!(translated["type"], "error");
         assert_eq!(translated["error"]["type"], "rate_limit_error");
@@ -1132,7 +1132,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             br#"{"id":"msg_vrtx_1","type":"message","model":"claude-sonnet-4-5-20250929"}"#,
         ));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         let out: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
         assert_eq!(out["model"], "claude-sonnet-4-5");
     }
@@ -1154,7 +1154,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             br#"{"id":"msg_vrtx_1","type":"message","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":2}}"#,
         ));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         let out: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
         assert_eq!(out["model"], "claude-sonnet-4-5");
         assert_eq!(out["usage"]["input_tokens"], 2, "metering payload preserved");
@@ -1188,7 +1188,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             br#"{"id":"msg_vrtx_2","type":"message","model":"claude-sonnet-4-5-20250929"}"#,
         ));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         let out: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
         assert_eq!(
             out["model"], "public-claude",
@@ -1225,7 +1225,7 @@ mod tests {
         let (chunk1, chunk2) = event.split_at(split);
 
         let mut body1 = Some(Bytes::copy_from_slice(chunk1));
-        filter.on_response_body(&mut ctx, &mut body1, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap();
         let emitted1 = body1.unwrap();
         assert!(
             emitted1.is_empty(),
@@ -1233,7 +1233,7 @@ mod tests {
         );
 
         let mut body2 = Some(Bytes::copy_from_slice(chunk2));
-        filter.on_response_body(&mut ctx, &mut body2, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap();
         let emitted2 = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
             emitted2.contains("\"model\":\"public-claude\""),
@@ -1258,7 +1258,7 @@ mod tests {
         filter.on_response(&mut ctx).await.unwrap();
         let valid = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
         let mut body = Some(Bytes::from(format!("{valid}data: {}\n\n", "x".repeat(128))));
-        filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
         let output = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert!(
             output.starts_with(valid) && output.contains("event: error\ndata: "),
@@ -1266,7 +1266,7 @@ mod tests {
         );
         assert!(output.contains("api_error"));
         let mut later = Some(Bytes::from_static(b"event: message_stop\ndata: {}\n\n"));
-        filter.on_response_body(&mut ctx, &mut later, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut later, true).await.unwrap();
         assert!(
             later.unwrap().is_empty(),
             "a failed stream must not end with a success event"

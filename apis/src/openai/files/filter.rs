@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! [`OpenaiFilesFilter`] serves `GET /v1/files`, `GET /v1/files/{file_id}` and
-//! `DELETE /v1/files/{file_id}` locally via `FilterAction::TerminalResponse`.
-//!
-//! The filter classifies from the request head with the Files route registry,
-//! so it works without `ai_operation`. Upload and content are not implemented
-//! locally yet and pass through unchanged.
+//! The Files route registry classifies requests from their headers and URI,
+//! so [`OpenaiFilesFilter`] works without `ai_operation`.
 
 use std::{borrow::Cow, sync::Arc};
 
@@ -40,25 +36,38 @@ use crate::{
 // OpenaiFilesFilter
 // -----------------------------------------------------------------------------
 
-/// Handles the local Files metadata and deletion endpoints.
+/// Serves Files metadata, downloads, and deletion for the caller's tenant.
 ///
 /// `GET /v1/files`, `GET /v1/files/{file_id}` and `DELETE /v1/files/{file_id}`
-/// are answered from the owner-scoped file catalog and never reach upstream.
-/// Every other request, including the not yet implemented upload and content
-/// operations, continues down the pipeline.
+/// use the file catalog. With an injected Files service,
+/// `GET /v1/files/{file_id}/content` streams the file as `application/octet-stream`
+/// after a catalog lookup, with `X-Content-Type-Options: nosniff` and
+/// `Content-Disposition: attachment` using a sanitized catalog filename.
+/// Uploads continue down the pipeline, as do downloads when the filter is
+/// built from YAML with the placeholder S3 transport.
+///
+/// To support transfers up to the Files maximum, set the top-level
+/// `body_limits.max_response_bytes` to at least the maximum file size. Set
+/// `body_limits.max_request_bytes` high enough for the full multipart upload,
+/// including the file, form fields, and multipart overhead. Both limits default
+/// to 10 MiB. If a stored file exceeds the response limit, its download can be
+/// cut off after it starts. See [Praxis body limits](https://praxis.fast/praxis/v0.8.0/operating/configuration/#payload-size-limits).
 ///
 /// A delete hides the file at once and marks it for physical deletion. The
 /// background cleanup that removes the bytes is not implemented yet. Only the
 /// delete that hides the file succeeds.
 ///
-/// The three local operations require a trusted owner: place `state_owner`
-/// earlier in the chain. Such a request without one is rejected with 401.
-/// Missing, expired, pending, failed, deleted and other tenants' files all
-/// return the same 404, for retrieve and delete alike. Query errors return 400 and catalog failures a
-/// generic 500; catalog error text never reaches the client or the logs.
+/// Place `state_owner` earlier in the chain to establish a trusted owner.
+/// Local requests without one return 401. Missing, expired, pending, failed,
+/// deleted and other tenants' files return 404. Invalid request parameters
+/// return 400. Catalog and byte-store failures before streaming return a
+/// generic 500. A failure during streaming terminates the response.
 ///
-/// Not yet available: the filter is not registered, so the pipeline rejects it
-/// until the S3 transport works and registration lands (#504).
+/// Production use requires working S3 transport and filter registration (#504).
+/// The `store` identity is `s3:{bucket}/{prefix}`. The catalog binds to it on
+/// first start, and a start or reload with a different bucket or prefix against
+/// the same `files_table` fails. The bucket must be unversioned and have a
+/// lifecycle rule that aborts incomplete multipart uploads.
 ///
 /// # YAML
 ///
@@ -86,23 +95,24 @@ use crate::{
 ///         secret_access_key: { file: /run/secrets/s3/secret_access_key }
 ///         session_token: { env_var: S3_SESSION_TOKEN } # optional
 /// ```
-///
-/// The `store` identity is `s3:{bucket}/{prefix}`. The catalog binds to it on
-/// first start, and a start or reload with a different bucket or prefix against
-/// the same `files_table` fails. The bucket must be unversioned and have a
-/// lifecycle rule that aborts incomplete multipart uploads. The store is not
-/// used yet: uploads and downloads through the proxy are not available.
-///
-/// `max_file_bytes` (default 512 MiB), `upload_timeout` (default `5m`) and
-/// `reconciliation_timeout` (default `10s`) are optional filter-level settings.
 pub struct OpenaiFilesFilter {
-    /// Byte store, shared by every request's service.
-    store: Arc<dyn FileStore>,
-    /// Outbound pipeline of the store callout. Empty: `object_store` signs its
-    /// own requests, so no chain filter may alter them.
-    outbound: Arc<FilterPipeline>,
-    /// Service limits, validated once at build.
-    limits: FileServiceLimits,
+    /// Source of the Files service used to handle requests locally.
+    service: ServiceSource,
+}
+
+/// Determines whether the filter uses an injected Files service or builds one with the listener's catalog.
+enum ServiceSource {
+    /// Supplied Files service that enables local downloads.
+    Injected(Arc<dyn FileService>),
+    /// Configured byte store paired with the catalog from each request's listener.
+    Configured {
+        /// Byte store built from the filter configuration.
+        store: Arc<dyn FileStore>,
+        /// Outbound pipeline for store callouts. The chain is empty because `object_store` signs its own requests.
+        outbound: Arc<FilterPipeline>,
+        /// File size and timeout limits for the Files service.
+        limits: FileServiceLimits,
+    },
 }
 
 /// Name of the empty inline chain the store callout runs through.
@@ -138,12 +148,22 @@ impl OpenaiFilesFilter {
         Ok(Box::new(Self::new(store, Arc::new(outbound), limits)))
     }
 
+    /// Create a filter with the supplied Files service.
+    #[must_use]
+    pub fn with_service(service: Arc<dyn FileService>) -> Self {
+        Self {
+            service: ServiceSource::Injected(service),
+        }
+    }
+
     /// Assemble a filter from built parts.
     const fn new(store: Arc<dyn FileStore>, outbound: Arc<FilterPipeline>, limits: FileServiceLimits) -> Self {
         Self {
-            store,
-            outbound,
-            limits,
+            service: ServiceSource::Configured {
+                store,
+                outbound,
+                limits,
+            },
         }
     }
 }
@@ -185,10 +205,10 @@ impl HttpFilter for OpenaiFilesFilter {
             return Ok(FilterAction::Continue);
         };
         let operation = route.spec.operation;
-        // Temporary: upload and content (#500, #501) pass through without an
-        // owner. Delete this guard when the last of them is served locally;
-        // every matched route then needs the owner below.
-        if matches!(operation, FilesOperation::CreateFile | FilesOperation::DownloadFile) {
+        // Uploads are pending (#500). Downloads need a working byte store (#504).
+        if operation == FilesOperation::CreateFile
+            || (operation == FilesOperation::DownloadFile && matches!(self.service, ServiceSource::Configured { .. }))
+        {
             return Ok(FilterAction::Continue);
         }
         let owner = match require_state_owner(ctx) {
@@ -196,20 +216,26 @@ impl HttpFilter for OpenaiFilesFilter {
             Err(action) => return Ok(action),
         };
         let query = ctx.request.uri.query();
+        let (store, limits) = match &self.service {
+            ServiceSource::Injected(service) => return serve(service.as_ref(), owner, &route, query).await,
+            ServiceSource::Configured { store, limits, .. } => (store, limits),
+        };
         let Some(catalog) = provisioned_catalog(ctx) else {
             warn!(operation = ?operation, status = 503_u16, "files service unavailable");
             return terminal(handlers::unavailable_response());
         };
-        // Built per request, not cached: the catalog is provisioned after the
-        // filter is built and changes on reload. Costs `Arc` clones only.
-        let service = DefaultFileService::new(catalog, Arc::clone(&self.store), self.limits);
+        // The catalog is provisioned after the filter is built and changes on reload.
+        let service = DefaultFileService::new(catalog, Arc::clone(store), *limits);
         serve(&service, owner, &route, query).await
     }
 
     /// Give the store callout's empty outbound pipeline the selection context
     /// (cluster health, `allow_private_upstreams`) a bound chain receives.
     fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
-        if let Some(pipeline) = Arc::get_mut(&mut self.outbound) {
+        let ServiceSource::Configured { outbound, .. } = &mut self.service else {
+            return;
+        };
+        if let Some(pipeline) = Arc::get_mut(outbound) {
             visitor(pipeline);
         } else {
             debug_assert!(false, "outbound pipeline must be uniquely owned during configuration");
@@ -245,9 +271,13 @@ async fn serve(
             Err(invalid) => handlers::invalid_query_response(&invalid),
         },
         FilesOperation::ListFiles => list(service, owner, query).await,
-        FilesOperation::CreateFile | FilesOperation::DownloadFile => {
-            return Ok(FilterAction::Continue);
+        FilesOperation::DownloadFile => {
+            return match file_id(route)? {
+                Ok(id) => download(service, owner, &id).await,
+                Err(invalid) => terminal(handlers::invalid_query_response(&invalid)),
+            };
         },
+        FilesOperation::CreateFile => return Ok(FilterAction::Continue),
     };
     terminal(response)
 }
@@ -285,6 +315,22 @@ async fn retrieve(service: &dyn FileService, owner: &StateOwner, id: &str) -> Re
         Err(error) => {
             log_failure("retrieveFile", &error);
             handlers::error_response(&error, Some(id))
+        },
+    }
+}
+
+/// Serve `downloadFile`.
+async fn download(service: &dyn FileService, owner: &StateOwner, id: &str) -> Result<FilterAction, FilterError> {
+    match service.content(owner, id).await {
+        Ok(download) => {
+            debug!(operation = "downloadFile", status = 200_u16, "files request served");
+            Ok(FilterAction::StreamingTerminalResponse(Box::new(
+                handlers::content_response(download)?,
+            )))
+        },
+        Err(error) => {
+            log_failure("downloadFile", &error);
+            terminal(handlers::content_error_response(&error, id))
         },
     }
 }
@@ -355,10 +401,10 @@ const fn client_error_code(error: &FileServiceError) -> Option<&'static str> {
 }
 
 #[cfg(test)]
-#[cfg(feature = "openai-files-s3")]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::indexing_slicing,
     clippy::panic,
     clippy::unimplemented,
@@ -367,8 +413,9 @@ const fn client_error_code(error: &FileServiceError) -> Option<&'static str> {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
+    use bytes::Bytes;
+    use futures::stream;
     use http::Method;
-    use object_store::memory::InMemory;
     use praxis_ai_store::{
         BackendHandle, CatalogError, FileRecord, StoreRegistry, StoredFile, StubCatalog, memory::InMemoryStore,
     };
@@ -377,28 +424,25 @@ mod tests {
 
     use super::*;
     use crate::{
-        openai::files::store::object_store_adapter::ObjectStoreFileStore,
+        openai::files::{FileStoreError, FileStoreWriter, FileStream},
         test_utils::{capture_log_output, make_filter_context, make_request},
     };
 
-    /// A filter over an in-memory byte store and an empty outbound pipeline.
-    fn filter() -> OpenaiFilesFilter {
+    /// A filter that uses the listener's catalog and a stub byte store.
+    fn configured_filter() -> OpenaiFilesFilter {
         let outbound = FilterPipeline::build(&mut [], &FilterRegistry::with_builtins()).unwrap();
         let limits = FileServiceLimits::new(Duration::from_mins(1), Duration::ZERO, 1024).unwrap();
-        OpenaiFilesFilter::new(
-            Arc::new(ObjectStoreFileStore::new(InMemory::new())),
-            Arc::new(outbound),
-            limits,
-        )
+        OpenaiFilesFilter::new(Arc::new(DownloadStore(Outcome::Found)), Arc::new(outbound), limits)
     }
 
-    /// What the fake catalog returns for retrieve, list and delete.
+    /// Outcomes of catalog lookups and byte-store reads.
     #[derive(Clone, Copy)]
     enum Outcome {
         Found,
         Missing,
         InvalidCursor,
         CatalogDown,
+        StoreDown,
     }
 
     fn record() -> FileRecord {
@@ -415,7 +459,7 @@ mod tests {
     /// A catalog that answers retrieve, list and delete per [`Outcome`].
     fn catalog(outcome: Outcome) -> StubCatalog {
         match outcome {
-            Outcome::Found => StubCatalog::found(StoredFile {
+            Outcome::Found | Outcome::StoreDown => StubCatalog::found(StoredFile {
                 record: record(),
                 storage_key: "key".to_owned(),
             }),
@@ -436,13 +480,53 @@ mod tests {
         register(BackendHandle::file_catalog(Arc::new(catalog(outcome))))
     }
 
+    struct DownloadStore(Outcome);
+
+    #[async_trait]
+    impl FileStore for DownloadStore {
+        async fn begin_write(
+            &self,
+            _key: &str,
+            _reserved_bytes: u64,
+        ) -> Result<Box<dyn FileStoreWriter>, FileStoreError> {
+            unimplemented!()
+        }
+
+        async fn read(&self, _key: &str) -> Result<FileStream<FileStoreError>, FileStoreError> {
+            if matches!(self.0, Outcome::StoreDown) {
+                return Err(FileStoreError::Backend("secret-object-key".into()));
+            }
+            Ok(Box::pin(stream::iter([
+                Ok(Bytes::from_static(b"\x00\xff")),
+                Ok(Bytes::from_static(b"\n")),
+            ])))
+        }
+
+        async fn delete(&self, _key: &str) -> Result<(), FileStoreError> {
+            unimplemented!()
+        }
+    }
+
+    async fn run_download(outcome: Outcome, uri: &str, owned: bool) -> FilterAction {
+        let limits = FileServiceLimits::new(Duration::from_mins(1), Duration::ZERO, 1024).unwrap();
+        let service = DefaultFileService::new(Arc::new(catalog(outcome)), Arc::new(DownloadStore(outcome)), limits);
+        let filter = OpenaiFilesFilter::with_service(Arc::new(service));
+        run_with(&filter, None, Method::GET, uri, owned).await
+    }
+
     /// Run the filter against `registry`; `owned` installs a trusted owner first.
     async fn run(registry: &StoreRegistry, method: Method, uri: &str, owned: bool) -> FilterAction {
-        run_with(Some(registry), method, uri, owned).await
+        run_with(&configured_filter(), Some(registry), method, uri, owned).await
     }
 
     /// Like [`run`], with no registry at all when `registry` is `None`.
-    async fn run_with(registry: Option<&StoreRegistry>, method: Method, uri: &str, owned: bool) -> FilterAction {
+    async fn run_with(
+        filter: &OpenaiFilesFilter,
+        registry: Option<&StoreRegistry>,
+        method: Method,
+        uri: &str,
+        owned: bool,
+    ) -> FilterAction {
         let request = make_request(method, uri);
         let mut ctx = make_filter_context(&request);
         if owned {
@@ -452,14 +536,15 @@ mod tests {
         if let Some(registry) = registry {
             ctx.extensions.insert(ResponseStoreRegistry::from(registry.clone()));
         }
-        filter().on_request(&mut ctx).await.unwrap()
+        filter.on_request(&mut ctx).await.unwrap()
     }
 
     #[tokio::test]
     async fn missing_or_wrong_kind_backend_is_503() {
+        let filter = configured_filter();
         let wrong_kind = register(BackendHandle::persisted_state(Arc::new(InMemoryStore::new())));
         for registry in [Some(&StoreRegistry::new()), Some(&wrong_kind), None] {
-            let (status, body) = terminal_parts(run_with(registry, Method::GET, "/v1/files", true).await);
+            let (status, body) = terminal_parts(run_with(&filter, registry, Method::GET, "/v1/files", true).await);
             assert_eq!(status, 503);
             assert_eq!(body["error"]["type"], "server_error");
         }
@@ -497,6 +582,47 @@ mod tests {
             terminal_parts(run(&registry(Outcome::Found), Method::DELETE, "/v1/files/file_1", true).await);
         assert_eq!(status, 200);
         assert_eq!(body, json!({"id": "file_1", "object": "file", "deleted": true}));
+    }
+
+    #[tokio::test]
+    async fn download_streams_binary_chunks() {
+        let action = run_download(Outcome::Found, "/v1/files/file_1/content", true).await;
+        let FilterAction::StreamingTerminalResponse(mut response) = action else {
+            panic!("expected a streaming response, got {action:?}");
+        };
+        assert_eq!(response.status, 200);
+        assert_eq!(response.headers[http::header::CONTENT_TYPE], "application/octet-stream");
+        assert_eq!(response.headers[http::header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.body.next_chunk().await.unwrap().unwrap(), b"\x00\xff"[..]);
+        assert_eq!(response.body.next_chunk().await.unwrap().unwrap(), b"\n"[..]);
+        assert!(response.body.next_chunk().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn download_service_errors_prevent_caching() {
+        for (outcome, status, error_type) in [
+            (Outcome::Missing, 404, "invalid_request_error"),
+            (Outcome::StoreDown, 500, "server_error"),
+        ] {
+            let action = run_download(outcome, "/v1/files/file_1/content", true).await;
+            let FilterAction::TerminalResponse(response) = action else {
+                panic!("expected a terminal response, got {action:?}");
+            };
+            assert_eq!(response.headers[http::header::CACHE_CONTROL], "no-store");
+            assert_eq!(response.status, status);
+            let body: Value = serde_json::from_slice(response.body.as_ref().unwrap()).unwrap();
+            assert_eq!(body["error"]["type"], error_type);
+            assert!(!body.to_string().contains("secret-object-key"));
+        }
+    }
+
+    #[tokio::test]
+    async fn download_requires_an_owner() {
+        let FilterAction::Reject(rejection) = run_download(Outcome::Found, "/v1/files/file_1/content", false).await
+        else {
+            panic!("expected a rejection");
+        };
+        assert_eq!(rejection.status, 401);
     }
 
     #[tokio::test]
@@ -590,6 +716,10 @@ mod tests {
             assert_eq!(status, 404);
             assert_eq!(body["error"]["message"], "No such File object: file-1 x");
         }
+        let (status, body) =
+            terminal_parts(run_download(Outcome::Missing, "/v1/files/file%2D1%20x/content", true).await);
+        assert_eq!(status, 404);
+        assert_eq!(body["error"]["message"], "No such File object: file-1 x");
     }
 
     #[tokio::test]
@@ -599,12 +729,16 @@ mod tests {
             assert_eq!(status, 400);
             assert_eq!(body["error"]["param"], json!("file_id"));
         }
+        let (status, body) = terminal_parts(run_download(Outcome::Found, "/v1/files/%FF%FE/content", true).await);
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["param"], json!("file_id"));
     }
 
     #[tokio::test]
     async fn unprovisioned_catalog_is_503() {
+        let filter = configured_filter();
         for (method, uri) in [(Method::GET, "/v1/files"), (Method::DELETE, "/v1/files/file_1")] {
-            let (status, body) = terminal_parts(run_with(None, method.clone(), uri, true).await);
+            let (status, body) = terminal_parts(run_with(&filter, None, method.clone(), uri, true).await);
             assert_eq!(status, 503, "{method} {uri}");
             assert_eq!(body["error"]["type"], "server_error");
         }
@@ -616,6 +750,7 @@ mod tests {
         for (method, uri) in [
             (Method::POST, "/v1/files"),
             (Method::GET, "/v1/files/file_1/content"),
+            (Method::HEAD, "/v1/files/file_1/content"),
             (Method::GET, "/v1/models"),
             (Method::POST, "/v1/responses"),
         ] {
@@ -626,6 +761,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers log redaction for all local Files operations"
+    )]
     fn logs_carry_no_filenames_ids_or_error_text() {
         let output = capture_log_output(|| {
             tokio::runtime::Builder::new_current_thread()
@@ -643,16 +782,30 @@ mod tests {
                     ] {
                         drop(run(&registry(outcome), method, uri, true).await);
                     }
+                    for outcome in [Outcome::Found, Outcome::StoreDown] {
+                        drop(run_download(outcome, "/v1/files/marker-id/content", true).await);
+                    }
+                    log_failure(
+                        "retrieveFile",
+                        &FileServiceError::InvalidInput("marker-input".to_owned()),
+                    );
                 });
         });
         assert!(output.contains("operation"), "expected events: {output}");
-        for forbidden in ["marker-filename", "marker-id", "marker-cursor", "secret-dsn"] {
+        for forbidden in [
+            "marker-filename",
+            "marker-id",
+            "marker-cursor",
+            "marker-input",
+            "secret-dsn",
+            "secret-object-key",
+        ] {
             assert!(!output.contains(forbidden), "{forbidden} leaked into logs: {output}");
         }
     }
 
     /// Config for the filter with the given `store:` cluster and credentials.
-    #[cfg(feature = "_store-postgres")]
+    #[cfg(all(feature = "_store-postgres", feature = "openai-files-s3"))]
     fn filter_yaml(cluster: &str, access_key: &str) -> String {
         format!(
             "filter: openai_files\ncatalog:\n  postgres:\n    database_url: postgres://u:p@127.0.0.1/db\n    \
@@ -665,7 +818,7 @@ mod tests {
 
     /// Build a pipeline with `openai_files` registered the way the server will,
     /// over a top-level cluster named `s3`.
-    #[cfg(feature = "_store-postgres")]
+    #[cfg(all(feature = "_store-postgres", feature = "openai-files-s3"))]
     fn build_pipeline(yaml: &str) -> Result<FilterPipeline, FilterError> {
         let mut registry = FilterRegistry::with_builtins();
         registry
@@ -686,13 +839,13 @@ mod tests {
         )
     }
 
-    #[cfg(feature = "_store-postgres")]
+    #[cfg(all(feature = "_store-postgres", feature = "openai-files-s3"))]
     #[test]
     fn builds_with_a_known_cluster_and_resolvable_credentials() {
         build_pipeline(&filter_yaml("s3", "{ value: AKIA }")).unwrap();
     }
 
-    #[cfg(feature = "_store-postgres")]
+    #[cfg(all(feature = "_store-postgres", feature = "openai-files-s3"))]
     #[test]
     fn unknown_cluster_fails_config_load() {
         let error = build_pipeline(&filter_yaml("missing", "{ value: AKIA }"))
@@ -702,7 +855,7 @@ mod tests {
         assert!(error.contains("unknown cluster 'missing'"), "{error}");
     }
 
-    #[cfg(feature = "_store-postgres")]
+    #[cfg(all(feature = "_store-postgres", feature = "openai-files-s3"))]
     #[test]
     fn unresolvable_credential_fails_config_load() {
         let error = build_pipeline(&filter_yaml("s3", "{ env_var: PRAXIS_TEST_FILES_UNSET_VARIABLE }"))
@@ -713,7 +866,7 @@ mod tests {
         assert!(error.contains("store.credentials.access_key_id"), "{error}");
     }
 
-    #[cfg(feature = "_store-postgres")]
+    #[cfg(all(feature = "_store-postgres", feature = "openai-files-s3"))]
     #[test]
     fn invalid_service_limits_fail_config_load() {
         let yaml = format!("{}upload_timeout: 0s\n", filter_yaml("s3", "{ value: AKIA }"));

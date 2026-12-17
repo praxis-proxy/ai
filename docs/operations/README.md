@@ -81,4 +81,4 @@ the [store migration requirements](store/schema-migration.md) and
 [legacy item repair](store/legacy-item-position-repair.md), and keep a tested
 backup and rollback procedure. The [release process](../developing/release.md)
 is a maintainer workflow and makes no upgrade compatibility promise. These
-Development docs are not part of the published v0.10.0 snapshot until released.
+Development docs are not part of a released snapshot until published.

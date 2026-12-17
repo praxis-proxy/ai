@@ -12,7 +12,7 @@ use praxis_ai_apis::promotion::is_promotable_value;
 use praxis_filter::FilterError;
 use serde::Deserialize;
 
-use super::{ClassifierRevision, Complexity, DegradeReason};
+use super::{ClassifierRevision, Complexity};
 use crate::routing::{
     descriptor::CapabilityKind,
     overlay::{ExpectedOverlayScope, RouteSnapshot},
@@ -35,25 +35,44 @@ pub(crate) struct ComplexityPolicyConfig {
     /// Top-label to public-model mapping; supported keys are SIMPLE, MEDIUM, COMPLEX and REASONING.
     /// A subset is allowed; an unmapped top label follows `on_failure` rather than a lower-ranked mapping.
     pub mappings: BTreeMap<Complexity, Mapping>,
-    /// Explicit degradation decisions. Missing entries reject with 503 (overload: 429).
-    /// Each reason maps to `{action: fallback, model: ...}` or `{action: reject, status: ...}`.
-    /// Local/remote overload must reject; all fallback models use the same publication/residency checks.
+    /// Explicit degradation decisions. Missing entries reject with 503.
+    /// Each key maps to `{action: fallback, model: ...}` or `{action: reject, status: ...}`.
+    /// Overload must reject with 503. Timeout shares the unavailable policy while the caller has budget.
+    /// All fallback models use the same publication and residency checks.
     #[serde(default)]
-    pub on_failure: BTreeMap<DegradeReason, FailureAction>,
+    pub on_failure: BTreeMap<FailurePolicyReason, FailureAction>,
 }
 
-/// A model reference and optional raw-score margin requirement.
+/// Configurable failure-table keys. Timeouts reuse `unavailable` while budget remains.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FailurePolicyReason {
+    /// The embedded classifier runtime is unavailable.
+    Unavailable,
+    /// The embedded executor could not admit the work.
+    Overload,
+    /// The classifier declined to classify or intentionally skipped the request.
+    Abstain,
+    /// Evidence is missing, malformed, incompatible, or otherwise unusable.
+    InvalidEvidence,
+    /// A known top label has no configured mapping.
+    UnmappedLabel,
+    /// The top-two score margin is below the configured threshold.
+    LowMargin,
+}
+
+/// A model reference and its required raw-score margin.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Mapping {
     /// Published public identity; never a URL, endpoint, or invented cluster.
     pub model: String,
     /// Minimum top-minus-second score for the pinned classifier tuple.
-    /// Any configured value, including zero, requires two scores; omit for top-1 evidence.
-    pub min_margin: Option<f32>,
+    /// A margin equal to this threshold passes. There is no default.
+    pub min_margin: f32,
 }
 
-/// The small policy-map/degradation handoff; transport and failure-policy integration remain separate.
+/// Policy-map and degradation config, separate from classifier execution.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum FailureAction {
@@ -64,7 +83,7 @@ pub(crate) enum FailureAction {
     },
     /// OpenAI-shaped failure before any inference forwarding.
     Reject {
-        /// Only 429 and 503 are supported by this degradation boundary.
+        /// Use 503 for `overload`, `abstain` and `low_margin` rejections. Other rejection entries accept 429 or 503.
         status: RejectionStatus,
     },
 }
@@ -73,7 +92,7 @@ pub(crate) enum FailureAction {
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(try_from = "u16")]
 pub(crate) enum RejectionStatus {
-    /// Shed overload.
+    /// Configured rejection for reasons that permit 429.
     TooManyRequests,
     /// Selection or routing is unavailable.
     ServiceUnavailable,
@@ -107,18 +126,39 @@ impl ComplexityPolicyConfig {
         self.validate_identity()?;
         for rule in self.mappings.values() {
             self.validate_target(&rule.model, catalog)?;
-            if rule.min_margin.is_some_and(|value| !value.is_finite() || value < 0.0) {
+            if !rule.min_margin.is_finite() || rule.min_margin < 0.0 {
                 return Err("complexity_policy: min_margin must be finite and nonnegative".into());
             }
         }
         for (reason, action) in &self.on_failure {
-            match action {
-                FailureAction::Fallback { model } if !reason.is_overload() => self.validate_target(model, catalog)?,
-                FailureAction::Reject { .. } => {},
-                FailureAction::Fallback { .. } => return Err("complexity_policy: overload must reject".into()),
-            }
+            self.validate_failure(*reason, action, catalog)?;
         }
         Ok(())
+    }
+
+    /// Validate the allowed action and any publication reference for one reason.
+    fn validate_failure(
+        &self,
+        reason: FailurePolicyReason,
+        action: &FailureAction,
+        catalog: &RouteSnapshot,
+    ) -> Result<(), FilterError> {
+        match action {
+            FailureAction::Fallback { .. } if reason == FailurePolicyReason::Overload => {
+                Err("complexity_policy: overload must reject with 503".into())
+            },
+            FailureAction::Reject {
+                status: RejectionStatus::TooManyRequests,
+            } if matches!(
+                reason,
+                FailurePolicyReason::Overload | FailurePolicyReason::Abstain | FailurePolicyReason::LowMargin
+            ) =>
+            {
+                Err("complexity_policy: overload, abstain and low_margin rejection status must be 503".into())
+            },
+            FailureAction::Fallback { model } => self.validate_target(model, catalog),
+            FailureAction::Reject { .. } => Ok(()),
+        }
     }
 
     /// Require explicit, bounded identity and residency configuration.
@@ -138,6 +178,7 @@ impl ComplexityPolicyConfig {
             &classifier.model_revision,
             &classifier.tokenizer_revision,
             &classifier.taxonomy_revision,
+            &classifier.score_semantics,
         ] {
             validate_name(value)?;
         }

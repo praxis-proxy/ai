@@ -43,8 +43,8 @@ const DESTINATION: &str = "x-gateway-destination-endpoint";
 const LB_NAMESPACE: &str = "envoy.lb";
 const SERVED: &str = "x-gateway-destination-endpoint-served";
 struct MockRoutingProcessor {
-    /// Reply to send after receiving the complete request.
-    routing_response: ProcessingResponse,
+    /// Reply to send after receiving the complete request, or stay pending.
+    routing_response: Option<ProcessingResponse>,
     /// Reply that completes request-body processing.
     body_response: ProcessingResponse,
     /// Request observations reported to the test.
@@ -90,6 +90,10 @@ impl ExternalProcessor for MockRoutingProcessor {
                 .lock()
                 .expect("request bodies lock poisoned")
                 .push(body);
+            let Some(routing_response) = routing_response else {
+                tx.closed().await;
+                return;
+            };
             if tx.send(Ok(routing_response)).await.is_err() || tx.send(Ok(body_response)).await.is_err() {
                 return;
             }
@@ -205,7 +209,7 @@ impl MockProcessorGuard {
 #[must_use]
 pub fn start_mock_routing_processor(destination: &str) -> MockProcessorGuard {
     start_mock_processor(
-        build_routing_response(Some(destination), None),
+        Some(build_routing_response(Some(destination), None)),
         build_body_response(None),
     )
 }
@@ -217,7 +221,39 @@ pub fn start_mock_routing_processor(destination: &str) -> MockProcessorGuard {
 #[must_use]
 pub fn start_mock_routing_processor_with_reply_header(destination: &str, header: (&str, &str)) -> MockProcessorGuard {
     start_mock_processor(
-        build_routing_response(Some(destination), Some(header)),
+        Some(build_routing_response(
+            Some(destination),
+            Some(reply_header(
+                header.0,
+                header.1,
+                HeaderAppendAction::AppendIfExistsOrAdd,
+            )),
+        )),
+        build_body_response(None),
+    )
+}
+
+/// Start a routing mock whose reply replaces one request header.
+///
+/// This models an EPP publishing one authoritative routing input, rather than
+/// adding another client-controlled value for the same header.
+///
+/// # Panics
+/// Panics if the mock cannot start its listener or runtime.
+#[must_use]
+pub fn start_mock_routing_processor_with_overwrite_reply_header(
+    destination: &str,
+    header: (&str, &str),
+) -> MockProcessorGuard {
+    start_mock_processor(
+        Some(build_routing_response(
+            Some(destination),
+            Some(reply_header(
+                header.0,
+                header.1,
+                HeaderAppendAction::OverwriteIfExistsOrAdd,
+            )),
+        )),
         build_body_response(None),
     )
 }
@@ -229,7 +265,7 @@ pub fn start_mock_routing_processor_with_reply_header(destination: &str, header:
 #[must_use]
 pub fn start_mock_routing_processor_with_body_replacement(destination: &str, body: &[u8]) -> MockProcessorGuard {
     start_mock_processor(
-        build_routing_response(Some(destination), None),
+        Some(build_routing_response(Some(destination), None)),
         build_body_response(Some(body)),
     )
 }
@@ -240,7 +276,13 @@ pub fn start_mock_routing_processor_with_body_replacement(destination: &str, bod
 /// Panics if the mock cannot start its listener or runtime.
 #[must_use]
 pub fn start_mock_processor_without_destination() -> MockProcessorGuard {
-    start_mock_processor(build_routing_response(None, None), build_body_response(None))
+    start_mock_processor(Some(build_routing_response(None, None)), build_body_response(None))
+}
+
+/// Receive the complete request and hold the stream open without a routing reply.
+#[must_use]
+pub fn start_stalled_mock_routing_processor() -> MockProcessorGuard {
+    start_mock_processor(None, build_body_response(None))
 }
 
 /// Bind the listener before starting its runtime thread.
@@ -248,7 +290,10 @@ pub fn start_mock_processor_without_destination() -> MockProcessorGuard {
     clippy::too_many_lines,
     reason = "bind the listener before starting its runtime thread"
 )]
-fn start_mock_processor(routing_response: ProcessingResponse, body_response: ProcessingResponse) -> MockProcessorGuard {
+fn start_mock_processor(
+    routing_response: Option<ProcessingResponse>,
+    body_response: ProcessingResponse,
+) -> MockProcessorGuard {
     let capture = Arc::new(ProcessorCapture::default());
     let processor = MockRoutingProcessor {
         routing_response,
@@ -284,7 +329,7 @@ fn start_mock_processor(routing_response: ProcessingResponse, body_response: Pro
 }
 
 /// Build an EPP reply with the configured request-header mutations.
-fn build_routing_response(destination: Option<&str>, appended_header: Option<(&str, &str)>) -> ProcessingResponse {
+fn build_routing_response(destination: Option<&str>, response_header: Option<HeaderValueOption>) -> ProcessingResponse {
     let metadata = destination.map(endpoint_metadata);
     let destination = destination.map(|value| {
         reply_header(
@@ -293,14 +338,11 @@ fn build_routing_response(destination: Option<&str>, appended_header: Option<(&s
             HeaderAppendAction::OverwriteIfExistsOrAdd,
         )
     });
-    let appended_header =
-        appended_header.map(|(key, value)| reply_header(key, value, HeaderAppendAction::AppendIfExistsOrAdd));
-
     ProcessingResponse {
         response: Some(processing_response::Response::RequestHeaders(HeadersResponse {
             response: Some(CommonResponse {
                 header_mutation: Some(HeaderMutation {
-                    set_headers: destination.into_iter().chain(appended_header).collect(),
+                    set_headers: destination.into_iter().chain(response_header).collect(),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -367,6 +409,15 @@ impl EndpointPickerProcessorGuard {
         self.state.streams.load(Ordering::SeqCst)
     }
 
+    /// Completed request bodies received before endpoint selection.
+    ///
+    /// # Panics
+    /// Panics if another fixture thread poisoned the request-observation lock.
+    #[must_use]
+    pub fn request_bodies(&self) -> Vec<Vec<u8>> {
+        self.state.requests.lock().expect("request lock").clone()
+    }
+
     /// Upstream endpoint reported by Praxis.
     #[must_use]
     pub fn served_endpoint(&self) -> Option<String> {
@@ -396,6 +447,8 @@ impl EndpointPickerProcessorGuard {
 #[derive(Clone)]
 struct State {
     streams: Arc<AtomicU32>,
+    /// Complete request payloads observed before the fixture returns a destination.
+    requests: Arc<Mutex<Vec<Vec<u8>>>>,
     served: Arc<Mutex<Option<String>>>,
     bodies: Arc<Mutex<Vec<(Vec<u8>, bool)>>>,
     completions: Arc<AtomicU32>,
@@ -406,6 +459,7 @@ impl State {
     fn new() -> Self {
         Self {
             streams: Arc::new(AtomicU32::new(0)),
+            requests: Arc::new(Mutex::new(Vec::new())),
             served: Arc::new(Mutex::new(None)),
             bodies: Arc::new(Mutex::new(Vec::new())),
             completions: Arc::new(AtomicU32::new(0)),
@@ -688,6 +742,11 @@ where
     (addr, shutdown)
 }
 
+/// Validate the request message order and retain its complete payload.
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps request protocol validation and capture in one loop"
+)]
 async fn read_request(stream: &mut tonic::Streaming<ProcessingRequest>, state: &State) -> bool {
     let Some(headers) = next(stream, state, "request headers").await else {
         return false;
@@ -696,13 +755,19 @@ async fn read_request(stream: &mut tonic::Streaming<ProcessingRequest>, state: &
         state.fail("first ext_proc message was not RequestHeaders");
         return false;
     }
+    let mut request_body = Vec::new();
     loop {
         let Some(message) = next(stream, state, "request body").await else {
             return false;
         };
         match message.request {
-            Some(processing_request::Request::RequestBody(body)) if body.end_of_stream => return true,
-            Some(processing_request::Request::RequestBody(_)) => {},
+            Some(processing_request::Request::RequestBody(body)) => {
+                request_body.extend_from_slice(&body.body);
+                if body.end_of_stream {
+                    state.requests.lock().expect("request lock").push(request_body);
+                    return true;
+                }
+            },
             Some(other) => {
                 state.fail(format!("expected RequestBody, received {other:?}"));
                 return false;
