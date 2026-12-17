@@ -408,11 +408,11 @@ fn auto_unmeterable_path_passes_through_unmetered() {
     let backend = Backend::fixed(OPENAI_JSON)
         .header("content-type", "application/json")
         .start_with_shutdown();
-    let (proxy_port, admin_port) = (free_port(), free_port());
+    let proxy_port = free_port();
     let config = load_example_config(
         "token-counting-auto.yaml",
         proxy_port,
-        HashMap::from([("127.0.0.1:3000", backend.port()), ("127.0.0.1:9901", admin_port)]),
+        HashMap::from([("127.0.0.1:3000", backend.port())]),
     );
     let proxy = start_proxy(&config);
 
@@ -438,11 +438,11 @@ fn auto_dialect_meters_usage(path: &str, body: &str, content_type: &str, model: 
         backend = backend.header("cache-control", "no-cache");
     }
     let backend = backend.start_with_shutdown();
-    let (proxy_port, admin_port) = (free_port(), free_port());
+    let proxy_port = free_port();
     let config = load_example_config(
         "token-counting-auto.yaml",
         proxy_port,
-        HashMap::from([("127.0.0.1:3000", backend.port()), ("127.0.0.1:9901", admin_port)]),
+        HashMap::from([("127.0.0.1:3000", backend.port())]),
     );
     let proxy = start_proxy(&config);
 
@@ -456,7 +456,13 @@ fn auto_dialect_meters_usage(path: &str, body: &str, content_type: &str, model: 
     assert_eq!(parse_body(&raw), body, "body should pass through unchanged");
 
     // Every dialect fixture above reports the same counts: 10 in, 20 out.
-    let admin = format!("127.0.0.1:{admin_port}");
+    // load_example_config reassigns metrics_address to a fresh free port, so
+    // scrape the address the config actually carries, not the patched 9901.
+    let admin = config
+        .admin
+        .metrics_address
+        .clone()
+        .expect("token-counting-auto.yaml sets admin.metrics_address");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let (_, metrics) = http_get(&admin, "/metrics", None);
