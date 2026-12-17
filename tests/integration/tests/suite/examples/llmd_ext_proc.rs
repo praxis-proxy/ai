@@ -652,7 +652,7 @@ fn llmd_ext_proc_routing_example_rejects_request_body_destination_rewrite() {
 
 #[test]
 fn llmd_ext_proc_routing_example_reports_each_streamed_response_chunk_to_epp() -> Result<(), Box<dyn Error>> {
-    let upstream_chunks = vec!["first token ".to_owned(), "second token".to_owned()];
+    let upstream_chunks = ["first token ".to_owned(), "second token".to_owned()];
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let processor = start_mock_endpoint_picker_processor(&listener.local_addr()?.to_string());

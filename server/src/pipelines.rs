@@ -21,10 +21,34 @@ use praxis_tls::ClientCertMode;
 mod complexity_policy;
 #[cfg(feature = "complexity-policy")]
 pub use complexity_policy::validate_complexity_policy_pipeline;
+mod semantic;
 
 // -----------------------------------------------------------------------------
 // Pipeline Resolution
 // -----------------------------------------------------------------------------
+
+/// Build a Core filter pipeline with the AI model-selection lifecycle checks.
+///
+/// # Errors
+/// Returns a configuration error for invalid filter configuration or ordering.
+pub fn build_listener_pipeline(
+    entries: &mut [FilterEntry],
+    registry: &FilterRegistry,
+    chains: &HashMap<&str, &[FilterEntry]>,
+    config: &Config,
+    listener: &str,
+) -> Result<FilterPipeline, praxis_filter::FilterError> {
+    #[cfg(feature = "complexity-policy")]
+    validate_complexity_policy_pipeline(entries, chains, listener)?;
+    semantic::validate(entries, chains, listener)?;
+    let build = |entries: &mut [FilterEntry]| {
+        FilterPipeline::build_with_chains(entries, registry, chains, &config.insecure_options, &config.clusters)
+    };
+    let pipeline = build(entries)?;
+    semantic::validate_policy_phase(&pipeline, listener)?;
+    semantic::validate_guardrail_writers(entries, &pipeline, listener, build)?;
+    Ok(pipeline)
+}
 
 /// Build a [`FilterPipeline`] for each listener by resolving named chains.
 ///
@@ -240,15 +264,7 @@ fn build_listener_pipelines(
             &config.clusters,
             &listener.name,
         )?;
-        #[cfg(feature = "complexity-policy")]
-        validate_complexity_policy_pipeline(&entries, &chains, &listener.name)?;
-        let mut pipeline = FilterPipeline::build_with_chains(
-            &mut entries,
-            &registry,
-            &chains,
-            &config.insecure_options,
-            &config.clusters,
-        )?;
+        let mut pipeline = build_listener_pipeline(&mut entries, &registry, &chains, config, &listener.name)?;
         configure_pipeline(
             &mut pipeline,
             config,
@@ -300,11 +316,7 @@ fn validate_endpoint_picker_response_order(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     validate_endpoint_picker_response_conditions(entries, listener_name)?;
 
-    let Some((picker, _)) = entries
-        .iter()
-        .enumerate()
-        .find(|(_, entry)| entry.filter_type == "ext_proc" && config_bool(entry, "endpoint_picker_protocol"))
-    else {
+    let Some((picker, _)) = entries.iter().enumerate().find(|(_, entry)| is_picker(entry)) else {
         return Ok(());
     };
     for entry in entries.iter().skip(picker + 1) {
@@ -333,11 +345,7 @@ fn validate_endpoint_picker_response_conditions(
     entries: &[FilterEntry],
     listener_name: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let conditional_epp = |entry: &FilterEntry| {
-        entry.filter_type == "ext_proc"
-            && config_bool(entry, "endpoint_picker_protocol")
-            && !entry.response_conditions.is_empty()
-    };
+    let conditional_epp = |entry: &FilterEntry| is_picker(entry) && !entry.response_conditions.is_empty();
     if entries.iter().any(&conditional_epp) || direct_irr_step_contains(entries, &conditional_epp)? {
         return Err(format!(
             "listener '{listener_name}': ext_proc with endpoint_picker_protocol requires empty response_conditions"
@@ -496,25 +504,19 @@ fn filter_indices(entries: &[FilterEntry], filter_type: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Identify a filter using the llm-d endpoint-picker protocol.
+fn is_picker(entry: &FilterEntry) -> bool {
+    entry.filter_type == "ext_proc" && config_bool(entry, "endpoint_picker_protocol")
+}
+
 /// Read one boolean from a filter's flattened configuration mapping.
-#[cfg(any(feature = "token-rate-limit-filter", feature = "llmd-ext-proc"))]
 fn config_bool(entry: &FilterEntry, field: &str) -> bool {
-    entry
-        .config
-        .as_mapping()
-        .and_then(|mapping| mapping.get(serde_yaml::Value::String(field.to_owned())))
-        .and_then(serde_yaml::Value::as_bool)
-        .unwrap_or(false)
+    entry.config.get(field).and_then(serde_yaml::Value::as_bool) == Some(true)
 }
 
 /// Read one string from a filter's flattened configuration mapping.
-#[cfg(feature = "token-rate-limit-filter")]
 fn config_str<'a>(entry: &'a FilterEntry, field: &str) -> Option<&'a str> {
-    entry
-        .config
-        .as_mapping()
-        .and_then(|mapping| mapping.get(serde_yaml::Value::String(field.to_owned())))
-        .and_then(serde_yaml::Value::as_str)
+    entry.config.get(field).and_then(serde_yaml::Value::as_str)
 }
 
 /// Clone `registry` and hand it the proxy's shared sub-request `connector` as
@@ -966,12 +968,17 @@ fn required_peer_identity_trust<'a>(
     Ok(peer)
 }
 
+/// Whether the filter always runs and propagates failure.
+fn unconditional_closed(entry: &FilterEntry) -> bool {
+    entry.conditions.is_empty() && entry.failure_mode == FailureMode::Closed
+}
+
 /// Require a security-boundary filter to execute unconditionally and fail closed.
 fn validate_unconditional_closed(
     listener_name: &str,
     entry: &FilterEntry,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if entry.failure_mode != FailureMode::Closed || !entry.conditions.is_empty() {
+    if !unconditional_closed(entry) {
         return Err(format!(
             "listener '{listener_name}': {} must be unconditional and fail-closed for the provider boundary",
             entry.filter_type
@@ -1043,6 +1050,43 @@ mod tests {
     use praxis_filter::FilterRegistry;
 
     use super::*;
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
+    fn deferred_guardrails_must_precede_selected_body_writers() {
+        let config = Config::from_yaml(
+            "
+listeners: [{name: inference, address: '127.0.0.1:8080', filter_chains: [main]}]
+filter_chains:
+  - name: main
+    filters:
+      - filter: ext_proc
+        target: http://127.0.0.1:50051
+        defer_request_processing: true
+        processing_mode: {request_body_mode: full_duplex_streamed}
+      - filter: ai_guardrails
+        defer_request_processing: true
+        provider: {type: nemo, endpoint: 'http://127.0.0.1:3001/v1/checks'}
+",
+        )
+        .unwrap();
+        let registry = crate::build_full_registry(&test_client());
+        let mut entries = config.filter_chains[0].filters.clone();
+        let build = |entries: &mut [FilterEntry]| {
+            build_listener_pipeline(entries, &registry, &HashMap::new(), &config, "inference")
+        };
+        let error = build(&mut entries.clone())
+            .err()
+            .expect("writer before deferred screening must fail at startup");
+        assert!(
+            error
+                .to_string()
+                .contains("selected-upstream body writer 'ext_proc' must follow deferred ai_guardrails"),
+            "{error}"
+        );
+        entries.reverse();
+        build(&mut entries).expect("a selected-upstream writer may translate the screened body after the guardrail");
+    }
 
     #[cfg(feature = "llmd-ext-proc")]
     #[test]

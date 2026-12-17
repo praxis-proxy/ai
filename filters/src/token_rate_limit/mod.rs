@@ -2121,6 +2121,47 @@ pub struct TokenRateLimitFilter {
 }
 
 impl TokenRateLimitFilter {
+    /// Check whether this limiter consumes the selected public model during admission.
+    ///
+    /// # Errors
+    /// Rejects malformed config, a model key that reads the wrong header, or a
+    /// selected-model consumer whose body-dependent rule would move admission into pre-read.
+    pub fn validate_model_admission(
+        config: &serde_yaml::Value,
+        selected_header: &str,
+        conditioned_on_model: bool,
+        overlaps_chat: bool,
+    ) -> Result<bool, FilterError> {
+        let cfg: TokenRateLimitConfig = parse_filter_config("token_rate_limit", config)?;
+        let mut consumes_model = compile_key_spec(cfg.key)?.reads_selected_model(selected_header, overlaps_chat)?;
+        consumes_model |= conditioned_on_model
+            || cfg.rules.iter().any(|rule| {
+                rule.r#match.as_ref().is_some_and(|matcher| {
+                    matcher
+                        .headers
+                        .keys()
+                        .any(|name| name.eq_ignore_ascii_case(selected_header))
+                })
+            });
+        if consumes_model {
+            for rule in cfg.rules {
+                let estimate = compile_estimation(
+                    &rule.name,
+                    rule.reserved_tokens,
+                    rule.estimation,
+                    rule.algorithm.capacity(),
+                )?;
+                if estimate.needs_body() {
+                    return Err(
+                        "token_rate_limit that consumes the selected model requires fixed reservations for every rule"
+                            .into(),
+                    );
+                }
+            }
+        }
+        Ok(consumes_model)
+    }
+
     /// Create a filter from parsed YAML config.
     ///
     /// # Errors
