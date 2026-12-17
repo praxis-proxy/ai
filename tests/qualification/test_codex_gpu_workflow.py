@@ -234,6 +234,17 @@ class CodexGpuDispatchTest(unittest.TestCase):
             "tensor-parallel-size: ${{ steps.start-fallback.outcome == 'success'"
             " && inputs.codex_fallback_tensor_parallel_size"
             " || steps.runner-config.outputs.tensor-parallel-size }}", start)
+        self.assertIn(
+            "ec2-instance-id: ${{ steps.start.outputs.ec2-instance-id"
+            " || steps.start-fallback.outputs.ec2-instance-id }}", start)
+        # A primary failure that kept its instance id skips the retry; the
+        # guard step must still fail the job so the stop job can terminate
+        # that instance, and a failed fallback must fail the job too.
+        self.assertIn(
+            "steps.start.outcome == 'failure'"
+            " && steps.start-fallback.outcome != 'success'",
+            start)
+        self.assertIn("Fail the job unless a runner started", start)
         codex = " ".join(job_body(CODEX_JOB).split())
         self.assertIn(
             "CODEX_TENSOR_PARALLEL_SIZE: >- ${{"

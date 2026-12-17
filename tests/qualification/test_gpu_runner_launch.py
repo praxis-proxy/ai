@@ -202,10 +202,19 @@ class WorkflowWiringTest(unittest.TestCase):
                 self.assertEqual(len(stops), len(starts))
                 for start_job, start in starts.items():
                     self.assertIn("launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}", start)
-                    # gpu-start-runner chains a fallback step onto the same
-                    # output, so match the primary output reference without
-                    # its closing braces.
-                    self.assertIn("ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region", start)
+                    # gpu-start-runner in vllm-integration.yaml chains a
+                    # fallback step onto its outputs; other start jobs keep
+                    # the single-step expressions.
+                    if name == "vllm-integration.yaml" and start_job == "gpu-start-runner":
+                        region_output = (
+                            "ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region"
+                            " || steps.start-fallback.outputs.ec2-instance-region }}"
+                        )
+                    else:
+                        region_output = (
+                            "ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}"
+                        )
+                    self.assertIn(region_output, start)
                     region = f"aws-region: ${{{{ needs.{start_job}.outputs.ec2-instance-region }}}}"
                     matching_stops = [stop for stop in stops if region in stop]
                     self.assertEqual(len(matching_stops), 1)

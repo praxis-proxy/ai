@@ -3340,8 +3340,9 @@ jobs:
       - name: Start EC2 GPU runner
         id: start
         uses: ./.github/actions/start-ec2-runner
-        # A configured fallback profile downgrades this step's failure to a
-        # retry below; without one a failure still fails the job as before.
+        # A configured fallback profile downgrades this step's failure to the
+        # retry below; the guard step after the retry still fails the job
+        # unless a runner started.
         continue-on-error: ${{ inputs.gpu_fallback_instance_type != '' }}
         with:
           launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
@@ -3349,12 +3350,13 @@ jobs:
           instance-type: ${{ steps.runner-config.outputs.instance-type }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
 
-      # Capacity fallback. machulav/ec2-github-runner publishes its outputs
-      # only after the instance exists, so an empty ec2-instance-id after a
-      # failed start means every availability zone refused the launch and no
-      # instance is left behind. Failures after creation, such as a runner
-      # registration timeout, keep the instance id, skip this retry, and fail
-      # the job as before.
+      # Capacity fallback. The pinned machulav/ec2-github-runner publishes
+      # its outputs as soon as the instance is created, so a failed start
+      # with an empty ec2-instance-id never created an instance and nothing
+      # is left behind. Failures after creation, such as a runner
+      # registration timeout, keep the instance id and skip this retry; the
+      # guard step below still fails the job so the stop job can terminate
+      # that instance.
       - name: Start EC2 GPU runner (fallback)
         id: start-fallback
         if: ${{ steps.start.outcome == 'failure' && steps.start.outputs.ec2-instance-id == '' && inputs.gpu_fallback_instance_type != '' }}
@@ -3364,6 +3366,15 @@ jobs:
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           instance-type: ${{ inputs.gpu_fallback_instance_type }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
+
+      # continue-on-error above would leave this job green when the primary
+      # start failed and the fallback did not start a runner; force the
+      # failure so downstream jobs never run against a missing runner.
+      - name: Fail the job unless a runner started
+        if: ${{ steps.start.outcome == 'failure' && steps.start-fallback.outcome != 'success' }}
+        run: |
+          echo '::error::GPU runner launch failed and the fallback profile did not start a runner' >&2
+          exit 1
 
   gpu-start-suite-runner:
     name: Start ephemeral EC2 GPU Responses suite runner
