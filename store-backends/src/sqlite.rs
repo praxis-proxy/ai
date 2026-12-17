@@ -275,13 +275,19 @@ pub(crate) fn is_memory_database_url(database_url: &str) -> bool {
         .unwrap_or_else(|| database_url.trim());
     let (database, query) = url.split_once('?').unwrap_or((url, ""));
     let database = percent_decode_str(database).decode_utf8_lossy();
+    // Empty path (`sqlite://`, `sqlite://?mode=rwc`) and memdb/memory URLs are
+    // process-local; pin them to one connection like `:memory:` so a pool cannot
+    // observe a different empty DB and so reload identity ignores pool noise.
+    // A bare empty string is not a URL.
+    if database.is_empty() {
+        return !database_url.trim().is_empty();
+    }
     if matches!(database.as_ref(), ":memory:" | "file::memory:") {
         return true;
     }
     query.split('&').any(|param| {
-        percent_decode_str(param)
-            .decode_utf8_lossy()
-            .eq_ignore_ascii_case("mode=memory")
+        let param = percent_decode_str(param).decode_utf8_lossy();
+        param.eq_ignore_ascii_case("mode=memory") || param.eq_ignore_ascii_case("vfs=memdb")
     })
 }
 
@@ -3530,6 +3536,21 @@ mod tests {
             !is_memory_database_url(""),
             "empty URL should not be detected as memory"
         );
+    }
+
+    #[test]
+    fn empty_sqlite_path_and_memdb_are_single_connection() {
+        for url in [
+            "sqlite://",
+            "sqlite://?mode=rwc",
+            "sqlite://private?vfs=memdb",
+            "sqlite:///tmp/praxis-absolute-memdb?vfs=memdb",
+        ] {
+            assert!(
+                is_memory_database_url(url),
+                "process-local SQLite URL must pin one connection: {url}"
+            );
+        }
     }
 
     // -------------------------------------------------------------------------

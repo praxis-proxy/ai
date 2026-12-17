@@ -172,37 +172,50 @@ fn same_filter_identity(
     Ok(factory.effective_key(&active_config)? == factory.effective_key(&candidate_config)?)
 }
 
-/// Whether a store reference targets a process-local SQLite database.
+/// Whether a store reference targets process-private SQLite state.
+///
+/// Covers classic in-memory URLs, empty temporary databases, `mode=memory`,
+/// and every `vfs=memdb` form (relative or absolute). Replacing those pools
+/// on reload drops the only live connection(s) that hold the data.
 #[cfg(feature = "openai-conversations")]
-fn is_in_memory_sqlite(store_ref: &StoreRef) -> bool {
-    if store_ref.backend_id.as_ref() != "sqlite" {
-        return false;
-    }
-    let Some(url) = store_ref.config.get("database_url").and_then(serde_json::Value::as_str) else {
-        return false;
-    };
-    let url = url
-        .trim()
-        .strip_prefix("sqlite://")
-        .or_else(|| url.trim().strip_prefix("sqlite:"))
-        .unwrap_or_else(|| url.trim());
-    let (database, query) = url.split_once('?').unwrap_or((url, ""));
-    let database = percent_decode_str(database).decode_utf8_lossy();
-    if matches!(database.as_ref(), ":memory:" | "file::memory:") {
-        return true;
-    }
-    query.split('&').any(|parameter| {
-        percent_decode_str(parameter)
-            .decode_utf8_lossy()
-            .eq_ignore_ascii_case("mode=memory")
+fn is_private_sqlite(store_ref: &StoreRef) -> bool {
+    sqlite_database_url(store_ref).is_some_and(|url| {
+        let (database, query) = url.split_once('?').unwrap_or((url, ""));
+        let database = percent_decode_str(database).decode_utf8_lossy();
+        if database.is_empty() || matches!(database.as_ref(), ":memory:" | "file::memory:") {
+            return true;
+        }
+        query.split('&').any(|parameter| {
+            let parameter = percent_decode_str(parameter).decode_utf8_lossy();
+            parameter.eq_ignore_ascii_case("mode=memory") || parameter.eq_ignore_ascii_case("vfs=memdb")
+        })
     })
 }
+
+/// Strip the `sqlite:` / `sqlite://` prefix from a store's `database_url`.
+#[cfg(feature = "openai-conversations")]
+fn sqlite_database_url(store_ref: &StoreRef) -> Option<&str> {
+    if store_ref.backend_id.as_ref() != "sqlite" {
+        return None;
+    }
+    let url = store_ref
+        .config
+        .get("database_url")
+        .and_then(serde_json::Value::as_str)?;
+    Some(
+        url.trim()
+            .strip_prefix("sqlite://")
+            .or_else(|| url.trim().strip_prefix("sqlite:"))
+            .unwrap_or_else(|| url.trim()),
+    )
+}
+
 
 /// Preserve exact active cache keys for logically unchanged filter stores.
 #[cfg(feature = "openai-conversations")]
 #[expect(
     clippy::too_many_lines,
-    reason = "active key preservation and restart-required in-memory promotion are one reload decision"
+    reason = "active key preservation and restart-required private SQLite promotion are one reload decision"
 )]
 fn preserve_active_store_configs(
     plans: &mut [ListenerStorePlan],
@@ -217,7 +230,7 @@ fn preserve_active_store_configs(
                 continue;
             };
             if promoted.contains(&(plan_index, ref_index)) {
-                if is_in_memory_sqlite(store_ref) {
+                if is_private_sqlite(store_ref) {
                     let candidate_key =
                         factory
                             .effective_key(&store_ref.config)
@@ -247,7 +260,7 @@ fn preserve_active_store_configs(
                             return Err(ProvisionError::Backend {
                                 name: Arc::clone(&store_ref.name),
                                 source: BackendError::Config(
-                                    "adding a compatible Conversations store to an active in-memory SQLite Responses store requires a restart because replacing its pool would lose persisted state"
+                                    "adding a compatible Conversations store to an active private SQLite Responses store requires a restart because replacing its pool would lose persisted state"
                                         .to_owned(),
                                 ),
                             });
@@ -2448,20 +2461,24 @@ filter_chains:
 
     #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
     #[tokio::test]
-    async fn reload_rejects_in_memory_sqlite_topology_expansion() {
+    async fn reload_rejects_private_sqlite_topology_expansion() {
         for database_url in [
             ":memory:",
             "sqlite://file::memory:",
             "sqlite://%3Amemory%3A",
             "sqlite::memory:",
             "sqlite::memory:?cache=shared",
+            "sqlite://",
+            "sqlite://?mode=rwc",
+            "sqlite://private?vfs=memdb",
+            "sqlite:///tmp/praxis-absolute-memdb?vfs=memdb",
         ] {
             let store_ref = StoreRef {
                 name: Arc::from(DEFAULT_STORE_NAME),
                 backend_id: Arc::from("sqlite"),
                 config: json!({ "database_url": database_url }),
             };
-            assert!(is_in_memory_sqlite(&store_ref), "memory URL: {database_url}");
+            assert!(is_private_sqlite(&store_ref), "private URL: {database_url}");
         }
         let database_url = "sqlite::memory:?cache=shared";
         let builds = Arc::new(AtomicUsize::new(0));
@@ -2494,9 +2511,9 @@ filter_chains:
         let mut replacement_plans = build_listener_store_plans(&replacement).expect("listener store plans");
         let error =
             validate_and_deduplicate_refs(&mut replacement_plans, &factories, Some(&cache), Some(&initial_plans))
-                .expect_err("an in-memory pool cannot be replaced without losing state");
+                .expect_err("a private pool cannot be replaced without losing state");
         let message = error.to_string();
-        assert!(message.contains("in-memory SQLite"), "actionable backend: {message}");
+        assert!(message.contains("private SQLite"), "actionable backend: {message}");
         assert!(
             message.contains("requires a restart"),
             "actionable remediation: {message}"
@@ -2513,12 +2530,11 @@ filter_chains:
     }
 
     #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
-    #[tokio::test]
-    async fn in_memory_reload_rejects_ascii_case_topology_expansion() {
+    async fn assert_private_sqlite_ascii_case_topology_expansion_keeps_response(database_url: &str) {
         // Mixed-case standalone Responses must still match the combined identity
         // after folding; otherwise reload publishes an empty replacement pool.
         let factories = store_backend_factories();
-        let mut initial = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        let mut initial = responses_and_conversations_config_for("sqlite", database_url);
         let responses = initial
             .filter_chains
             .first_mut()
@@ -2531,6 +2547,11 @@ filter_chains:
         *mapping
             .get_mut(serde_yaml::Value::String("conversations_table".to_owned()))
             .expect("conversations table") = serde_yaml::Value::String("Conversations".to_owned());
+        // Single-connection private pools are the reload failure mode leseb hit.
+        mapping.insert(
+            serde_yaml::Value::String("pool".to_owned()),
+            serde_yaml::to_value(json!({"max_connections": 1})).expect("pool config"),
+        );
         initial.listeners.first_mut().expect("combined listener").filter_chains = vec!["responses".to_owned()];
 
         let mut initial_plans = build_listener_store_plans(&initial).expect("listener store plans");
@@ -2552,9 +2573,10 @@ filter_chains:
             .registry
             .get_scoped(DEFAULT_STORE_NAME, &owner)
             .expect("Responses store");
+        let response_id = format!("resp_case_expand_{}", database_url.len());
         responses_store
             .upsert_response(&ResponseRecord {
-                id: "resp_case_expand".to_owned(),
+                id: response_id.clone(),
                 owner: owner.clone(),
                 created_at: 1,
                 model: "m".to_owned(),
@@ -2565,7 +2587,7 @@ filter_chains:
             .await
             .expect("persist response before expansion");
 
-        let mut replacement = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        let mut replacement = responses_and_conversations_config_for("sqlite", database_url);
         let conversations = replacement
             .filter_chains
             .get_mut(1)
@@ -2582,19 +2604,19 @@ filter_chains:
         let mut replacement_plans = build_listener_store_plans(&replacement).expect("listener store plans");
         let error =
             validate_and_deduplicate_refs(&mut replacement_plans, &factories, Some(&cache), Some(&initial_plans))
-                .expect_err("in-memory expansion must restart instead of replacing the pool");
+                .expect_err("private expansion must restart instead of replacing the pool");
         let message = error.to_string();
         assert!(
             message.contains("requires a restart"),
-            "actionable remediation: {message}"
+            "actionable remediation for {database_url}: {message}"
         );
         assert!(
             responses_store
-                .get_response("resp_case_expand")
+                .get_response(&response_id)
                 .await
                 .expect("read after rejected reload")
                 .is_some(),
-            "rejected expansion must keep the active Responses pool"
+            "rejected expansion must keep the active Responses pool for {database_url}"
         );
 
         for lease in initial_leases {
@@ -2604,9 +2626,24 @@ filter_chains:
 
     #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
     #[tokio::test]
-    async fn in_memory_reload_preserves_ascii_case_topology_shrink() {
+    async fn private_sqlite_reload_rejects_ascii_case_topology_expansion() {
+        let directory = tempfile::tempdir().expect("temporary SQLite directory");
+        let absolute_memdb = format!("sqlite://{}?vfs=memdb", directory.path().join("shared").display());
+        for database_url in [
+            "sqlite::memory:",
+            "sqlite://private?vfs=memdb",
+            absolute_memdb.as_str(),
+            "sqlite://",
+            "sqlite://?mode=rwc",
+        ] {
+            assert_private_sqlite_ascii_case_topology_expansion_keeps_response(database_url).await;
+        }
+    }
+
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    async fn assert_private_sqlite_ascii_case_topology_shrink_keeps_response(database_url: &str) {
         let factories = store_backend_factories();
-        let mut initial = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        let mut initial = responses_and_conversations_config_for("sqlite", database_url);
         let responses = initial
             .filter_chains
             .first_mut()
@@ -2619,6 +2656,10 @@ filter_chains:
         *mapping
             .get_mut(serde_yaml::Value::String("conversations_table".to_owned()))
             .expect("conversations table") = serde_yaml::Value::String("Conversations".to_owned());
+        mapping.insert(
+            serde_yaml::Value::String("pool".to_owned()),
+            serde_yaml::to_value(json!({"max_connections": 1})).expect("pool config"),
+        );
         let conversations = initial
             .filter_chains
             .get_mut(1)
@@ -2652,9 +2693,10 @@ filter_chains:
             .registry
             .get_scoped(DEFAULT_STORE_NAME, &owner)
             .expect("Responses store");
+        let response_id = format!("resp_case_shrink_{}", database_url.len());
         responses_store
             .upsert_response(&ResponseRecord {
-                id: "resp_case_shrink".to_owned(),
+                id: response_id.clone(),
                 owner: owner.clone(),
                 created_at: 1,
                 model: "m".to_owned(),
@@ -2665,7 +2707,7 @@ filter_chains:
             .await
             .expect("persist response before shrink");
 
-        let mut replacement = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        let mut replacement = responses_and_conversations_config_for("sqlite", database_url);
         let responses = replacement
             .filter_chains
             .first_mut()
@@ -2686,7 +2728,7 @@ filter_chains:
 
         let mut replacement_plans = build_listener_store_plans(&replacement).expect("listener store plans");
         validate_and_deduplicate_refs(&mut replacement_plans, &factories, Some(&cache), Some(&initial_plans))
-            .expect("case-folded shrink must reuse the active in-memory pool");
+            .expect("case-folded shrink must reuse the active private pool");
         let mut replacement_leases = Vec::new();
         for plan in &replacement_plans {
             replacement_leases.push(
@@ -2704,11 +2746,11 @@ filter_chains:
             .expect("Responses store after shrink");
         assert!(
             shrunk_store
-                .get_response("resp_case_shrink")
+                .get_response(&response_id)
                 .await
                 .expect("read after shrink")
                 .is_some(),
-            "removing Conversations must not replace the in-memory Responses pool"
+            "removing Conversations must not replace the private Responses pool for {database_url}"
         );
 
         for lease in initial_leases {
@@ -2716,6 +2758,22 @@ filter_chains:
         }
         for lease in replacement_leases {
             lease.release().await;
+        }
+    }
+
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn private_sqlite_reload_preserves_ascii_case_topology_shrink() {
+        let directory = tempfile::tempdir().expect("temporary SQLite directory");
+        let absolute_memdb = format!("sqlite://{}?vfs=memdb", directory.path().join("shared").display());
+        for database_url in [
+            "sqlite::memory:",
+            "sqlite://private?vfs=memdb",
+            absolute_memdb.as_str(),
+            "sqlite://",
+            "sqlite://?mode=rwc",
+        ] {
+            assert_private_sqlite_ascii_case_topology_shrink_keeps_response(database_url).await;
         }
     }
 
