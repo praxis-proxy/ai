@@ -1045,7 +1045,7 @@ mod stateless_policy {
             &[("weather-mcp", weather.port()), ("calendar-mcp", calendar.port())],
             r#"      - filter: mcp
         name: mcp-broker
-        phase: resolve
+        require_policy: true
         path: /mcp
         protocol_profile: stateless
         servers:
@@ -1224,7 +1224,10 @@ mod stateless_policy {
         let mismatched = policy_post("localhost", "alice", &body, "tools/call", Some("other"));
         let raw = http_send(proxy.addr(), &mismatched);
         let response: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
-        assert_eq!(response["error"]["message"], "HeaderMismatch");
+        assert_eq!(
+            response["error"]["message"],
+            "Mcp-Name header does not match body params.name/uri"
+        );
         assert!(
             weather.requests().is_empty(),
             "neither rejected request must send any discovery or invocation traffic"
@@ -1589,7 +1592,7 @@ mod stateless_policy {
             &[("weather-mcp", weather.port())],
             r#"      - filter: mcp
         name: mcp-broker
-        phase: resolve
+        require_policy: true
         path: /mcp
         protocol_profile: stateless
         servers:
@@ -1679,7 +1682,7 @@ mod stateless_policy {
 
     const POLICY_FACTS_BROKER: &str = r#"      - filter: mcp
         name: mcp-broker
-        phase: resolve
+        require_policy: true
         path: /mcp
         protocol_profile: stateless
         servers:
@@ -1698,7 +1701,7 @@ mod stateless_policy {
               headers: {host: weather.test}
         path: /mcp
         protocol_profile: stateless
-        phase: resolve
+        require_policy: true
         servers:
           - name: weather
             cluster: weather-mcp
@@ -1714,7 +1717,7 @@ mod stateless_policy {
               headers: {host: calendar.test}
         path: /mcp
         protocol_profile: stateless
-        phase: resolve
+        require_policy: true
         servers:
           - name: calendar
             cluster: calendar-mcp
@@ -1726,7 +1729,7 @@ mod stateless_policy {
 
     const PER_HOST_BROKERS: &str = r#"      - filter: mcp
         name: alerts-broker
-        phase: resolve
+        require_policy: true
         conditions:
           - when:
               headers: {host: alerts.test}
@@ -1743,7 +1746,7 @@ mod stateless_policy {
                 hidden: true
       - filter: mcp
         name: weather-broker
-        phase: resolve
+        require_policy: true
         conditions:
           - when:
               headers: {host: weather.test}
@@ -1839,10 +1842,9 @@ global:
 "#,
             keys_path = keys_path.display(),
         );
-        fs::write(dir.join("identity.yaml"), policy).unwrap();
         fs::write(
             dir.join("policy.yaml"),
-            format!("global:\n  pdp:\n    - kind: cel\n{routes}"),
+            format!("{policy}  pdp:\n    - kind: cel\n{routes}"),
         )
         .unwrap();
     }
@@ -1870,23 +1872,11 @@ clusters:
 filter_chains:
   - name: main
     filters:
-      - filter: policy
-        name: mcp-authn
-        config_path: "{identity_path}"
-      - filter: mcp
-        name: mcp-classify
-        conditions:
-          - when:
-              methods: ["POST"]
 {brokers}
       - filter: policy
-        name: mcp-authz
-        mode: authorize
+        authenticate_at_head: required
         config_path: "{policy_path}"
         body_access: read_only
-      - filter: mcp
-        name: mcp-dispatch
-        phase: dispatch
       - filter: load_balancer
         clusters:
 {cluster_refs}
@@ -1894,7 +1884,6 @@ insecure_options:
   allow_private_endpoints: true
 "#,
             policy_path = policy_path.display(),
-            identity_path = policy_path.with_file_name("identity.yaml").display(),
             cluster_config = cluster_config.trim_end(),
             cluster_refs = cluster_refs.trim_end(),
         );

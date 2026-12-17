@@ -285,11 +285,11 @@ fn mcp_broker_cel_example_authorizes_the_resolved_tool() {
     let weather = backend();
     let calendar = backend();
     let dir = tempfile::tempdir().unwrap();
-    let identity = dir.path().join("identity.ppe.yaml");
-    let identity_yaml = std::fs::read_to_string(example_config_path("mcp-broker-cel-identity.ppe.yaml")).unwrap();
+    let policy = dir.path().join("policy.ppe.yaml");
+    let policy_yaml = std::fs::read_to_string(example_config_path("mcp-broker-cel.ppe.yaml")).unwrap();
     std::fs::write(
-        &identity,
-        identity_yaml.replace(
+        &policy,
+        policy_yaml.replace(
             "examples/configs/mcp-broker-cel.keys",
             &example_config_path("mcp-broker-cel.keys"),
         ),
@@ -297,8 +297,8 @@ fn mcp_broker_cel_example_authorizes_the_resolved_tool() {
     .unwrap();
     let yaml = std::fs::read_to_string(example_config_path("mcp-broker-cel.yaml")).unwrap();
     let yaml = resolve_example_config_paths(&yaml.replace(
-        "examples/configs/mcp-broker-cel-identity.ppe.yaml",
-        &identity.display().to_string(),
+        "examples/configs/mcp-broker-cel.ppe.yaml",
+        &policy.display().to_string(),
     ));
     let config = praxis_core::config::Config::from_yaml(&patch_yaml(
         &yaml,
@@ -308,43 +308,78 @@ fn mcp_broker_cel_example_authorizes_the_resolved_tool() {
     .unwrap();
     let proxy = start_proxy(&config);
 
-    let call = |id, name, params| {
-        let body = stateless_rpc_body_with_params(id, "tools/call", params);
-        let request = stateless_post("/mcp", &body, "tools/call", Some(name)).replacen(
-            "Host: localhost\r\n",
-            "Host: localhost\r\nAuthorization: Bearer mcp-demo-alice\r\n",
-            1,
-        );
-        let raw = http_send(proxy.addr(), &request);
-        assert_eq!(parse_status(&raw), 200, "{raw}");
-        serde_json::from_str::<Value>(&parse_body(&raw)).unwrap()
+    let call = |id, name, key, claimed_server| {
+        let params = format!(r#""name":"{name}","arguments":{{"city":"Dublin"}}"#);
+        let body = stateless_rpc_body_with_params(id, "tools/call", &params);
+        let headers =
+            format!("Host: localhost\r\nAuthorization: Bearer {key}\r\nX-Mcp-Server-Id: {claimed_server}\r\n");
+        let request =
+            stateless_post("/mcp", &body, "tools/call", Some(name)).replacen("Host: localhost\r\n", &headers, 1);
+        http_send(proxy.addr(), &request)
     };
-    let allowed = call(
-        1,
-        "weather_lookup",
-        r#""name":"weather_lookup","arguments":{"city":"Dublin"}"#,
-    );
-    assert_eq!(allowed["result"]["content"][0]["text"], "lookup");
-    let denied = call(
-        2,
-        "calendar_lookup",
-        r#""name":"calendar_lookup","arguments":{"city":"Dublin"}"#,
-    );
+    let invalid = call(1, "weather_lookup", "mcp-demo-invalid", "weather");
+    assert_eq!(parse_status(&invalid), 401, "{invalid}");
+    assert!(weather.requests().is_empty() && calendar.requests().is_empty());
+    let denied = call(2, "calendar_lookup", "mcp-demo-alice", "weather");
+    assert_eq!(parse_status(&denied), 200, "{denied}");
+    let denied: Value = serde_json::from_str(&parse_body(&denied)).unwrap();
     assert_eq!(denied["error"]["code"], -32001);
-    for (backend, expected_calls) in [(&weather, 1), (&calendar, 0)] {
+    assert!(
+        calendar
+            .requests()
+            .iter()
+            .any(|request| { serde_json::from_str::<Value>(&request.body).unwrap()["method"] == "tools/list" })
+    );
+    assert!(
+        weather
+            .requests()
+            .iter()
+            .chain(&calendar.requests())
+            .all(|request| { serde_json::from_str::<Value>(&request.body).unwrap()["method"] != "tools/call" })
+    );
+    for (id, tool, key, claimed_server) in [
+        (3, "weather_lookup", "mcp-demo-alice", "calendar"),
+        (4, "calendar_lookup", "mcp-demo-bob", "weather"),
+    ] {
+        let allowed = call(id, tool, key, claimed_server);
+        assert_eq!(parse_status(&allowed), 200, "{allowed}");
+        let allowed: Value = serde_json::from_str(&parse_body(&allowed)).unwrap();
+        assert_eq!(allowed["result"]["content"][0]["text"], "lookup");
+    }
+    let denied = call(5, "weather_lookup", "mcp-demo-bob", "calendar");
+    assert_eq!(parse_status(&denied), 200, "{denied}");
+    let denied: Value = serde_json::from_str(&parse_body(&denied)).unwrap();
+    assert_eq!(denied["error"]["code"], -32001);
+    for (backend, expected_credential) in [
+        (&weather, concat!("Bearer ", "mcp-demo-weather-upstream")),
+        (&calendar, concat!("Bearer ", "mcp-demo-calendar-upstream")),
+    ] {
         let requests = backend.requests();
         let mut discovered = false;
         let mut calls = 0;
         for request in requests {
             let body: Value = serde_json::from_str(&request.body).unwrap();
+            let mut credentials = request
+                .headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(name, _)| name.eq_ignore_ascii_case("Authorization"))
+                .map(|(_, value)| value.trim());
             match body["method"].as_str() {
-                Some("tools/list") => discovered = true,
-                Some("tools/call") => calls += 1,
+                Some("tools/list") => {
+                    discovered = true;
+                    assert_eq!(credentials.next(), None, "discovery must not forward the caller token");
+                },
+                Some("tools/call") => {
+                    calls += 1;
+                    assert_eq!(credentials.next(), Some(expected_credential));
+                    assert_eq!(credentials.next(), None, "only the backend credential may be forwarded");
+                },
                 method => panic!("unexpected method: {method:?}"),
             }
         }
         assert!(discovered);
-        assert_eq!(calls, expected_calls);
+        assert_eq!(calls, 1);
     }
 }
 

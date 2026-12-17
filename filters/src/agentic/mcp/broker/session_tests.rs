@@ -19,7 +19,7 @@ use super::{
     backend::{
         BackendCallout, BackendInit, BackendTarget, InitializeFailure, IssuedSession, McpBackendClient, McpBackendError,
     },
-    config::{BrokerPhase, McpBrokerConfig, build_config},
+    config::{McpBrokerConfig, build_config},
     discovery::{ListingScope, McpToolPages},
 };
 
@@ -218,7 +218,7 @@ fn broker_from_yaml(mock: Arc<MockBackend>, yaml: &str) -> McpBrokerFilter {
         Some(crate::isolated_subrequest_client(1)),
         &settings,
         validated.supported_versions.clone(),
-        validated.phase == BrokerPhase::Resolve,
+        validated.require_policy,
     )
     .unwrap();
     *McpBrokerFilter::build(&validated, catalog, &servers, Some(backend), None)

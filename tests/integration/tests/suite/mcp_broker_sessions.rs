@@ -779,18 +779,19 @@ fn current_profile_cel_denies_cold_and_warm_calls_before_stateful_dispatch() {
     let dir = tempfile::tempdir().unwrap();
     let policy_path = write_stateful_policy(
         dir.path(),
-        r#"routes:
-  - tool: weather_radar
-    args:
-      marker: "str | omit"
-    authorization:
-      pre_invocation:
-        - cel:
-            expr: >-
-              custom.mcp.method == 'tools/call' &&
-              mcp.tool.name == 'radar' && mcp.tool.server_id == 'weather' &&
-              subject.id == 'alice' && http.request_headers['x-tenant'] == 'north' &&
-              args.limit == 3 && args.enabled == true && args.divisor / args.denominator > 0
+        r#"  defaults:
+    tool:
+      args:
+        marker: "str | omit"
+  authorization:
+    pre_invocation:
+      - cel:
+          expr: >-
+            !has(mcp.tool) ||
+            (custom.mcp.method == 'tools/call' &&
+             mcp.tool.name == 'radar' && mcp.tool.server_id == 'weather' &&
+             subject.id == 'alice' && http.request_headers['x-tenant'] == 'north' &&
+             args.limit == 3 && args.enabled == true && args.divisor / args.denominator > 0)
 "#,
     );
     let yaml = policy_stateful_broker_yaml(&weather, &calendar, &policy_path);
@@ -1509,12 +1510,11 @@ global:
 "#,
         keys_path = keys_path.display(),
     );
-    std::fs::write(dir.join("transport-policy.yaml"), policy).unwrap();
-    std::fs::write(&policy_path, format!("global:\n  pdp: [{{kind: cel}}]\n{routes}")).unwrap();
+    std::fs::write(&policy_path, format!("{policy}  pdp: [{{kind: cel}}]\n{routes}")).unwrap();
     policy_path
 }
 
-/// Broker, classifier, and PPE configuration for stateful policy acceptance tests.
+/// Single-broker PPE configuration for stateful policy acceptance tests.
 #[cfg(feature = "policy-engine")]
 fn policy_stateful_broker_yaml(
     weather: &McpMockServerGuard,
@@ -1536,18 +1536,9 @@ clusters:
 filter_chains:
   - name: main
     filters:
-      - filter: policy
-        name: mcp-authn
-        config_path: "{transport_policy_path}"
       - filter: mcp
-        name: mcp-classify
-        conditions:
-          - when:
-              methods: ["POST"]
-      - filter: mcp
-        name: mcp-broker
         path: /mcp
-        phase: resolve
+        require_policy: true
         discovery:
           max_age_ms: 30000
         backend_sessions:
@@ -1563,16 +1554,11 @@ filter_chains:
             cluster: calendar-mcp
             path: /mcp
             tool_prefix: "cal_"
-            tools:
-              - name: create_event
+            discover: true
       - filter: policy
-        name: mcp-authz
-        mode: authorize
+        authenticate_at_head: required
         config_path: "{policy_path}"
         body_access: read_write
-      - filter: mcp
-        name: mcp-dispatch
-        phase: dispatch
       - filter: load_balancer
         clusters:
           - name: weather-mcp
@@ -1581,7 +1567,6 @@ insecure_options:
   allow_private_endpoints: true
 "#,
         policy_path = policy_path.display(),
-        transport_policy_path = policy_path.with_file_name("transport-policy.yaml").display(),
         weather = weather.endpoint(),
         calendar = calendar.endpoint(),
     )

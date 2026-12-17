@@ -1,16 +1,33 @@
-# Permit weather lookups with a nonempty city. Deny calendar lookups.
+# Loopback demo only. Replace these public test keys with production credentials.
+plugins:
+  - name: demo-keys
+    kind: identity/api-key
+    hooks: [identity.resolve]
+    on_error: fail
+    config:
+      credential:
+        kind: header
+        name: Authorization
+      prefix: "Bearer "
+      provider:
+        kind: file
+        path: examples/configs/mcp-broker-cel.keys
+        index: sha256
+      record_map:
+        subject:
+          id: user
+
 global:
+  authentication: [demo-keys]
   pdp:
     - kind: cel
-
-routes:
-  - tool: [weather_lookup, calendar_lookup]
-    authorization:
-      pre_invocation:
-        - cel:
-            expr: >-
-              custom.mcp.method == 'tools/call' &&
-              subject.id == 'alice' &&
-              mcp.tool.server_id == 'weather' &&
-              mcp.tool.name == 'lookup' &&
-              has(args.city) && size(args.city) > 0
+  authorization:
+    pre_invocation:
+      - cel:
+          expr: >-
+            !has(mcp.tool) ||
+            (custom.mcp.method == 'tools/call' &&
+             mcp.tool.name == 'lookup' &&
+             has(args.city) && size(args.city) > 0 &&
+             ((subject.id == 'alice' && mcp.tool.server_id == 'weather') ||
+              (subject.id == 'bob' && mcp.tool.server_id == 'calendar')))

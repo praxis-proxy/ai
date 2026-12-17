@@ -105,20 +105,15 @@ configured servers as one catalog.
 
 ### CEL authorization for tool calls
 
-Configure the chain in execution order:
+Configure `mcp` with `require_policy: true` before a `policy` filter with
+`authenticate_at_head: required`. Use one PPE file for authentication and
+global CEL authorization. You do not need `tool:` routes or a static catalog.
 
-1. `policy` authenticates callers for the MCP endpoint.
-2. The `mcp` classifier reads the public tool name for PPE `tool:` routes.
-3. `mcp` with `phase: resolve` finds the target. On a catalog miss, it can
-   discover tools without sending the invocation.
-4. `policy` with `mode: authorize` runs the separate tool policy using the
-   verified identity and resolved tool.
-5. `mcp` with `phase: dispatch` sends the call to that target without looking it
-   up again. Configure the servers only on the resolve stage. If you use
-   several resolvers, make their conditions mutually exclusive.
-
-Keep authentication, authorization, and dispatch unconditional in this
-chain. Conditions can select which resolver runs.
+Policy authenticates before MCP reads the body or discovers tools. MCP then
+validates the call and picks its target. Policy uses the verified caller and
+the resolved target to run CEL. If allowed, the call goes to that target
+without a second lookup. With required head authentication, invalid
+credentials can take precedence over MCP path or method errors.
 
 CEL reads the original backend tool name as `mcp.tool.name`, the configured
 server name as `mcp.tool.server_id`, and the JSON-RPC method as
@@ -127,19 +122,20 @@ server name as `mcp.tool.server_id`, and the JSON-RPC method as
 
 CEL `false` or an evaluation error denies under PPE's default settings. If no
 CEL rule applies, the rest of the policy still governs the call. A skipped
-authorization stage cannot dispatch. This chain does not filter `tools/list`.
+authorization check cannot forward the call. This chain does not filter `tools/list`.
 
 Discovery runs after authentication and may open a backend session in the
 current profile. Use cluster or outbound-chain credentials. In the current
 profile, set `backend_sessions.forward_headers: []` to keep the inbound bearer
 out of discovery. A denial never sends the tool invocation or its arguments.
 
-Stateless resolvers use a fresh catalog for discovered tools. Current-profile
-resolvers cache discoveries per gateway session. Configure your identity
-provider to map distinct callers to distinct subject IDs so the broker can
-isolate their sessions.
+In the current profile, the broker caches discoveries per gateway session.
+Map distinct callers to distinct subject IDs so the broker can isolate their
+sessions.
 
-See the [stateless CEL example](../../examples/configs/mcp-broker-cel.yaml).
+The [stateless CEL example](../../examples/configs/mcp-broker-cel.yaml) uses
+two discovery-only backends. Each allowed invocation gets the credential for
+its selected cluster. Discovery does not use those invocation credentials.
 
 ### Tool discovery
 

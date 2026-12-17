@@ -2,9 +2,9 @@
 #
 # Authorize dynamically discovered MCP tools using PPE CEL rules.
 #
-# Authenticate with Authorization: Bearer mcp-demo-alice on this loopback listener.
-# Both backends must advertise a tool named lookup. Replace the public demo key
-# with your identity provider before exposing the listener.
+# On this loopback listener, mcp-demo-alice can call weather_lookup and
+# mcp-demo-bob can call calendar_lookup. Both backends advertise lookup.
+# Replace the public demo credentials before exposing the listener.
 #
 #   cargo run -p praxis-ai-proxy -- -c examples/configs/mcp-broker-cel.yaml
 
@@ -22,14 +22,8 @@ clusters:
 filter_chains:
   - name: main
     filters:
-      - filter: policy
-        name: mcp-authn
-        config_path: examples/configs/mcp-broker-cel-identity.ppe.yaml
       - filter: mcp
-        name: mcp-classify
-      - filter: mcp
-        name: mcp-resolve
-        phase: resolve
+        require_policy: true
         path: /mcp
         protocol_profile: stateless
         servers:
@@ -44,16 +38,26 @@ filter_chains:
             tool_prefix: calendar_
             discover: true
       - filter: policy
-        name: mcp-authz
-        mode: authorize
+        authenticate_at_head: required
         config_path: examples/configs/mcp-broker-cel.ppe.yaml
-      - filter: mcp
-        name: mcp-dispatch
-        phase: dispatch
       - filter: load_balancer
         clusters:
           - name: weather-mcp
           - name: calendar-mcp
+      # Existing cluster credential injection, after authorization. The
+      # discovery subrequests do not run this inbound filter chain.
+      - filter: credential_injection
+        clusters:
+          - name: weather-mcp
+            header: Authorization
+            value: mcp-demo-weather-upstream
+            header_prefix: "Bearer "
+            strip_client_credential: true
+          - name: calendar-mcp
+            header: Authorization
+            value: mcp-demo-calendar-upstream
+            header_prefix: "Bearer "
+            strip_client_credential: true
 
 insecure_options:
   allow_private_endpoints: true # example proxies to local backends

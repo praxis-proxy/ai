@@ -19,13 +19,13 @@ use praxis_filter::{FilterAction, HttpFilter as _, PreparedMcpTool};
 use serde_json::{Value, json};
 
 use super::{
-    BackendSessions, McpBrokerFilter, ResolvedToolCall,
+    BackendSessions, McpBrokerFilter, PendingToolCall,
     backend::{
         BackendCallout, BackendInit, BackendTarget, InitializeFailure, IssuedSession, McpBackendClient, McpBackendError,
     },
-    config::{BrokerPhase, McpBrokerConfig, build_config},
+    config::{McpBrokerConfig, build_config},
     discovery::{Discovery, ListingScope, METRIC_DISCOVERY_FAILURES_TOTAL, McpToolPages},
-    finalize_resolved_call,
+    finalize_pending_call,
 };
 
 // -----------------------------------------------------------------------------
@@ -271,7 +271,7 @@ fn current_broker(backend: &Arc<ScriptedBackend>, yaml: &str) -> McpBrokerFilter
         Some(crate::isolated_subrequest_client(1)),
         &settings,
         validated.supported_versions.clone(),
-        validated.phase == BrokerPhase::Resolve,
+        validated.require_policy,
     )
     .unwrap();
     let discovery = validated
@@ -289,9 +289,9 @@ servers:
     tool_prefix: "weather_"
     discover: true
 "#;
-const RESOLVE_STATELESS_YAML: &str = r#"
+const REQUIRE_POLICY_STATELESS_YAML: &str = r#"
 protocol_profile: stateless
-phase: resolve
+require_policy: true
 servers:
   - name: weather
     cluster: weather-mcp
@@ -362,7 +362,7 @@ async fn issue(filter: &McpBrokerFilter) -> String {
         .unwrap()
 }
 
-/// Like [`issue`], but for `phase: resolve` brokers, whose gateway ids are
+/// Like [`issue`], but for `require_policy: true` brokers, whose gateway ids are
 /// bound to the resolving subject.
 async fn issue_for(filter: &McpBrokerFilter, subject_id: &str) -> String {
     let req = crate::test_utils::make_request(http::Method::POST, "/mcp");
@@ -415,8 +415,8 @@ async fn listed_names(filter: &McpBrokerFilter, req: &praxis_filter::Request) ->
 // -----------------------------------------------------------------------------
 // Current Profile
 // -----------------------------------------------------------------------------
-const RESOLVE_CURRENT_YAML: &str = r#"
-phase: resolve
+const REQUIRE_POLICY_CURRENT_YAML: &str = r#"
+require_policy: true
 backend_sessions:
   forward_headers: []
   max_sessions: 16
@@ -436,7 +436,7 @@ servers:
 async fn resolve_current_prepares_on_the_discovery_session_and_dispatch_forwards_it() {
     let backend = Arc::new(ScriptedBackend::default());
     backend.serve("weather-mcp", &["forecast"]);
-    let filter = current_broker(&backend, RESOLVE_CURRENT_YAML);
+    let filter = current_broker(&backend, REQUIRE_POLICY_CURRENT_YAML);
     let session = issue_for(&filter, "alice").await;
 
     let cold_request = request(Some(&session), "Bearer inbound-secret");
@@ -457,6 +457,16 @@ async fn resolve_current_prepares_on_the_discovery_session_and_dispatch_forwards
         Some("tools/call"),
         "the parsed MCP method must be available before authorization"
     );
+    assert_eq!(
+        ctx.filter_metadata.get("mcp.name"),
+        Some("weather_forecast"),
+        "the client's exposed tool name must stay available to policy"
+    );
+    assert_eq!(
+        ctx.cluster.as_deref(),
+        Some("weather-mcp"),
+        "the cluster must be staged for the load_balancer before authorization runs"
+    );
 
     let discovery_requests = backend.page_requests("weather-mcp");
     assert_eq!(discovery_requests.len(), 1);
@@ -471,24 +481,22 @@ async fn resolve_current_prepares_on_the_discovery_session_and_dispatch_forwards
     );
     let discovery_session = discovery_requests[0].scope.clone();
 
-    // Dispatch finishes the call once authorized, using only the target and
-    // session resolution already acquired: a broker-private call into
-    // `finalize_resolved_call` stands in for the real authorization gate,
+    // Finishing uses only the target and session resolution already
+    // acquired, once authorized: a broker-private call into
+    // `finalize_pending_call` stands in for the real authorization gate,
     // which only a trusted Core policy stage can satisfy (exercised in
     // integration).
-    let Some(resolved) = ctx.extensions.remove::<ResolvedToolCall>() else {
+    let Some(pending) = ctx.remove_filter_state::<PendingToolCall>() else {
         panic!("resolve must publish the exact target");
     };
-    assert_eq!(resolved.exposed_name, "weather_forecast");
-    assert_eq!(resolved.tool.original_name, "forecast");
+    assert_eq!(pending.exposed_name, "weather_forecast");
+    assert_eq!(pending.tool.original_name, "forecast");
 
-    let mut post_policy_value: Value = serde_json::from_str(
+    let mut forwarded_body = Some(Bytes::from(
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"weather_forecast","arguments":{"city":"after-policy"}}}"#,
-    )
-    .unwrap();
-    let mut forwarded_body = Some(Bytes::from(post_policy_value.to_string()));
-    let action = finalize_resolved_call(&mut ctx, &mut post_policy_value, &mut forwarded_body, &resolved);
-    assert!(matches!(action, FilterAction::Release));
+    ));
+    finalize_pending_call(&mut ctx, &mut forwarded_body, &pending)
+        .expect("finishing must succeed on the resolved target");
     assert_eq!(ctx.cluster.as_deref(), Some("weather-mcp"));
     assert!(
         ctx.request.headers.get("authorization").is_some(),
@@ -550,7 +558,7 @@ async fn resolve_current_prepares_on_the_discovery_session_and_dispatch_forwards
 async fn resolve_current_rejects_missing_session_and_bad_version_before_discovery() {
     let backend = Arc::new(ScriptedBackend::default());
     backend.serve("weather-mcp", &["forecast"]);
-    let filter = current_broker(&backend, RESOLVE_CURRENT_YAML);
+    let filter = current_broker(&backend, REQUIRE_POLICY_CURRENT_YAML);
 
     let missing_session = request(None, "Bearer inbound-secret");
     let mut static_body = Some(Bytes::from(call("cal_create_event")));
@@ -579,7 +587,7 @@ async fn resolve_current_rejects_missing_session_and_bad_version_before_discover
 async fn resolve_fails_closed_without_a_verified_identity() {
     let current_backend = Arc::new(ScriptedBackend::default());
     current_backend.serve("weather-mcp", &["forecast"]);
-    let current_filter = current_broker(&current_backend, RESOLVE_CURRENT_YAML);
+    let current_filter = current_broker(&current_backend, REQUIRE_POLICY_CURRENT_YAML);
     let anonymous_request = request(None, "Bearer inbound-secret");
     let mut body = Some(Bytes::from(call("weather_forecast")));
     let mut ctx = crate::test_utils::make_filter_context(&anonymous_request);
@@ -593,7 +601,7 @@ async fn resolve_fails_closed_without_a_verified_identity() {
 
     let stateless_backend = Arc::new(ScriptedBackend::default());
     stateless_backend.serve("weather-mcp", &["forecast"]);
-    let stateless_filter = stateless_broker(&stateless_backend, RESOLVE_STATELESS_YAML);
+    let stateless_filter = stateless_broker(&stateless_backend, REQUIRE_POLICY_STATELESS_YAML);
     let req = stateless_request("tools/call", Some("weather_forecast"));
     let mut ctx = crate::test_utils::make_filter_context(&req);
     ctx.current_filter_id = Some(0);
@@ -616,7 +624,7 @@ async fn resolve_fails_closed_without_a_verified_identity() {
 async fn resolve_stateless_uses_fresh_uncached_discovery() {
     let backend = Arc::new(ScriptedBackend::default());
     backend.serve("weather-mcp", &["forecast"]);
-    let filter = stateless_broker(&backend, RESOLVE_STATELESS_YAML);
+    let filter = stateless_broker(&backend, REQUIRE_POLICY_STATELESS_YAML);
     let body = stateless_body("tools/call", r#""name":"weather_forecast","arguments":{},"#);
 
     for _ in 0..2 {
@@ -648,7 +656,7 @@ async fn resolve_stateless_uses_fresh_uncached_discovery() {
 async fn resolve_stateless_validates_before_discovery() {
     let backend = Arc::new(ScriptedBackend::default());
     backend.serve("weather-mcp", &["forecast"]);
-    let filter = stateless_broker(&backend, RESOLVE_STATELESS_YAML);
+    let filter = stateless_broker(&backend, REQUIRE_POLICY_STATELESS_YAML);
     let body = stateless_body("tools/call", r#""name":"weather_forecast","arguments":{},"#);
 
     let mut bad_method = stateless_request("tools/call", Some("weather_forecast"));

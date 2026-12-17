@@ -51,7 +51,7 @@ Supports two protocol profiles: `current` (session-based, default) and `stateles
 | `backend_sessions.outbound_filters` | FilterEntry[] | no | Filters run on each handshake subrequest to the server's cluster (for example credential injection). Must not contain `load_balancer`. |
 | `cache_scope` | `public` \| `private` | no | Cache scope for stateless responses. Requires `protocol_profile: stateless`. |
 | `cache_ttl_ms` | integer | no | Cache TTL in milliseconds for stateless responses. Requires `protocol_profile: stateless`. |
-| `phase` | `combined` \| `resolve` \| `dispatch` | no | Which part of the resolve/dispatch split this instance plays. |
+| `require_policy` | bool | no | Require a downstream request-policy authorization stage to approve this instance's resolved `tools/call` target before it is forwarded. See `praxis_filter::RequestPolicyStage`. |
 | `default_version` | string | no | Fallback MCP protocol version. When omitted, derived from the profile. |
 | `discovery` | object | no | Runtime tool discovery settings for servers with `discover: true`. |
 | `discovery.max_age_ms` | integer | no | Age after which a caller's tools for a server are rediscovered, in milliseconds. A failed rediscovery keeps the older listing for at most 30 seconds more. |
