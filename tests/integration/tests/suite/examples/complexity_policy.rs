@@ -3,6 +3,9 @@
 
 //! Real HTTP policy/stamp/authorization/routing with controlled classifier evidence.
 
+#[cfg(feature = "llmd-ext-proc")]
+mod pipeline;
+
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -257,7 +260,7 @@ fn configured_filter<'a>(config: &'a mut serde_yaml::Value, name: &str) -> &'a m
 }
 
 fn registry() -> praxis_filter::FilterRegistry {
-    let mut registry = praxis_ai_filters::build_ai_registry();
+    let mut registry = praxis_ai::build_full_registry(&praxis_test_utils::test_subrequest_client());
     registry
         .register(
             "evidence_fixture",
@@ -406,7 +409,7 @@ fn complexity_policy_reserves_tokens_only_after_successful_selection() {
     filters.insert(
         router,
         serde_yaml::from_str(
-            "filter: token_rate_limit\nbackend: {kind: memory}\nkey: {header: X-Gateway-Model-Name}\nrules:\n  - {name: classifier_fallback_2351, algorithm: sliding_window, window: 1h, capacity: 12, reserved_tokens: 12}",
+            "filter: token_rate_limit\nconditions: [{when: {methods: [POST], path: /v1/chat/completions}}]\nbackend: {kind: memory}\nkey: {header: X-Gateway-Model-Name}\nrules:\n  - {name: classifier_fallback_2351, algorithm: sliding_window, window: 1h, capacity: 12, reserved_tokens: 12}",
         )
         .unwrap(),
     );
