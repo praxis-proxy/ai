@@ -184,6 +184,11 @@ fn repeated_model_key_is_refused_before_authorization() {
             400,
             "{path} with a repeated model must be refused: {raw}"
         );
+        assert_eq!(
+            parse_header(&raw, "x-policy-violation").as_deref(),
+            Some("llm.duplicate_key"),
+            "{path} must name the duplicate-key violation: {raw}"
+        );
     }
 
     gateway.assert_no_backend_contact();

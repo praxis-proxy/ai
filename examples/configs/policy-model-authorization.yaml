@@ -13,8 +13,9 @@
 #      target model and selects the cluster.
 #   3. `load_balancer`: forwards to the selected cluster.
 #
-# The policy allows each model only on the paths `model_to_provider` maps it
-# on, so every admitted request has a cluster. Keep the two lists in step.
+# Keep the model IDs and paths in the policy and provider mappings in sync.
+# `policy` trims surrounding whitespace before matching the model ID.
+# Send the exact mapped model ID so `model_to_provider` can select a cluster.
 #
 # Authorizing before the rewrite means the policy names the IDs clients send,
 # and a client that sends a provider target ID directly is denied. Put filters

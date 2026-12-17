@@ -126,6 +126,15 @@ def seen(gateway):
     return log
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _sanitize_sdk_headers():
+    """Keep configured SDK headers out of the local gateway requests."""
+    with pytest.MonkeyPatch.context() as env:
+        env.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
+        env.delenv("ANTHROPIC_CUSTOM_HEADERS", raising=False)
+        yield
+
+
 @pytest.fixture(scope="module")
 def openai_client(gateway):
     url, _ = gateway

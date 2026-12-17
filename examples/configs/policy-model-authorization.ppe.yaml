@@ -4,9 +4,10 @@
 # Each allowed model is limited to its protocol's paths. Missing, unlisted, and
 # ambiguous models fail closed.
 #
-# Every denial uses one body: the Anthropic error envelope with the OpenAI
-# `param` and `code` fields added to `error`, so both SDKs raise their
-# permission-denied error from the same response.
+# A `model_not_allowed` denial returns HTTP 403 with an Anthropic error
+# envelope and OpenAI's `param` and `code` fields. Both SDKs raise a
+# permission-denied error. The filter uses built-in responses for missing
+# models and repeated JSON keys.
 
 routes:
   - llm: gpt-4o-mini

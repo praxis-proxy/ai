@@ -60,7 +60,8 @@ puts the core `policy` filter (Praxis Policy Engine) before
 `model_to_provider`. Its [policy document](../../examples/configs/policy-model-authorization.ppe.yaml)
 allows `gpt-4o-mini` on the Chat Completions and Responses paths and
 `claude-sonnet-4-5` on the Messages paths, and denies every other model with
-HTTP 403. Requests use the same placeholder backends as the static alias.
+HTTP 403. Allowed requests go to placeholder backends on `127.0.0.1:3001`
+(OpenAI) and `127.0.0.1:3002` (Anthropic).
 
 ```console
 ./target/debug/praxis-ai --validate -c examples/configs/policy-model-authorization.yaml
