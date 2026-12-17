@@ -404,9 +404,10 @@ ready file. Size the HTTP response limits on both sides of the callout to
 accommodate the largest file the worker needs to ingest.
 
 Only a `200` response supplies parser input. The client streams the raw body on
-demand, even without `Content-Length`. If the [download fails](#errors) midstream,
-the parser propagates the error to the worker. The worker skips sealing and the
-catalog retires the generation for cleanup.
+demand, even without `Content-Length`. A parser may finish extracting text before
+the source stream ends. Before reporting success, it must consume the source
+through clean EOF and propagate any download error. If the [download fails](#errors),
+the worker skips sealing and the catalog retires the generation for cleanup.
 
 ### Streaming parsed content
 
