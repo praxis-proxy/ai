@@ -96,6 +96,7 @@ pub(crate) mod test_utils {
     use http::{HeaderMap, Method, Uri};
     use praxis_core::id::IdGenerator;
     use praxis_filter::{HttpFilterContext, Request, RequestExtensions, Response};
+    use tracing_subscriber::Registry;
 
     /// Deterministic ID generator for tests (seed=0).
     static TEST_ID_GENERATOR: LazyLock<IdGenerator> = LazyLock::new(|| IdGenerator::with_seed(0));
@@ -203,6 +204,104 @@ pub(crate) mod test_utils {
         Response {
             headers: HeaderMap::new(),
             status: http::StatusCode::OK,
+        }
+    }
+
+    /// A tracing layer that receives one test thread's spans and events.
+    pub(crate) type ThreadTracingLayer = std::sync::Arc<dyn tracing_subscriber::Layer<Registry> + Send + Sync>;
+
+    thread_local! {
+        static THREAD_TRACING_LAYER: std::cell::RefCell<Option<ThreadTracingLayer>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Route this thread's tracing to `layer` until the guard drops.
+    ///
+    /// Use this rather than a scoped subscriber (`with_default`,
+    /// `with_subscriber`) to capture logs in tests. Tracing caches callsite
+    /// interest process-wide, and while at most one dispatcher is live it
+    /// asks only the registering thread's default. Another test hitting a
+    /// callsite first can cache `Interest::never`, and the scoped capture
+    /// then silently misses that event. This helper installs one
+    /// always-interested global subscriber for the test binary and selects
+    /// the capture through a thread-local, so interest never depends on
+    /// which thread registers. Only events emitted on the calling thread
+    /// reach `layer`.
+    pub(crate) fn capture_thread_tracing(layer: ThreadTracingLayer) -> ThreadTracingGuard {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        INSTALLED.get_or_init(|| {
+            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(ThreadLocalTracing))
+                .expect("the filters test binary must install exactly one global tracing subscriber");
+        });
+        ThreadTracingGuard {
+            previous: THREAD_TRACING_LAYER.with(|active| active.replace(Some(layer))),
+        }
+    }
+
+    /// Restores the previous thread capture, including when a test unwinds.
+    pub(crate) struct ThreadTracingGuard {
+        previous: Option<ThreadTracingLayer>,
+    }
+
+    impl Drop for ThreadTracingGuard {
+        fn drop(&mut self) {
+            THREAD_TRACING_LAYER.with(|active| {
+                drop(active.replace(self.previous.take()));
+            });
+        }
+    }
+
+    /// Process-wide layer that forwards to the current thread's capture.
+    struct ThreadLocalTracing;
+
+    impl ThreadLocalTracing {
+        fn forward(f: impl FnOnce(&dyn tracing_subscriber::Layer<Registry>)) {
+            THREAD_TRACING_LAYER.with(|active| {
+                if let Some(layer) = active.borrow().as_deref() {
+                    f(layer);
+                }
+            });
+        }
+    }
+
+    impl tracing_subscriber::Layer<Registry> for ThreadLocalTracing {
+        fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            id: &tracing::span::Id,
+            ctx: tracing_subscriber::layer::Context<'_, Registry>,
+        ) {
+            Self::forward(|layer| layer.on_new_span(attrs, id, ctx));
+        }
+
+        fn on_record(
+            &self,
+            id: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            ctx: tracing_subscriber::layer::Context<'_, Registry>,
+        ) {
+            Self::forward(|layer| layer.on_record(id, values, ctx));
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, Registry>) {
+            Self::forward(|layer| layer.on_event(event, ctx));
+        }
+
+        fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, Registry>) {
+            Self::forward(|layer| layer.on_enter(id, ctx));
+        }
+
+        fn on_exit(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, Registry>) {
+            Self::forward(|layer| layer.on_exit(id, ctx));
+        }
+
+        fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, Registry>) {
+            Self::forward(|layer| layer.on_close(id, ctx));
         }
     }
 }
