@@ -9,7 +9,9 @@ Extracts token usage from AI inference responses and writes unified counts to [`
 
 Supports both streaming (SSE) and non-streaming (JSON) responses across five providers (OpenAI, Anthropic, Google, Bedrock Converse, Azure), plus a header-only extraction path for Bedrock `InvokeModel`.
 
-`provider: auto` selects the dialect per request from the [`AiOperationMatch`] that the `ai_operation` classifier publishes. Only inference-bearing operations (`createResponse`, `createChatCompletion`, `messages_post`, `generateContent`, `streamGenerateContent`, `Converse`, `InvokeModel`) are metered; auxiliary operations (list, get, delete, `count_tokens`) are skipped.
+`provider: auto` selects the dialect per request from the [`AiOperationMatch`] that the `ai_operation` classifier publishes. Place `token_count` before response-translating filters in the chain so it reads the client dialect. Response body hooks run in reverse chain order.
+
+Only inference-bearing operations (`createResponse`, `createChatCompletion`, `messages_post`, `generateContent`, `streamGenerateContent`, `Converse`, `InvokeModel`) are metered. Auxiliary operations (list, get, delete, `count_tokens`) are skipped.
 
 ## Configuration
 

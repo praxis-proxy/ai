@@ -280,11 +280,14 @@ fn take_json_capture(ctx: &mut HttpFilterContext<'_>) -> Vec<u8> {
 /// a header-only extraction path for Bedrock `InvokeModel`.
 ///
 /// `provider: auto` selects the dialect per request from the [`AiOperationMatch`]
-/// that the `ai_operation` classifier publishes. Only inference-bearing
-/// operations (`createResponse`, `createChatCompletion`, `messages_post`,
-/// `generateContent`, `streamGenerateContent`, `Converse`, `InvokeModel`)
-/// are metered; auxiliary operations (list, get, delete, `count_tokens`)
-/// are skipped.
+/// that the `ai_operation` classifier publishes. Place `token_count` before
+/// response-translating filters in the chain so it reads the client dialect.
+/// Response body hooks run in reverse chain order.
+///
+/// Only inference-bearing operations (`createResponse`, `createChatCompletion`,
+/// `messages_post`, `generateContent`, `streamGenerateContent`, `Converse`,
+/// `InvokeModel`) are metered. Auxiliary operations (list, get, delete,
+/// `count_tokens`) are skipped.
 ///
 /// # YAML
 ///
@@ -417,6 +420,9 @@ impl HttpFilter for TokenCountFilter {
         // operation (unclassified, unmeterable, non-success, or unparseable
         // content), so a `None` here means that skip happened.
         let Some(provider) = self.provider.resolve_for_request(ctx) else {
+            if end_of_stream {
+                publish_quota_policy_context(ctx);
+            }
             return Ok(FilterAction::Continue);
         };
 

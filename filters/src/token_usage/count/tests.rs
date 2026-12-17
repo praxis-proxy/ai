@@ -1944,7 +1944,7 @@ async fn run_json_extraction_at_path(
     ctx.response_header = None;
 
     let mut body = Some(Bytes::copy_from_slice(body_bytes));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     (
         ctx.filter_metadata.get("token.input").map(str::to_owned),
@@ -2030,7 +2030,7 @@ async fn auto_skips_unmeterable_path_without_metadata() {
     ctx.response_header = None;
 
     let mut body = Some(Bytes::copy_from_slice(json));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert!(
         ctx.filter_metadata.get("token.input").is_none(),
@@ -2055,7 +2055,7 @@ async fn auto_bedrock_invoke_model_meters_from_headers() {
     ctx.response_header = None;
 
     let mut body = Some(Bytes::from_static(br#"{"body":"no usage here"}"#));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert_eq!(
         ctx.filter_metadata.get("token.input"),
@@ -2081,7 +2081,7 @@ async fn auto_sse_anthropic_accumulates_events() {
         b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\n\
                    data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":30}}\n\n";
     let mut body = Some(Bytes::from_static(events));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert_eq!(
         ctx.filter_metadata.get("token.input"),
@@ -2097,15 +2097,21 @@ async fn auto_non_success_response_meters_nothing() {
     let filter = make_filter(ProviderKind::Auto);
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
     let mut ctx = make_ctx(&req);
+    ctx.extensions.insert(classified_match_for("/v1/messages").await);
 
     let mut resp = make_response_with_status_and_content_type(http::StatusCode::BAD_REQUEST, "application/json");
     ctx.response_header = Some(&mut resp);
     drop(filter.on_response(&mut ctx).await.unwrap());
     ctx.response_header = None;
 
+    let mut body = Some(Bytes::from_static(
+        br#"{"usage":{"input_tokens":15,"output_tokens":42}}"#,
+    ));
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
+
     assert!(
         ctx.filter_metadata.get("token.input").is_none(),
-        "error responses stay unmetered"
+        "error responses stay unmetered even with usage in the body"
     );
 }
 
