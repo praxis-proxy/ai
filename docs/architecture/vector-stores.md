@@ -6,7 +6,7 @@ A SQL catalog owns membership, job claims, and publication. `IngestionWorker`
 streams each source file from the Files API over HTTP and writes chunks and
 their embeddings to the vector index. One catalog commit publishes the generation
 for both parsed content reads and search. File batch endpoints are outside this design.
-[API reference](https://developers.openai.com/api/reference/resources/vector_stores/index.md) · [Route registry](../../apis/src/openai/vector_stores/routes/mod.rs#L118)
+[API reference](https://developers.openai.com/api/reference/resources/vector_stores/index.md), [Route registry](../../apis/src/openai/vector_stores/routes/mod.rs#L118)
 
 See the [endpoint flows](vector-store-endpoint-flows.md) for requests, responses,
 and catalog changes, and the [component interfaces](vector-store-interfaces.md)
@@ -18,7 +18,7 @@ The sketches use Rust-like pseudocode. I/O methods are async and shared traits a
 `Send + Sync`. `Stream<T, E>` means an owned, backpressured `BoxStream<'static, Result<T, E>>`.
 Timestamps are Unix seconds. Every service call takes a trusted `&StateOwner`. The
 catalog scopes access by tenant and records the creating owner for audit. Files already
-exposes its public IDs as strings. [Files types](../../apis/src/openai/files/model.rs#L11) · [Tenant scoping](../../store/src/files/catalog.rs#L15)
+exposes its public IDs as strings. [Files types](../../apis/src/openai/files/model.rs#L11), [Tenant scoping](../../store/src/files/catalog.rs#L15)
 
 ```text
 opaque VectorStoreId
@@ -97,12 +97,12 @@ struct ListPage<T> { items: List<T>, has_more: Bool }
 
 | Field | Request and response mapping |
 | --- | --- |
-| Store name and description | An omitted create name and a cleared update name resolve to `""` under this proposal. Every store response has a string name and `object: "vector_store"`. Preserve a supplied description and emit it when present, as the reference examples do. Create accepts description. Update accepts name, metadata, and expiration. [Create store](https://developers.openai.com/api/reference/resources/vector_stores/methods/create.md) · [Modify store](https://developers.openai.com/api/reference/resources/vector_stores/methods/update.md) |
+| Store name and description | An omitted create name and a cleared update name resolve to `""` under this proposal. Every store response has a string name and `object: "vector_store"`. Preserve a supplied description and emit it when present, as the reference examples do. Create accepts description. Update accepts name, metadata, and expiration. [Create store](https://developers.openai.com/api/reference/resources/vector_stores/methods/create.md), [Modify store](https://developers.openai.com/api/reference/resources/vector_stores/methods/update.md) |
 | Metadata and attributes | Validate up to 16 keys, 64 characters per key, and 512 characters per string value. Metadata values are strings. Attributes also accept JSON numbers and booleans. On store update, omission preserves a field and explicit `null` clears it. On attachment update, the decoder requires the `attributes` key. `{}` is invalid, `{"attributes":null}` clears the map, and an object replaces the entire map, including an empty object. Replacement is the proposed local policy. [Update file attributes](https://developers.openai.com/api/reference/resources/vector_stores/subresources/files/methods/update.md) |
 | Expiration | Decode and emit `expires_after` as `{anchor: "last_active_at", days}`. Omit an absent policy from the store response. Emit `metadata` and `last_active_at` even when null. |
 | Chunking | Default to `Auto`. Its current effective `max_chunk_size_tokens` and `chunk_overlap_tokens` are 800 and 400. For explicit static chunking require both sizes and enforce `overlap_tokens <= floor(max_tokens / 2)`. On store creation the strategy applies only to initial files. Each new attachment reports its resolved static sizes. The read model also represents an omitted strategy or the legacy `{"type":"other"}`. |
 | Attachment state | Emit `id = key.file_id`, `vector_store_id = key.store_id`, and `object = "vector_store.file"`. Every state emits `status`, `usage_bytes`, and `last_error`. Completed reports published usage. The other states report zero. Failed supplies its error. The other states emit `last_error: null`. |
-| Lists | Default to 20 items in descending order. Resolve cursors within the tenant and, for files, the requested store. Map the file-list query parameter `filter` to `ListFiles.status`. Order by `(created_at, id)`. A `before` request returns the adjacent preceding page in the requested order. Emit `object: "list"`, `data`, and `has_more`. Derive `first_id` and `last_id` from the items, using empty strings for an empty page as Files does. [File list contract](https://developers.openai.com/api/reference/resources/vector_stores/subresources/files/methods/list.md) · [Files list mapping](../../apis/src/openai/files/contracts.rs#L375) |
+| Lists | Default to 20 items in descending order. Resolve cursors within the tenant and, for files, the requested store. Map the file-list query parameter `filter` to `ListFiles.status`. Order by `(created_at, id)`. A `before` request returns the adjacent preceding page in the requested order. Emit `object: "list"`, `data`, and `has_more`. Derive `first_id` and `last_id` from the items, using empty strings for an empty page as Files does. [File list contract](https://developers.openai.com/api/reference/resources/vector_stores/subresources/files/methods/list.md), [Files list mapping](../../apis/src/openai/files/contracts.rs#L375) |
 
 ## Service and response pages
 
@@ -133,13 +133,13 @@ trait VectorStoreService {
 Delete and detach return after the catalog commits the visibility change. The handler
 uses the path ID and emits `deleted: true` with `vector_store.deleted` or
 `vector_store.file.deleted`. Detaching preserves the source file and its other memberships.
-[Deletion schemas](../conformance/specs/openai-openapi.yaml#L51254) · [Detach file](https://developers.openai.com/api/reference/resources/vector_stores/subresources/files/methods/delete.md)
+[Deletion schemas](../conformance/specs/openai-openapi.yaml#L51254), [Detach file](https://developers.openai.com/api/reference/resources/vector_stores/subresources/files/methods/delete.md)
 
 Content and search each produce one JSON page. Both endpoints expose page fields and
 neither declares a continuation input. Content streams all ordered parts into the JSON
 `data` array. Search returns up to the requested number of matches. The handler writes
 the following envelopes, including an empty `data` array when appropriate.
-[Parsed content](https://developers.openai.com/api/reference/resources/vector_stores/subresources/files/methods/content.md) · [Search](https://developers.openai.com/api/reference/resources/vector_stores/methods/search.md)
+[Parsed content](https://developers.openai.com/api/reference/resources/vector_stores/subresources/files/methods/content.md), [Search](https://developers.openai.com/api/reference/resources/vector_stores/methods/search.md)
 
 ```text
 ContentPage -> { object: "vector_store.file_content.page",
@@ -585,9 +585,9 @@ has its own code and message. [Files error rendering](../../apis/src/openai/file
 
 | Outcome | Public behavior |
 | --- | --- |
-| Missing store, attachment, or source | Missing and inaccessible resources have the same outcome per operation. A missing initial source on create returns 404. For attach, map an invalid source to 400 on `file_id` and a missing store to 404. A missing store or attachment on content returns 404. [Create-store errors](../conformance/specs/openai-openapi.yaml#L26598) · [Attach errors](../conformance/specs/openai-openapi.yaml#L27614) |
+| Missing store, attachment, or source | Missing and inaccessible resources have the same outcome per operation. A missing initial source on create returns 404. For attach, map an invalid source to 400 on `file_id` and a missing store to 404. A missing store or attachment on content returns 404. [Create-store errors](../conformance/specs/openai-openapi.yaml#L26598), [Attach errors](../conformance/specs/openai-openapi.yaml#L27614) |
 | Invalid request | Return 400 for invalid fields, attach capacity limits, or an unready attachment on content retrieval. The proposed cursor policy returns 400 naming `before` or `after`. |
 | `StoreExpired` | Return 400 for [store updates](../conformance/specs/openai-openapi.yaml#L26765), [attach](../conformance/specs/openai-openapi.yaml#L27614), [detach](../conformance/specs/openai-openapi.yaml#L27816), [attribute updates](../conformance/specs/openai-openapi.yaml#L27926), [content retrieval](../conformance/specs/openai-openapi.yaml#L28017), and [search](../conformance/specs/openai-openapi.yaml#L28083). |
-| Access, rate, conflict, or availability | The authorization layer owns the store-update 403. The rate limiter owns 429 and its computed retry delay. For operations with a documented 409, propagate `Retry-After` in positive seconds when a migration supplies a delay. A temporarily unavailable store list returns 503. Backend causes stay internal. [Update authorization](../conformance/specs/openai-openapi.yaml#L26772) · [Conflict header](../conformance/specs/openai-openapi.yaml#L27627) · [Rate-limit response](../conformance/specs/openai-openapi.yaml#L124652) |
+| Access, rate, conflict, or availability | The authorization layer owns the store-update 403. The rate limiter owns 429 and its computed retry delay. For operations with a documented 409, propagate `Retry-After` in positive seconds when a migration supplies a delay. A temporarily unavailable store list returns 503. Backend causes stay internal. [Update authorization](../conformance/specs/openai-openapi.yaml#L26772), [Conflict header](../conformance/specs/openai-openapi.yaml#L27627), [Rate-limit response](../conformance/specs/openai-openapi.yaml#L124652) |
 | Files download failure | Retry timeouts, interrupted streams, 429 and 5xx responses within the job budget. Each new claim starts the download from the beginning. Other non-200 responses, including 404 for a missing or inaccessible file, end the job without retry. Permanent or exhausted download failures map to `server_error` for a still-live attachment. Discard HTTP error bodies. |
 | Worker failure | An unsupported format maps to `unsupported_file`. Malformed content or a document exceeding the token limit maps to `invalid_file`. Retry transient parser, embedding, or index failures within the job budget. An exhausted dependency failure maps to `server_error`. Persist only controlled messages. Lease loss ends that worker attempt. [File failure codes](../conformance/specs/openai-openapi.yaml#L81653) |
