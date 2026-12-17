@@ -82,8 +82,8 @@ pub(super) enum ResponseScreening {
 /// defaults to an empty pass-through chain. Parent and child contexts stay
 /// isolated; user-scoped credential projection is handled separately in #880.
 ///
-/// Because this filter reads the request body before the header-phase
-/// security filters on the main chain run, operators should treat the
+/// By default this filter screens the request body before the header-phase
+/// security filters on the main chain run. Treat the
 /// pre-read body as untrusted input and configure an outbound chain whenever
 /// the provider requires destination-bound policy enforcement.
 ///
@@ -184,6 +184,15 @@ pub(super) enum ResponseScreening {
 /// refuses to start. If the file later becomes unreadable, the `NeMo` call is
 /// refused and handled as a provider error.
 ///
+/// To screen after model-aware authorization/quota, set
+/// `defer_request_processing: true` and place this filter after admission but
+/// before routing/EPP. This opt-in requires request-only screening. It reuses
+/// Core's bounded pre-read body, publishes redactions for subsequent request
+/// hooks, and commits them through the selected-upstream body hook. Keep later
+/// body transformations in that hook order; do not mutate an already screened
+/// payload before inference without another guardrail check. The default retains
+/// pre-read screening. See the model-selection-guardrails example.
+///
 /// # YAML configuration
 ///
 /// ```yaml
@@ -207,6 +216,8 @@ pub(super) enum ResponseScreening {
 ///       tool_results: false
 /// ```
 pub struct AiGuardrailsFilter {
+    /// Opt-in request screening after model-aware authorization and quota.
+    pub(super) defer_request_processing: bool,
     /// Guard provider instance.
     provider: nemo::NemoProvider,
     /// Which phases to evaluate.
@@ -232,6 +243,11 @@ impl AiGuardrailsFilter {
         outbound: Arc<FilterPipeline>,
         client: SubRequestClient,
     ) -> Result<Box<dyn HttpFilter>, FilterError> {
+        if config.defer_request_processing
+            && (!config.phase.request || config.phase.response || config.phase.tool_results)
+        {
+            return Err("ai_guardrails: defer_request_processing requires request-only screening".into());
+        }
         #[cfg(not(feature = "openai-responses"))]
         if config.phase.tool_results {
             return Err("ai_guardrails: phase.tool_results requires the openai-responses feature".into());
@@ -246,6 +262,7 @@ impl AiGuardrailsFilter {
         };
 
         Ok(Box::new(Self {
+            defer_request_processing: config.defer_request_processing,
             provider,
             phase: config.phase,
             outbound,
@@ -297,6 +314,7 @@ impl AiGuardrailsFilter {
         let config = serde_yaml::from_str("endpoint: \"http://127.0.0.1:9/v1/checks\"")
             .map_err(|error| -> FilterError { format!("ai_guardrails (nemo): {error}").into() })?;
         Ok(Self {
+            defer_request_processing: false,
             provider: nemo::NemoProvider::from_config(&config, client)?,
             phase,
             outbound: test_outbound_chain()?,
@@ -354,6 +372,94 @@ impl AiGuardrailsFilter {
             },
         }
     }
+
+    /// Shared screening implementation for pre-read and deferred request phases.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps existing protocol extraction and screening decisions together"
+    )]
+    async fn screen_request(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+    ) -> Result<FilterAction, FilterError> {
+        if self.phase.response && body.as_ref().is_some_and(|bytes| !bytes.is_empty()) {
+            ctx.insert_filter_state(ResponseScreening::Screen);
+        }
+
+        // Local tool-result checks can return early, so record the response
+        // format before evaluating that path. Chat redaction does not use it.
+        if self.phase.response && !supports_chat_redaction(ctx) && body.as_ref().is_some_and(requests_structured_output)
+        {
+            ctx.insert_filter_state(ResponseScreening::ScreenStructured);
+        }
+
+        #[cfg(feature = "openai-responses")]
+        if self.phase.tool_results {
+            match local_tool_guardrail_messages(&ctx.extensions, DEFAULT_MAX_BODY_BYTES) {
+                Ok(messages) if !messages.is_empty() => {
+                    return self.evaluate_local_tool_results(ctx, messages).await;
+                },
+                Err(error) => {
+                    return record_local_tool_evaluation_failure(ctx, &error.to_string());
+                },
+                Ok(_) => {},
+            }
+        }
+        let Some(bytes) = body.as_ref() else {
+            return Ok(FilterAction::Continue);
+        };
+
+        if bytes.is_empty() {
+            return Ok(FilterAction::Continue);
+        }
+
+        if !self.phase.request {
+            // The current response-phase guardrail implementation cannot inspect a
+            // streamed response because SSE responses remain in streaming mode.
+            // Rather than let it stream through unevaluated, reject the request
+            // before the model is invoked.
+            if self.phase.response {
+                match requests_streaming(bytes) {
+                    Ok(true) => {
+                        return Ok(FilterAction::Reject(
+                            Rejection::status(422).with_body(STREAMING_RESPONSE_GUARDRAIL_ERROR),
+                        ));
+                    },
+                    Ok(false) => {},
+                    Err(_) => return Ok(FilterAction::Reject(Rejection::status(400))),
+                }
+            }
+            return Ok(FilterAction::Continue);
+        }
+
+        let request = parse_request(bytes)?;
+        if self.phase.response && stream_requested(request.stream.as_ref()) {
+            return Ok(FilterAction::Reject(
+                Rejection::status(422).with_body(STREAMING_RESPONSE_GUARDRAIL_ERROR),
+            ));
+        }
+
+        let operation = ctx
+            .extensions
+            .get::<AiOperationMatch>()
+            .copied()
+            .ok_or_else(|| -> FilterError {
+                "ai_guardrails: request extraction requires an ai_operation match".into()
+            })?;
+        let (messages, locations) = extract_with_locations(operation, GuardrailMessageDirection::Request, bytes)
+            .map_err(|error| -> FilterError { format!("ai_guardrails: {error}").into() })?;
+        let runtime = self.callout_runtime(ctx);
+        let result = self
+            .evaluate(
+                messages,
+                GuardPhase::Request,
+                &runtime,
+                (!supports_chat_redaction(ctx)).then_some(&locations),
+            )
+            .await?;
+        record_verdict(ctx, body, result, GuardPhase::Request, &locations)
+    }
 }
 
 #[cfg(test)]
@@ -370,8 +476,13 @@ fn test_outbound_chain() -> Result<Arc<FilterPipeline>, FilterError> {
     Ok(Arc::new(pipeline))
 }
 
-#[expect(clippy::too_many_lines, reason = "implements the complete filter lifecycle")]
+/// Original pre-read handle when screening redacted the body. Core can dispatch
+/// from this handle or from a subsequent canonical bound-upstream rewrite.
+struct DeferredRequestBody(Option<Bytes>);
+
+
 #[async_trait]
+#[expect(clippy::too_many_lines, reason = "implements the complete filter lifecycle")]
 impl HttpFilter for AiGuardrailsFilter {
     fn name(&self) -> &'static str {
         "ai_guardrails"
@@ -394,6 +505,30 @@ impl HttpFilter for AiGuardrailsFilter {
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        if self.defer_request_processing {
+            // Bytes shares Core's bounded pre-read storage; no payload copy.
+            let mut body = ctx.buffered_request_body.clone();
+            let action = self.screen_request(ctx, &mut body).await.inspect_err(|_| {
+                // Core decides whether to continue on error. If it does, dispatch
+                // must distinguish this attempted screening from a skipped hook.
+                ctx.insert_filter_state(DeferredRequestBody(None));
+            })?;
+            if matches!(action, FilterAction::Continue) {
+                let changed =
+                    body.as_ref()
+                        .zip(ctx.buffered_request_body.as_ref())
+                        .is_some_and(|(screened, original)| {
+                            screened.as_ptr() != original.as_ptr() || screened.len() != original.len()
+                        });
+                let original = if changed {
+                    std::mem::replace(&mut ctx.buffered_request_body, body)
+                } else {
+                    None
+                };
+                ctx.insert_filter_state(DeferredRequestBody(original));
+            }
+            return Ok(action);
+        }
         if self.phase.response {
             ctx.request_headers_to_set.push((
                 http::header::ACCEPT_ENCODING,
@@ -477,86 +612,50 @@ impl HttpFilter for AiGuardrailsFilter {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
-        if !end_of_stream {
+        if !end_of_stream || self.defer_request_processing {
             return Ok(FilterAction::Continue);
         }
 
-        if self.phase.response && body.as_ref().is_some_and(|bytes| !bytes.is_empty()) {
-            ctx.insert_filter_state(ResponseScreening::Screen);
-        }
+        self.screen_request(ctx, body).await
+    }
 
-        // Local tool-result checks can return early, so record the response
-        // format before evaluating that path. Chat redaction does not use it.
-        if self.phase.response && !supports_chat_redaction(ctx) && body.as_ref().is_some_and(requests_structured_output)
-        {
-            ctx.insert_filter_state(ResponseScreening::ScreenStructured);
+    fn selected_upstream_request_body_access(&self) -> BodyAccess {
+        if self.defer_request_processing {
+            BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Required)
+        } else {
+            BodyAccess::None
         }
+    }
 
-        #[cfg(feature = "openai-responses")]
-        if self.phase.tool_results {
-            match local_tool_guardrail_messages(&ctx.extensions, DEFAULT_MAX_BODY_BYTES) {
-                Ok(messages) if !messages.is_empty() => {
-                    return self.evaluate_local_tool_results(ctx, messages).await;
-                },
-                Err(error) => {
-                    return record_local_tool_evaluation_failure(ctx, &error.to_string());
-                },
-                Ok(_) => {},
-            }
-        }
-        let Some(bytes) = body.as_ref() else {
-            return Ok(FilterAction::Continue);
-        };
-
-        if bytes.is_empty() {
-            return Ok(FilterAction::Continue);
-        }
-
-        if !self.phase.request {
-            // The current response-phase guardrail implementation cannot inspect a
-            // streamed response because SSE responses remain in streaming mode.
-            // Rather than let it stream through unevaluated, reject the request
-            // before the model is invoked.
-            if self.phase.response {
-                match requests_streaming(bytes) {
-                    Ok(true) => {
-                        return Ok(FilterAction::Reject(
-                            Rejection::status(422).with_body(STREAMING_RESPONSE_GUARDRAIL_ERROR),
-                        ));
-                    },
-                    Ok(false) => {},
-                    Err(_) => return Ok(FilterAction::Reject(Rejection::status(400))),
+    async fn on_selected_upstream_request_body(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+    ) -> Result<praxis_filter::SelectedUpstreamBodyOutcome, FilterError> {
+        if self.defer_request_processing {
+            let Some(screened) = ctx.remove_filter_state::<DeferredRequestBody>() else {
+                return Ok(praxis_filter::SelectedUpstreamBodyOutcome::Reject(Rejection::status(
+                    503,
+                )));
+            };
+            if let Some(original) = screened.0 {
+                // Core starts dispatch with the pre-read bytes unless a bound
+                // writer published a new canonical body after screening.
+                if body
+                    .as_ref()
+                    .is_some_and(|bytes| bytes.as_ptr() == original.as_ptr() && bytes.len() == original.len())
+                {
+                    body.clone_from(&ctx.buffered_request_body);
+                } else if *body != ctx.buffered_request_body {
+                    // An earlier selected-upstream writer changed a different
+                    // working copy. Its input cannot be verified as screened.
+                    return Ok(praxis_filter::SelectedUpstreamBodyOutcome::Reject(Rejection::status(
+                        503,
+                    )));
                 }
             }
-            return Ok(FilterAction::Continue);
         }
-
-        let request = parse_request(bytes)?;
-        if self.phase.response && stream_requested(request.stream.as_ref()) {
-            return Ok(FilterAction::Reject(
-                Rejection::status(422).with_body(STREAMING_RESPONSE_GUARDRAIL_ERROR),
-            ));
-        }
-
-        let operation = ctx
-            .extensions
-            .get::<AiOperationMatch>()
-            .copied()
-            .ok_or_else(|| -> FilterError {
-                "ai_guardrails: request extraction requires an ai_operation match".into()
-            })?;
-        let (messages, locations) = extract_with_locations(operation, GuardrailMessageDirection::Request, bytes)
-            .map_err(|error| -> FilterError { format!("ai_guardrails: {error}").into() })?;
-        let runtime = self.callout_runtime(ctx);
-        let result = self
-            .evaluate(
-                messages,
-                GuardPhase::Request,
-                &runtime,
-                (!supports_chat_redaction(ctx)).then_some(&locations),
-            )
-            .await?;
-        record_verdict(ctx, body, result, GuardPhase::Request, &locations)
+        Ok(praxis_filter::SelectedUpstreamBodyOutcome::Continue)
     }
 
     fn response_body_access(&self) -> BodyAccess {
