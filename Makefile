@@ -421,6 +421,7 @@ test-environment:
 	cargo test -p praxis-tests-environment --features llmd-ext-proc $(_NOCAPTURE)
 
 test-environment-real-epp:
+	python3 -B -m unittest discover -s tests/environment/real_epp
 	python3 tests/environment/real_epp/run.py
 
 # The llmd-ext-proc integration suite is the heaviest compile in this group;

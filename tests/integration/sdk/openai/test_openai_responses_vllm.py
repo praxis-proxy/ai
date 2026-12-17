@@ -12045,6 +12045,174 @@ def vector_store():
         client.close()
 
 
+@pytest.fixture()
+def file_search_filters_env(tmp_path, request, stream, native_call):
+    """Run the shipped file-search pipeline against strict, local-only backends."""
+    model_requests = []
+    searches = []
+
+    class Backend(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            status = 200
+            if self.path.startswith("/v1/vector_stores/"):
+                searches.append({"path": self.path, "body": body})
+                if "filters" in body and not isinstance(body["filters"], dict):
+                    status = 400
+                    response = {"error": {"message": "filters must be an object"}}
+                else:
+                    response = {
+                        "object": "vector_store.search_results.page",
+                        "search_query": ["rain"], "data": [],
+                        "has_more": False, "next_page": None,
+                    }
+            else:
+                assert self.path == "/v1/responses", "model requests must use the Responses endpoint"
+                model_requests.append(body)
+                round_number = len(model_requests)
+                item = {
+                    "id": "fs_filters", "type": "file_search_call",
+                    "status": "searching", "queries": ["rain"],
+                } if native_call else {
+                    "id": "fc_filters", "type": "function_call",
+                    "call_id": "call_filters", "name": "file_search",
+                    "arguments": json.dumps({"query": "rain"}),
+                    "status": "completed",
+                }
+                if round_number == 2:
+                    item = {
+                        "id": "msg_filters", "type": "message",
+                        "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": "Done",
+                                     "annotations": [], "logprobs": []}],
+                    }
+                response = {
+                    "id": f"resp_filters_{round_number}", "object": "response",
+                    "created_at": 1797200000, "completed_at": 1797200001,
+                    "status": "completed", "model": body["model"],
+                    "output": [item], "tools": body["tools"],
+                    "parallel_tool_calls": True, "tool_choice": "auto",
+                    "error": None, "incomplete_details": None,
+                    "instructions": None, "metadata": {}, "store": False,
+                    "temperature": 1, "top_p": 1, "truncation": "disabled",
+                    "text": {"format": {"type": "text"}}, "usage": None,
+                    "access_programs": None, "background": False,
+                    "previous_response_id": None, "presence_penalty": 0,
+                    "frequency_penalty": 0, "top_logprobs": 0, "reasoning": None,
+                    "max_output_tokens": None, "max_tool_calls": None,
+                    "service_tier": "default", "safety_identifier": None,
+                    "prompt_cache_key": None,
+                }
+
+            if body.get("stream"):
+                events = [
+                    {"type": "response.created",
+                     "response": {**response, "status": "in_progress",
+                                  "completed_at": None, "output": []}},
+                    {"type": "response.output_item.added", "output_index": 0, "item": item},
+                    {"type": "response.output_item.done", "output_index": 0, "item": item},
+                    {"type": "response.completed", "response": response},
+                ]
+                payload = "".join(
+                    f"event: {event['type']}\ndata: "
+                    + json.dumps({**event, "sequence_number": index}) + "\n\n"
+                    for index, event in enumerate(events)
+                ).encode()
+                content_type = "text/event-stream"
+            else:
+                payload = json.dumps(response).encode()
+                content_type = "application/json"
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    backend = ThreadingHTTPServer(("127.0.0.1", 0), Backend)
+    request.addfinalizer(backend.server_close)
+    worker = threading.Thread(target=backend.serve_forever, daemon=True)
+    worker.start()
+    request.addfinalizer(worker.join)
+    request.addfinalizer(backend.shutdown)
+    port = _free_port()
+    example = "file-search-streaming.yaml" if stream else "file-search-dispatch.yaml"
+    config = (Path(__file__).resolve().parents[4]
+              / "examples/configs/openai/responses" / example).read_text()
+    config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
+    for endpoint in ("127.0.0.1:3001", "127.0.0.1:8001"):
+        config = config.replace(endpoint, f"127.0.0.1:{backend.server_port}")
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config_path = config_dir / "proxy.yaml"
+    config_path.write_text(config)
+    log_path = tmp_path / "proxy.log"
+    binary = str(Path(_find_binary()).resolve())
+    with log_path.open("w") as log:
+        proc = subprocess.Popen(
+            [binary, "-c", str(config_path)],
+            cwd=tmp_path, stdout=log, stderr=subprocess.STDOUT,
+        )
+        try:
+            _wait_for_proxy(port, proc, str(log_path))
+            with _make_openai_client(port, timeout=15) as client:
+                yield client, model_requests, searches
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            if request.session.testsfailed:
+                print(log_path.read_text(), file=sys.stderr)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize("native_call", [False, True], ids=["function-call", "native-call"])
+@pytest.mark.parametrize("filter_fields", [
+    pytest.param({}, id="omitted"),
+    pytest.param({"filters": None}, id="null"),
+    pytest.param({"filters": {"type": "eq", "key": "team", "value": "infra"}},
+                 id="comparison"),
+    pytest.param({"filters": {"type": "and", "filters": [
+        {"type": "eq", "key": "team", "value": "infra"},
+        {"type": "gte", "key": "year", "value": 2026},
+    ]}}, id="compound"),
+])
+@qualification_profile("supporting")
+def test_file_search_nullable_filters(file_search_filters_env, filter_fields, stream):
+    """Nullable tool filters must become valid search requests on every fan-out."""
+    client, model_requests, searches = file_search_filters_env
+    tool = {"type": "file_search", "vector_store_ids": ["vs_a", "vs_b"], **filter_fields}
+    response = client.responses.create(
+        model="gpt-4.1", input="Search for rain", tools=[tool],
+        store=False, stream=stream,
+    )
+    if stream:
+        events = list(response)
+        completed = [event.response for event in events if event.type == "response.completed"]
+        assert len(completed) == 1, "all inference rounds must share one terminal event"
+        response = completed[0]
+    assert response.status == "completed", "the model must complete after consuming the search results"
+    assert response.output_text == "Done", "the final response must contain the continuation model's answer"
+    assert len(model_requests) == 2, "the model must receive the search results"
+    assert len(searches) == 2, "each configured vector store must be searched once"
+    expected = {"query": "rain", "rewrite_query": False}
+    if filter_fields.get("filters") is not None:
+        expected["filters"] = filter_fields["filters"]
+    assert sorted(search["path"] for search in searches) == [
+        "/v1/vector_stores/vs_a/search", "/v1/vector_stores/vs_b/search",
+    ], "fan-out must target each declared vector store's search endpoint once"
+    for search in searches:
+        assert search["body"] == expected, (
+            f"{search['path']}: each search must preserve the query and rewrite policy; "
+            "null or omitted filters must be absent, and structured filters must remain unchanged"
+        )
+
+
 @pytest.fixture(scope="session")
 def file_search_backend(backend_endpoint):
     """Backend endpoint for the native ``/v1/responses`` file-search path.

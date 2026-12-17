@@ -25,6 +25,7 @@
 
 - Reject Chat token logprobs with unrepresentable bytes when translating
   to Responses, including top alternatives and streaming deltas (#2485).
+- Omit null file-search filters from vector-store search requests (#2484).
 - Refuse classifier review on non-Anthropic routes to avoid misclassification
   when the request format does not match the classifier's expectations (#2449).
 - Expose NeMo guardrail callout Prometheus metrics (#2378).
