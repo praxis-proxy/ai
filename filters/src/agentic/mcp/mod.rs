@@ -246,7 +246,14 @@ impl HttpFilter for McpFilter {
                 .map(|o| o.tenant_id().to_owned());
             ctx.insert_filter_state(AuditState {
                 start: Instant::now(),
-                tool_name: mcp_envelope.name.unwrap_or_default(),
+                tool_name: {
+                    let raw = mcp_envelope.name.unwrap_or_default();
+                    if raw.len() > 128 {
+                        raw[..raw.floor_char_boundary(128)].to_owned()
+                    } else {
+                        raw
+                    }
+                },
                 session_id: mcp_envelope.session_id,
                 protocol_version: mcp_envelope.protocol_version,
                 tenant,
@@ -268,6 +275,15 @@ impl HttpFilter for McpFilter {
     }
 
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        // Skip informational responses (1xx except 101 Switching Protocols)
+        // so the audit and metrics record only the final HTTP outcome.
+        if ctx.response_header.as_ref().is_some_and(|header| {
+            header.status.is_informational()
+                && header.status != http::StatusCode::SWITCHING_PROTOCOLS
+        }) {
+            return Ok(FilterAction::Continue);
+        }
+
         // ── MCP metrics + audit (response phase) ──────────────────────────
         // AuditState replaced McpMetricsState in the request phase.
         // It carries start time + tool_name (for metrics) plus
