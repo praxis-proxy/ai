@@ -241,14 +241,17 @@ An invalid source returns 400 on `file_id`. A missing store returns 404.
 
 #### Background ingestion
 
-Once admission commits, `IngestionWorker` can claim the job independently of
-the HTTP response. The same generation serves content reads and search.
+Once create or attach commits, `IngestionWorker` can claim the job independently
+of the HTTP response. It uses the claim's owner to
+[download the source file](vector-stores.md#files-http-download). The published
+generation serves parsed content and search.
 [Ingestion protocol](vector-stores.md#ingestion-and-content)
 
 ```mermaid
 sequenceDiagram
     participant D as SQL catalog
-    participant F as FileService
+    participant F as Files API
+    participant A as FilesHttpClient
     participant P as FileParser
     participant W as IngestionWorker
     participant K as Chunker
@@ -258,17 +261,24 @@ sequenceDiagram
     W->>D: claim_ingestion
     D-->>W: Fresh generation, lease and pinned inputs
     Note over D,W: The worker calls renew_ingestion throughout the attempt.
-    W->>F: content(owner, file_id)
-    F-->>W: FileDownload
+    W->>A: get_content(owner, file_id)
+    A->>F: GET /v1/files/{file_id}/content
+    break Request fails or status is not 200
+        A-->>W: Download error
+        W->>D: finish_ingestion with retry or failure
+    end
+    F-->>A: 200 application/octet-stream
+    A-->>W: SourceStream
     W->>P: parse(source)
     P-->>W: Stream of text parts
+    Note over F,P: The parser pulls bytes through the client on demand.
     W->>K: new(chunking, profile.tokenizer)
     Note over K: Track ordinal and start_byte across parser parts.
     loop Each text part and one final flush
         alt Next text part
             W->>K: push(part.text)
             K-->>W: Zero or more chunks
-        else Stream ended successfully
+        else Download and parser both ended successfully
             W->>K: finish()
             K-->>W: Any remaining chunks
         end
@@ -279,7 +289,7 @@ sequenceDiagram
             W->>I: put_chunks(generation, embedded chunks)
         end
     end
-    opt Stream, chunking, embedding and writes succeeded
+    opt Download, parsing, chunking, embedding and writes succeeded
         W->>I: seal(generation)
         I-->>W: Indexed usage bytes
     end

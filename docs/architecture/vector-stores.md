@@ -3,9 +3,9 @@
 This proposal covers the twelve store, search, and attached-file operations. One
 `VectorStoreService` serves the HTTP handlers and delegates search to a `Searcher`.
 A SQL catalog owns membership, job claims, and publication. `IngestionWorker`
-writes chunks and their embeddings to the vector index. One catalog commit
-publishes the generation for both content reads and search. File batch endpoints
-are outside this design.
+streams each source file from the Files API over HTTP and writes chunks and
+their embeddings to the vector index. One catalog commit publishes the generation
+for both parsed content reads and search. File batch endpoints are outside this design.
 [API reference](https://developers.openai.com/api/reference/resources/vector_stores/index.md) · [Route registry](../../apis/src/openai/vector_stores/routes/mod.rs#L118)
 
 See the [endpoint flows](vector-store-endpoint-flows.md) for requests, responses,
@@ -231,21 +231,25 @@ aggregation and activity behavior.
 
 ## Ingestion and content
 
-`IngestionWorker` shares `FileService`, `FileParser`, and `Embedder` across jobs.
+`IngestionWorker` shares `FilesHttpClient`, `FileParser`, and `Embedder` across jobs.
 It creates one `Chunker` per claim so chunks can span text part boundaries.
 
 ```text
+type SourceStream = Stream<Bytes, DownloadError>
 struct Chunk { ordinal: UInt, start_byte: UInt64, text: String }
 struct EmbeddedChunk { chunk: Chunk, vector: EmbeddingVector }
 
 struct IngestionWorker {
     catalog: Shared<VectorStoreCatalog>
-    files: Shared<FileService>
+    files: Shared<FilesHttpClient>
     parser: Shared<FileParser>
     embedder: Shared<Embedder>
     index: Shared<VectorIndex>
 }
-trait FileParser { parse(source: FileDownload) -> ParseResult<Stream<TextPart, ParseError>> }
+object FilesHttpClient {
+    get_content(owner: &StateOwner, file_id: &FileId) -> Result<SourceStream, DownloadError>
+}
+trait FileParser { parse(source: SourceStream) -> ParseResult<Stream<TextPart, ParseError>> }
 object Chunker {
     new(sizes: ChunkSizes, tokenizer: TokenizerId) -> Chunker
     push(text: &str) -> ChunkResult<List<Chunk>>
@@ -279,18 +283,18 @@ the entire text without gaps. Overlapping ranges contain identical bytes.
    Reclaiming an expired lease retires its generation in the same transaction. The worker
    renews the lease throughout ingestion. Renewal and the first application of any
    outcome require the current, unexpired lease.
-2. **Stream the file.** The worker calls `FileService::content` with the claim's owner
-   and file ID, checks the 512 MB source limit, and passes the download to
-   `FileParser::parse`. It calls `Chunker::new` with the claim's chunk sizes and
-   profile tokenizer. The worker calls `push` with each part's text and counts
-   each source token once, before chunk overlap, against the 5,000,000-token limit.
+2. **Stream the file.** The worker calls [`FilesHttpClient::get_content`](#files-http-download)
+   with the claim's owner and file ID and passes the byte stream to `FileParser::parse`.
+   It initializes `Chunker` with the claim's chunk sizes and profile tokenizer,
+   then calls `push` with each part's text. Each source token counts once, before
+   chunk overlap, against the 5,000,000-token limit.
    [Retrieval limits](https://developers.openai.com/api/docs/guides/retrieval#limits)
 3. **Embed and index as chunks arrive.** As `push` returns chunks, the worker sends
    bounded batches of their text to `Embedder::embed` with the claim's profile. It checks for
    one finite vector of the configured dimensions per input, pairs vectors with
    chunks in input order, and calls `VectorIndex::put_chunks` under the same generation.
-   When the parser stream ends successfully, the worker calls `Chunker::finish` and
-   handles any remaining chunks the same way.
+   Once both the download and parser streams end successfully, the worker calls
+   `Chunker::finish` and handles any remaining chunks the same way.
 4. **Seal the index.** After all writes succeed, including the final batch, the worker
    calls `VectorIndex::seal`. A repeated write at the same ordinal must match the
    original offset, text, and vector. The sealed generation is durable, immutable,
@@ -314,8 +318,29 @@ the entire text without gaps. Overlapping ranges contain identical bytes.
    cleanup lease token. If the reaper stops, its successor can safely repeat the discard.
    An ambiguous publication response alone never authorizes cleanup.
 
-The default `FileService::content` is tracked in #501 and is a dependency for a
-live ingestion test. [Files content trait](../../apis/src/openai/files/service.rs#L199) · [Default implementation](../../apis/src/openai/files/service/default.rs#L129)
+### Files HTTP download
+
+`FilesHttpClient` sends `GET /v1/files/{file_id}/content` through
+`FilteredSubrequestExecutor` in streaming mode. It stages the configured
+[Files cluster](outbound-callouts.md#adding-a-callout), encodes the file ID as
+[one path segment](../../apis/src/openai/api_client/url.rs#L58) and never follows
+redirects. The cluster must serve the same files the catalog admitted.
+
+Each call starts with the claim's trusted `StateOwner` in a fresh request context.
+The outbound chain [projects the owner](../filters/core/project_state_owner_headers.md)
+into headers for Files. The Files endpoint authenticates the worker before
+[`state_owner`](../filters/core/state_owner.md) accepts those headers and restores
+the tenant context. Jobs retain no client headers or credentials.
+
+[Files](../filters/apis/openai_files.md#configuration) enforces the configured
+file size limit at upload. Vector Stores applies no separate byte limit to a
+ready file. Size the HTTP response limits on both sides of the callout to
+accommodate the largest file the worker needs to ingest.
+
+Only a `200` response supplies parser input. The client streams the raw body on
+demand, even without `Content-Length`. If the [download fails](#errors) midstream,
+the parser propagates the error to the worker. The worker skips sealing and the
+catalog retires the generation for cleanup.
 
 ### Streaming parsed content
 
@@ -482,4 +507,5 @@ has its own code and message. [Files error rendering](../../apis/src/openai/file
 | Missing store, attachment, or source | Missing and inaccessible resources have the same outcome per operation. A missing initial source on create returns 404. For attach, map an invalid source to 400 on `file_id` and a missing store to 404. A missing store or attachment on content returns 404. [Create-store errors](../conformance/specs/openai-openapi.yaml#L26598) · [Attach errors](../conformance/specs/openai-openapi.yaml#L27614) |
 | Invalid request or expired store | Return 400 for invalid fields and attach capacity limits. The proposed cursor policy returns 400 naming `before` or `after`. Content returns 400 for an expired store or an unready attachment. Search returns 400 for an expired store. A store metadata read can return the `expired` resource. [Content errors](../conformance/specs/openai-openapi.yaml#L28017) · [Search errors](../conformance/specs/openai-openapi.yaml#L28083) |
 | Access, rate, conflict, or availability | The authorization layer owns the store-update 403. The rate limiter owns 429 and its computed retry delay. For operations with a documented 409, propagate `Retry-After` in positive seconds when a migration supplies a delay. A temporarily unavailable store list returns 503. Backend causes stay internal. [Update authorization](../conformance/specs/openai-openapi.yaml#L26772) · [Conflict header](../conformance/specs/openai-openapi.yaml#L27627) · [Rate-limit response](../conformance/specs/openai-openapi.yaml#L124652) |
-| Worker failure | An unsupported format maps to `unsupported_file`. Malformed content or a document exceeding the processing limit maps to `invalid_file`. Retry transient parser, embedding, or index failures within the job budget. An exhausted dependency failure maps to `server_error`. Persist only controlled messages. Lease loss ends that worker attempt. [File failure codes](../conformance/specs/openai-openapi.yaml#L81653) |
+| Files download failure | Retry timeouts, interrupted streams, 429 and 5xx responses within the job budget. Each new claim starts the download from the beginning. Other non-200 responses, including 404 for a missing or inaccessible file, end the job without retry. Permanent or exhausted download failures map to `server_error` for a still-live attachment. Discard HTTP error bodies. |
+| Worker failure | An unsupported format maps to `unsupported_file`. Malformed content or a document exceeding the token limit maps to `invalid_file`. Retry transient parser, embedding, or index failures within the job budget. An exhausted dependency failure maps to `server_error`. Persist only controlled messages. Lease loss ends that worker attempt. [File failure codes](../conformance/specs/openai-openapi.yaml#L81653) |

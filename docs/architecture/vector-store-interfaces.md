@@ -124,11 +124,12 @@ classDiagram
 
 ## IngestionWorker
 
-For each leased generation, the worker opens the source through `FileService`
-and passes it to `FileParser`. One `Chunker` assigns each chunk an ordinal and
-`start_byte` across successive text parts. The worker embeds and indexes bounded
-batches, including any chunks returned by `finish()`. It submits a publish
-outcome to the catalog after sealing the index.
+The worker calls [`FilesHttpClient`](vector-stores.md#files-http-download) with
+the claim's owner and file ID, then passes the response byte stream to `FileParser`.
+One `Chunker` assigns each chunk an ordinal and `start_byte` across successive
+text parts. The worker embeds and indexes bounded batches, including any chunks
+returned by `finish()`. It submits a publish outcome to the catalog after sealing
+the index.
 [Ingestion protocol](vector-stores.md#ingestion-and-content)
 
 ```mermaid
@@ -144,10 +145,11 @@ classDiagram
         +finish_ingestion()
     }
 
-    class FileService {
-        <<interface>>
-        +content(owner, file_id)
+    class FilesHttpClient {
+        +get_content(owner, file_id) SourceStream
     }
+
+    class FilesApi["Files API"]
 
     class FileParser {
         <<interface>>
@@ -172,7 +174,8 @@ classDiagram
     }
 
     IngestionWorker ..> VectorStoreCatalog : ingestion lease and outcome
-    IngestionWorker ..> FileService : source stream
+    IngestionWorker ..> FilesHttpClient : source byte stream
+    FilesHttpClient ..> FilesApi : GET /v1/files/{file_id}/content
     IngestionWorker ..> FileParser : text parts
     IngestionWorker ..> Chunker : one per claim
     IngestionWorker ..> Embedder : chunk embeddings
