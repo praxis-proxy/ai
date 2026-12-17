@@ -438,8 +438,7 @@ enum AffinityOutcome<'a> {
 /// cluster, the candidate's stable ID, the credential it needs and the
 /// overlay revision. A `policy` filter placed after this one can bind that
 /// credential. A preserved cluster publishes nothing; a management path
-/// publishes a decision that needs no credential, and only in a pipeline that
-/// reads the logical upstream binding.
+/// publishes a decision that needs no credential.
 ///
 /// **Metadata:** every request leaves `intelligent_route.outcome` in the
 /// in-process filter metadata: `routed`, `reused`, `no_candidate`, `invalid`,
@@ -689,9 +688,8 @@ impl IntelligentRouteFilter {
     /// preserved (never overwritten), matching the non-management path. Returns
     /// `None` for non-management paths, which continue to model resolution.
     ///
-    /// When the pipeline reads the logical upstream binding, the management
-    /// cluster is published as a decision that needs no credential. Otherwise
-    /// the request leaves without a decision.
+    /// The management cluster is published as a decision that needs no
+    /// credential.
     fn try_management_skip(&self, ctx: &mut HttpFilterContext<'_>) -> Result<Option<FilterAction>, FilterError> {
         let path = ctx.rewritten_path.as_deref().unwrap_or_else(|| ctx.request.uri.path());
         if !path_is_management(path, &self.skip_paths) {
@@ -707,11 +705,7 @@ impl IntelligentRouteFilter {
                 cluster = decision.cluster(),
                 "intelligent_route: management path; routing to management_cluster"
             );
-            if self.binds_upstream() {
-                self.publisher.publish(ctx, decision.clone())?;
-            } else {
-                ctx.cluster = Some(Arc::from(decision.cluster()));
-            }
+            self.publisher.publish(ctx, decision.clone())?;
         } else {
             tracing::debug!(path = %path, "intelligent_route: management path; skipping model resolution");
         }
@@ -2009,7 +2003,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_an_upstream_binding_a_management_path_publishes_no_decision() {
+    async fn without_an_upstream_binding_a_management_path_publishes_a_keyless_decision() {
         let filter = parse(
             "local_site: site-a\nmanagement_cluster: management-api\nskip_paths: [/v1/models]\ncandidates:\n  - kind: inference_model\n    name: llama\n    site: site-a\n    cluster: inf\n",
         )
@@ -2019,8 +2013,10 @@ mod tests {
 
         let _action = filter.on_request(&mut ctx).await.unwrap();
 
+        let decision = ctx.route_decision().expect("a decision");
+        assert_eq!(decision.cluster(), "management-api");
+        assert_eq!(decision.credential(), &CredentialRequirement::NotRequired);
         assert_eq!(ctx.cluster.as_deref(), Some("management-api"));
-        assert_eq!(ctx.route_decision(), None);
     }
 
     #[tokio::test]

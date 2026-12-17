@@ -647,8 +647,10 @@ references, never credential values. `intelligent_route` publishes a route
 decision naming the selected cluster, the candidate and the credential it needs.
 A [policy] filter after it maps that reference to a declared secret and sets the
 provider's key. Newly selected credentials must already be in the policy's
-mapping and mounts. The reference is also copied to in-process metadata for the
-deprecated [credential injection] filter.
+mapping and mounts. A management path sent to `management_cluster` publishes a
+decision that needs no credential; a policy route that opts in on that path
+needs `allow_uncredentialed: true`. The reference is also copied to in-process
+metadata for the deprecated [credential injection] filter.
 
 A trusted versioned overlay can also supply an inference provider profile:
 `api_format`, `path`, and `target_model`. Profiles require a stable ID and all

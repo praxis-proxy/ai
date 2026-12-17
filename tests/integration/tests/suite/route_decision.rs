@@ -102,6 +102,27 @@ fn a_fallback_step_may_leave_the_cluster_its_parent_bound() {
 }
 
 #[test]
+fn a_management_path_reaches_its_cluster_without_a_binding_reader() {
+    let management = StatefulCapturingBackend::new(vec![(200, "{}".to_owned())]).start_with_shutdown();
+    let secrets = provider_secrets();
+    let policy = secrets.path().join("policy.yaml");
+    let rules = format!(
+        "{POLICY}  - http: /v1/models\n    assertions:\n      request:\n        credential: {{ allow: [openai_key], allow_uncredentialed: true }}\n"
+    );
+    std::fs::write(&policy, rules.replace("MOUNT", &secrets.path().display().to_string())).expect("write policy");
+    let yaml = chain(&policy, "", [1, 2, management.port()]).replace("cluster_source: bound_upstream", "");
+    let proxy = praxis_test_utils::start_proxy(&Config::from_yaml(&yaml).expect("the chain must parse"));
+
+    let raw = http_send(
+        proxy.addr(),
+        "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+
+    assert_eq!(parse_status(&raw), 200, "{raw}");
+    assert_eq!(credentials(&management), [Vec::<String>::new()]);
+}
+
+#[test]
 fn a_filter_with_its_own_upstream_credential_is_refused() {
     let injectors = [
         (
