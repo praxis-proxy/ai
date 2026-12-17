@@ -25,6 +25,7 @@
 
 - Preserve the opening Chat Completions text fragment when an upstream SSE
   stream starts with a UTF-8 byte order mark on Messages routes (#2480).
+- Omit null file-search filters from vector-store search requests (#2484).
 - Refuse classifier review on non-Anthropic routes to avoid misclassification
   when the request format does not match the classifier's expectations (#2449).
 - Expose NeMo guardrail callout Prometheus metrics (#2378).
