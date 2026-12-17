@@ -67,6 +67,21 @@ on:
         description: Run only the scheduled native gpt-oss-120b Codex profile.
         required: true
         type: boolean
+      gpu_fallback_instance_type:
+        description: >-
+          Optional fallback EC2 instance type for the GPU acceptance runner,
+          used only when the primary type cannot launch anywhere without
+          creating an instance (capacity exhaustion).
+        required: false
+        default: ""
+        type: string
+      codex_fallback_tensor_parallel_size:
+        description: >-
+          vLLM --tensor-parallel-size paired with gpu_fallback_instance_type
+          when the fallback instance launches.
+        required: false
+        default: ""
+        type: string
     secrets:
       PRAXIS_RUNNER_PAT:
         required: true
@@ -148,6 +163,17 @@ on:
         required: false
         default: g5.xlarge
         type: string
+      gpu_fallback_instance_type:
+        description: >-
+          Optional fallback EC2 instance type for the GPU acceptance runner.
+          When the primary type cannot launch in any availability zone
+          without creating an instance (capacity exhaustion), the runner job
+          retries with this type. Must differ from the primary type and
+          requires codex_fallback_tensor_parallel_size. The live-suite
+          runner never uses it.
+        required: false
+        default: ""
+        type: string
       codex_model:
         description: >-
           Optional Hugging Face model ID override for vllm-gpu-codex-acceptance
@@ -183,6 +209,14 @@ on:
           example, 1 on p5.4xlarge or 4 on g6e.12xlarge).
         required: false
         default: "1"
+        type: string
+      codex_fallback_tensor_parallel_size:
+        description: >-
+          vLLM --tensor-parallel-size paired with gpu_fallback_instance_type
+          when the fallback instance launches (for example, 4 on
+          g6e.12xlarge). Required when gpu_fallback_instance_type is set.
+        required: false
+        default: ""
         type: string
       codex_max_model_len:
         description: >-
@@ -1692,8 +1726,9 @@ jobs:
       CODEX_SKIP_TRANSLATED: >-
         ${{ inputs.scheduled_codex_candidate || inputs.codex_skip_translated }}
       CODEX_TENSOR_PARALLEL_SIZE: >-
-        ${{ (inputs.scheduled_codex_candidate && '4')
-          || inputs.codex_tensor_parallel_size || '1' }}
+        ${{ needs.gpu-start-runner.outputs.tensor-parallel-size ||
+             (inputs.scheduled_codex_candidate && '4') ||
+             inputs.codex_tensor_parallel_size || '1' }}
       CODEX_MAX_MODEL_LEN: ${{ inputs.codex_max_model_len }}
       GPU_HF_CACHE_DIR: /tmp/praxis-huggingface
     steps:
@@ -3199,6 +3234,9 @@ jobs:
           CODEX_VLLM_MODEL: ${{ inputs.codex_served_model_name }}
           CODEX_TENSOR_PARALLEL_SIZE: ${{ inputs.codex_tensor_parallel_size || '1' }}
           CODEX_MAX_MODEL_LEN: ${{ inputs.codex_max_model_len || '16384' }}
+          GPU_PRIMARY_INSTANCE_TYPE: ${{ inputs.gpu_instance_type || env.GPU_INSTANCE_TYPE }}
+          GPU_FALLBACK_INSTANCE_TYPE: ${{ inputs.gpu_fallback_instance_type }}
+          CODEX_FALLBACK_TENSOR_PARALLEL_SIZE: ${{ inputs.codex_fallback_tensor_parallel_size }}
         run: |
           set -euo pipefail
           alias_pattern='^[a-zA-Z0-9][a-zA-Z0-9._-]*$'
@@ -3221,6 +3259,23 @@ jobs:
           fi
           if ! [[ "$CODEX_MAX_MODEL_LEN" =~ ^[1-9][0-9]{0,8}$ ]] || [ "$CODEX_MAX_MODEL_LEN" -le 16000 ]; then
             echo '::error::codex_max_model_len must be an integer greater than the 16000-token Codex window' >&2
+            exit 1
+          fi
+          if [ -n "$GPU_FALLBACK_INSTANCE_TYPE" ]; then
+            if ! [[ "$GPU_FALLBACK_INSTANCE_TYPE" =~ ^[a-z0-9]+\.[a-z0-9.-]+$ ]]; then
+              echo '::error::gpu_fallback_instance_type must look like an EC2 instance type (for example, g6e.12xlarge)' >&2
+              exit 1
+            fi
+            if [ "$GPU_FALLBACK_INSTANCE_TYPE" = "$GPU_PRIMARY_INSTANCE_TYPE" ]; then
+              echo '::error::gpu_fallback_instance_type must differ from the primary instance type' >&2
+              exit 1
+            fi
+            if ! [[ "$CODEX_FALLBACK_TENSOR_PARALLEL_SIZE" =~ ^[1-9][0-9]{0,8}$ ]]; then
+              echo '::error::codex_fallback_tensor_parallel_size must be a positive integer when gpu_fallback_instance_type is set' >&2
+              exit 1
+            fi
+          elif [ -n "$CODEX_FALLBACK_TENSOR_PARALLEL_SIZE" ]; then
+            echo '::error::codex_fallback_tensor_parallel_size requires gpu_fallback_instance_type' >&2
             exit 1
           fi
 
@@ -3247,15 +3302,19 @@ jobs:
         github.event.pull_request.user.login != 'dependabot[bot]'
       ))
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Two sequential launch sweeps (primary then fallback) can each walk every
+    # availability-zone config before giving up.
+    timeout-minutes: 20
     permissions:
       id-token: write
       contents: read
     outputs:
-      label: ${{ steps.start.outputs.label }}
-      ec2-instance-id: ${{ steps.start.outputs.ec2-instance-id }}
-      ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}
-      instance-type: ${{ steps.runner-config.outputs.instance-type }}
+      label: ${{ steps.start.outputs.label || steps.start-fallback.outputs.label }}
+      ec2-instance-id: ${{ steps.start.outputs.ec2-instance-id || steps.start-fallback.outputs.ec2-instance-id }}
+      ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region || steps.start-fallback.outputs.ec2-instance-region }}
+      # The runner that actually launched feeds downstream jobs and qualification provenance.
+      instance-type: ${{ steps.start-fallback.outcome == 'success' && inputs.gpu_fallback_instance_type || steps.runner-config.outputs.instance-type }}
+      tensor-parallel-size: ${{ steps.start-fallback.outcome == 'success' && inputs.codex_fallback_tensor_parallel_size || steps.runner-config.outputs.tensor-parallel-size }}
       shared-builds: >-
         ${{ (inputs.run_live_vllm || github.event_name == 'pull_request' ||
              (github.event_name == 'schedule' && !inputs.scheduled_codex_candidate) ||
@@ -3269,17 +3328,41 @@ jobs:
           RUNNER_INSTANCE_TYPE: >-
             ${{ (inputs.scheduled_codex_candidate && 'g6e.12xlarge')
               || inputs.gpu_instance_type || env.GPU_INSTANCE_TYPE }}
+          RUNNER_TENSOR_PARALLEL_SIZE: >-
+            ${{ (inputs.scheduled_codex_candidate && '4')
+              || inputs.codex_tensor_parallel_size || '1' }}
         run: |
           printf 'instance-type=%s\n' "$RUNNER_INSTANCE_TYPE" \
+            >> "$GITHUB_OUTPUT"
+          printf 'tensor-parallel-size=%s\n' "$RUNNER_TENSOR_PARALLEL_SIZE" \
             >> "$GITHUB_OUTPUT"
 
       - name: Start EC2 GPU runner
         id: start
         uses: ./.github/actions/start-ec2-runner
+        # A configured fallback profile downgrades this step's failure to a
+        # retry below; without one a failure still fails the job as before.
+        continue-on-error: ${{ inputs.gpu_fallback_instance_type != '' }}
         with:
           launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           instance-type: ${{ steps.runner-config.outputs.instance-type }}
+          github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
+
+      # Capacity fallback. machulav/ec2-github-runner publishes its outputs
+      # only after the instance exists, so an empty ec2-instance-id after a
+      # failed start means every availability zone refused the launch and no
+      # instance is left behind. Failures after creation, such as a runner
+      # registration timeout, keep the instance id, skip this retry, and fail
+      # the job as before.
+      - name: Start EC2 GPU runner (fallback)
+        id: start-fallback
+        if: ${{ steps.start.outcome == 'failure' && steps.start.outputs.ec2-instance-id == '' && inputs.gpu_fallback_instance_type != '' }}
+        uses: ./.github/actions/start-ec2-runner
+        with:
+          launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
+          aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
+          instance-type: ${{ inputs.gpu_fallback_instance_type }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
 
   gpu-start-suite-runner:

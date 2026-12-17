@@ -242,6 +242,14 @@ parser `openai`, and reasoning parser `openai_gptoss`. For Gemma 4 and
 Nemotron 3, select the exact checkpoint and matching parsers; these are
 candidates, not claims of passing GPU runs.
 
+When every availability zone refuses the primary instance type for capacity,
+set `gpu_fallback_instance_type` to a different type and
+`codex_fallback_tensor_parallel_size` to match it, for example `g6e.12xlarge`
+with tensor parallel size 4 when the primary is `p5.4xlarge` with 1. The
+runner job retries once, and only when the primary launch created no
+instance. The qualification report records the instance type that actually
+launched.
+
 The native test requires a completed `apply_patch` edit through
 `openai_client_tool_compat` and positive reasoning-token usage in a completed
 Codex turn. The compaction test requires Codex's own compaction request,

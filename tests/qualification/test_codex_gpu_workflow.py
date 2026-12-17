@@ -158,6 +158,9 @@ class CodexGpuDispatchTest(unittest.TestCase):
             "RUN_PI": "false",
             "RUN_DEGRADATION": "false",
             "RUN_COMPACTION_ONLY": "false",
+            "GPU_PRIMARY_INSTANCE_TYPE": "p5.4xlarge",
+            "GPU_FALLBACK_INSTANCE_TYPE": "",
+            "CODEX_FALLBACK_TENSOR_PARALLEL_SIZE": "",
             **overrides,
         }
         return subprocess.run(
@@ -188,6 +191,53 @@ class CodexGpuDispatchTest(unittest.TestCase):
                           {"CODEX_MAX_MODEL_LEN": "16000"}, {"CODEX_TENSOR_PARALLEL_SIZE": "0"}):
             with self.subTest(overrides=overrides):
                 self.assertNotEqual(self.validate(**overrides).returncode, 0)
+
+    def test_candidate_accepts_instance_profile_fallback(self):
+        result = self.validate(
+            GPU_FALLBACK_INSTANCE_TYPE="g6e.12xlarge",
+            CODEX_FALLBACK_TENSOR_PARALLEL_SIZE="4",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_instance_profile_fallback_inputs_are_validated(self):
+        for overrides in (
+            {"GPU_FALLBACK_INSTANCE_TYPE": "not-a-type"},
+            {"GPU_FALLBACK_INSTANCE_TYPE": "p5.4xlarge",
+             "GPU_PRIMARY_INSTANCE_TYPE": "p5.4xlarge"},
+            {"GPU_FALLBACK_INSTANCE_TYPE": "g6e.12xlarge",
+             "CODEX_FALLBACK_TENSOR_PARALLEL_SIZE": ""},
+            {"GPU_FALLBACK_INSTANCE_TYPE": "g6e.12xlarge",
+             "CODEX_FALLBACK_TENSOR_PARALLEL_SIZE": "0"},
+            {"CODEX_FALLBACK_TENSOR_PARALLEL_SIZE": "4"},
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertNotEqual(self.validate(**overrides).returncode, 0)
+
+    def test_gpu_runner_falls_back_across_instance_profiles(self):
+        start = " ".join(job_body("gpu-start-runner").split())
+        self.assertIn(
+            "continue-on-error: ${{ inputs.gpu_fallback_instance_type != '' }}", start)
+        self.assertIn(
+            "steps.start.outcome == 'failure'"
+            " && steps.start.outputs.ec2-instance-id == ''"
+            " && inputs.gpu_fallback_instance_type != ''",
+            start)
+        self.assertIn("instance-type: ${{ inputs.gpu_fallback_instance_type }}", start)
+        self.assertIn(
+            "label: ${{ steps.start.outputs.label || steps.start-fallback.outputs.label }}",
+            start)
+        self.assertIn(
+            "instance-type: ${{ steps.start-fallback.outcome == 'success'"
+            " && inputs.gpu_fallback_instance_type"
+            " || steps.runner-config.outputs.instance-type }}", start)
+        self.assertIn(
+            "tensor-parallel-size: ${{ steps.start-fallback.outcome == 'success'"
+            " && inputs.codex_fallback_tensor_parallel_size"
+            " || steps.runner-config.outputs.tensor-parallel-size }}", start)
+        codex = " ".join(job_body(CODEX_JOB).split())
+        self.assertIn(
+            "CODEX_TENSOR_PARALLEL_SIZE: >- ${{"
+            " needs.gpu-start-runner.outputs.tensor-parallel-size ||", codex)
 
     def test_candidate_vllm_argv_uses_dispatch_settings(self):
         for runtime, device in (("docker", ["--gpus", "all"]), ("podman", ["--device", "nvidia.com/gpu=all"])):
