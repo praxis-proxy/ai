@@ -350,6 +350,7 @@ pub(crate) mod test_utils {
             filter_results: std::collections::HashMap::new(),
             filter_state: std::collections::HashMap::new(),
             health_registry: None,
+            job_handle: None,
             id_generator: &TEST_ID_GENERATOR,
             kv_stores: None,
             session_stores: None,

@@ -214,6 +214,38 @@ pub fn resolve_example_config_paths(yaml: &str) -> String {
     yaml.replace("config_path: examples/", &format!("config_path: {root}"))
 }
 
+/// Copy the example policy `name` into `dir`, reading its secrets from
+/// `base_dir`, and return the copy's path.
+///
+/// # Errors
+///
+/// Returns an error if the policy cannot be read, parsed or written.
+///
+/// # Examples
+///
+/// ```
+/// let dir = tempfile::tempdir()?;
+/// let copy =
+///     praxis_test_utils::copy_example_policy("provider-route.ppe.yaml", dir.path(), dir.path())?;
+/// assert!(copy.starts_with(dir.path()));
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn copy_example_policy(name: &str, base_dir: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    let source = std::fs::read_to_string(example_config_path(name))?;
+    let mut policy: serde_yaml::Value = serde_yaml::from_str(&source).map_err(std::io::Error::other)?;
+    let providers = policy
+        .get_mut("secrets")
+        .and_then(|secrets| secrets.get_mut("providers"))
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .ok_or_else(|| std::io::Error::other("the policy declares no secret provider"))?;
+    for provider in providers.values_mut().filter_map(serde_yaml::Value::as_mapping_mut) {
+        provider.insert("base_dir".into(), base_dir.display().to_string().into());
+    }
+    let copy = dir.join("policy.ppe.yaml");
+    std::fs::write(&copy, serde_yaml::to_string(&policy).map_err(std::io::Error::other)?)?;
+    Ok(copy)
+}
+
 /// Replace the default listener address and all endpoint addresses
 /// in a YAML string.
 ///

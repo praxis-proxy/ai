@@ -101,10 +101,12 @@ pub trait SemanticModelSelector: Send + Sync {
 /// `x-praxis-ai-effective-model`), since selection bypasses Responses. Selection's
 /// header name must differ from the rewriter's promotion header. Keep unknown chat
 /// aliases unmatched, including by catch-all routes.
-/// For `token_rate_limit` rules that match or key on the model header, use this
-/// filter's configured header and fixed reservations for every rule in that limiter
-/// (`reserved_tokens` or `estimation.strategy: fixed`). A body-dependent rule makes
-/// that limiter run during pre-read, before the selected header is applied.
+/// Every rule in a `token_rate_limit` must use a fixed reservation
+/// (`reserved_tokens` or `estimation.strategy: fixed`) if its key, a rule match,
+/// or the filter-level `conditions` read the selected-model header. This includes
+/// a limiter with `key: global` gated only by a condition on that header.
+/// A single `max_tokens` rule would move the whole limiter into pre-read,
+/// before the selected header is applied.
 /// `key: model` reads `X-Model`, so configure selection's `header: X-Model` for that
 /// key; when keeping the default `X-Gateway-Model-Name`, explicitly use that header
 /// in the limiter's header matcher/key instead. Never use an untrusted client header
@@ -112,8 +114,9 @@ pub trait SemanticModelSelector: Send + Sync {
 /// On responses to chat requests that published an effective model, the configured
 /// model header is replaced with that identity. Other responses retain the upstream header.
 /// Only `POST /v1/chat/completions` is supported initially. All other operations
-/// bypass selection. The example rejects non-POST requests to the chat path with
-/// 405 and `Allow: POST` before selection or routing. Add equivalent method admission
+/// bypass selection. A noncanonical spelling of POST on the chat path returns 405
+/// because Core method conditions compare case-insensitively. The example rejects other non-POST requests
+/// to `/v1/chat/completions` with 405 and `Allow: POST` before selection or routing. Add equivalent method admission
 /// when composing a chain that routes by this header, since bypassed requests retain
 /// untrusted client values. Configure `conditions: [{when: {methods: [POST], path:
 /// /v1/chat/completions}}]` as in the example: the pinned Core revision excludes
@@ -133,9 +136,7 @@ pub trait SemanticModelSelector: Send + Sync {
 /// `key: model`, bypassed requests can choose and rotate their quota bucket.
 /// Scope the limiter to requests processed by selection using the same filter-level
 /// `conditions`. Requests outside those conditions consume no quota from that
-/// limiter. If bypassed operations still need quota, use a separate limiter for
-/// them, or keep the shared limiter and remove or overwrite the model header
-/// before the limiter runs.
+/// limiter. Use a separate limiter if bypassed operations also need quota.
 /// Per-rule `match:` supports header values, not method/path conditions. Excluding
 /// a header from routing alone does not protect quota identity.
 ///
@@ -154,7 +155,7 @@ pub trait SemanticModelSelector: Send + Sync {
 /// conditions on it (only method/path predicates are supported), and nested or
 /// repeated complexity selectors. This keeps final verification reachable after
 /// pre-read selection. Custom pipeline builders must call
-/// `praxis_ai::validate_complexity_policy_pipeline` before building the pipeline.
+/// `praxis_ai::build_listener_pipeline` when building the pipeline.
 /// See the complexity-policy example and architecture guide.
 ///
 /// Model identities must be strings of 1-256 ASCII bytes without control characters
@@ -434,8 +435,11 @@ impl HttpFilter for ModelSelectionFilter {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
-        if !end_of_stream || !is_chat_completion(ctx.request) {
+        if !end_of_stream {
             return Ok(FilterAction::Continue);
+        }
+        if !is_chat_completion(ctx.request) {
+            return Ok(bypass_action(ctx.request));
         }
         let raw = body.as_deref().unwrap_or_default();
         if self.mode == SelectionMode::RespectClient {
@@ -456,6 +460,16 @@ impl HttpFilter for ModelSelectionFilter {
         }
         self.publish(ctx, model, original)?;
         Ok(FilterAction::Continue)
+    }
+}
+
+/// Core gates method names case-insensitively. Stop noncanonical POSTs before
+/// a model-scoped quota can use an unstamped client header.
+fn bypass_action(request: &praxis_filter::Request) -> FilterAction {
+    if request.uri.path() == "/v1/chat/completions" && request.method.as_str().eq_ignore_ascii_case("POST") {
+        FilterAction::Reject(Rejection::status(405).with_header("allow", "POST"))
+    } else {
+        FilterAction::Continue
     }
 }
 
