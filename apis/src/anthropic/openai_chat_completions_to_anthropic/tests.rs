@@ -63,6 +63,36 @@ fn supported_sampling_values_are_preserved() {
     }
 }
 
+#[test]
+fn stop_null_matches_omitted_and_strings_still_translate() {
+    let base = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+    let (omitted_bytes, _) = translate_request(&serde_json::to_vec(&base).unwrap(), "provider-model", &[]).unwrap();
+    let omitted: Value = serde_json::from_slice(&omitted_bytes).unwrap();
+    assert!(omitted.get("stop_sequences").is_none());
+
+    let mut with_null = base.clone();
+    with_null["stop"] = Value::Null;
+    let (null_bytes, _) = translate_request(&serde_json::to_vec(&with_null).unwrap(), "provider-model", &[]).unwrap();
+    let with_null_body: Value = serde_json::from_slice(&null_bytes).unwrap();
+    assert!(
+        with_null_body.get("stop_sequences").is_none(),
+        "explicit stop null must match an omitted stop field"
+    );
+
+    let mut with_string = base.clone();
+    with_string["stop"] = json!("END");
+    let (string_bytes, _) =
+        translate_request(&serde_json::to_vec(&with_string).unwrap(), "provider-model", &[]).unwrap();
+    let with_string_body: Value = serde_json::from_slice(&string_bytes).unwrap();
+    assert_eq!(with_string_body["stop_sequences"], json!(["END"]));
+
+    let mut with_array = base;
+    with_array["stop"] = json!(["a", "b"]);
+    let (array_bytes, _) = translate_request(&serde_json::to_vec(&with_array).unwrap(), "provider-model", &[]).unwrap();
+    let with_array_body: Value = serde_json::from_slice(&array_bytes).unwrap();
+    assert_eq!(with_array_body["stop_sequences"], json!(["a", "b"]));
+}
+
 #[tokio::test]
 async fn configured_version_overrides_caller_version() {
     for version in ["2023-06-01", "2026-10-21"] {
@@ -556,7 +586,7 @@ async fn preserves_upstream_error_status_across_response_callbacks() {
     ctx.response_header = None;
     let mut body = Some(Bytes::from_static(br#"{"type":"error","error":{"message":"busy"}}"#));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
         FilterAction::Continue
     ));
     let translated: Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
@@ -619,7 +649,10 @@ async fn request_profile_stays_pinned_through_response_after_route_metadata_chan
     let anthropic = Bytes::from_static(br#"{"type":"message","id":"msg_1","role":"assistant","model":"claude-test","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#);
     let mut response_body = Some(anthropic);
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut response_body, true).unwrap(),
+        filter
+            .on_response_body(&mut ctx, &mut response_body, true)
+            .await
+            .unwrap(),
         FilterAction::Continue
     ));
     let downstream: Value = serde_json::from_slice(response_body.as_ref().unwrap()).unwrap();
@@ -789,7 +822,7 @@ async fn translates_json_response_split_across_streamed_chunks() {
     let split = upstream.len() / 2;
     let mut first = Some(Bytes::copy_from_slice(&upstream[..split]));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut first, false).unwrap(),
+        filter.on_response_body(&mut ctx, &mut first, false).await.unwrap(),
         FilterAction::Continue
     ));
     assert_eq!(
@@ -801,7 +834,7 @@ async fn translates_json_response_split_across_streamed_chunks() {
 
     let mut second = Some(Bytes::copy_from_slice(&upstream[split..]));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut second, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut second, true).await.unwrap(),
         FilterAction::Continue
     ));
     let downstream: Value = serde_json::from_slice(second.as_ref().unwrap()).unwrap();
@@ -840,12 +873,12 @@ async fn rejects_json_response_that_exceeds_accumulation_limit() {
     assert!(split < 128 && upstream.len() > 128);
     let mut first = Some(Bytes::copy_from_slice(&upstream[..split]));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut first, false).unwrap(),
+        filter.on_response_body(&mut ctx, &mut first, false).await.unwrap(),
         FilterAction::Continue
     ));
     assert_eq!(first, Some(Bytes::new()));
     let mut second = Some(Bytes::copy_from_slice(&upstream[split..]));
-    let action = filter.on_response_body(&mut ctx, &mut second, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut second, true).await.unwrap();
     let FilterAction::Reject(rejection) = action else {
         panic!("over-limit provider JSON must be rejected");
     };
@@ -886,7 +919,7 @@ async fn split_response_limit_is_enforced_after_a_larger_request_limit_accepts()
     ));
     let mut body = Some(Bytes::copy_from_slice(upstream));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
         FilterAction::Continue
     ));
     assert!(serde_json::from_slice::<Value>(body.as_ref().unwrap()).is_ok());
@@ -913,7 +946,7 @@ async fn split_response_limit_is_enforced_after_a_larger_request_limit_accepts()
         FilterAction::Continue
     ));
     let mut body = Some(Bytes::copy_from_slice(upstream));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     let FilterAction::Reject(rejection) = action else {
         panic!("response one byte over the configured response limit must be rejected");
     };
@@ -957,10 +990,9 @@ async fn assert_invalid_provider_response(provider_body: &'static [u8], category
     ));
 
     let mut invalid_response = Some(Bytes::from_static(provider_body));
-    let mut action = None;
-    let logs = crate::test_utils::capture_log_output(|| {
-        action = Some(filter.on_response_body(&mut ctx, &mut invalid_response, true).unwrap());
-    });
+    let (action, logs) =
+        crate::test_utils::capture_log_output_async(filter.on_response_body(&mut ctx, &mut invalid_response, true))
+            .await;
     assert!(logs.contains(category), "{logs}");
     assert!(
         !logs.contains("unexpected_provider_marker"),
@@ -1009,7 +1041,7 @@ async fn openai_candidate_json_response_remains_chunked_passthrough() {
         let original = Bytes::copy_from_slice(chunk);
         let mut body = Some(original.clone());
         assert!(matches!(
-            filter.on_response_body(&mut ctx, &mut body, eos).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, eos).await.unwrap(),
             FilterAction::Continue
         ));
         assert_eq!(

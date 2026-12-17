@@ -2198,6 +2198,13 @@ fn relative_path(root: &Path, path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// Assert that generated filter fields contain the expected configuration paths.
+    fn assert_fields_present(fields: &BTreeMap<&str, &str>, names: &[&str]) {
+        for name in names {
+            assert!(fields.contains_key(name), "missing {name}");
+        }
+    }
+
     #[test]
     fn model_selection_includes_nested_policy_support_types() {
         let category = Path::new(env!("CARGO_MANIFEST_DIR")).join("../filters/src/inference");
@@ -2218,14 +2225,15 @@ mod tests {
             .collect();
         assert_eq!(fields.get("complexity_policy.allowed_sites"), Some(&"string[]"));
         assert_eq!(fields.get("complexity_policy.on_failure.status"), Some(&"integer"));
-        for name in [
-            "complexity_policy.revision",
-            "complexity_policy.allowed_sites",
-            "complexity_policy.mappings.model",
-            "complexity_policy.on_failure.status",
-        ] {
-            assert!(fields.contains_key(name), "missing {name}");
-        }
+        let on_failure = fields.get("complexity_policy.on_failure").unwrap();
+        assert!(
+            !on_failure.contains("timeout"),
+            "timeouts reuse the unavailable policy and are not configurable failure-table keys: {on_failure}"
+        );
+        assert_fields_present(
+            &fields,
+            &["complexity_policy.revision", "complexity_policy.mappings.model"],
+        );
     }
 
     #[test]

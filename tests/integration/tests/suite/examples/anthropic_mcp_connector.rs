@@ -433,7 +433,7 @@ impl praxis_filter::HttpFilter for CallObserver {
         Ok(praxis_filter::FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut praxis_filter::HttpFilterContext<'_>,
         body: &mut Option<bytes::Bytes>,

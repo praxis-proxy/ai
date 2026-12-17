@@ -952,6 +952,45 @@ async fn query_cap_marks_the_call_incomplete() {
 }
 
 #[tokio::test]
+async fn nullable_filters_are_omitted_and_filter_objects_are_preserved() {
+    for filters in [
+        None,
+        Some(Value::Null),
+        Some(json!({"type": "eq", "key": "team", "value": "infra"})),
+        Some(json!({
+            "type": "and",
+            "filters": [
+                {"type": "eq", "key": "team", "value": "infra"},
+                {"type": "gte", "key": "year", "value": 2026}
+            ]
+        })),
+    ] {
+        let server = MockServer::json(200, &json!({"data": []}));
+        let filter = make_filter(server.port, "");
+        let mut state = one_pending_state(&["vs-a", "vs-b"]);
+        if let Some(value) = &filters {
+            state.tools[0]["filters"] = value.clone();
+        }
+        let mut ctx = make_context(Some(state));
+
+        assert!(matches!(dispatch(&*filter, &mut ctx).await, FilterAction::Continue));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "each vector store must receive one search");
+        for request in &requests {
+            let body = request_json(request);
+            assert_eq!(
+                body.get("filters"),
+                filters.as_ref().filter(|value| !value.is_null()),
+                "every search must omit null filters and retain filter objects"
+            );
+        }
+        let state = ctx.extensions.get::<ResponsesState>().unwrap();
+        assert_eq!(state.accumulated_output[0]["status"], "completed");
+        assert_eq!(state.tools[0].get("filters"), filters.as_ref());
+    }
+}
+
+#[tokio::test]
 async fn ranking_filters_rewrite_policy_and_safe_path_are_sent_to_vector_store() {
     let server = MockServer::json(200, &json!({"data": []}));
     let filter = make_filter(server.port, "");

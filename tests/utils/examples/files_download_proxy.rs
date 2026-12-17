@@ -36,7 +36,7 @@ impl HttpFilter for DownloadBodyPolicy {
         BodyAccess::ReadWrite(BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,

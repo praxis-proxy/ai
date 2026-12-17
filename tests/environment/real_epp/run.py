@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Praxis Contributors
 
-"""Exercise Praxis's llm-d routing against a real picker and two vLLM pods."""
+"""Exercise Praxis's llm-d routing against real EPP worker topologies."""
 
 import concurrent.futures
 import contextlib
@@ -15,6 +15,8 @@ import subprocess
 import tempfile
 import time
 import uuid
+
+from request_log import WORKER_ERROR, WORKER_INGRESS
 
 FIXTURE = Path(__file__).resolve().parent
 REPO = FIXTURE.parents[2]
@@ -38,7 +40,10 @@ RUNNING = "llm_d_epp_request_running"
 QUEUED = "llm_d_epp_flow_control_queue_size"
 SUCCESS = "vllm:request_success_total"
 CACHE_HITS = "vllm:prefix_cache_hits_total"
-WORKER_INGRESS = "real-epp chat request "
+ENGINE_STOPPING = "[shutdown] API server: stopping engine client "
+# vLLM v0.34.0 serializes EngineDeadError with this client message even
+# when error stack logging is disabled.
+ENGINE_DEAD_MESSAGE = "The server had an error while processing your request."
 
 # The example allows 10 seconds for the picker lifecycle. Allow a further
 # 5 seconds for failure delivery and scheduling overhead on the test host.
@@ -72,8 +77,9 @@ def run(*args, timeout=30, capture=False, input_text=None, deadline=None):
     ).stdout
 
 
-def wait_for(description, check, timeout=60):
-    deadline = time.monotonic() + timeout
+def wait_for(description, check, timeout=60, *, deadline=None):
+    expires = time.monotonic() + timeout
+    deadline = expires if deadline is None else min(deadline, expires)
     try:
         while True:
             # Check the budget before starting another poll.
@@ -98,6 +104,15 @@ def restore_after(restore, *args):
         raise
     else:
         restore(*args)
+
+
+def stop_process(process):
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def metric_samples(metrics, name):
@@ -136,6 +151,7 @@ class Response:
     drop_reason: str | None
     response_id: str | None
     has_completion: bool
+    engine_dead: bool = False
 
 
 def is_chat_completion(payload):
@@ -157,6 +173,20 @@ def is_chat_completion(payload):
         ):
             return False
     return True
+
+
+def is_engine_dead_error(payload):
+    try:
+        body = json.loads(payload)
+    except ValueError:
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    return error == {
+        "type": "InternalServerError",
+        "code": 500,
+        "message": ENGINE_DEAD_MESSAGE,
+        "param": None,
+    }
 
 
 def chat(
@@ -211,6 +241,7 @@ def chat(
         drop_reason or None,
         response_id or None,
         status == 200 and is_chat_completion(payload),
+        engine_dead=status == 500 and is_engine_dead_error(payload),
     )
     print(f"{case}: {result}", flush=True)
     require(
@@ -242,9 +273,12 @@ class Cluster:
         return self.get("pods", "-l", f"app={app}", deadline=deadline)["items"]
 
     def ready_pods(self, app, *, deadline=None):
+        return self.ready_pods_matching(f"app={app}", deadline=deadline)
+
+    def ready_pods_matching(self, selector, *, deadline=None):
         return [
             pod["metadata"]["name"]
-            for pod in self.pods(app, deadline=deadline)
+            for pod in self.get("pods", "-l", selector, deadline=deadline)["items"]
             if "deletionTimestamp" not in pod["metadata"]
             and any(
                 c["type"] == "Ready" and c["status"] == "True"
@@ -265,8 +299,14 @@ class Cluster:
         )
         print(f"{name} rollout ready in {time.monotonic() - start:.1f}s", flush=True)
 
-    def scale(self, deployment, replicas):
-        run(*self.kube, "scale", f"deployment/{deployment}", f"--replicas={replicas}")
+    def scale(self, deployment, replicas, *, deadline=None):
+        run(
+            *self.kube,
+            "scale",
+            f"deployment/{deployment}",
+            f"--replicas={replicas}",
+            deadline=deadline,
+        )
 
     def config_map(self, name, key, value):
         data = {
@@ -276,6 +316,12 @@ class Cluster:
             "data": {key: value},
         }
         run(*self.kube, "apply", "-f", "-", input_text=json.dumps(data))
+
+    def apply_file(self, path):
+        run(*self.kube, "apply", "-f", "-", input_text=Path(path).read_text())
+
+    def delete(self, resource):
+        run(*self.kube, "delete", resource)
 
     def metrics(self, pod, port, *, deadline=None):
         path = f"/api/v1/namespaces/default/pods/{pod}:{port}/proxy/metrics"
@@ -297,6 +343,68 @@ class Cluster:
                 requests.append(json.loads(line.removeprefix(WORKER_INGRESS)))
         return requests
 
+    @contextlib.contextmanager
+    def follow_worker_logs(self, *, deadline):
+        with contextlib.ExitStack() as cleanup:
+            captures = {}
+            followers = {}
+            for pod in self.pods("worker", deadline=deadline):
+                name = pod["metadata"]["name"]
+                log = cleanup.enter_context(tempfile.TemporaryFile())
+                # Drop kubectl's per-request timeout for the streaming call.
+                follower = subprocess.Popen(
+                    (
+                        *self.kube[:-1],
+                        "logs",
+                        f"pod/{name}",
+                        "-c",
+                        "worker",
+                        "--follow",
+                        "--tail=1",
+                    ),
+                    stdout=log,
+                )
+                cleanup.enter_context(restore_after(stop_process, follower))
+                captures[name] = log
+                followers[name] = follower
+
+            def attached(_deadline):
+                for name, follower in followers.items():
+                    require(
+                        follower.poll() is None,
+                        f"kubectl logs exited before scale-down for {name}: {follower.returncode}",
+                    )
+                # The backlog line confirms each follower has attached.
+                return all(os.fstat(log.fileno()).st_size for log in captures.values())
+
+            try:
+                wait_for("worker log followers to attach", attached, deadline=deadline)
+                yield captures
+            except BaseException:
+                limit = 16 * 1024
+                for name, log in captures.items():
+                    exit_code = followers[name].poll()
+                    if exit_code is not None:
+                        print(
+                            f"Worker log follower for {name} exited with status {exit_code}",
+                            flush=True,
+                        )
+                    try:
+                        size = os.fstat(log.fileno()).st_size
+                        tail = os.pread(log.fileno(), limit, max(0, size - limit))
+                        if tail:
+                            print(
+                                f"Captured worker log tail for {name}:\n"
+                                f"{tail.decode(errors='replace').rstrip()}",
+                                flush=True,
+                            )
+                    except OSError as error:
+                        print(
+                            f"Could not read captured logs for {name}: {error}",
+                            flush=True,
+                        )
+                raise
+
     def picker_metrics(self, *, deadline=None):
         pods = self.ready_pods("picker", deadline=deadline)
         require(len(pods) == 1, f"expected one ready EPP pod, got {pods}")
@@ -315,8 +423,18 @@ class Cluster:
             ),
         )
 
+    def wait_for_pd_workers(self, count):
+        selector = "llm-d.ai/pd-contract=true"
+        wait_for(
+            f"EPP to see {count} ready P/D workers",
+            lambda deadline: (
+                len(self.ready_pods_matching(selector, deadline=deadline)) == count
+                and self.picker_observes(READY, count, deadline=deadline)
+            ),
+        )
+
     @contextlib.contextmanager
-    def gateway_port(self):
+    def port_forward(self, resource, remote_port):
         # kubectl writes a line for every connection throughout the suite.
         with tempfile.TemporaryFile() as log:
             process = subprocess.Popen(
@@ -324,8 +442,8 @@ class Cluster:
                     *self.kube[:-1],
                     "port-forward",
                     "--address=127.0.0.1",
-                    "deployment/praxis",
-                    ":8080",
+                    resource,
+                    f":{remote_port}",
                 ),
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -343,19 +461,19 @@ class Cluster:
 
             try:
                 try:
-                    port = wait_for("Praxis port-forward", find_port, timeout=30)
+                    port = wait_for(f"{resource} port-forward", find_port, timeout=30)
                 except RuntimeError as error:
                     raise RuntimeError(
-                        f"Praxis port-forward failed: {output.decode(errors='replace')}"
+                        f"{resource} port-forward failed: {output.decode(errors='replace')}"
                     ) from error
                 yield port
             finally:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                stop_process(process)
+
+    @contextlib.contextmanager
+    def gateway_port(self):
+        with self.port_forward("deployment/praxis", 8080) as port:
+            yield port
 
     @contextlib.contextmanager
     def collect_diagnostics_on_failure(self):
@@ -500,22 +618,71 @@ def check_affinity(cluster, port):
             )
 
 
+def worker_returned_shutdown_error(logs, request_id):
+    error = WORKER_ERROR + json.dumps(request_id)
+    shutting_down = False
+    for line in logs.splitlines():
+        if line == error:
+            return shutting_down
+        if ENGINE_STOPPING in line:
+            shutting_down = True
+    return False
+
+
+def confirm_shutdown_response(cluster, captures, response, *, deadline):
+    def terminating_worker(check_deadline):
+        for name, log in captures.items():
+            output = os.pread(log.fileno(), os.fstat(log.fileno()).st_size, 0)
+            if not worker_returned_shutdown_error(
+                output.decode(errors="replace"), response.request_id
+            ):
+                continue
+            live_workers = {
+                pod["metadata"]["name"]
+                for pod in cluster.pods("worker", deadline=check_deadline)
+                if not pod["metadata"].get("deletionTimestamp")
+            }
+            # The follower can retain the evidence even after the pod disappears.
+            if name not in live_workers:
+                return name
+        return None
+
+    description = f"terminating worker evidence for {response}"
+    try:
+        return wait_for(
+            description, terminating_worker, timeout=FAILURE_TIMEOUT, deadline=deadline
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(f"could not collect {description}: {error}") from error
+
+
 def check_empty_pool(cluster, port):
     def probe_until_empty(deadline):
         if not cluster.pods("worker", deadline=deadline) and cluster.picker_observes(
             READY, 0, deadline=deadline
         ):
             return True
-        # EPP can still advertise a worker whose listener has stopped.
+        # EPP can still advertise a worker while it is shutting down.
         response = chat(
             port,
             "scale down",
             "Say yes.",
             timeout=remaining_time(deadline, FAILURE_TIMEOUT),
         )
+        if response.engine_dead and response.response_id == response.request_id:
+            pod = confirm_shutdown_response(
+                cluster, captures, response, deadline=deadline
+            )
+            print(
+                f"scale down: {pod} returned HTTP 500 during engine shutdown "
+                f"for {response.request_id}",
+                flush=True,
+            )
+            return False
         require(
             response.has_completion or response.status in (502, 503),
-            f"expected a bounded completion or HTTP 502/503 during scale-down, got {response}",
+            "expected a bounded completion, HTTP 502/503, or an HTTP 500 confirmed "
+            f"by terminating worker logs during scale-down, got {response}",
         )
         return False
 
@@ -523,15 +690,21 @@ def check_empty_pool(cluster, port):
         restore_after(cluster.scale, "worker", 2),
         cluster.collect_diagnostics_on_failure(),
     ):
-        cluster.scale("worker", 0)
-        wait_for(
-            "Kubernetes and EPP to report an empty pool", probe_until_empty, timeout=90
-        )
-        response = chat(port, "empty pool", "Say yes.", timeout=FAILURE_TIMEOUT)
-        require(
-            response.status == 503 and response.drop_reason == "rejected-no-endpoints",
-            f"expected EPP to reject the empty pool with HTTP 503, got {response}",
-        )
+        deadline = time.monotonic() + 90
+        with cluster.follow_worker_logs(deadline=deadline) as captures:
+            cluster.scale("worker", 0, deadline=deadline)
+            wait_for(
+                "Kubernetes and EPP to report an empty pool",
+                probe_until_empty,
+                timeout=90,
+                deadline=deadline,
+            )
+            response = chat(port, "empty pool", "Say yes.", timeout=FAILURE_TIMEOUT)
+            require(
+                response.status == 503
+                and response.drop_reason == "rejected-no-endpoints",
+                f"expected EPP to reject the empty pool with HTTP 503, got {response}",
+            )
     cluster.rollout("worker", timeout=660)
     cluster.wait_for_workers(2)
     checked_pick(cluster, port, "empty pool recovery", "Say yes.")
@@ -567,7 +740,7 @@ def check_picker_outage(cluster, port):
     checked_pick(cluster, port, "picker recovery", "Say yes.")
 
 
-def configure_picker(cluster, configuration):
+def configure_picker(cluster, configuration, *, pd_workers=False):
     old_pods = {pod["metadata"]["uid"] for pod in cluster.pods("picker")}
     cluster.config_map("picker-config", "picker.yaml", configuration)
     run(*cluster.kube, "rollout", "restart", "deployment/picker")
@@ -583,7 +756,10 @@ def configure_picker(cluster, configuration):
             )
         ),
     )
-    cluster.wait_for_workers(2)
+    if pd_workers:
+        cluster.wait_for_pd_workers(2)
+    else:
+        cluster.wait_for_workers(2)
 
 
 def queue_configuration(baseline, *, full):
@@ -705,6 +881,136 @@ def check_queue(cluster, port, baseline, *, full):
     checked_pick(cluster, port, f"{case} recovery", "Say yes.")
 
 
+def completion(port, case, prompt, *, headers=()):
+    request_id = str(uuid.uuid4())
+    body = {
+        "model": "test-model",
+        "prompt": prompt,
+        "max_tokens": 1,
+        "temperature": 0,
+    }
+    arguments = [
+        "curl",
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--noproxy",
+        "127.0.0.1",
+        "--max-time",
+        str(FAILURE_TIMEOUT),
+        "--header",
+        "Content-Type: application/json",
+        "--header",
+        f"X-Request-ID: {request_id}",
+    ]
+    for name, value in headers:
+        arguments.extend(("--header", f"{name}: {value}"))
+    arguments.extend(
+        (
+            "--data-binary",
+            "@-",
+            "--write-out",
+            "\n%{http_code}",
+            f"http://127.0.0.1:{port}/v1/completions",
+        )
+    )
+    output = run(*arguments, capture=True, input_text=json.dumps(body))
+    payload, code = output.rsplit("\n", 1)
+    status = int(code)
+    print(f"{case} {request_id}: HTTP {status}", flush=True)
+    return status, payload
+
+
+def pd_prefiller(case, status, payload):
+    require(status == 200, f"{case}: expected HTTP 200, got {status}: {payload}")
+    try:
+        body = json.loads(payload)
+    except ValueError as error:
+        raise RuntimeError(f"{case}: expected JSON, got {payload!r}") from error
+    require(
+        body.get("path") == "prefill-decode",
+        f"{case}: expected P/D response, got {body}",
+    )
+    prefiller = body.get("prefiller")
+    require(
+        isinstance(prefiller, str) and not prefiller.startswith("192.0.2."),
+        f"{case}: EPP did not replace the client Prefill target: {body}",
+    )
+    return prefiller
+
+
+def check_pd_contract(cluster):
+    # Run after the CPU-vLLM cases: this reuses their Kind cluster, Praxis image,
+    # EPP deployment, CRDs, diagnostics, and port-forward machinery. The P/D
+    # topology has lightweight workers because CPU Kind cannot prove NIXL.
+    cluster.scale("worker", 0)
+    wait_for(
+        "CPU vLLM workers to terminate",
+        lambda deadline: not cluster.pods("worker", deadline=deadline),
+        timeout=90,
+    )
+    # Recreate the identically named pool before restarting the picker, so it
+    # discovers the P/D topology through the same InferencePool contract.
+    cluster.delete("inferencepool/model")
+    cluster.apply_file(FIXTURE / "pd_pool.yaml")
+    cluster.apply_file(FIXTURE / "pd_workers.yaml")
+    cluster.rollout("pd-prefill")
+    cluster.rollout("pd-decode")
+    configure_picker(cluster, (FIXTURE / "pd_picker.yaml").read_text(), pd_workers=True)
+
+    with cluster.gateway_port() as port:
+        normal = pd_prefiller(
+            "P/D route",
+            *completion(
+                port,
+                "P/D route",
+                "A prompt with enough tokens to select the prefill worker.",
+            ),
+        )
+        spoofed = pd_prefiller(
+            "P/D client spoof",
+            *completion(
+                port,
+                "P/D client spoof",
+                "A prompt with enough tokens to select the prefill worker.",
+                headers=(("x-llm-d-prefiller-host-port", "192.0.2.1:9999"),),
+            ),
+        )
+    require(
+        spoofed == normal,
+        f"P/D client spoof: EPP selected a different Prefill target: {normal} != {spoofed}",
+    )
+
+    with cluster.port_forward("deployment/pd-decode", 8000) as port:
+        status, payload = completion(
+            port,
+            "P/D direct Decode spoof",
+            "This request bypasses EPP and must be rejected.",
+            headers=(("x-llm-d-prefiller-host-port", "192.0.2.1:9999"),),
+        )
+    require(
+        status == 403,
+        f"P/D direct Decode spoof: expected HTTP 403, got {status}: {payload}",
+    )
+
+    prefill_log = run(*cluster.kube, "logs", "deployment/pd-prefill", capture=True)
+    decode_log = run(*cluster.kube, "logs", "deployment/pd-decode", capture=True)
+    require(
+        prefill_log.count("prefill request received") >= 2,
+        "P/D: Prefill did not receive both gateway requests",
+    )
+    require("path=prefill-decode" in decode_log, "P/D: Decode did not call Prefill")
+    require(
+        "SSRF protection: prefill target not in allowlist" in decode_log,
+        "P/D: Decode did not reject the direct spoofed Prefill target",
+    )
+    print(
+        "P/D contract: EPP selected P/D, Praxis preserved EPP Prefill, "
+        "Decode called Prefill, and direct spoofing was rejected.",
+        flush=True,
+    )
+
+
 def deploy(cluster, image):
     run(
         *cluster.kube,
@@ -807,8 +1113,10 @@ def main():
                 check_picker_outage(cluster, port)
                 check_queue(cluster, port, picker, full=True)
                 check_queue(cluster, port, picker, full=False)
+            check_pd_contract(cluster)
     print(
-        f"PASS: all six real-EPP cases in {time.monotonic() - started:.1f}s", flush=True
+        f"PASS: all seven real-EPP cases in {time.monotonic() - started:.1f}s",
+        flush=True,
     )
 
 
