@@ -1,0 +1,52 @@
+# Screen inference requests after selecting the public model.
+# This respect-client example has no classifier call. Supply your deployment's
+# model-aware authorization/quota filters between selection and guardrails.
+
+listeners:
+  - name: inference
+    address: "127.0.0.1:8080"
+    filter_chains: [inference]
+filter_chains:
+  - name: inference
+    filters:
+      - filter: static_response
+        conditions:
+          - unless:
+              path: /v1/chat/completions
+        status: 404
+      - filter: static_response
+        conditions:
+          - unless:
+              methods: [POST]
+        status: 405
+        headers:
+          - name: Allow
+            value: POST
+      - filter: ai_operation
+      - filter: model_selection
+        mode: respect_client
+        conditions:
+          - when:
+              methods: [POST]
+              path: /v1/chat/completions
+      - filter: ai_guardrails
+        defer_request_processing: true
+        provider:
+          type: nemo
+          endpoint: "http://127.0.0.1:3001/v1/checks"
+        phase:
+          request: true
+          response: false
+      - filter: router
+        routes:
+          - path: /v1/chat/completions
+            headers:
+              x-gateway-model-name: small
+            cluster: small
+      - filter: load_balancer
+        clusters:
+          - name: small
+            endpoints: ["127.0.0.1:3000"]
+insecure_options:
+  allow_private_endpoints: true
+  allow_private_upstreams: true # local NeMo service

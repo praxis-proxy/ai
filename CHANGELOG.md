@@ -21,6 +21,17 @@
   instead of `files_api_url`. Existing configurations that set `files_api_url`
   must migrate to a named `cluster` and optional `path` (#2490).
 
+- Support deferred request guardrails after model-aware admission and before
+  endpoint picking (#2428). **Breaking:** startup and reload reject listeners
+  that perform model-aware admission before selection, screen before admission,
+  or route before screening. Place a buffered read-only Core LLM policy after
+  selection and before backend model rewrites. Scope selected-model quota to
+  `POST /v1/chat/completions` and use fixed reservations. Defer request screening
+  after admission and place selected-upstream body writers after it. Configure
+  each semantic EPP with its `required_pool` after routing, followed by an
+  unconditional, fail-closed, required destination `endpoint_selector`.
+  Use uppercase `POST` on the chat endpoint.
+
 ### Fixed
 
 - Omit null file-search filters from vector-store search requests (#2484).

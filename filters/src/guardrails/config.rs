@@ -25,6 +25,10 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AiGuardrailsConfig {
+    /// Screen the buffered request during the normal request hook, after admission.
+    /// Requires request-only screening; deferred redactions use Core's selected-body hook.
+    #[serde(default)]
+    pub defer_request_processing: bool,
     /// Outbound filter chain executed for every `NeMo` callout.
     ///
     /// Optional. Callouts always run through the filtered-subrequest executor;
