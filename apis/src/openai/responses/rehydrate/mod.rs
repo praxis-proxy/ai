@@ -1366,7 +1366,7 @@ async fn fetch_conversation(
 
     record.ok_or_else(|| {
         debug!(id = %conv_id, "rehydrate: conversation not found");
-        reject_invalid(&format!("conversation '{conv_id}' not found"))
+        reject_not_found(&format!("No conversation found with id '{conv_id}'."))
     })
 }
 
@@ -1587,17 +1587,53 @@ pub(super) fn replay_messages_from_stored(stored: &MessageHistory) -> MessageHis
         // Shared fast path: a canonical replay type is sent back verbatim, so share
         // the Arc instead of cloning. The predicate is shared with the owning
         // `canonical_openresponses_replay_item` so the two cannot drift; it keeps
-        // client-owned `custom_tool_call*` items that a configured
-        // client-tool-compatibility adapter lowers downstream (#1764).
+        // client-owned typed tool items that a configured client-tool-compatibility
+        // adapter lowers downstream (#1764, #2048).
         if !is_locally_marked && is_canonical_openresponses_replay_type(item) {
             replay.push_shared(std::sync::Arc::clone(item));
         } else if let Some(normalized) = canonical_openresponses_replay_item(item) {
             // Legacy normalization and marker removal change the replay value,
             // not the exact persisted item. Only that item needs an owned copy.
             replay.push(strip_local_compaction_marker(normalized));
+        } else {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("unknown");
+            if is_known_hosted_tool_type(item_type) {
+                trace!(r#type = item_type, "replay: excluding hosted-tool item");
+            } else {
+                warn!(r#type = item_type, "replay: excluding unrecognized stored item type");
+            }
         }
     }
     replay
+}
+
+/// Whether the item type is intentionally excluded from replay because it
+/// cannot appear in request `input` to a Responses backend or is not yet
+/// lowered by the client-tool-compatibility adapter.
+///
+/// See [`super::state::is_client_executed_tool_call`] for the orthogonal
+/// execution-ownership axis. Types not listed here and not in
+/// [`super::is_canonical_openresponses_replay_type`] are treated as
+/// unrecognized and logged at `warn!`.
+fn is_known_hosted_tool_type(item_type: &str) -> bool {
+    matches!(
+        item_type,
+        "web_search_call"
+            | "file_search_call"
+            | "computer_call"
+            | "computer_call_output"
+            | "code_interpreter_call"
+            | "image_generation_call"
+            | "multi_agent_call"
+            | "local_shell_call"
+            | "local_shell_call_output"
+            | "apply_patch_call"
+            | "apply_patch_call_output"
+            | "mcp_call"
+            | "mcp_approval_request"
+            | "mcp_list_tools"
+            | "praxis_mcp_cached_listing"
+    )
 }
 
 /// Parse the request body and extract `previous_response_id`.
@@ -1664,7 +1700,7 @@ async fn fetch_previous_response(
 
     record.ok_or_else(|| {
         debug!(id = %prev_id, "rehydrate: previous response not found");
-        reject_invalid(&format!("response '{prev_id}' not found"))
+        reject_not_found(&format!("No response found with id '{prev_id}'."))
     })
 }
 
@@ -1818,6 +1854,11 @@ fn write_previous_usage_metadata(ctx: &mut HttpFilterContext<'_>, usage: Option<
 /// Build a 400 rejection with a Responses API error body.
 fn reject_invalid(message: &str) -> FilterAction {
     FilterAction::Reject(responses_error_rejection(400, "invalid_request_error", message))
+}
+
+/// Build a 404 rejection with a Responses API error body.
+fn reject_not_found(message: &str) -> FilterAction {
+    FilterAction::Reject(responses_error_rejection(404, "invalid_request_error", message))
 }
 
 /// Build a 500 rejection with a Responses API error body.
