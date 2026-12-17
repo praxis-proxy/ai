@@ -2,9 +2,10 @@
 
 Reviewed **2026-11-13** against main
 `56dc39a25d7f44da0467c28f0e85bfa4ca220130` (the checkout matched fetched
-`origin/main` before edits). This page records the evidence behind the operator
-documentation and the work that remains. Readers start at the
-[client/provider selector](../getting-started/choose-client-and-provider.md).
+`origin/main` before edits); the Bedrock row was updated later by #2249 and
+#2250 without rerunning the audit lanes. This page records the evidence
+behind the operator documentation and the work that remains. Readers start at
+the [client/provider selector](../getting-started/choose-client-and-provider.md).
 The audit extended the onboarding and client-provider guides from #1976 rather
 than adding competing guides.
 
@@ -25,7 +26,7 @@ prove nothing live.
 | Native Anthropic Messages | [Native config](../../examples/configs/anthropic/messages-native-vllm.yaml), [functional tests](../../tests/integration/tests/suite/examples/anthropic_messages_native_vllm.rs), [SDK lanes](../../tests/integration/sdk/anthropic/test_anthropic_sdk_compat.py) | Provider/model owns semantics; SDK v1/v2 credential/version differences matter |
 | Messages to Chat | [Request/finite adapter](../../apis/src/anthropic/messages_to_chat_completions), [SSE adapter](../../apis/src/anthropic/messages_to_chat_completions_stream), [functional tests](../../tests/integration/tests/suite/examples/anthropic_messages_to_openai_vllm.rs) | Standard adapters; thinking/cache opt-ins lose semantics; document/server-tool/error-result rejection; count_tokens is not translated |
 | Chat to selected Anthropic | [Adapter](../../apis/src/anthropic), [selected-provider example test](../../tests/integration/tests/suite/examples/intelligent_route_selected_anthropic_legacy.rs), [OpenAI SDK test](../../tests/integration/sdk/openai/test_selected_anthropic_chat_completions.py) | Requires trusted selected profile and explicit permission; ignored fields and per-version contract documented separately |
-| Azure Chat adaptation | [Example test](../../tests/integration/tests/suite/examples/azure_translation.rs), [adapter reference](../filters/providers/openai_chat_completions_to_azureai_chat_completions.md) | Standard adapter; Entra acquisition is optional experimental; safety annotation loss remains in matrix |
+| Azure Chat adaptation | [Example test](../../tests/integration/tests/suite/examples/azure_translation.rs), [adapter reference](../filters/providers/openai_chat_completions_to_azureai_chat_completions.md) | Standard adapter; Entra acquisition is optional experimental; safety annotations are stripped by default and preserved by opt-in |
 | Vertex Gemini translation | [Example test](../../tests/integration/tests/suite/examples/vertex_gemini.rs), [adapter reference](../filters/providers/openai_chat_completions_to_vertexai_gemini.md) | Standard adapter; GCP acquisition optional experimental; strict schema and accounting limitations |
 | Vertex Anthropic | [Example test](../../tests/integration/tests/suite/examples/vertex_anthropic.rs), [reference](../filters/providers/anthropic_messages_to_vertexai_anthropic.md) | Experimental adapter; selected cluster metadata, endpoint/model adaptation, authorized GCP identity required |
 | Bedrock Converse | [Implementation](../../apis/src/bedrock/converse), [example test](../../tests/integration/tests/suite/examples/bedrock.rs), [complete config](../../examples/configs/bedrock/chat-completions-to-converse.yaml) | Standard translator and default signer; signing is not itself API support; history and reasoning gaps remain |
@@ -138,13 +139,13 @@ exercise was performed. Temporary proxies and stubs were stopped afterwards.
 - **Operational qualification:** this audit provides no new sustained-load
   sizing, autoscaling, cross-replica affinity, or cloud/model certification.
 
-## Development versus v0.10.0
+## Development versus released snapshots
 
-The release tag `v0.10.0` resolves to
-`f96d0114a995765793b1fb33f86f94ecc298eb08`. This audit is based on later main,
-with later onboarding, provider, translation, and Conversations changes, and
-edited no released snapshot. New recipes, navigation, and current-main
-compatibility statements belong in **Development** until a release containing
-them is published and imported by the website. Do not backport the selector's
-support claims to v0.10.0 without auditing that tag's code and binary
+The latest release tag `v0.15.1` resolves to
+`eb00090970e264741f1216499ca11486df71b9d0`. These pages describe development
+main, which may include changes beyond any released snapshot, and edited no
+released snapshot. New recipes, navigation, and current-main compatibility
+statements belong in **Development** until a release containing them is
+published and imported by the website. Do not backport the selector's support
+claims to a release tag without auditing that tag's code and binary
 separately.

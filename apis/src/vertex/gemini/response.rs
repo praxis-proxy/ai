@@ -819,12 +819,14 @@ fn build_stream_choice(
     }
     let is_first_delta = state.started_candidates.insert(candidate_index);
     let slots = state.slots_by_candidate.entry(candidate_index).or_default();
-    let (content, tool_calls) = extract_stream_content_and_tool_calls(parts, slots)?;
+    let (content, mut tool_calls) = extract_stream_content_and_tool_calls(parts, slots)?;
     let has_tool_calls = !tool_calls.is_empty() || !slots.is_empty();
+    let translated_finish_reason = finish_reason.map(|reason| convert_finish_reason(Some(reason), has_tool_calls));
+    if translated_finish_reason == Some("tool_calls") {
+        finalize_stream_tool_call_arguments(slots, &mut tool_calls)?;
+    }
     let delta = build_stream_delta(is_first_delta, content, tool_calls);
-    let finish = finish_reason.map_or(Value::Null, |_| {
-        Value::String(convert_finish_reason(finish_reason, has_tool_calls).to_owned())
-    });
+    let finish = translated_finish_reason.map_or(Value::Null, |reason| Value::String(reason.to_owned()));
 
     let logprobs = candidate
         .get("logprobsResult")
@@ -987,6 +989,42 @@ fn stream_tool_call_delta(
         return Ok(None);
     }
     Ok(Some(assemble_stream_tool_call(index, slot, first, function, thought)))
+}
+
+/// Finish executable tool calls whose optional arguments never arrived.
+///
+/// Gemini can finish a valid no-parameter call without sending `args`. OpenAI
+/// clients concatenate argument deltas, so an empty JSON object must be sent
+/// before the `tool_calls` finish reason. Existing deltas are updated in place;
+/// slots from earlier frames receive a continuation delta on the terminal
+/// frame. Non-executable finish reasons deliberately do not call this helper.
+fn finalize_stream_tool_call_arguments(slots: &mut [ToolCallSlot], tool_calls: &mut Vec<Value>) -> Result<(), String> {
+    for (index, slot) in slots.iter_mut().enumerate() {
+        if slot.emitted_args.is_some() {
+            continue;
+        }
+
+        let index_value = json!(index);
+        if let Some(delta) = tool_calls
+            .iter_mut()
+            .rfind(|call| call.get("index") == Some(&index_value))
+        {
+            let delta = delta
+                .as_object_mut()
+                .ok_or_else(|| "internal Vertex tool-call delta must be an object".to_owned())?;
+            let function = delta.entry("function").or_insert_with(|| Value::Object(Map::new()));
+            let function = function
+                .as_object_mut()
+                .ok_or_else(|| "internal Vertex tool-call function delta must be an object".to_owned())?;
+            function.insert("arguments".to_owned(), Value::String("{}".to_owned()));
+        } else {
+            let mut function = Map::new();
+            function.insert("arguments".to_owned(), Value::String("{}".to_owned()));
+            tool_calls.push(assemble_stream_tool_call(index, slot, false, function, None));
+        }
+        slot.emitted_args = Some("{}".to_owned());
+    }
+    Ok(())
 }
 
 /// Build one OpenAI streaming `tool_calls[]` object from slot fields.
@@ -1910,6 +1948,98 @@ mod tests {
         assert_ne!(id, "search");
         assert!(!id.contains("resp-s"));
         assert_eq!(tc["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn stream_no_argument_function_call_is_finalized_on_same_frame() {
+        let mut state = new_stream_state(1_700_000_000);
+        let parsed = translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"get_time"}}]},"finishReason":"STOP"}]}"#,
+        );
+
+        let choice = &parsed["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(choice["delta"]["tool_calls"][0]["function"]["name"], "get_time");
+        assert_eq!(choice["delta"]["tool_calls"][0]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn stream_no_argument_function_call_follows_late_name_fragment() {
+        let mut state = new_stream_state(1_700_000_000);
+        let parsed = translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"fc-time"}},{"functionCall":{"id":"fc-time","name":"get_time"}}]},"finishReason":"STOP"}]}"#,
+        );
+
+        let choice = &parsed["choices"][0];
+        let tool_calls = choice["delta"]["tool_calls"].as_array().unwrap();
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(tool_calls.len(), 2);
+        assert!(tool_calls[0].get("function").is_none());
+        assert_eq!(tool_calls[1]["function"]["name"], "get_time");
+        assert_eq!(tool_calls[1]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn stream_no_argument_function_call_is_finalized_on_later_terminal_frame() {
+        let mut state = new_stream_state(1_700_000_000);
+        let first = translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"fc-time","name":"get_time"}}]}}]}"#,
+        );
+        assert!(
+            first["choices"][0]["delta"]["tool_calls"][0]["function"]
+                .get("arguments")
+                .is_none()
+        );
+
+        let terminal = translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[]},"finishReason":"STOP"}]}"#,
+        );
+        let choice = &terminal["choices"][0];
+        let call = &choice["delta"]["tool_calls"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(call["index"], 0);
+        assert!(
+            call.get("id").is_none(),
+            "continuation must not repeat the tool-call id"
+        );
+        assert_eq!(call["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn stream_delayed_arguments_are_preserved_on_terminal_frame() {
+        let mut state = new_stream_state(1_700_000_000);
+        drop(translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"fc-search","name":"search"}}]}}]}"#,
+        ));
+
+        let terminal = translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"fc-search","args":{"q":"praxis"}}}]},"finishReason":"STOP"}]}"#,
+        );
+        let choice = &terminal["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(
+            choice["delta"]["tool_calls"][0]["function"]["arguments"],
+            r#"{"q":"praxis"}"#
+        );
+    }
+
+    #[test]
+    fn stream_truncated_function_call_does_not_get_empty_arguments() {
+        let mut state = new_stream_state(1_700_000_000);
+        let parsed = translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"search"}}]},"finishReason":"MAX_TOKENS"}]}"#,
+        );
+
+        let choice = &parsed["choices"][0];
+        assert_eq!(choice["finish_reason"], "length");
+        assert!(choice["delta"]["tool_calls"][0]["function"].get("arguments").is_none());
     }
 
     #[test]

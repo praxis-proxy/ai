@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::{
     Args,
+    area::CONFORMANCE_AREAS,
     model::{
         AppliedContractException, AreaStats, CoverageMode, CoverageReport, CoveredOperation, OasdiffAreaDrift,
         OasdiffAreaReport, OasdiffAreaStats, OasdiffOperationDrift, OasdiffReport, OperationKey,
@@ -42,6 +43,7 @@ pub(super) fn report_json(report: &CoverageReport, args: &Args) -> Value {
             "areas": report_areas(report),
             "include_deprecated": args.include_deprecated,
             "include_beta": args.include_beta,
+            "excluded_routes": excluded_routes(report),
         },
         "reference": reference_source_json(report),
         "area_projections": report.sources.iter().map(spec_source_json).collect::<Vec<_>>(),
@@ -85,6 +87,20 @@ fn reference_source_json(report: &CoverageReport) -> Value {
             "source_sha256": provenance.source_sha256.as_str(),
         })),
     })
+}
+
+/// Return routed path prefixes that selected areas leave out of scope.
+///
+/// These routes are neither counted nor claimed, so the published scope names them.
+fn excluded_routes(report: &CoverageReport) -> Vec<&'static str> {
+    let selected: BTreeSet<_> = report.sources.iter().map(|source| source.area_id).collect();
+    CONFORMANCE_AREAS
+        .iter()
+        .filter(|area| selected.contains(area.scope.id))
+        .flat_map(|area| area.scope.excluded_prefixes.iter().copied())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Return stable selected area labels.

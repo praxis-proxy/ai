@@ -72,4 +72,7 @@ jobs:
           PRERELEASE: ${{ steps.evidence.outputs.prerelease }}
           RELEASE_RUN_ID: ${{ inputs.release-run-id }}
           RELEASE_RUN_ATTEMPT: ${{ steps.evidence.outputs.attempt }}
+          # The tagged checkout cannot be corrected, so its report states
+          # stale blockers instead of refusing to publish them.
+          RELEASE_RECOVERY: "1"
         run: bash .github/scripts/publish-release.sh

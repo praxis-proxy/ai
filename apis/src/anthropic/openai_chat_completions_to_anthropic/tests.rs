@@ -65,6 +65,36 @@ fn supported_sampling_values_are_preserved() {
     }
 }
 
+#[test]
+fn stop_null_matches_omitted_and_strings_still_translate() {
+    let base = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+    let (omitted_bytes, _) = translate_request(&serde_json::to_vec(&base).unwrap(), "provider-model", &[]).unwrap();
+    let omitted: Value = serde_json::from_slice(&omitted_bytes).unwrap();
+    assert!(omitted.get("stop_sequences").is_none());
+
+    let mut with_null = base.clone();
+    with_null["stop"] = Value::Null;
+    let (null_bytes, _) = translate_request(&serde_json::to_vec(&with_null).unwrap(), "provider-model", &[]).unwrap();
+    let with_null_body: Value = serde_json::from_slice(&null_bytes).unwrap();
+    assert!(
+        with_null_body.get("stop_sequences").is_none(),
+        "explicit stop null must match an omitted stop field"
+    );
+
+    let mut with_string = base.clone();
+    with_string["stop"] = json!("END");
+    let (string_bytes, _) =
+        translate_request(&serde_json::to_vec(&with_string).unwrap(), "provider-model", &[]).unwrap();
+    let with_string_body: Value = serde_json::from_slice(&string_bytes).unwrap();
+    assert_eq!(with_string_body["stop_sequences"], json!(["END"]));
+
+    let mut with_array = base;
+    with_array["stop"] = json!(["a", "b"]);
+    let (array_bytes, _) = translate_request(&serde_json::to_vec(&with_array).unwrap(), "provider-model", &[]).unwrap();
+    let with_array_body: Value = serde_json::from_slice(&array_bytes).unwrap();
+    assert_eq!(with_array_body["stop_sequences"], json!(["a", "b"]));
+}
+
 #[tokio::test]
 async fn configured_version_overrides_caller_version() {
     for version in ["2023-06-01", "2026-10-21"] {

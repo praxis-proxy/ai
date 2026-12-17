@@ -62,6 +62,7 @@ Anthropic evidence.
 | `user` | omitted | Accepted only as a string, then discarded. User identity is not forwarded. |
 | `n` | omitted | The default and `n: 1` return one choice. Larger positive integers receive HTTP 400 unless the operator enables `allow_lossy_features: [multiple_choices]`, which returns one choice. |
 | `seed` | omitted | Accepted only as an integer, then discarded. This does not make generation deterministic. |
+| `stop` | `stop_sequences` | A string or array of strings keeps its existing translation. `null` or an omitted value sets no `stop_sequences`. |
 | `parallel_tool_calls: false` | `tool_choice.disable_parallel_tool_use: true` | With tools, an omitted or `auto` choice allows at most one call. A required or named tool choice selects exactly one. With no tools or a `none` choice, the restriction is already satisfied. |
 | `parallel_tool_calls: true` or omitted | provider default | Tools may run in parallel. |
 | Text content | Anthropic text block | Preserved in order. |

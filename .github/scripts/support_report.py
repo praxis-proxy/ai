@@ -16,7 +16,10 @@ independently validated:
 
 Missing live evidence is rendered as `not validated`, never omitted, so a
 release cannot quietly publish a claim it did not test. The script uses only
-the standard library and runs on a hosted runner.
+the standard library and runs on a hosted runner; the `check-blockers`
+command additionally queries the GitHub API through the authenticated `gh`
+CLI to refuse a report whose known gaps cite tracker issues that were
+already closed at the release commit.
 
 Scope is deliberately narrower than a product support matrix: it covers the
 Praxis AI gateway and the vLLM backend the qualification suite uses. Model
@@ -29,6 +32,7 @@ from collections import namedtuple
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 from datetime import datetime, timezone
 
@@ -37,8 +41,9 @@ PROFILE = "praxis-ai-release-support"
 START = "<!-- praxis:support-report:start -->"
 END = "<!-- praxis:support-report:end -->"
 # Release notes publish each translation gap's blocker verbatim, so it must
-# name a tracking issue rather than placeholder text.
-BLOCKER_ISSUE = re.compile(r"https://github\.com/praxis-proxy/(ai|praxis)/issues/[1-9][0-9]*")
+# name a tracking issue rather than placeholder text. The two capture groups
+# carry the repository name and issue number for tracker-state lookups.
+BLOCKER_ISSUE = re.compile(r"https://github\.com/praxis-proxy/(ai|praxis)/issues/([1-9][0-9]*)")
 # Migration debt: v0.11.0 was tagged with these placeholders before the issues
 # were filed. Release recovery runs this script against the tagged matrix, so
 # resolve exactly these strings to their filed issues. Do not extend this table:
@@ -588,7 +593,8 @@ def openai_scope(openai):
     """Describe what the OpenAI coverage percentage counts and leaves out.
 
     The percentage is only meaningful next to its scope: beta and deprecated
-    operations fall outside both the numerator and the denominator.
+    operations and routed paths an area leaves uncontracted fall outside both
+    the numerator and the denominator.
     """
     scope = openai.get("scope") or {}
     ignored = (openai.get("capability_coverage") or {}).get("ignored") or {}
@@ -603,6 +609,10 @@ def openai_scope(openai):
     for key in ("beta", "deprecated"):
         if scope.get("include_" + key) is False and ignored.get(key):
             excluded.append("%s %s operations" % (ignored.get(key), key))
+    routes = scope.get("excluded_routes") or []
+    if routes:
+        excluded.append("routed but unclaimed paths %s" % ", ".join(
+            "`%s`" % route for route in routes))
     if not excluded:
         return "The count covers%s %s operations." % (surface, areas)
     return "The count covers%s %s operations and excludes %s." % (
@@ -981,6 +991,101 @@ def verify(report, markdown, tag=None, sha=None):
 
 
 # -----------------------------------------------------------------------------
+# Blocker state gate
+# -----------------------------------------------------------------------------
+
+def api(endpoint):
+    """One GitHub API call through the authenticated gh CLI."""
+    try:
+        result = subprocess.run(("gh", "api", endpoint), text=True,
+                                capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        raise SystemExit("GitHub API lookup failed: gh api " + endpoint)
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip().splitlines()
+        raise SystemExit("GitHub API lookup failed: gh api %s%s"
+                         % (endpoint, ": " + detail[-1] if detail else ""))
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise SystemExit("GitHub API response is not JSON: gh api " + endpoint)
+
+
+def parse_timestamp(value):
+    """Parse a GitHub API timestamp; a naive value is read as UTC."""
+    text = str(value or "").strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise SystemExit("timestamp is not ISO 8601: %r" % value)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def gap_blockers(report):
+    """Tracker issue URLs this report's known gaps cite, deduplicated in order."""
+    urls = []
+    for gap in report.get("known_gaps") or []:
+        blocker = gap.get("blocker")
+        if blocker and BLOCKER_ISSUE.fullmatch(blocker) and blocker not in urls:
+            urls.append(blocker)
+    return urls
+
+
+def check_blockers(args):
+    """Refuse publication when a known gap's tracker was already closed.
+
+    A blocker closed at or before the release commit means the committed
+    evidence drifted from the tracker: the fix landed without the matrix or
+    the qualification limitations being updated, or the defect was
+    re-tracked elsewhere. A blocker closed after the commit stays valid for
+    this release — the fix is not in it — and is only reported. Release
+    recovery re-publishes an immutable tagged checkout, so --allow-stale
+    downgrades the failure to a warning there.
+    """
+    report = read_json(args.report)
+    if not isinstance(report, dict) or not isinstance(report.get("known_gaps"), list):
+        raise SystemExit("support report has no known gaps to check: %s" % args.report)
+    recorded = (report.get("release") or {}).get("commit")
+    if recorded and recorded != args.sha:
+        raise SystemExit("support report describes commit %s, not %s" % (recorded, args.sha))
+    commit = api("repos/%s/commits/%s" % (args.repo, args.sha))
+    if not isinstance(commit, dict):
+        raise SystemExit("release commit lookup failed: %s" % args.sha)
+    committed_at = parse_timestamp(((commit.get("commit") or {}).get("committer") or {}).get("date"))
+    blockers = gap_blockers(report)
+    stale = []
+    closed_after = []
+    for url in blockers:
+        match = BLOCKER_ISSUE.fullmatch(url)
+        issue = api("repos/praxis-proxy/%s/issues/%s" % (match.group(1), match.group(2)))
+        if not isinstance(issue, dict) or issue.get("state") not in ("open", "closed"):
+            raise SystemExit("issue lookup failed for blocker %s" % url)
+        if issue.get("state") != "closed":
+            continue
+        closed_at = parse_timestamp(issue.get("closed_at"))
+        (closed_after if closed_at > committed_at else stale).append((url, closed_at))
+    for url, _ in closed_after:
+        print("gap blocker closed after the release commit; the gap stands for this release: %s" % url)
+    if stale:
+        detail = ", ".join("%s (closed %s)" % (url, closed_at.isoformat())
+                           for url, closed_at in stale)
+        if args.allow_stale:
+            print("stale gap blockers left standing by --allow-stale: " + detail)
+        else:
+            raise SystemExit(
+                "known gaps cite blockers closed at or before the release commit: "
+                + detail + ". Update docs/conformance/translation-matrix.yaml or the "
+                "qualification limitations to an open tracker — or drop the gap if "
+                "this commit contains the fix — then re-tag and re-run the release "
+                "workflow.")
+    if not stale:
+        print("known-gap blockers: %d checked, none closed at or before the "
+              "release commit" % len(blockers))
+
+
+# -----------------------------------------------------------------------------
 # CLI
 # -----------------------------------------------------------------------------
 
@@ -1055,6 +1160,16 @@ def main(argv=None):
     verify_parser.add_argument("--tag", default=None)
     verify_parser.add_argument("--sha", default=None)
     verify_parser.set_defaults(func=verify_command)
+
+    check_parser = subparsers.add_parser(
+        "check-blockers",
+        help="refuse known gaps whose tracker issue closed before the release commit")
+    check_parser.add_argument("--report", required=True)
+    check_parser.add_argument("--repo", required=True)
+    check_parser.add_argument("--sha", required=True)
+    check_parser.add_argument("--allow-stale", action="store_true",
+                              help="report stale blockers without failing (release recovery)")
+    check_parser.set_defaults(func=check_blockers)
 
     args = parser.parse_args(argv)
     args.func(args)
