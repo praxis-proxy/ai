@@ -52,16 +52,6 @@
   filter.
 - `credential_inject`, `aws_sigv4_sign`, `azure_ad` and `gcp_adc` cannot share a
   pipeline with a `policy` filter that binds routed credentials.
-
-### Deprecated
-
-- `credential_inject`. Set provider keys with a `policy` filter after the
-  router; the
-  [provider credentials guide](https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/provider-credentials.md)
-  shows how to move each entry. FIPS builds,
-  `projected_credential_mount_base` and pipelines that also run
-  `aws_sigv4_sign`, `azure_ad` or `gcp_adc` have no replacement yet.
-
 - Support deferred request guardrails after model-aware admission and before
   endpoint picking (#2428). **Breaking:** startup and reload reject listeners
   that perform model-aware admission before selection, screen before admission,
@@ -72,6 +62,15 @@
   each semantic EPP with its `required_pool` after routing, followed by an
   unconditional, fail-closed, required destination `endpoint_selector`.
   Use uppercase `POST` on the chat endpoint.
+
+### Deprecated
+
+- `credential_inject`. Set provider keys with a `policy` filter after the
+  router; the
+  [provider credentials guide](https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/provider-credentials.md)
+  shows how to move each entry. FIPS builds,
+  `projected_credential_mount_base` and pipelines that also run
+  `aws_sigv4_sign`, `azure_ad` or `gcp_adc` have no replacement yet.
 
 ### Fixed
 
