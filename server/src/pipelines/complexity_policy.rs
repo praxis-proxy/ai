@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use praxis_core::config::{ChainRef, Condition, ConditionMatch, FailureMode, FilterEntry};
+use praxis_core::config::{ChainRef, FailureMode, FilterEntry};
 use praxis_filter::FilterError;
 use serde::Deserialize;
 
@@ -59,7 +59,7 @@ fn validate_selection_prefix(
     if entry.failure_mode != FailureMode::Closed {
         return Err("requires a fail-closed model_selection filter");
     }
-    if entry.conditions.iter().any(|condition| !stable_condition(condition)) {
+    if !entry.conditions.iter().all(super::semantic::stable_condition) {
         return Err(
             "selection conditions may contain only method/path predicates; mutable header or routing conditions can skip final verification",
         );
@@ -172,24 +172,6 @@ fn composite_filters(entry: &FilterEntry) -> Result<Vec<Vec<FilterEntry>>, Filte
         }
     }
     Ok(lists)
-}
-
-/// Only predicates whose inputs survive pre-read stamping unchanged are supported.
-fn stable_condition(condition: &Condition) -> bool {
-    let (Condition::When(predicate) | Condition::Unless(predicate)) = condition;
-    matches!(
-        predicate,
-        ConditionMatch {
-            path: _,
-            path_prefix: _,
-            methods: _,
-            grpc: None,
-            headers: None,
-            headers_present: None,
-            bound_upstream: None,
-            selected_upstream: None,
-        }
-    )
 }
 
 #[cfg(test)]
