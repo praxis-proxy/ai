@@ -2178,13 +2178,19 @@ class TestStreamingResponseValidation:
             error.body.get("error", {}).get("message", "")
         ), "error message should indicate the missing terminal event"
 
-        # The stream delivered partial content before the truncation error.
+        # The stream delivered the injected "partial" content before the error.
+        deltas = [
+            e for e in events
+            if getattr(e, "type", None) == "content_block_delta"
+        ]
+        assert deltas, "stream must deliver a content delta before the terminal error"
         assert any(
-            getattr(e, "type", None) == "content_block_delta"
-            for e in events
-        ), "stream must deliver a content delta before the terminal error"
-        # The messages/eof-without-done-stream fixture pins the exact
-        # ordered frame list, including exactly one error event.
+            getattr(d, "delta", None) and getattr(d.delta, "text", None) == "partial"
+            for d in deltas
+        ), "content delta must carry the injected 'partial' text"
+        # Exactly-one-error is pinned by the messages/eof-without-done-stream
+        # synthetic fixture's ordered frame list; pytest.raises can only
+        # observe "at least one" since the SDK stops at the first error.
 
         proxy = proxy_process.get("proxy")
         if proxy is not None:

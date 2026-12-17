@@ -30,7 +30,7 @@ use crate::{
         messages_to_chat_completions::client_stop_sequences,
         wire::{ContentBlock, MessageDeltaUsage, MessageUsage, non_cached_input_tokens},
     },
-    is_event_stream_content_type,
+    is_empty_body_response, is_event_stream_content_type,
 };
 
 // -----------------------------------------------------------------------------
@@ -631,18 +631,6 @@ fn should_arm(ctx: &HttpFilterContext<'_>) -> bool {
     }
 
     true
-}
-
-/// Whether the upstream response declares an empty body via `Content-Length: 0`.
-///
-/// Pingora treats this as a terminal header response and never calls
-/// `on_response_body`, so the filter must handle it in `on_response`.
-fn is_empty_body_response(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.response_header
-        .as_ref()
-        .and_then(|r| r.headers.get(http::header::CONTENT_LENGTH))
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v == "0")
 }
 
 /// Whether an upstream filter classified this as a streaming request.

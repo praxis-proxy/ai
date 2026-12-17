@@ -195,6 +195,13 @@ class FakeVertexGeminiHandler(BaseHTTPRequestHandler):
             if parts and "text" in parts[0]:
                 user_text = parts[0]["text"]
 
+        if "trigger empty stream" in user_text.lower():
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
         if "trigger truncated stream" in user_text.lower():
             self._send_sse_bytes(
                 b'data: {"candidates":[{"index":0,"content":{"parts":[{"text":"partial"}]}}]}\n\n'
@@ -966,6 +973,20 @@ class TestVertexGeminiChatCompletions:
             if chunk.choices
         )
         assert "must-not-leak" not in content, "frames after a stream error must not leak to the client"
+
+    def test_empty_stream_response_rejected_502(self, openai_client: OpenAI) -> None:
+        """An upstream SSE response with Content-Length: 0 is rejected 502."""
+        with pytest.raises(APIStatusError) as exc_info:
+            openai_client.chat.completions.create(
+                model="gemini-2.0-flash",
+                messages=[{"role": "user", "content": "Trigger empty stream"}],
+                stream=True,
+            )
+
+        assert exc_info.value.status_code == 502, "empty SSE stream must produce 502"
+        assert "upstream stream ended before delivering any content" in (
+            exc_info.value.body.get("error", {}).get("message", "")
+        ), "error message should describe the empty response"
 
     def test_invalid_include_usage_is_rejected(self, openai_client: OpenAI) -> None:
         """The proxy rejects an invalid include_usage type before Vertex."""

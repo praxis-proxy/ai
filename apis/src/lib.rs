@@ -99,6 +99,18 @@ pub fn is_event_stream_content_type(content_type: &str) -> bool {
         .eq_ignore_ascii_case("text/event-stream")
 }
 
+/// Whether the upstream response declares an empty body via `Content-Length: 0`.
+///
+/// Pingora treats this as a terminal header response and never calls
+/// `on_response_body`, so SSE filters must handle it in `on_response`.
+pub(crate) fn is_empty_body_response(ctx: &praxis_filter::HttpFilterContext<'_>) -> bool {
+    ctx.response_header
+        .as_ref()
+        .and_then(|r| r.headers.get(http::header::CONTENT_LENGTH))
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "0")
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------

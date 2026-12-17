@@ -295,7 +295,7 @@
           "feature": "streaming-terminal-events",
           "label": "Streaming terminates correctly",
           "status": "translated-lossy",
-          "note": "A stream that ends with the [DONE] sentinel emits the normal content_block_stop / message_delta / message_stop terminal sequence, provided no prior terminal error was emitted and the stream has not already been marked failed. Any open content blocks are closed before the terminal events. A stream that closes without [DONE] emits a terminal Anthropic error event. An upstream Content-Length: 0 response is rejected 502 in on_response before the body phase. Lossy: Anthropic's documented ping keep-alive is not emitted because the filter is a synchronous chunk-by-chunk transform with no independent timer, and the upstream Chat Completions protocol has no ping concept to forward.",
+          "note": "A stream that ends with the [DONE] sentinel emits the normal content_block_stop / message_delta / message_stop terminal sequence, provided no prior terminal error was emitted and the stream has not already been marked failed. Any open content blocks are closed before the terminal events. A stream that closes without [DONE] emits a terminal Anthropic error event. An armed SSE response with upstream Content-Length: 0 is rejected 502 in on_response before the body phase. Lossy: Anthropic's documented ping keep-alive is not emitted because the filter is a synchronous chunk-by-chunk transform with no independent timer, and the upstream Chat Completions protocol has no ping concept to forward.",
           "evidence": "apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:153-159; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:248-261; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1124-1145; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1445-1457",
           "blocker": null
         },
@@ -311,7 +311,7 @@
           "feature": "content-filter-signal",
           "label": "Content-filter / safety signal reaches the client",
           "status": "translated-lossy",
-          "note": "Neither path preserves content_filter as an Anthropic stop reason. Non-streaming rejects the untranslatable upstream success with 500; streaming emits a terminal Anthropic error and suppresses subsequent deltas and message_stop. It does not silently map the outcome to end_turn.",
+          "note": "Neither path preserves content_filter as an Anthropic stop reason. A finite rejection returns HTTP 500 only when it fails before the response headers are committed to the client; after commit, the proxy aborts the body and the client sees a connection error or an incomplete response. Streaming emits a terminal Anthropic error and suppresses subsequent deltas and message_stop. It does not silently map the outcome to end_turn.",
           "evidence": "apis/src/anthropic/messages_to_chat_completions/response.rs:123-126; apis/src/anthropic/messages_to_chat_completions/mod.rs:408-419; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:624-645; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1375-1417",
           "blocker": null
         },
@@ -741,8 +741,8 @@
           "feature": "streaming-terminal-events",
           "label": "Streaming terminates correctly",
           "status": "translated",
-          "note": "Gemini never sends [DONE]; it is synthesized proxy-side on a clean finish only, and a provider-sent [DONE] is swallowed.",
-          "evidence": "apis/src/vertex/gemini/mod.rs:377-386; apis/src/vertex/gemini/mod.rs:428-434",
+          "note": "Gemini never sends [DONE]; it is synthesized proxy-side on a clean finish only, and a provider-sent [DONE] is swallowed. An armed SSE response with upstream Content-Length: 0 is rejected 502 in on_response before the body phase.",
+          "evidence": "apis/src/vertex/gemini/mod.rs:267-277; apis/src/vertex/gemini/mod.rs:377-386; apis/src/vertex/gemini/mod.rs:428-434",
           "blocker": null
         },
         {
