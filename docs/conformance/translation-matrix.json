@@ -328,7 +328,7 @@
           "label": "Prompt-cache token accounting",
           "status": "translated",
           "note": "prompt_tokens_details.cached_tokens maps to cache_read_input_tokens and prompt_tokens_details.cache_write_tokens maps to cache_creation_input_tokens on the finite response, message_start, and the terminal message_delta. input_tokens excludes both counts. A counter absent upstream stays null.",
-          "evidence": "apis/src/anthropic/wire.rs:201-251; apis/src/anthropic/messages_to_chat_completions/response.rs:309-333; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:797-813; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1203-1231",
+          "evidence": "apis/src/anthropic/wire.rs:201-251; apis/src/anthropic/messages_to_chat_completions/response.rs:309-333; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:822-838; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1228-1256",
           "blocker": null
         },
         {
@@ -336,7 +336,7 @@
           "label": "Reasoning / thinking content",
           "status": "translated-lossy",
           "note": "Upstream message reasoning (the vLLM `reasoning` field, falling back to the deprecated `reasoning_content` alias) is surfaced as a leading Anthropic thinking block on both the finite and the streaming path, so billed reasoning output stays visible. The translated block has an empty signature, which the native Anthropic API rejects. On a translated route, replay maps unsigned assistant thinking to Chat `reasoning` without requiring an opt-in. The finite path rejects non-string reasoning and non-null `refusal` fields with a 500. A non-null streaming `delta.refusal` emits a terminal Anthropic error.",
-          "evidence": "apis/src/anthropic/messages_to_chat_completions/request.rs:1041-1045; apis/src/anthropic/messages_to_chat_completions/request.rs:1614-1622; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1262-1320",
+          "evidence": "apis/src/anthropic/messages_to_chat_completions/request.rs:1041-1045; apis/src/anthropic/messages_to_chat_completions/request.rs:1614-1622; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1287-1345",
           "blocker": null
         },
         {
@@ -606,10 +606,10 @@
         {
           "feature": "unsupported-operations",
           "label": "Unsupported operations on a supported path",
-          "status": "dropped",
-          "note": "The GET /v1/responses WebSocket upgrade is positively classified as Responses traffic, and POST /v1/responses/compact is too unless openai_responses_compact is in the chain to answer it locally. The translator passes anything that is not POST /v1/responses through untouched, so both reach a Chat-Completions-only backend verbatim. No guard says \"this Responses operation has no Chat Completions translation\". Accounts for 9 of the 10 templates the OpenResponses manifest marks inapplicable.",
-          "evidence": "apis/src/classifier/mod.rs:116-118; apis/src/openai/responses/responses_to_chat_completions/mod.rs:853-856; apis/src/openai/responses/routes/mod.rs:200-208; apis/src/openai/responses/routes/mod.rs:256-264; apis/src/openai/responses/compact/mod.rs:415-599",
-          "blocker": "https://github.com/praxis-proxy/ai/issues/2049"
+          "status": "rejected",
+          "note": "The translator rejects any Responses HTTP operation other than createResponse that reaches it, returning a 400 with an OpenAI-shaped error naming the operation, and WebSocket upgrades never reach it. An operation an earlier filter answers first (e.g. openai_responses_store serving cancel/get/delete/input_items where configured) is not seen by the translator. How each pipeline routes or refuses WebSocket upgrades is config-specific; see docs/filters/apis/openai_responses_to_chat_completions.md.",
+          "evidence": "apis/src/openai/responses/responses_to_chat_completions/mod.rs:927-929; apis/src/openai/responses/responses_to_chat_completions/mod.rs:1249-1291",
+          "blocker": null
         },
         {
           "feature": "error-envelope",
@@ -1322,10 +1322,10 @@
     }
   ],
   "status_totals": {
-    "dropped": 10,
+    "dropped": 9,
     "n-a": 10,
     "passthrough": 21,
-    "rejected": 20,
+    "rejected": 21,
     "translated": 44,
     "translated-lossy": 25
   }
