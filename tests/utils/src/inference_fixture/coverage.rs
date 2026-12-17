@@ -2280,7 +2280,7 @@ mod tests {
                     "Replay covers the private Chat tool shape. You.com optional result fields are covered by tests/integration/sdk/test_you_web_search.py through buffered and streaming OpenAI and Anthropic proxy loops; independent search callouts are outside the one-exchange replay model.",
                 ),
                 "model_selection.respect_client" => Some(
-                    "This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. Production classifier and cancellation coverage are pending.",
+                    "This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. The optional native producer has separate real-model, executor-cancellation and joined HTTP example tests; those are not provider wire recordings.",
                 ),
                 "responses.native.request" => Some(
                     "Native request ordering also has controlled local Files API and SDK evidence; independent file callouts are outside the one-exchange replay model.",

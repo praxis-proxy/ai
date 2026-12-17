@@ -1,0 +1,98 @@
+# Complexity policy over published models
+#
+# Map trusted complexity evidence to a residency-permitted published model.
+# The included overlay is a controlled publication fixture, not a MaaS catalog.
+# Mount the pinned ModelCar before starting. See docs/guides/embedded-classifier.md.
+#
+# Usage:
+#   cargo run -p praxis-ai-proxy --no-default-features --features llmd-semantic-classifier -- -c examples/configs/embedded-classifier.yaml
+
+listeners:
+  - name: inference
+    address: "127.0.0.1:8080"
+    filter_chains: [inference]
+
+filter_chains:
+  - name: inference
+    filters:
+      - filter: static_response
+        conditions:
+          - when:
+              path: /v1/chat/completions
+          - unless:
+              methods: [POST]
+        status: 405
+        headers:
+          - name: Allow
+            value: POST
+      - filter: static_response
+        conditions:
+          - unless:
+              path: /v1/chat/completions
+        status: 404
+      - filter: semantic_classifier
+        conditions:
+          - when: {methods: [POST], path: /v1/chat/completions}
+        model_dir: /models/complexity
+        expected_digest: blake3:d6a7f9582d3af81a88673f53c9512427c6d13c35f9fc93ec574840d4841cf995
+        workers: 4
+        queue_bound: 4
+        timeout_ms: 100
+        context_completeness: unspecified
+      - filter: model_selection
+        conditions:
+          - when:
+              methods: [POST]
+              path: /v1/chat/completions
+        mode: auto_route
+        complexity_policy:
+          revision: example-policy-1
+          overlay_file: examples/configs/data/complexity-routing-overlay.json
+          expected_overlay_scope:
+            network: semantic-demo
+            gateway: gateway
+            namespace: models
+            local_site: eu
+          allowed_sites: [eu]
+          classifier:
+            classifier_id: complexity
+            model_revision: c5f55ef419d268ba843c544dc00988d1e9878044
+            tokenizer_revision: c5f55ef419d268ba843c544dc00988d1e9878044
+            taxonomy_revision: scr-default-anchors-v1
+            score_semantics: llmd-anchor-cosine-f32-v1
+          # Demonstration only: qualify real policy margins against model-quality data.
+          mappings:
+            SIMPLE: {model: small-model, min_margin: 0.0}
+            REASONING: {model: reasoning-model, min_margin: 0.0}
+          on_failure:
+            unmapped_label: {action: fallback, model: small-model}
+            low_margin: {action: fallback, model: small-model}
+            overload: {action: reject, status: 503}
+            unavailable: {action: reject, status: 503}
+      # Production: model-aware authorization/quota and guardrails go here.
+      - filter: intelligent_route
+        conditions:
+          - when:
+              methods: [POST]
+              path: /v1/chat/completions
+        reload: {enabled: false}
+        model_header: X-Gateway-Model-Name
+        overlay_file: examples/configs/data/complexity-routing-overlay.json
+        expected_overlay_scope:
+          network: semantic-demo
+          gateway: gateway
+          namespace: models
+          local_site: eu
+        # Use whole-pipeline reload for coordinated policy/catalog updates.
+        clusters: [small, reasoning, remote]
+      - filter: load_balancer
+        clusters:
+          - name: small
+            endpoints: ["127.0.0.1:3000"]
+          - name: reasoning
+            endpoints: ["127.0.0.1:3001"]
+          - name: remote
+            endpoints: ["127.0.0.1:3002"]
+
+insecure_options:
+  allow_private_endpoints: true

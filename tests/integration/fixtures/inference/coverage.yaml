@@ -22,7 +22,7 @@ features:
     scopes:
       - model_selection
     status: synthetic_only
-    reason: This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. Production classifier and cancellation coverage are pending.
+    reason: This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. The optional native producer has separate real-model, executor-cancellation and joined HTTP example tests; those are not provider wire recordings.
     scenarios:
       - routing/respect-client
     providers:

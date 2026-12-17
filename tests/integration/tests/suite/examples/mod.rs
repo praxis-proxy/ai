@@ -5,6 +5,8 @@
 
 #[cfg(feature = "complexity-policy")]
 mod complexity_policy;
+#[cfg(feature = "llmd-semantic-classifier")]
+mod embedded_classifier;
 mod operation_classifier;
 mod test_utils;
 #[expect(unreachable_pub)]
