@@ -275,9 +275,9 @@ pub(crate) fn is_memory_database_url(database_url: &str) -> bool {
         .unwrap_or_else(|| database_url.trim());
     let (database, query) = url.split_once('?').unwrap_or((url, ""));
     let database = percent_decode_str(database).decode_utf8_lossy();
-    // Empty path (`sqlite://`, `sqlite://?mode=rwc`) and memdb/memory URLs are
-    // process-local; pin them to one connection like `:memory:` so a pool cannot
-    // observe a different empty DB and so reload identity ignores pool noise.
+    // Empty path (`sqlite://`, `sqlite://?mode=rwc`) and private memory/memdb URLs
+    // are connection-local; pin them to one connection like `:memory:`. Absolute
+    // memdb names are shared across connections, so they stay multi-connection.
     // A bare empty string is not a URL.
     if database.is_empty() {
         return !database_url.trim().is_empty();
@@ -285,10 +285,23 @@ pub(crate) fn is_memory_database_url(database_url: &str) -> bool {
     if matches!(database.as_ref(), ":memory:" | "file::memory:") {
         return true;
     }
-    query.split('&').any(|param| {
+    let mut memory_mode = false;
+    let mut last_vfs = None;
+    for param in query.split('&') {
         let param = percent_decode_str(param).decode_utf8_lossy();
-        param.eq_ignore_ascii_case("mode=memory") || param.eq_ignore_ascii_case("vfs=memdb")
-    })
+        let Some((key, value)) = param.split_once('=') else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("mode") && value.eq_ignore_ascii_case("memory") {
+            memory_mode = true;
+        } else if key.eq_ignore_ascii_case("vfs") {
+            last_vfs = Some(value.to_ascii_lowercase());
+        }
+    }
+    if memory_mode {
+        return true;
+    }
+    last_vfs.as_deref() == Some("memdb") && !std::path::Path::new(database.as_ref()).is_absolute()
 }
 
 /// Fetch column names for a `SQLite` table via `PRAGMA table_info`.
@@ -3539,18 +3552,33 @@ mod tests {
     }
 
     #[test]
-    fn empty_sqlite_path_and_memdb_are_single_connection() {
-        for url in [
-            "sqlite://",
-            "sqlite://?mode=rwc",
-            "sqlite://private?vfs=memdb",
-            "sqlite:///tmp/praxis-absolute-memdb?vfs=memdb",
-        ] {
+    fn empty_sqlite_path_and_relative_memdb_are_single_connection() {
+        for url in ["sqlite://", "sqlite://?mode=rwc", "sqlite://private?vfs=memdb"] {
             assert!(
                 is_memory_database_url(url),
-                "process-local SQLite URL must pin one connection: {url}"
+                "connection-private SQLite URL must pin one connection: {url}"
             );
         }
+        assert!(
+            !is_memory_database_url("sqlite:///tmp/praxis-absolute-memdb?vfs=memdb"),
+            "absolute memdb names are shared across connections"
+        );
+    }
+
+    #[test]
+    fn vfs_query_uses_final_parameter_value() {
+        assert!(
+            !is_memory_database_url("sqlite:///tmp/disposable.db?vfs=memdb&vfs=unix"),
+            "final vfs=unix must keep file-backed handling"
+        );
+        assert!(
+            is_memory_database_url("sqlite://private?vfs=unix&vfs=memdb"),
+            "final vfs=memdb on a relative name must stay single-connection"
+        );
+        assert!(
+            !is_memory_database_url("sqlite:///tmp/shared?vfs=unix&vfs=memdb"),
+            "final vfs=memdb on an absolute name stays multi-connection"
+        );
     }
 
     // -------------------------------------------------------------------------

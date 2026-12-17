@@ -440,8 +440,10 @@ fn files_store_ref(filter_config: &serde_yaml::Value) -> Result<StoreRef, Filter
 
 /// Remove accepted no-op `PostgreSQL` fields before dispatching to SQLite.
 ///
-/// Also folds SQLite table-name spellings to ASCII lowercase so standalone and
-/// combined configs share one factory `effective_key`.
+/// Table-name ASCII case is left untouched here so coalesce can prefer an
+/// exact `conversations_table` spelling when case-fold makes a second
+/// Responses listener eligible. The SQLite factory `effective_key` and
+/// [`combined_config`] fold spellings for pool identity.
 fn normalize_sqlite_factory_config(backend: &str, config: &mut Value) {
     if backend != "sqlite" {
         return;
@@ -459,12 +461,6 @@ fn normalize_sqlite_factory_config(backend: &str, config: &mut Value) {
             object.remove(field);
         }
     }
-    // Standalone Responses refs and combined coalesce must agree on identity;
-    // only the combined path used to lowercase, which split pools on reload.
-    ascii_lowercase_table_fields(
-        object,
-        &["responses_table", "conversations_table", "items_table", "files_table"],
-    );
 }
 
 /// Resolve an injected backend factory for one reference.
@@ -536,9 +532,11 @@ fn validate_objects(name: &str, first: &[SchemaObject], second: &[SchemaObject])
 
 /// Form a combined table set only when non-table identities also match.
 ///
-/// `conversations_table` values that differ only by ASCII case identify the
-/// same SQLite table, so they still coalesce (private in-memory SQLite would
-/// otherwise allocate two databases for one logical conversation).
+/// On SQLite, `conversations_table` values that differ only by ASCII case
+/// identify the same table, so they still coalesce (private in-memory SQLite
+/// would otherwise allocate two databases for one logical conversation). Other
+/// backends keep exact spelling — `PostgreSQL` store configs require lowercase
+/// identifiers, so ASCII-fold match/rewrite must not apply outside SQLite.
 ///
 /// Schema-object collisions are not checked here. Speculative pairings still
 /// participate in candidate enumeration so ambiguous topologies stay
@@ -556,8 +554,10 @@ fn combined_config(
     let Some(factory) = factories.get(response.backend_id.as_ref()).copied() else {
         return Ok(None);
     };
+    let fold_ascii_case = response.backend_id.as_ref() == "sqlite";
     if connection_key(response, factory)? != connection_key(conversation, factory)?
         || !same_conversations_table(
+            fold_ascii_case,
             response.config.get("conversations_table"),
             conversation.config.get("conversations_table"),
         )
@@ -571,13 +571,18 @@ fn combined_config(
     let Some(object) = combined.as_object_mut() else {
         return Ok(None);
     };
-    // Fold so ASCII case-only spellings share one SQLite effective_key.
-    ascii_lowercase_table_fields(object, &["responses_table", "conversations_table"]);
-    object.insert("items_table".to_owned(), ascii_lowercase_value(items_value));
+    if fold_ascii_case {
+        // Fold so ASCII case-only spellings share one SQLite effective_key.
+        ascii_lowercase_table_fields(object, &["responses_table", "conversations_table"]);
+        object.insert("items_table".to_owned(), ascii_lowercase_value(items_value));
+    } else {
+        object.insert("items_table".to_owned(), items_value.clone());
+    }
     Ok(Some(combined))
 }
 
 /// Lowercase string table-name fields in place; leave non-strings untouched.
+#[cfg(feature = "openai-conversations")]
 fn ascii_lowercase_table_fields(object: &mut serde_json::Map<String, Value>, fields: &[&str]) {
     for field in fields {
         if let Some(name) = object.get(*field).and_then(Value::as_str) {
@@ -600,13 +605,25 @@ fn ascii_lowercase_value(value: &Value) -> Value {
 
 /// True when both values name the same conversation table for coalescing.
 ///
-/// Strings use ASCII case folding so private-memory SQLite refs that differ
-/// only by case still share a backend. Non-strings keep exact [`Value`] equality.
+/// When `fold_ascii_case` is set (SQLite), strings match ignoring ASCII case so
+/// private-memory refs that differ only by case still share a backend. Other
+/// backends compare spellings exactly. Non-strings keep exact [`Value`] equality.
 #[cfg(feature = "openai-conversations")]
-fn same_conversations_table(left: Option<&Value>, right: Option<&Value>) -> bool {
+fn same_conversations_table(fold_ascii_case: bool, left: Option<&Value>, right: Option<&Value>) -> bool {
     match (left.and_then(Value::as_str), right.and_then(Value::as_str)) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (Some(a), Some(b)) if fold_ascii_case => a.eq_ignore_ascii_case(b),
+        (Some(a), Some(b)) => a == b,
         _ => left == right,
+    }
+}
+
+/// True when conversation table names match with exact ASCII case (or both absent).
+#[cfg(feature = "openai-conversations")]
+fn exact_conversations_table(left: Option<&Value>, right: Option<&Value>) -> bool {
+    match (left.and_then(Value::as_str), right.and_then(Value::as_str)) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -623,6 +640,11 @@ struct CombinedCandidate {
     effective: EffectiveConfigKey,
     /// Combined factory configuration.
     config: Value,
+    /// True when `conversations_table` matched with exact ASCII case.
+    ///
+    /// Case-folded pairing can make a second Responses listener eligible. Prefer
+    /// an exact spelling so an unambiguous exact binding is not dropped.
+    exact_conversations_table: bool,
 }
 
 /// Find references with one registry name across every plan.
@@ -663,6 +685,10 @@ fn combined_candidates<P: AsRef<[StoreRef]>>(
                     backend_id: Arc::clone(&response_ref.backend_id),
                     effective,
                     config,
+                    exact_conversations_table: exact_conversations_table(
+                        response_ref.config.get("conversations_table"),
+                        conversation_ref.config.get("conversations_table"),
+                    ),
                 });
             }
         }
@@ -670,20 +696,34 @@ fn combined_candidates<P: AsRef<[StoreRef]>>(
     Ok(candidates)
 }
 
-/// Select a pairing only when all candidates imply the same combined key.
+/// Select a pairing only when all preferred candidates imply the same combined key.
+///
+/// Prefer exact `conversations_table` spellings on both Responses and Conversations
+/// when any exist, so case-folded extras cannot erase unambiguous exact pairs
+/// (including two exact pairs that differ only by ASCII case).
 #[cfg(feature = "openai-conversations")]
 fn selected_candidate<'a>(
     candidates: &'a [CombinedCandidate],
     location: StoreRefLocation,
     name: &str,
 ) -> Option<&'a CombinedCandidate> {
-    let mut eligible = candidates.iter().filter(|candidate| match name {
-        DEFAULT_STORE_NAME => candidate.response == location,
-        CONVERSATIONS_STORE_NAME => candidate.conversation == location,
-        _ => false,
-    });
-    let first = eligible.next()?;
-    eligible
+    let eligible: Vec<&'a CombinedCandidate> = candidates
+        .iter()
+        .filter(|candidate| match name {
+            DEFAULT_STORE_NAME => candidate.response == location,
+            CONVERSATIONS_STORE_NAME => candidate.conversation == location,
+            _ => false,
+        })
+        .collect();
+    let exact: Vec<_> = eligible
+        .iter()
+        .copied()
+        .filter(|candidate| candidate.exact_conversations_table)
+        .collect();
+    let preferred = if exact.is_empty() { eligible } else { exact };
+    let mut preferred = preferred.into_iter();
+    let first = preferred.next()?;
+    preferred
         .all(|candidate| candidate.backend_id == first.backend_id && candidate.effective == first.effective)
         .then_some(first)
 }
@@ -1120,7 +1160,10 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_normalization_folds_ascii_table_name_case() {
+    fn sqlite_normalization_preserves_table_name_case() {
+        // Discovery must keep operator spellings so exact Conversations binding
+        // preference can distinguish case-only Responses extras; folding lives
+        // in effective_key / combined_config.
         let mut config = json!({
             "database_url": "sqlite::memory:",
             "responses_table": "Responses",
@@ -1128,17 +1171,9 @@ mod tests {
             "items_table": "Items",
             "files_table": "Files",
         });
+        let before = config.clone();
         normalize_sqlite_factory_config("sqlite", &mut config);
-        assert_eq!(
-            config,
-            json!({
-                "database_url": "sqlite::memory:",
-                "responses_table": "responses",
-                "conversations_table": "conversations",
-                "items_table": "items",
-                "files_table": "files",
-            })
-        );
+        assert_eq!(config, before);
     }
 
     #[test]
@@ -1237,13 +1272,56 @@ mod tests {
         assert_eq!(plans[0][0].config["conversations_table"], "conversations");
         assert_eq!(plans[0][0].config["items_table"], "items");
         assert!(same_conversations_table(
+            true,
             Some(&json!("conversations")),
             Some(&json!("CONVERSATIONS"))
         ));
         assert!(!same_conversations_table(
+            true,
             Some(&json!("conversations")),
             Some(&json!("other_conversations"))
         ));
+        assert!(!same_conversations_table(
+            false,
+            Some(&json!("conversations")),
+            Some(&json!("CONVERSATIONS"))
+        ));
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn postgres_case_only_conversations_table_does_not_coalesce() {
+        // Non-SQLite backends must not ASCII-fold pair or lowercase-rewrite tables.
+        let mut response = postgres_reference(DEFAULT_STORE_NAME, "postgres://u:p@127.0.0.1/db");
+        response.config["responses_table"] = json!("responses");
+        response.config["conversations_table"] = json!("conversations");
+        let mut conversation = postgres_reference(CONVERSATIONS_STORE_NAME, "postgres://u:p@127.0.0.1/db");
+        conversation.config["conversations_table"] = json!("CONVERSATIONS");
+        conversation.config["items_table"] = json!("items");
+        let mut plans = vec![vec![response, conversation]];
+        let promoted = coalesce_compatible_filter_refs(&mut plans, &factories()).expect("postgres refs");
+        assert!(promoted.is_empty(), "case-only postgres tables must not coalesce");
+        assert_eq!(plans[0][0].config["conversations_table"], "conversations");
+        assert_eq!(plans[0][1].config["conversations_table"], "CONVERSATIONS");
+        assert!(plans[0][0].config.get("items_table").is_none());
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn postgres_exact_conversations_table_still_coalesces() {
+        let mut response = postgres_reference(DEFAULT_STORE_NAME, "postgres://u:p@127.0.0.1/db");
+        response.config["responses_table"] = json!("Responses");
+        response.config["conversations_table"] = json!("Conversations");
+        let mut conversation = postgres_reference(CONVERSATIONS_STORE_NAME, "postgres://u:p@127.0.0.1/db");
+        conversation.config["conversations_table"] = json!("Conversations");
+        conversation.config["items_table"] = json!("Items");
+        let mut plans = vec![vec![response, conversation]];
+        let promoted = coalesce_compatible_filter_refs(&mut plans, &factories()).expect("exact postgres");
+        assert_eq!(promoted.len(), 2);
+        assert_eq!(plans[0][0].config, plans[0][1].config);
+        assert_eq!(plans[0][0].config["responses_table"], "Responses");
+        assert_eq!(plans[0][0].config["conversations_table"], "Conversations");
+        assert_eq!(plans[0][0].config["items_table"], "Items");
     }
 
     #[cfg(feature = "openai-conversations")]
@@ -1271,6 +1349,114 @@ mod tests {
         assert_eq!(plans[0][0].config["responses_table"], "responses");
         assert_eq!(plans[0][0].config["conversations_table"], "conversations");
         assert_eq!(plans[0][0].config["items_table"], "items");
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn exact_conversations_table_binding_wins_over_case_folded_extra_responses() {
+        // Exact Conversations↔Responses binding must stay promoted when a second
+        // Responses listener becomes case-fold eligible but uses another Responses table.
+        let mut responses_exact = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        responses_exact.config["responses_table"] = json!("responses_a");
+        responses_exact.config["conversations_table"] = json!("conversations");
+        let mut responses_case = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        responses_case.config["responses_table"] = json!("responses_b");
+        responses_case.config["conversations_table"] = json!("CONVERSATIONS");
+        let mut conversation = reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:");
+        conversation.config["conversations_table"] = json!("conversations");
+        conversation.config["items_table"] = json!("items");
+        let mut plans = vec![vec![responses_exact, conversation.clone()], vec![responses_case]];
+        let promoted = coalesce_compatible_filter_refs(&mut plans, &factories()).expect("exact binding");
+        assert_eq!(
+            promoted.len(),
+            2,
+            "only the exact Conversations↔Responses pair promotes"
+        );
+        assert_eq!(plans[0][0].config, plans[0][1].config);
+        assert_eq!(plans[0][0].config["responses_table"], "responses_a");
+        assert_eq!(plans[0][0].config["conversations_table"], "conversations");
+        assert_eq!(
+            plans[1][0].config.get("items_table"),
+            None,
+            "case-folded extra Responses listener must stay unpromoted"
+        );
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn discovery_preserves_exact_binding_over_case_folded_extra_responses() {
+        // normalize must keep spellings so exact preference survives discovery.
+        let yaml = |body: &str| serde_yaml::from_str(body).expect("filter yaml");
+        let responses_exact = response_store_ref(&yaml(
+            "backend: sqlite\ndatabase_url: 'sqlite::memory:'\nresponses_table: responses_a\nconversations_table: conversations\n",
+        ))
+        .expect("exact responses");
+        let responses_case = response_store_ref(&yaml(
+            "backend: sqlite\ndatabase_url: 'sqlite::memory:'\nresponses_table: responses_b\nconversations_table: CONVERSATIONS\n",
+        ))
+        .expect("case responses");
+        let conversation = conversations_store_ref(&yaml(
+            "backend: sqlite\ndatabase_url: 'sqlite::memory:'\nconversations_table: conversations\nitems_table: items\n",
+        ))
+        .expect("conversations");
+        assert_eq!(responses_case.config["conversations_table"], "CONVERSATIONS");
+        let mut plans = vec![vec![responses_exact, conversation], vec![responses_case]];
+        let promoted = coalesce_compatible_filter_refs(&mut plans, &factories()).expect("exact binding");
+        assert_eq!(promoted.len(), 2);
+        assert_eq!(plans[0][0].config["responses_table"], "responses_a");
+        assert!(plans[1][0].config.get("items_table").is_none());
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn exact_pairings_on_both_sides_survive_case_only_siblings() {
+        // Two exact pairs that differ only by ASCII case must both promote;
+        // Responses-side preference is required so B does not latch onto A.
+        let mut responses_a = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        responses_a.config["responses_table"] = json!("responses_a");
+        responses_a.config["conversations_table"] = json!("conversations");
+        let mut conversation_a = reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:");
+        conversation_a.config["conversations_table"] = json!("conversations");
+        conversation_a.config["items_table"] = json!("items");
+        let mut responses_b = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        responses_b.config["responses_table"] = json!("responses_b");
+        responses_b.config["conversations_table"] = json!("CONVERSATIONS");
+        let mut conversation_b = reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:");
+        conversation_b.config["conversations_table"] = json!("CONVERSATIONS");
+        conversation_b.config["items_table"] = json!("items");
+        let mut plans = vec![vec![responses_a, conversation_a], vec![responses_b, conversation_b]];
+        let promoted = coalesce_compatible_filter_refs(&mut plans, &factories()).expect("exact pairs");
+        assert_eq!(promoted.len(), 4, "both exact pairs must promote");
+        assert_eq!(plans[0][0].config, plans[0][1].config);
+        assert_eq!(plans[1][0].config, plans[1][1].config);
+        assert_eq!(plans[0][0].config["responses_table"], "responses_a");
+        assert_eq!(plans[1][0].config["responses_table"], "responses_b");
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn responses_prefers_exact_conversations_over_case_folded_extra() {
+        // One Responses + exact Conversations must stay promoted when a second
+        // Conversations listener is only case-fold eligible with a different items table.
+        let mut responses = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        responses.config["responses_table"] = json!("responses");
+        responses.config["conversations_table"] = json!("conversations");
+        let mut conversation_exact = reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:");
+        conversation_exact.config["conversations_table"] = json!("conversations");
+        conversation_exact.config["items_table"] = json!("items_a");
+        let mut conversation_case = reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:");
+        conversation_case.config["conversations_table"] = json!("CONVERSATIONS");
+        conversation_case.config["items_table"] = json!("items_b");
+        let mut plans = vec![vec![responses, conversation_exact], vec![conversation_case]];
+        let promoted = coalesce_compatible_filter_refs(&mut plans, &factories()).expect("exact pair");
+        assert_eq!(promoted.len(), 2);
+        assert_eq!(plans[0][0].config, plans[0][1].config);
+        assert_eq!(plans[0][0].config["items_table"], "items_a");
+        assert_eq!(plans[1][0].config.get("items_table"), Some(&json!("items_b")));
+        assert!(
+            plans[1][0].config.get("responses_table").is_none(),
+            "case-folded Conversations must stay unpromoted"
+        );
     }
 
     #[cfg(feature = "openai-conversations")]
@@ -1368,17 +1554,54 @@ mod tests {
         }
     }
 
-    /// Borrow the offline factory by its backend id.
-    fn factories() -> HashMap<&'static str, &'static dyn StoreBackendFactory> {
-        let factory: &dyn StoreBackendFactory = &TestFactory;
-        HashMap::from([("sqlite", factory)])
+    /// Offline postgres factory: same keying as [`TestFactory`], distinct backend id.
+    struct PostgresTestFactory;
+
+    #[async_trait]
+    impl StoreBackendFactory for PostgresTestFactory {
+        fn backend_id(&self) -> &str {
+            "postgres"
+        }
+
+        fn effective_key(&self, config: &Value) -> Result<EffectiveConfigKey, BackendError> {
+            TestFactory.effective_key(config)
+        }
+
+        fn schema_objects(&self, config: &Value) -> Result<Option<Vec<SchemaObject>>, BackendError> {
+            TestFactory.schema_objects(config)
+        }
+
+        fn namespace_key(&self, config: &Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
+            TestFactory.namespace_key(config)
+        }
+
+        async fn build(&self, config: &Value) -> Result<ProvisionedBackend, BackendError> {
+            TestFactory.build(config).await
+        }
     }
 
-    /// Minimal lifecycle reference for offline tests.
+    /// Borrow the offline factories by backend id.
+    fn factories() -> HashMap<&'static str, &'static dyn StoreBackendFactory> {
+        let sqlite: &dyn StoreBackendFactory = &TestFactory;
+        let postgres: &dyn StoreBackendFactory = &PostgresTestFactory;
+        HashMap::from([("sqlite", sqlite), ("postgres", postgres)])
+    }
+
+    /// Minimal lifecycle reference for offline SQLite tests.
     fn reference(name: &str, url: &str) -> StoreRef {
         StoreRef {
             name: Arc::from(name),
             backend_id: Arc::from("sqlite"),
+            config: json!({"database_url": url}),
+        }
+    }
+
+    /// Minimal lifecycle reference for offline `PostgreSQL` coalesce tests.
+    #[cfg(feature = "openai-conversations")]
+    fn postgres_reference(name: &str, url: &str) -> StoreRef {
+        StoreRef {
+            name: Arc::from(name),
+            backend_id: Arc::from("postgres"),
             config: json!({"database_url": url}),
         }
     }

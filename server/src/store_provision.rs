@@ -172,11 +172,12 @@ fn same_filter_identity(
     Ok(factory.effective_key(&active_config)? == factory.effective_key(&candidate_config)?)
 }
 
-/// Whether a store reference targets process-private SQLite state.
+/// Whether a store reference targets connection-private SQLite state.
 ///
 /// Covers classic in-memory URLs, empty temporary databases, `mode=memory`,
-/// and every `vfs=memdb` form (relative or absolute). Replacing those pools
-/// on reload drops the only live connection(s) that hold the data.
+/// and relative `vfs=memdb` names. Absolute memdb URLs are process-local but
+/// shared across connections, so a successor pool can open while the active
+/// lease still holds the database. `vfs` follows last-wins query semantics.
 #[cfg(feature = "openai-conversations")]
 fn is_private_sqlite(store_ref: &StoreRef) -> bool {
     sqlite_database_url(store_ref).is_some_and(|url| {
@@ -185,10 +186,23 @@ fn is_private_sqlite(store_ref: &StoreRef) -> bool {
         if database.is_empty() || matches!(database.as_ref(), ":memory:" | "file::memory:") {
             return true;
         }
-        query.split('&').any(|parameter| {
+        let mut memory_mode = false;
+        let mut last_vfs = None;
+        for parameter in query.split('&') {
             let parameter = percent_decode_str(parameter).decode_utf8_lossy();
-            parameter.eq_ignore_ascii_case("mode=memory") || parameter.eq_ignore_ascii_case("vfs=memdb")
-        })
+            let Some((key, value)) = parameter.split_once('=') else {
+                continue;
+            };
+            if key.eq_ignore_ascii_case("mode") && value.eq_ignore_ascii_case("memory") {
+                memory_mode = true;
+            } else if key.eq_ignore_ascii_case("vfs") {
+                last_vfs = Some(value.to_ascii_lowercase());
+            }
+        }
+        if memory_mode {
+            return true;
+        }
+        last_vfs.as_deref() == Some("memdb") && !std::path::Path::new(database.as_ref()).is_absolute()
     })
 }
 
@@ -2471,7 +2485,7 @@ filter_chains:
             "sqlite://",
             "sqlite://?mode=rwc",
             "sqlite://private?vfs=memdb",
-            "sqlite:///tmp/praxis-absolute-memdb?vfs=memdb",
+            "sqlite://private?vfs=unix&vfs=memdb",
         ] {
             let store_ref = StoreRef {
                 name: Arc::from(DEFAULT_STORE_NAME),
@@ -2479,6 +2493,20 @@ filter_chains:
                 config: json!({ "database_url": database_url }),
             };
             assert!(is_private_sqlite(&store_ref), "private URL: {database_url}");
+        }
+        for database_url in [
+            "sqlite:///tmp/praxis-absolute-memdb?vfs=memdb",
+            "sqlite:///tmp/disposable.db?vfs=memdb&vfs=unix",
+        ] {
+            let store_ref = StoreRef {
+                name: Arc::from(DEFAULT_STORE_NAME),
+                backend_id: Arc::from("sqlite"),
+                config: json!({ "database_url": database_url }),
+            };
+            assert!(
+                !is_private_sqlite(&store_ref),
+                "shared/file-backed URL must not force a private restart: {database_url}"
+            );
         }
         let database_url = "sqlite::memory:?cache=shared";
         let builds = Arc::new(AtomicUsize::new(0));
@@ -2627,16 +2655,115 @@ filter_chains:
     #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
     #[tokio::test]
     async fn private_sqlite_reload_rejects_ascii_case_topology_expansion() {
-        let directory = tempfile::tempdir().expect("temporary SQLite directory");
-        let absolute_memdb = format!("sqlite://{}?vfs=memdb", directory.path().join("shared").display());
         for database_url in [
             "sqlite::memory:",
             "sqlite://private?vfs=memdb",
-            absolute_memdb.as_str(),
             "sqlite://",
             "sqlite://?mode=rwc",
         ] {
             assert_private_sqlite_ascii_case_topology_expansion_keeps_response(database_url).await;
+        }
+    }
+
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn absolute_memdb_reload_preserves_response_across_ascii_case_topology_expansion() {
+        let directory = tempfile::tempdir().expect("temporary SQLite directory");
+        let database_url = format!("sqlite://{}?vfs=memdb", directory.path().join("shared").display());
+        let factories = store_backend_factories();
+        let mut initial = responses_and_conversations_config_for("sqlite", &database_url);
+        let responses = initial
+            .filter_chains
+            .first_mut()
+            .and_then(|chain| chain.filters.first_mut())
+            .expect("Responses filter");
+        let mapping = responses.config.as_mapping_mut().expect("Responses config");
+        *mapping
+            .get_mut(serde_yaml::Value::String("responses_table".to_owned()))
+            .expect("responses table") = serde_yaml::Value::String("Responses".to_owned());
+        *mapping
+            .get_mut(serde_yaml::Value::String("conversations_table".to_owned()))
+            .expect("conversations table") = serde_yaml::Value::String("Conversations".to_owned());
+        initial.listeners.first_mut().expect("combined listener").filter_chains = vec!["responses".to_owned()];
+
+        let mut initial_plans = build_listener_store_plans(&initial).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut initial_plans, &factories, None, None).expect("initial stores");
+        let cache = BackendCache::new(factories.clone());
+        let mut initial_leases = Vec::new();
+        for plan in &initial_plans {
+            initial_leases.push(
+                cache
+                    .provision_into(&plan.refs, &plan.registry)
+                    .await
+                    .expect("initial backend"),
+            );
+        }
+        let owner = StateOwner::from_trusted_parts("tenant", "issuer", "subject").expect("owner");
+        let responses_store = initial_plans
+            .first()
+            .expect("responses listener")
+            .registry
+            .get_scoped(DEFAULT_STORE_NAME, &owner)
+            .expect("Responses store");
+        responses_store
+            .upsert_response(&ResponseRecord {
+                id: "resp_absolute_memdb".to_owned(),
+                owner: owner.clone(),
+                created_at: 1,
+                model: "m".to_owned(),
+                response_object: json!({}),
+                input: json!({}),
+                messages: json!([]),
+            })
+            .await
+            .expect("persist response before expansion");
+
+        let mut replacement = responses_and_conversations_config_for("sqlite", &database_url);
+        let conversations = replacement
+            .filter_chains
+            .get_mut(1)
+            .and_then(|chain| chain.filters.first_mut())
+            .expect("Conversations filter");
+        conversations
+            .config
+            .as_mapping_mut()
+            .expect("Conversations config")
+            .insert(
+                serde_yaml::Value::String("conversations_table".to_owned()),
+                serde_yaml::Value::String("CONVERSATIONS".to_owned()),
+            );
+        let mut replacement_plans = build_listener_store_plans(&replacement).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut replacement_plans, &factories, Some(&cache), Some(&initial_plans))
+            .expect("absolute memdb may open a successor pool while the active lease holds the DB");
+        let mut replacement_leases = Vec::new();
+        for plan in &replacement_plans {
+            replacement_leases.push(
+                cache
+                    .provision_into(&plan.refs, &plan.registry)
+                    .await
+                    .expect("replacement backend"),
+            );
+        }
+        let expanded_store = replacement_plans
+            .first()
+            .expect("combined listener")
+            .registry
+            .get_scoped(DEFAULT_STORE_NAME, &owner)
+            .expect("Responses store after expansion");
+        assert!(
+            expanded_store
+                .get_response("resp_absolute_memdb")
+                .await
+                .expect("read after expansion")
+                .is_some(),
+            "absolute memdb handoff must keep the saved response readable"
+        );
+
+        for lease in initial_leases {
+            lease.release().await;
+        }
+        for lease in replacement_leases {
+            lease.release().await;
         }
     }
 
@@ -2764,12 +2891,9 @@ filter_chains:
     #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
     #[tokio::test]
     async fn private_sqlite_reload_preserves_ascii_case_topology_shrink() {
-        let directory = tempfile::tempdir().expect("temporary SQLite directory");
-        let absolute_memdb = format!("sqlite://{}?vfs=memdb", directory.path().join("shared").display());
         for database_url in [
             "sqlite::memory:",
             "sqlite://private?vfs=memdb",
-            absolute_memdb.as_str(),
             "sqlite://",
             "sqlite://?mode=rwc",
         ] {
