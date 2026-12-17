@@ -326,3 +326,41 @@ fn provider_route_example_rejects_missing_peer_trust() {
         "unexpected validation error: {error}"
     );
 }
+
+#[test]
+fn provider_route_example_narrows_by_fetched_subscription() {
+    let (credentials, yaml) = example_yaml();
+    let path = credentials.path().join("policy.ppe.yaml");
+    let mut policy: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).expect("read the policy copy")).expect("parse the policy");
+    let additions: serde_yaml::Value = serde_yaml::from_str(
+        "plugins:\n\
+         \x20 - name: subscription\n\
+         \x20   kind: metadata/http\n\
+         \x20   hooks: [metadata.fetch]\n\
+         \x20   mode: sequential\n\
+         \x20   on_error: fail\n\
+         \x20   capabilities: [perform_http, read_subject]\n\
+         \x20   config:\n\
+         \x20     request:\n\
+         \x20       method: GET\n\
+         \x20       url: https://subscriptions.example\n\
+         \x20       path_segments: [v1, subscribers, \"{subject.id}\"]\n\
+         authorization:\n\
+         \x20 pre_invocation:\n\
+         \x20   - \"fetch(subscription)\"\n\
+         \x20   - restrict: { allow_credentials: metadata.subscription.credentials }\n",
+    )
+    .expect("parse the additions");
+    let map = policy.as_mapping_mut().expect("the policy is a mapping");
+    map.insert("plugins".into(), additions["plugins"].clone());
+    let route = map
+        .get_mut("routes")
+        .and_then(|routes| routes.get_mut(0))
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .expect("the example has a route");
+    route.insert("authorization".into(), additions["authorization"].clone());
+    std::fs::write(&path, serde_yaml::to_string(&policy).expect("serialize the policy")).expect("write the policy");
+
+    resolve(&yaml).expect("the default build must register metadata/http, so a subscription can narrow the keys");
+}

@@ -33,6 +33,10 @@ policy-engine = [
     "praxis-filter/policy-delegator-vault",
     "praxis-filter/policy-elicitation-ciba",
     "praxis-filter/policy-secrets-vault",
+    # Praxis has no feature for this builtin yet. Narrowing provider
+    # credentials by a fetched subscription needs it.
+    "dep:ppe",
+    "ppe/metadata-http",
 ]
 # aws_sigv4_sign: AWS Signature V4 request signing. The signature is computed
 # over the system OpenSSL (praxis-ai-apis' hash seam); aws-sigv4 itself is a
