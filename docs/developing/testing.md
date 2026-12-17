@@ -16,6 +16,7 @@ its `paths:` filter or its `changes` job.
 | Lane | Checks | Make target | Workflow | Runs on |
 | --- | --- | --- | --- | --- |
 | Unit | Each crate's tests under its feature permutations | `make test-unit` (CI: `test-unit-apis`, `test-unit-filters`, `test-unit-proxy`) | `tests.yaml` | PR, push, merge queue |
+| Embedded classifier | Opt-in native producer, executor, policy integration, reload, and pinned real-model regressions | `make test-embedded-classifier` plus the real-model checks in CI | `tests.yaml` | PR, push, merge queue |
 | Store feature graph | Store backend dependency graphs, per-group Clippy, and store API tests | `make test-store-features` | `tests.yaml` | PR, push, merge queue |
 | Lint | Clippy, rustfmt, dependency budget, and the xtask docs and registry sync checks | `make lint` (CI: `lint-clippy`, `lint-xtask`) | `tests.yaml` | PR, push, merge queue |
 | Microbenchmarks | Routing lookup latency | `make bench-model-to-provider`, `make bench-model-to-header` | `tests.yaml` | PR, push, merge queue |

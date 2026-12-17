@@ -1,0 +1,63 @@
+# Try embedded complexity classification
+
+This guide is for operators evaluating the experimental native classifier.
+It does not select the project's first backend or qualify a release image.
+
+Build with `--no-default-features --features llmd-semantic-classifier`.
+The feature is absent from standard and FIPS profiles. The pinned upstream
+library still compiles server/protobuf dependencies; this runtime opens no
+gRPC connection. Its packaging split remains an upstream prerequisite.
+
+Run `python3 scripts/fetch-classifier-model.py target/classifier-model` to
+fetch and verify the pinned fixture. Mount that directory read-only at
+`/models/complexity`, set `RAYON_NUM_THREADS=1`, and start Praxis with
+[the example](../../examples/configs/embedded-classifier.yaml). The example
+reuses the existing published-model policy/catalog; it is a controlled fixture.
+Replace its upstreams and policy with an administrator-approved catalog.
+
+The producer runs before `model_selection` and only publishes evidence.
+The existing policy owns mapping and degradation. Keep respect-client and
+ordinary traffic on chains without the producer. Apply method/path conditions
+before body pre-read. Classifier failures never select a fallback implicitly.
+Restart after removing the producer if its resident model and native worker
+threads must also be released.
+See the [filter reference](../filters/routing/semantic_classifier.md) for
+configuration and the supported `chat-text-v1` input profile.
+
+Start with four native workers, total admission four, and enough pod CPU for
+both the gateway and those workers. Admission includes running inference.
+Increasing a queue does not create CPU capacity. A canceled or expired queued
+job never starts; already-running inference finishes and retains admission.
+
+The example explicitly uses a 100 ms classification budget. Historical spike
+runs used 50 ms; long inputs took about 52 ms and often expired. The proposed
+10% spike limit compares ordinary-route p99 with classification off/on at
+matched limits and load. It is not a 10% limit on eligible-request latency.
+A longer classifier deadline must be qualified under matched saturation load.
+
+`ComplexityEvidence` is the existing transport-neutral consumer contract.
+The producer validates revisions, complete rankings, known labels and finite
+scores. Scores use the same f32 representation as the upstream protobuf. The pinned
+spike artifact uses `llmd-anchor-cosine-f32-v1`, not probabilities. Artifacts
+with a trained head use `llmd-trained-head-softmax-f32-v1`. Policy margins must
+be qualified separately for each decision rule. The example's zero margin
+only demonstrates integration; model-quality qualification remains open.
+No client header is accepted as evidence. Policy application remains separate
+from receiving usable evidence.
+
+Use `semantic_classifier.outcome`, `.usable`, `.label`, and `.elapsed_us` in
+Core's `access_log`. Native cache/admission/cancellation counters and queue-p99
+microseconds are available under the same metadata prefix. Prometheus exports
+`praxis_ai_classifier_outcomes_total` and `praxis_ai_classifier_seconds`, with
+bounded outcome labels. No prompt, request ID, or session ID is a metric label.
+Do not enable prompt-body logging when collecting benchmark receipts.
+
+Run `make test-embedded-classifier` for the named producer and native scheduler
+suites. For real-model filter checks, set `EMBEDDED_CLASSIFIER_MODEL_DIR` to
+the verified fixture and run the ignored `real_model_filter_and_reload` test
+with `RAYON_NUM_THREADS=1`. Fresh performance receipts must identify the exact
+source, lockfile, binary, model digest, cutoff, cache state and offered load.
+
+Keep the original 50 ms spike results, higher-load failures, dependency audit,
+server-free library split, target-image/FIPS qualification, and any unmeasured
+gRPC comparison visible. Passing this experiment does not close those gates.
