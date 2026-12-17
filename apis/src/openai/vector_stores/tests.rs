@@ -34,6 +34,9 @@ use crate::{
     operation_classifier::classify,
 };
 
+/// Upstream reference shared by the response schema checks.
+const PINNED_SPEC: &str = include_str!("../../../../docs/conformance/specs/openai-openapi.yaml");
+
 /// Generated Vector Stores document as JSON.
 fn generated_openapi_spec() -> Value {
     serde_json::from_str(&implementation_openapi_json().unwrap()).unwrap()
@@ -86,6 +89,7 @@ fn success_payloads() -> BTreeMap<OperationKey, Vec<Value>> {
         VectorStoreFileCounts::new(1, 2, 3, 4),
         VectorStoreStatus::InProgress,
     )
+    .with_description("Support articles")
     .with_expires_at(1_700_003_600)
     .with_last_active_at(1_700_000_100);
     let minimal_file =
@@ -219,9 +223,29 @@ fn conformance_vector_stores_routes_match_runtime_registry() {
     println!("PRAXIS_CONFORMANCE_OK vector_stores route_dispatch");
 }
 
+/// The conformance report groups added properties under one drift detail.
+/// Only the optional description is covered by the store response exceptions.
+fn assert_store_description_schema(spec: &Value) {
+    let pinned: serde_yaml::Value = serde_yaml::from_str(PINNED_SPEC).unwrap();
+    let upstream = pinned["components"]["schemas"]["VectorStoreObject"]["properties"]
+        .as_mapping()
+        .unwrap();
+    let store = &spec["components"]["schemas"]["VectorStoreObject"];
+    let properties = store["properties"].as_object().unwrap();
+    let added: Vec<_> = properties
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !upstream.contains_key(*name))
+        .collect();
+    assert_eq!(added, ["description"]);
+    assert_eq!(properties["description"]["type"], "string");
+    assert!(!store["required"].as_array().unwrap().contains(&json!("description")));
+}
+
 #[test]
 fn conformance_vector_stores_success_payloads_match_generated_response_schemas() {
     let spec = generated_openapi_spec();
+    assert_store_description_schema(&spec);
     let schemas = generated_response_schemas(&spec, "application/json");
     let payloads = success_payloads();
 
@@ -268,8 +292,7 @@ struct PinnedReference {
 
 #[test]
 fn conformance_vector_stores_error_responses_match_pinned_contract() {
-    let pinned: PinnedReference =
-        serde_yaml::from_str(include_str!("../../../../docs/conformance/specs/openai-openapi.yaml")).unwrap();
+    let pinned: PinnedReference = serde_yaml::from_str(PINNED_SPEC).unwrap();
     let spec = generated_openapi_spec();
     let samples = error_samples();
 
