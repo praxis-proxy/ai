@@ -1276,6 +1276,101 @@ mod stateless_policy {
     const KEY_PREFIX: &str = "mcp-test-";
 
     #[test]
+    fn stateless_discovery_with_outbound_filters_does_not_share_the_catalog() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use praxis_filter::{FilterAction, FilterError, HttpFilter, HttpFilterContext};
+        use praxis_test_utils::{registry_with, start_proxy_with_registry};
+
+        // The subrequest carries no caller credentials. Its outbound chain
+        // can still select credentials or a catalog using downstream context.
+        struct DiscoveryCaller;
+        #[async_trait::async_trait]
+        impl HttpFilter for DiscoveryCaller {
+            fn name(&self) -> &'static str {
+                "discovery_caller"
+            }
+
+            async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                let port = ctx.client_socket_addr.expect("downstream socket address").port();
+                ctx.request_headers_to_set
+                    .push((http::HeaderName::from_static("x-discovery-caller"), port.into()));
+                Ok(FilterAction::Continue)
+            }
+        }
+
+        let requests = AtomicUsize::new(0);
+        let weather = start_body_aware_backend(move |body| {
+            let request: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(request["method"], "tools/list");
+            let tool = match requests.fetch_add(1, Ordering::Relaxed) {
+                0 => "alice_only",
+                1 => "bob_only",
+                _ => panic!("unexpected discovery request"),
+            };
+            (
+                200,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "resultType": "complete",
+                        "tools": [{"name": tool, "inputSchema": {"type": "object"}}],
+                        "ttlMs": 300_000,
+                        "cacheScope": "public"
+                    }
+                })
+                .to_string(),
+            )
+        });
+        let dir = tempfile::tempdir().unwrap();
+        write_policy(dir.path(), "");
+        let config = stateless_policy_config(
+            free_port(),
+            &dir.path().join("policy.yaml"),
+            &[("weather-mcp", weather.port())],
+            r#"      - filter: mcp
+        require_policy: true
+        path: /mcp
+        protocol_profile: stateless
+        discovery:
+          outbound_filters:
+            - filter: discovery_caller
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            discover: true"#,
+        );
+        let registry = registry_with("discovery_caller", || Box::new(DiscoveryCaller));
+        let proxy = start_proxy_with_registry(&config, &registry);
+
+        let alice = TcpStream::connect(proxy.addr()).unwrap();
+        let bob = TcpStream::connect(proxy.addr()).unwrap();
+        for (index, (mut stream, caller, expected)) in [(alice, "alice", "alice_only"), (bob, "bob", "bob_only")]
+            .into_iter()
+            .enumerate()
+        {
+            let port = stream.local_addr().unwrap().port().to_string();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let body = stateless_rpc_body(1, "tools/list", None);
+            let post = policy_post("localhost", caller, &body, "tools/list", None);
+            stream.write_all(post.as_bytes()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert_eq!(parse_status(&response), 200, "{caller}: {response}");
+            let listed: Value = serde_json::from_str(&parse_body(&response)).unwrap();
+            assert_eq!(listed["result"]["tools"][0]["name"], expected, "{caller}: {listed}");
+
+            let captured = weather.requests();
+            assert_eq!(captured.len(), index + 1, "{caller} needs a separate discovery");
+            let headers = &captured[index].headers;
+            assert!(captured_header_values(headers, "x-discovery-caller").eq([port.as_str()]));
+            assert_eq!(captured_header_values(headers, "authorization").next(), None);
+        }
+    }
+
+    #[test]
     fn access_log_records_allowed_and_denied_tool_calls() {
         const TOOL: &str = "weather_get_weather";
 
@@ -1302,6 +1397,7 @@ mod stateless_policy {
             &[("weather-mcp", weather.port())],
             r#"      - filter: mcp
         name: mcp-broker
+        require_policy: true
         path: /mcp
         protocol_profile: stateless
         servers:
@@ -1353,8 +1449,14 @@ mod stateless_policy {
 
             let record = read_access_record(&log_path, index + 1);
             assert_eq!(record["status"], status.to_string(), "{caller:?}: {record}");
-            assert_eq!(record["metadata.mcp.method"], "tools/call", "{caller:?}: {record}");
-            assert_eq!(record["metadata.mcp.name"], TOOL, "{caller:?}: {record}");
+            // Required authentication rejects before the broker reads the body.
+            let (method, name) = if caller.is_some() {
+                ("tools/call", TOOL)
+            } else {
+                ("-", "-")
+            };
+            assert_eq!(record["metadata.mcp.method"], method, "{caller:?}: {record}");
+            assert_eq!(record["metadata.mcp.name"], name, "{caller:?}: {record}");
             let request_id = record["request_id"].as_str().expect("logged request ID");
             assert!(!request_id.is_empty() && request_id != "-", "{caller:?}: {record}");
 
@@ -1378,8 +1480,11 @@ mod stateless_policy {
                     Some("alice")
                 );
             } else {
-                assert_eq!(record["cluster"], "-", "{caller:?}: {record}");
+                // Denial after resolution can have a cluster, but never a connected upstream.
                 assert_eq!(record["upstream"], "-", "{caller:?}: {record}");
+                if caller.is_none() {
+                    assert_eq!(record["cluster"], "-", "{caller:?}: {record}");
+                }
                 if caller == Some("bob") {
                     let denied: Value = serde_json::from_str(&parse_body(&response)).unwrap();
                     assert_eq!(denied["error"]["code"], -32001, "{denied}");
@@ -1455,6 +1560,7 @@ mod stateless_policy {
             &[("weather-mcp", weather.port()), ("calendar-mcp", calendar.port())],
             r#"      - filter: mcp
         name: mcp-broker
+        require_policy: true
         path: /mcp
         protocol_profile: stateless
         servers:
@@ -1542,6 +1648,208 @@ mod stateless_policy {
     }
 
     #[test]
+    fn cel_policy_uses_resolved_mcp_facts_and_typed_request_context() {
+        const TOOL: &str = "weather_get_weather";
+
+        let weather = mcp_result_backend("weather result");
+        let dir = tempfile::tempdir().unwrap();
+        write_policy(
+            dir.path(),
+            r#"routes:
+  - tool: weather_get_weather
+    authorization:
+      pre_invocation:
+        - cel:
+            expr: >-
+              custom.mcp.method == 'tools/call' &&
+              mcp.tool.name == 'get_weather' && mcp.tool.server_id == 'weather' &&
+              subject.id == 'alice' && http.request_headers['x-tenant'] == 'north' &&
+              args.limit == 3 && args.enabled == true
+"#,
+        );
+        let proxy = start_proxy(&stateless_policy_config(
+            free_port(),
+            &dir.path().join("policy.yaml"),
+            &[("weather-mcp", weather.port())],
+            POLICY_FACTS_BROKER,
+        ));
+        let call = |id, caller, tenant, arguments| {
+            let body = tool_call_body(id, TOOL, arguments);
+            let headers = format!("{}X-Tenant: {tenant}\r\n", policy_headers("localhost", caller));
+            let request = stateless_post_with_headers("/mcp", &body, "tools/call", Some(TOOL), &headers);
+            let raw = http_send(proxy.addr(), &request);
+            (parse_status(&raw), parse_body(&raw))
+        };
+
+        let (status, body) = call(1, "alice", "north", json!({"limit": 3, "enabled": true}));
+        assert_eq!(status, 200, "authorized call: {body}");
+        let response: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["result"]["content"][0]["text"], "weather result");
+        let calls = tool_calls(&weather);
+        assert_eq!(calls.len(), 1, "the authorized call should reach weather");
+        assert_eq!(calls[0]["params"]["name"], "get_weather");
+        assert_eq!(calls[0]["params"]["arguments"]["limit"], 3);
+        assert_eq!(calls[0]["params"]["arguments"]["enabled"], true);
+
+        for (id, caller, tenant, arguments) in [
+            (2, "bob", "north", json!({"limit": 3, "enabled": true})),
+            (3, "alice", "south", json!({"limit": 3, "enabled": true})),
+            (4, "alice", "north", json!({"limit": "3", "enabled": true})),
+        ] {
+            let (status, body) = call(id, caller, tenant, arguments);
+            assert_eq!(status, 200, "denied call should be a JSON-RPC response: {body}");
+            let response: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(response["error"]["code"], -32001, "policy denial: {body}");
+        }
+        assert_eq!(
+            tool_calls(&weather).len(),
+            1,
+            "wrong caller, request header, or argument type must not dispatch"
+        );
+    }
+
+    #[test]
+    fn stateless_policy_checks_authentication_and_protocol_before_cold_discovery() {
+        const TOOL: &str = "weather_get_weather";
+        let weather = mcp_result_backend("weather result");
+        let dir = tempfile::tempdir().unwrap();
+        write_policy(
+            dir.path(),
+            r#"routes:
+  - tool: weather_get_weather
+    authorization:
+      pre_invocation:
+        - cel: { expr: "mcp.tool.server_id == 'weather'" }
+"#,
+        );
+        let broker = POLICY_FACTS_BROKER.replace(
+            "            tools:\n              - name: get_weather\n                description: Get current weather",
+            "            discover: true",
+        );
+        let proxy = start_proxy(&stateless_policy_config(
+            free_port(),
+            &dir.path().join("policy.yaml"),
+            &[("weather-mcp", weather.port())],
+            &broker,
+        ));
+        let body = tool_call_body(1, TOOL, json!({}));
+        let unauthenticated = policy_post("localhost", "unknown", &body, "tools/call", Some(TOOL));
+        let raw = http_send(proxy.addr(), &unauthenticated);
+        assert_eq!(parse_status(&raw), 401, "{raw}");
+        let mismatched = policy_post("localhost", "alice", &body, "tools/call", Some("other"));
+        let raw = http_send(proxy.addr(), &mismatched);
+        let response: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        assert_eq!(
+            response["error"]["message"],
+            "Mcp-Name header does not match body params.name/uri"
+        );
+        assert!(
+            weather.requests().is_empty(),
+            "neither rejected request must send any discovery or invocation traffic"
+        );
+    }
+
+    #[test]
+    fn cel_false_denies_before_stateless_dispatch() {
+        const TOOL: &str = "weather_get_weather";
+
+        let weather = mcp_result_backend("weather result");
+        let dir = tempfile::tempdir().unwrap();
+        write_policy(
+            dir.path(),
+            r#"routes:
+  - tool: weather_get_weather
+    authorization:
+      pre_invocation:
+        - cel: { expr: "subject.id == 'alice'" }
+"#,
+        );
+        let proxy = start_proxy(&stateless_policy_config(
+            free_port(),
+            &dir.path().join("policy.yaml"),
+            &[("weather-mcp", weather.port())],
+            POLICY_FACTS_BROKER,
+        ));
+        let call = |id, caller| {
+            let body = tool_call_body(id, TOOL, json!({}));
+            let request = policy_post("localhost", caller, &body, "tools/call", Some(TOOL));
+            http_send(proxy.addr(), &request)
+        };
+
+        let allowed = call(1, "alice");
+        assert_eq!(parse_status(&allowed), 200, "Alice's call: {allowed}");
+        let denied = call(2, "bob");
+        assert_eq!(parse_status(&denied), 200, "Bob's denial: {denied}");
+        let denial: Value = serde_json::from_str(&parse_body(&denied)).unwrap();
+        assert_eq!(denial["error"]["code"], -32001, "CEL false should deny: {denied}");
+        assert_eq!(tool_calls(&weather).len(), 1, "only Alice's call should reach weather");
+    }
+
+    #[test]
+    fn cel_evaluation_error_denies_before_stateless_dispatch() {
+        const TOOL: &str = "weather_get_weather";
+
+        let weather = mcp_result_backend("weather result");
+        let dir = tempfile::tempdir().unwrap();
+        write_policy(
+            dir.path(),
+            r#"routes:
+  - tool: weather_get_weather
+    authorization:
+      pre_invocation:
+        - cel: { expr: "1 / args.divisor > 0" }
+"#,
+        );
+        let proxy = start_proxy(&stateless_policy_config(
+            free_port(),
+            &dir.path().join("policy.yaml"),
+            &[("weather-mcp", weather.port())],
+            POLICY_FACTS_BROKER,
+        ));
+        let body = tool_call_body(1, TOOL, json!({"divisor": 0}));
+        let request = policy_post("localhost", "alice", &body, "tools/call", Some(TOOL));
+        let raw = http_send(proxy.addr(), &request);
+
+        assert_eq!(parse_status(&raw), 200, "evaluation error should be JSON-RPC: {raw}");
+        let response: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        assert_eq!(
+            response["error"]["code"], -32001,
+            "PPE's default deny-on-error behavior should reject evaluation errors: {raw}"
+        );
+        assert!(
+            tool_calls(&weather).is_empty(),
+            "an evaluation error must not dispatch to weather"
+        );
+    }
+
+    #[test]
+    fn no_applicable_cel_rule_preserves_stateless_dispatch() {
+        const TOOL: &str = "weather_get_weather";
+
+        let weather = mcp_result_backend("weather result");
+        let dir = tempfile::tempdir().unwrap();
+        write_policy(dir.path(), "routes: []\n");
+        let proxy = start_proxy(&stateless_policy_config(
+            free_port(),
+            &dir.path().join("policy.yaml"),
+            &[("weather-mcp", weather.port())],
+            POLICY_FACTS_BROKER,
+        ));
+        let body = tool_call_body(1, TOOL, json!({}));
+        let request = policy_post("localhost", "bob", &body, "tools/call", Some(TOOL));
+        let raw = http_send(proxy.addr(), &request);
+
+        assert_eq!(parse_status(&raw), 200, "call without an applicable route: {raw}");
+        let response: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        assert_eq!(response["result"]["content"][0]["text"], "weather result");
+        assert_eq!(
+            tool_calls(&weather).len(),
+            1,
+            "no applicable CEL route must not add a restriction"
+        );
+    }
+
+    #[test]
     fn discovered_tools_are_visible_and_callable_per_host() {
         const TOOL: &str = "weather_forecast";
 
@@ -1613,15 +1921,10 @@ mod stateless_policy {
             let body = stateless_rpc_body(id, "tools/call", Some(r#""name":"weather_forecast","arguments":{}"#));
             post(host, caller, &body, "tools/call", Some(TOOL))
         };
-        let requests_before_hidden_call = weather.requests().len();
         let (status, body) = call(2, "alerts.test", "alice");
         assert_eq!(status, 400, "hidden forecast: {body}");
         assert_eq!(body["error"]["code"], -32602, "hidden forecast: {body}");
-        assert_eq!(
-            weather.requests().len(),
-            requests_before_hidden_call,
-            "calling the hidden tool must not reach weather"
-        );
+        assert!(tool_calls(&weather).is_empty(), "the hidden tool must not be called");
 
         let (status, body) = call(3, "weather.test", "alice");
         assert_eq!(status, 200, "Alice's forecast: {body}");
@@ -1632,15 +1935,10 @@ mod stateless_policy {
         assert_eq!(calls.len(), 1, "only Alice's visible forecast should reach weather");
         assert_eq!(calls[0]["params"]["name"], "forecast");
 
-        let requests_before_denial = weather.requests().len();
         let (status, body) = call(4, "weather.test", "bob");
         assert_eq!(status, 200, "policy denial: {body}");
         assert_eq!(body["error"]["code"], -32001, "policy should deny Bob: {body}");
-        assert_eq!(
-            weather.requests().len(),
-            requests_before_denial,
-            "Bob's call must not reach weather"
-        );
+        assert_eq!(tool_calls(&weather).len(), 1, "Bob's tool call must not reach weather");
     }
 
     #[test]
@@ -1711,6 +2009,7 @@ mod stateless_policy {
             &[("weather-mcp", weather.port())],
             r#"      - filter: mcp
         name: mcp-broker
+        require_policy: true
         path: /mcp
         protocol_profile: stateless
         servers:
@@ -1798,8 +2097,23 @@ mod stateless_policy {
         serde_json::from_str(data).unwrap()
     }
 
+    const POLICY_FACTS_BROKER: &str = r#"      - filter: mcp
+        name: mcp-broker
+        require_policy: true
+        path: /mcp
+        protocol_profile: stateless
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            tool_prefix: "weather_"
+            tools:
+              - name: get_weather
+                description: Get current weather"#;
+
     const PER_HOST_BROKERS: &str = r#"      - filter: mcp
         name: alerts-broker
+        require_policy: true
         conditions:
           - when:
               headers: {host: alerts.test}
@@ -1816,6 +2130,7 @@ mod stateless_policy {
                 hidden: true
       - filter: mcp
         name: weather-broker
+        require_policy: true
         conditions:
           - when:
               headers: {host: weather.test}
@@ -1827,6 +2142,22 @@ mod stateless_policy {
             path: /mcp
             tool_prefix: "weather_"
             discover: true"#;
+
+    /// Return a normal tool result while capturing each on-wire backend request.
+    fn mcp_result_backend(text: &'static str) -> StatefulCapturingGuard {
+        start_body_aware_backend(move |body| {
+            let request: Value = serde_json::from_str(body).unwrap();
+            (
+                200,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {"content": [{"type": "text", "text": text}]}
+                })
+                .to_string(),
+            )
+        })
+    }
 
     /// Answer with the final result once the client supplies the city and echoes the state.
     fn start_elicitation_backend(input_required: Value, complete: Value) -> StatefulCapturingGuard {
@@ -1892,13 +2223,17 @@ mod stateless_policy {
           id: user
 global:
   authentication: [test-api-keys]
-{routes}"#,
+"#,
             keys_path = keys_path.display(),
         );
-        fs::write(dir.join("policy.yaml"), policy).unwrap();
+        fs::write(
+            dir.join("policy.yaml"),
+            format!("{policy}  pdp:\n    - kind: cel\n{routes}"),
+        )
+        .unwrap();
     }
 
-    /// Put the classifier and read-only policy in front of the stateless broker.
+    /// Authenticate before discovery, then authorize the exact resolved target.
     fn stateless_policy_config(proxy_port: u16, policy_path: &Path, clusters: &[(&str, u16)], brokers: &str) -> Config {
         let mut cluster_config = String::new();
         let mut cluster_refs = String::new();
@@ -1921,15 +2256,11 @@ clusters:
 filter_chains:
   - name: main
     filters:
-      - filter: mcp
-        name: mcp-classify
-        conditions:
-          - when:
-              methods: ["POST"]
+{brokers}
       - filter: policy
+        authenticate_at_head: required
         config_path: "{policy_path}"
         body_access: read_only
-{brokers}
       - filter: load_balancer
         clusters:
 {cluster_refs}
@@ -1945,11 +2276,19 @@ insecure_options:
 
     /// Build a stateless MCP POST for a fixture caller and virtual host.
     fn policy_post(host: &str, caller: &str, body: &str, method: &str, tool: Option<&str>) -> String {
-        let headers = format!(
-            "Host: {host}\r\n\
-             Authorization: Bearer {KEY_PREFIX}{caller}\r\n"
-        );
-        stateless_post_with_headers("/mcp", body, method, tool, &headers)
+        stateless_post_with_headers("/mcp", body, method, tool, &policy_headers(host, caller))
+    }
+
+    fn policy_headers(host: &str, caller: &str) -> String {
+        format!("Host: {host}\r\nAuthorization: Bearer {KEY_PREFIX}{caller}\r\n")
+    }
+
+    /// Build a stateless tools/call with structured arguments.
+    fn tool_call_body(id: u64, tool: &str, arguments: Value) -> String {
+        let mut request: Value = serde_json::from_str(&stateless_rpc_body(id, "tools/call", None)).unwrap();
+        request["params"]["name"] = json!(tool);
+        request["params"]["arguments"] = arguments;
+        request.to_string()
     }
 }
 

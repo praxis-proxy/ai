@@ -1,0 +1,63 @@
+# MCP Broker CEL Authorization
+#
+# Authorize dynamically discovered MCP tools using PPE CEL rules.
+#
+# On this loopback listener, mcp-demo-alice can call weather_lookup and
+# mcp-demo-bob can call calendar_lookup. Both backends advertise lookup.
+# Replace the public demo credentials before exposing the listener.
+#
+#   cargo run -p praxis-ai-proxy -- -c examples/configs/mcp-broker-cel.yaml
+
+listeners:
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+
+clusters:
+  - name: weather-mcp
+    endpoints: ["127.0.0.1:3001"]
+  - name: calendar-mcp
+    endpoints: ["127.0.0.1:3002"]
+
+filter_chains:
+  - name: main
+    filters:
+      - filter: mcp
+        require_policy: true
+        path: /mcp
+        protocol_profile: stateless
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            tool_prefix: weather_
+            discover: true
+          - name: calendar
+            cluster: calendar-mcp
+            path: /mcp
+            tool_prefix: calendar_
+            discover: true
+      - filter: policy
+        authenticate_at_head: required
+        config_path: examples/configs/mcp-broker-cel.ppe.yaml
+      - filter: load_balancer
+        clusters:
+          - name: weather-mcp
+          - name: calendar-mcp
+      # Existing cluster credential injection, after authorization. The
+      # discovery subrequests do not run this inbound filter chain.
+      - filter: credential_injection
+        clusters:
+          - name: weather-mcp
+            header: Authorization
+            value: mcp-demo-weather-upstream
+            header_prefix: "Bearer "
+            strip_client_credential: true
+          - name: calendar-mcp
+            header: Authorization
+            value: mcp-demo-calendar-upstream
+            header_prefix: "Bearer "
+            strip_client_credential: true
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends

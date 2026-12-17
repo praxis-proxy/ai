@@ -169,13 +169,13 @@ impl GatewaySessions {
     }
 
     /// The sequence number of an id whose tag verifies under this instance's
-    /// key. Malformed ids and ids signed by another key yield `None`, as does
-    /// a MAC failure (fail closed).
+    /// key. Malformed ids, ids signed by another key, and MAC failures yield
+    /// `None`.
     fn verified_sequence(&self, id: &str) -> Option<u64> {
         let (payload, tag) = id.strip_prefix(PREFIX)?.split_once(SEPARATOR)?;
         let payload: Payload = decode_exact(payload)?;
         let tag: [u8; SHA256_LEN] = decode_exact(tag)?;
-        if !HmacSha256::verify(self.key.as_ref(), &payload, &tag).ok()? {
+        if !HmacSha256::verify(self.key.as_ref(), &payload, &tag).unwrap_or(false) {
             return None;
         }
         let (sequence, _) = payload.split_first_chunk::<SEQUENCE_LEN>()?;
@@ -188,6 +188,7 @@ impl GatewaySessions {
         self.ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
+
 
 /// Decode unpadded base64url into exactly `N` bytes on the stack.
 fn decode_exact<const N: usize>(encoded: &str) -> Option<[u8; N]> {

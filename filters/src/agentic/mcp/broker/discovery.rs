@@ -5,7 +5,10 @@
 //!
 //! A server with `discover: true` contributes the tools its own `tools/list`
 //! returns, cached per `(caller, server)`. Servers can show different tools
-//! to different callers, so every caller has its own catalog.
+//! to different callers, so every caller has its own catalog. Stateless
+//! policy-bound invocations use request-local catalogs instead: their
+//! configured outbound chain may observe downstream identity that is not
+//! represented in the empty forwarded-header cache key.
 //!
 //! Each listed tool is checked before any client sees it: it needs a name and
 //! an object input schema. Which tools a caller may see and call is a policy
@@ -66,12 +69,8 @@ pub(crate) const STALE_GRACE: Duration = Duration::from_secs(30);
 // CatalogCaller
 // -----------------------------------------------------------------------------
 
-/// Whose catalog a discovered listing belongs to.
-///
-/// Today this is the fingerprint of the forwarded credential headers, the
-/// same value backend sessions are bound to. Once the policy filter publishes
-/// a verified identity (#2191 Phase 4), build it from that identity instead,
-/// so a refreshed or re-minted token keeps the caller's catalog.
+/// Callers are scoped by the fingerprint of their forwarded credential
+/// headers, the same value backend sessions are bound to.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct CatalogCaller(CredentialFingerprint);
 
@@ -717,7 +716,7 @@ pub(crate) struct BrokerView<'a> {
 
 /// Request-scoped facts discovery runs with.
 pub(crate) struct DiscoveryRun<'a> {
-    /// Callout carrying the caller's forwarded credential and the deadline.
+    /// Callout carrying only approved forwarded headers and the deadline.
     pub callout: BackendCallout,
     /// Profile-specific scope.
     pub scope: RunScope<'a>,
@@ -746,7 +745,9 @@ pub(crate) enum RunScope<'a> {
 pub(crate) struct CallerListings {
     /// Whose listings these are.
     caller: CatalogCaller,
-    /// Each server's cached listing, in configuration order.
+    /// Whether successful or failed discoveries may be retained in the cache.
+    cache_enabled: bool,
+    /// Each server's listing, in configuration order.
     listings: Vec<Option<ServerTools>>,
     /// Discovering servers with no listing younger than `max_age`.
     pub needed: Vec<usize>,
@@ -821,7 +822,11 @@ impl Discovery {
 
     /// The caller's cached listings, marking them used.
     pub(crate) fn cached(&self, forwarded: &HeaderMap) -> CallerListings {
-        let caller = CatalogCaller::from_forwarded(forwarded);
+        self.cached_for(CatalogCaller::from_forwarded(forwarded))
+    }
+
+    /// Read all server entries in the caller's catalog namespace.
+    fn cached_for(&self, caller: CatalogCaller) -> CallerListings {
         let now = Instant::now();
         let mut listings = Vec::with_capacity(self.servers.len());
         let mut failures = Vec::with_capacity(self.servers.len());
@@ -842,11 +847,32 @@ impl Discovery {
         }
         CallerListings {
             caller,
+            cache_enabled: true,
             listings,
             needed,
             stale,
             failures,
             served_until,
+        }
+    }
+
+    /// Start a fresh, request-local catalog lookup without reading or writing
+    /// the shared cache. Use when the outbound discovery chain can observe
+    /// caller-specific downstream attributes that the cache key cannot scope.
+    pub(crate) fn uncached(&self) -> CallerListings {
+        CallerListings {
+            caller: CatalogCaller::from_forwarded(&HeaderMap::new()),
+            cache_enabled: false,
+            listings: vec![None; self.servers.len()],
+            needed: self
+                .servers
+                .iter()
+                .enumerate()
+                .filter_map(|(index, settings)| settings.as_ref().map(|_| index))
+                .collect(),
+            stale: Vec::new(),
+            failures: vec![None; self.servers.len()],
+            served_until: vec![None; self.servers.len()],
         }
     }
 
@@ -861,7 +887,9 @@ impl Discovery {
         for (index, result) in results {
             match result.and_then(|listing| self.vet_listing(view, index, listing)) {
                 Ok(tools) => {
-                    self.cache.store(listings.caller, index, Arc::clone(&tools), now);
+                    if listings.cache_enabled {
+                        self.cache.store(listings.caller, index, Arc::clone(&tools), now);
+                    }
                     listings.stale.retain(|stale| *stale != index);
                     if let Some(slot) = listings.listings.get_mut(index) {
                         *slot = Some(tools);
@@ -869,7 +897,9 @@ impl Discovery {
                     listings.set_failure(index, None);
                 },
                 Err(error) => {
-                    self.cache.defer(listings.caller, index, &error, now);
+                    if listings.cache_enabled {
+                        self.cache.defer(listings.caller, index, &error, now);
+                    }
                     if error.revokes() || listings.expired(index, now) {
                         listings.drop_listing(index);
                     }
@@ -884,7 +914,9 @@ impl Discovery {
     pub(crate) fn fail_needed(&self, view: BrokerView<'_>, listings: &mut CallerListings, error: &DiscoveryError) {
         let now = Instant::now();
         for index in std::mem::take(&mut listings.needed) {
-            self.cache.defer(listings.caller, index, error, now);
+            if listings.cache_enabled {
+                self.cache.defer(listings.caller, index, error, now);
+            }
             if error.revokes() || listings.expired(index, now) {
                 listings.drop_listing(index);
             }
@@ -1323,6 +1355,7 @@ mod tests {
         assert!(cached.tools.is_some(), "the empty listing is still served when read");
         let listings = CallerListings {
             caller: caller("Bearer a"),
+            cache_enabled: true,
             listings: vec![cached.tools],
             needed: Vec::new(),
             stale: vec![0],

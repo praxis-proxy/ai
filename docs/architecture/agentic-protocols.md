@@ -103,6 +103,40 @@ Each server entry has a name, upstream cluster, path prefix, tool prefix (for
 namespace isolation), and tool list. `tools/list` returns the tools of all
 configured servers as one catalog.
 
+### CEL authorization for tool calls
+
+`require_policy: true` is supported only with
+`protocol_profile: stateless`. The default/current profile rejects it during
+configuration loading. Configure one `mcp` filter before one `policy` filter
+with `authenticate_at_head: required`, then `load_balancer`. Use one PPE file
+for authentication and global CEL authorization. You do not need `tool:`
+routes or a static catalog.
+
+Policy authenticates before MCP reads the body or discovers tools. MCP then
+validates the call and resolves its target. Policy uses the verified caller
+and resolved target to run CEL. If allowed, the call goes to that target
+without a second lookup. With required head authentication, invalid
+credentials can take precedence over MCP path or method errors.
+
+CEL reads the original backend tool name as `mcp.tool.name`, the configured
+server name as `mcp.tool.server_id`, and the JSON-RPC method as
+`custom.mcp.method`. It can also read verified `subject.*` attributes,
+`http.request_headers`, and structured `args`.
+
+CEL `false` or an evaluation error denies under PPE's default settings. If no
+CEL rule applies, the rest of the policy still governs the call. A skipped
+authorization check cannot forward the call. This chain does not filter
+`tools/list`.
+
+Discovery runs after authentication. It uses cluster or outbound-chain
+credentials, not the caller's bearer. A denial never sends the tool
+invocation or its arguments. If the discovery outbound chain can read
+caller identity, the broker does not share its discovery cache across callers.
+
+The [stateless CEL example](../../examples/configs/mcp-broker-cel.yaml) uses
+two discovery-only backends. Each allowed invocation gets the credential for
+its selected cluster. Discovery does not use those invocation credentials.
+
 ### Tool discovery
 
 A server with `discover: true` contributes the tools its own `tools/list`

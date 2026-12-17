@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! MCP static catalog filter: static tool catalog, prefix management, broker
-//! behavior for `tools/list`, current-profile `initialize`, `ping`, and
-//! `notifications`, stateless-profile `tools/call` routing, and
-//! current-profile `tools/call` routing over lazily initialized backend
-//! sessions.
+//! MCP broker: static and discovered tool catalogs, current-profile session
+//! management, and stateless-profile `tools/call` routing.
 
 mod backend;
 pub(crate) mod config;
@@ -67,11 +64,15 @@ use praxis_core::{
     subrequest::{DEPTH_HEADER, SubRequestClient},
 };
 use praxis_filter::{
-    BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter,
-    HttpFilterContext, IterationState, Rejection, SubrequestRuntime, TraceContext,
-    builtins::http::payload_processing::json_rpc::{
-        config::JsonRpcConfig,
-        envelope::{JsonRpcEnvelope, JsonRpcIdKind, JsonRpcKind, parse_json_rpc_value},
+    AuthenticatedIdentity, AuthorizedMcpTool, BodyAccess, BodyMode, BodyRequirement, ChainBindingContext, FilterAction,
+    FilterError, FilterPipeline, HttpFilter, HttpFilterContext, IterationState, PreparedMcpTool, Rejection,
+    RequestPolicyStage, SelectedUpstreamBodyOutcome, SubrequestRuntime, TraceContext,
+    builtins::http::payload_processing::{
+        MAX_DYNAMIC_VALUE_LEN,
+        json_rpc::{
+            config::JsonRpcConfig,
+            envelope::{JsonRpcEnvelope, JsonRpcIdKind, JsonRpcKind, parse_json_rpc_value},
+        },
     },
     parse_filter_config,
 };
@@ -206,6 +207,23 @@ struct ForwardedCall {
     endpoint: Option<Arc<str>>,
 }
 
+/// The exact catalog target a stateless `require_policy: true` instance
+/// resolved for one request's `tools/call`, held in this instance's own filter
+/// state until the authorization stage approves forwarding.
+///
+/// Lives in `filter_state`, not request extensions: the same instance
+/// resolves and finishes a given request, so no other instance needs to read
+/// it. [`PreparedMcpTool`] is also published to request extensions for the
+/// policy filter to evaluate.
+struct PendingToolCall {
+    /// Listing snapshot and target selected before authorization.
+    tool: discovery::ToolRef,
+    /// Client-visible name used to resolve the selected catalog entry.
+    exposed_name: String,
+    /// JSON-RPC request id binding this resolution to one invocation.
+    request_id: serde_json::Value,
+}
+
 // -----------------------------------------------------------------------------
 // McpBrokerFilter
 // -----------------------------------------------------------------------------
@@ -239,20 +257,22 @@ struct ForwardedCall {
 /// and a request carrying a well-formed id the broker did not issue, or one
 /// a `DELETE` ended, gets HTTP `404` on every method; the client sends a new
 /// `initialize` without the header. A malformed header (empty, too long, or
-/// with characters outside visible ASCII) gets `400`. A `DELETE` that would end a session still holding backend
-/// sessions created with other credentials answers `409` and leaves it usable.
-/// Ownership follows the forwarded credential, so a caller whose token was
-/// refreshed or re-minted gets `409` on its own session until the older
-/// backend sessions expire.
+/// with characters outside visible ASCII) gets `400`. A `DELETE` that would
+/// end a session still holding backend sessions created with other credentials
+/// answers `409` and leaves it usable. Ownership follows the forwarded
+/// credential, so a caller whose token was refreshed or re-minted gets `409`
+/// on its own session until the older backend sessions expire.
 ///
 /// A server with `discover: true` contributes the tools its own `tools/list`
-/// returns instead of `tools:`, cached per caller. In the current profile
-/// the listing runs inside the caller's backend session (which needs
-/// `backend_sessions`); the stateless profile forwards no client header. A
-/// `tool_overrides` entry replaces a listed tool's description or hides it
+/// returns instead of `tools:`. In the current profile the listing runs inside
+/// the caller's backend session (which needs `backend_sessions`). Stateless
+/// discovery forwards no client headers. With stateless `require_policy: true`,
+/// it shares cached listings only when the discovery chain has no filters. An
+/// outbound filter can read caller context, so a nonempty chain discovers
+/// afresh. A `tool_overrides` entry replaces a listed tool's description or hides it
 /// (`hidden: true`), and never adds a tool. A listing older than
-/// `discovery.max_age_ms` is rediscovered before it is used; a failure keeps
-/// it for at most 30 seconds more, and a backend `401` or `403` drops it.
+/// `discovery.max_age_ms` is rediscovered before use; a failure keeps it for
+/// at most 30 seconds more, and a backend `401` or `403` drops it.
 ///
 /// When every server discovers its tools and none has a listing for the
 /// caller because each discovery failed, `tools/list` answers JSON-RPC
@@ -294,6 +314,9 @@ pub(crate) struct McpBrokerFilter {
     cache_scope: CacheScope,
     /// Cache TTL in milliseconds for stateless responses.
     cache_ttl_ms: u64,
+    /// Require a downstream request-policy authorization stage to approve
+    /// this instance's resolved `tools/call` target before it is forwarded.
+    require_policy: bool,
     /// Protocol version the broker uses in responses.
     default_version: String,
     /// Per-caller runtime tool discovery, when any server discovers.
@@ -415,6 +438,10 @@ impl McpBrokerFilter {
     }
 
     /// Allocate the filter from validated parts, outside the binding stack frame.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "initializes the broker from validated config in one allocation"
+    )]
     fn build(
         validated: &config::ValidatedBrokerConfig,
         catalog: Vec<CatalogTool>,
@@ -436,6 +463,7 @@ impl McpBrokerFilter {
                 validated.cache_scope
             },
             cache_ttl_ms: validated.cache_ttl_ms,
+            require_policy: validated.require_policy,
             default_version: validated.default_version.clone(),
             discovery,
             json_rpc_config,
@@ -535,32 +563,29 @@ impl McpBrokerFilter {
         body: &mut Option<Bytes>,
     ) -> FilterAction {
         let is_notification = method_str.starts_with("notifications/");
+        let tool_name = match self.validate_stateless_request(value, &ctx.request.headers, envelope, method_str) {
+            Ok(tool_name) => tool_name,
+            Err(action) => return action,
+        };
+
         if is_notification {
-            if let Some(action) = self.validate_stateless_headers(value, &ctx.request.headers, envelope, method_str) {
-                return action;
-            }
-
             return json_rpc_error_action_with_status(envelope, 404, -32601, "method not found");
-        }
-
-        if !has_valid_request_id(envelope) {
-            return invalid_request_action(envelope);
-        }
-
-        if method_str == "tools/call"
-            && let Err(detail) = extract_tool_name(value)
-        {
-            return invalid_params_action(envelope, detail);
-        }
-
-        if let Some(action) = self.validate_stateless_headers(value, &ctx.request.headers, envelope, method_str) {
-            return action;
         }
 
         match method_str {
             "server/discover" => self.handle_server_discover(envelope),
             "tools/list" => self.handle_stateless_tools_list(ctx, envelope).await,
-            "tools/call" => self.handle_stateless_tools_call(ctx, value, envelope, body).await,
+            "tools/call" => {
+                let Some(tool_name) = tool_name else {
+                    return FilterAction::Reject(Rejection::status(500));
+                };
+                if self.require_policy {
+                    self.resolve_stateless_tools_call(ctx, envelope, tool_name).await
+                } else {
+                    self.handle_stateless_tools_call(ctx, value, envelope, tool_name, body)
+                        .await
+                }
+            },
             "initialize" => json_rpc_error_action_with_status(
                 envelope,
                 404,
@@ -586,7 +611,7 @@ impl McpBrokerFilter {
     ) -> FilterAction {
         record_client_protocol_version(ctx, value);
         let response_version = negotiate_protocol_version(value, &self.supported_versions, &self.default_version);
-        let session_id = match self.backend.as_ref().map(|backend| backend.gateway.issue()) {
+        let session_id = match self.backend.as_ref().map(BackendSessions::issue_gateway_id) {
             Some(Ok(id)) => id,
             Some(Err(error)) => {
                 warn!(%error, "mcp gateway session issuance failed");
@@ -623,8 +648,7 @@ impl McpBrokerFilter {
     // Current-Profile Backend Sessions
     // -------------------------------------------------------------------------
 
-    /// Route a current-profile `tools/call` over a lazily initialized backend
-    /// session, or return `-32601` when `backend_sessions` is not configured.
+    /// Acquire the backend session and forward the selected tool.
     async fn handle_current_tools_call(
         &self,
         ctx: &mut HttpFilterContext<'_>,
@@ -656,9 +680,8 @@ impl McpBrokerFilter {
             Ok(session) => session,
             Err(error) => return session_failure_action(envelope, &tool.server_name, &error),
         };
-
+        record_forwarded_call(ctx, id_value(envelope), key, slot, &init);
         forward_current_tools_call(ctx, value, body, &tool, &init);
-        record_forwarded_call(ctx, id_value(envelope), key, slot, init);
         FilterAction::Release
     }
 
@@ -691,6 +714,9 @@ impl McpBrokerFilter {
         let Some(discovery) = self.discovery.as_ref() else {
             return Ok(self.static_catalog.clone());
         };
+        if self.require_policy {
+            require_verified_identity(ctx)?;
+        }
         let view = BrokerView {
             servers: &self.servers,
             static_tools: &self.static_tools,
@@ -706,11 +732,22 @@ impl McpBrokerFilter {
         };
         let scope = self.discovery_scope(ctx, envelope)?;
         let callout = request_callout(ctx, settings.fallback_client, settings.forward_headers, settings.budget);
-        let forwarded = callout.as_ref().map_or_else(
-            || copy_forwarded_headers(settings.forward_headers, &ctx.request.headers),
-            |callout| callout.forwarded_headers.clone(),
-        );
-        let mut listings = discovery.cached(&forwarded);
+        let mut listings = if self.require_policy && self.protocol_profile == ProtocolProfile::Stateless {
+            // Stateless discovery sends no client headers, but a bound
+            // outbound filter can still read downstream context. Only share
+            // a listing when there are no outbound filters.
+            if discovery.stateless_chain().is_some_and(FilterPipeline::is_empty) {
+                discovery.cached(&http::HeaderMap::new())
+            } else {
+                discovery.uncached()
+            }
+        } else {
+            let forwarded = callout.as_ref().map_or_else(
+                || copy_forwarded_headers(settings.forward_headers, &ctx.request.headers),
+                |callout| callout.forwarded_headers.clone(),
+            );
+            discovery.cached(&forwarded)
+        };
         if let Some(owner) = wanted.and_then(|name| listings.owner_of(view, name)) {
             listings.only(owner);
         }
@@ -747,6 +784,14 @@ impl McpBrokerFilter {
         let gateway = gateway_session_id(ctx).ok_or_else(|| {
             json_rpc_error_action_with_status(envelope, 400, ERR_INVALID_REQUEST, "missing or invalid Mcp-Session-Id")
         })?;
+        if !backend.gateway_id_is_live(gateway) {
+            return Err(json_rpc_error_action_with_status(
+                envelope,
+                404,
+                ERR_INVALID_REQUEST,
+                UNKNOWN_GATEWAY_SESSION,
+            ));
+        }
         let version = self.requested_backend_version(ctx, envelope)?;
         Ok(RunScope::Session {
             backend,
@@ -770,6 +815,20 @@ impl McpBrokerFilter {
             ProtocolProfile::Stateless => invalid_params_action(envelope, detail),
         };
         let tool_name = extract_tool_name(value).map_err(invalid)?;
+        self.find_call_tool_named(ctx, envelope, tool_name).await
+    }
+
+    /// Resolve the named tool from this request's catalog.
+    async fn find_call_tool_named(
+        &self,
+        ctx: &HttpFilterContext<'_>,
+        envelope: &JsonRpcEnvelope,
+        tool_name: &str,
+    ) -> Result<discovery::ToolRef, FilterAction> {
+        let invalid = |detail: &str| match self.protocol_profile {
+            ProtocolProfile::Current => json_rpc_error_action(envelope, ERR_INVALID_PARAMS, detail),
+            ProtocolProfile::Stateless => invalid_params_action(envelope, detail),
+        };
         self.caller_catalog(ctx, envelope, Some(tool_name))
             .await?
             .find(tool_name)
@@ -886,7 +945,7 @@ impl McpBrokerFilter {
         let Some(gateway) = gateway_session_id(ctx) else {
             return Some((400, "missing or invalid Mcp-Session-Id"));
         };
-        if backend.gateway.is_live(gateway) {
+        if backend.gateway_id_is_live(gateway) {
             return None;
         }
         debug!("mcp gateway session unknown or ended");
@@ -920,8 +979,8 @@ impl McpBrokerFilter {
         let removal = backend.store.remove_gateway(
             gateway,
             &credential,
-            || backend.gateway.is_live(gateway),
-            || backend.gateway.end(gateway),
+            || backend.gateway_id_is_live(gateway),
+            || backend.end_gateway_id(gateway),
         );
         let status = match (removal.foreign, removal.ended) {
             (true, _) => 409,
@@ -966,6 +1025,37 @@ impl McpBrokerFilter {
     // -------------------------------------------------------------------------
     // Stateless Header Validation
     // -------------------------------------------------------------------------
+
+    /// Validate a complete stateless request in the same order used for
+    /// dispatch, returning its client-visible tool name when it is a call.
+    fn validate_stateless_request<'a>(
+        &self,
+        value: &'a serde_json::Value,
+        request_headers: &http::HeaderMap,
+        envelope: &JsonRpcEnvelope,
+        method_str: &str,
+    ) -> Result<Option<&'a str>, FilterAction> {
+        if method_str.starts_with("notifications/") {
+            if let Some(action) = self.validate_stateless_headers(value, request_headers, envelope, method_str) {
+                return Err(action);
+            }
+            return Ok(None);
+        }
+
+        if !has_valid_request_id(envelope) {
+            return Err(invalid_request_action(envelope));
+        }
+
+        let tool_name = if method_str == "tools/call" {
+            Some(extract_tool_name(value).map_err(|detail| invalid_params_action(envelope, detail))?)
+        } else {
+            None
+        };
+        if let Some(action) = self.validate_stateless_headers(value, request_headers, envelope, method_str) {
+            return Err(action);
+        }
+        Ok(tool_name)
+    }
 
     /// Validates stateless request metadata headers.
     ///
@@ -1072,41 +1162,51 @@ impl McpBrokerFilter {
     }
 
     /// Route a stateless `tools/call` to the configured backend cluster.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatch passes the validated name and optional resolved target"
+    )]
     async fn handle_stateless_tools_call(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         value: &serde_json::Value,
         envelope: &JsonRpcEnvelope,
+        exposed_name: &str,
         body: &mut Option<Bytes>,
     ) -> FilterAction {
-        let tool = match self.find_call_tool(ctx, value, envelope).await {
+        let tool = match self.find_call_tool_named(ctx, envelope, exposed_name).await {
             Ok(tool) => tool,
             Err(action) => return action,
         };
-
-        ctx.cluster = Some(Arc::from(tool.cluster.as_str()));
-        ctx.rewritten_path = Some(tool.backend_path.clone());
-
-        let mut mutated = value.clone();
-        if let Some(p) = mutated.get_mut("params").and_then(|p| p.as_object_mut()) {
-            p.insert("name".to_owned(), serde_json::Value::String(tool.original_name.clone()));
-        }
-        *body = Some(Bytes::from(mutated.to_string()));
-
-        ctx.request_headers_to_set.push((
-            http::header::HeaderName::from_static("mcp-name"),
-            encode_mcp_name(&tool.original_name),
-        ));
-
-        trace!(
-            exposed = tool.exposed_name,
-            original = tool.original_name,
-            cluster = tool.cluster,
-            server = tool.server_name,
-            "routing stateless tools/call"
-        );
-
+        finalize_stateless_call(ctx, value, body, &tool);
         FilterAction::Release
+    }
+
+    /// Resolves a stateless `tools/call`'s target without forwarding it, for
+    /// `require_policy: true`.
+    async fn resolve_stateless_tools_call(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        envelope: &JsonRpcEnvelope,
+        exposed_name: &str,
+    ) -> FilterAction {
+        if let Err(action) = require_verified_identity(ctx) {
+            return action;
+        }
+        let tool = match self.find_call_tool_named(ctx, envelope, exposed_name).await {
+            Ok(tool) => tool,
+            Err(action) => return action,
+        };
+        if let Err(action) = publish_prepared_tool(ctx, &tool) {
+            return action;
+        }
+        stage_cluster(ctx, &tool);
+        ctx.insert_filter_state(PendingToolCall {
+            exposed_name: tool.exposed_name.clone(),
+            request_id: id_value(envelope),
+            tool,
+        });
+        FilterAction::Continue
     }
 
     /// `tools/list` response for the stateless profile with cache metadata.
@@ -1192,13 +1292,85 @@ impl HttpFilter for McpBrokerFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
+        BodyAccess::ReadWrite(BodyRequirement::Optional)
+    }
+
+    /// Declares that a verified identity must exist before a stateless
+    /// `require_policy: true` instance resolves a `tools/call` target, so Core
+    /// can validate the chain carries an authorization stage that
+    /// authenticates ahead of it.
+    fn request_policy_stage(&self) -> Option<RequestPolicyStage> {
+        self.require_policy.then_some(RequestPolicyStage::Resolve)
     }
 
     fn request_body_mode(&self) -> BodyMode {
         BodyMode::StreamBuffer {
             max_bytes: Some(self.max_body_bytes),
         }
+    }
+
+    /// Stateless `require_policy: true` defers a resolved `tools/call`'s
+    /// body rewrite to `on_selected_upstream_request_body`, so the rewrite
+    /// that selects the backend tool never runs before a request-policy
+    /// authorization stage has approved it. Other broker requests need no
+    /// further body access here.
+    fn selected_upstream_request_body_access(&self) -> BodyAccess {
+        if self.require_policy {
+            BodyAccess::ReadWrite(BodyRequirement::Optional)
+        } else {
+            BodyAccess::None
+        }
+    }
+
+    /// Finishes a `tools/call` this instance resolved earlier in its own
+    /// body phase, once authorization has approved it and the load balancer
+    /// has selected its cluster.
+    ///
+    /// Returns [`SelectedUpstreamBodyOutcome::Continue`] with nothing further
+    /// to do when no [`PendingToolCall`] is pending: an intentional skip, not
+    /// a failure, for a method this instance never resolves a `tools/call`
+    /// for (it already answered locally in its own body phase, so no cluster
+    /// is ever selected and this hook never runs for it), and for a
+    /// conditional-branch instance whose request conditions this request did
+    /// not match (Core calls this hook only for a filter that executed
+    /// during the request phase, so a nonparticipating instance's hook never
+    /// runs regardless of how later request-phase filters change headers).
+    ///
+    /// Otherwise rewrites the tool name on the current request body, not a
+    /// value cached at resolution time, so a filter that enriched the body
+    /// between resolution and this hook (such as prompt enrichment) is
+    /// preserved rather than overwritten. Fails closed when: the selected
+    /// cluster no longer matches the resolved target; the current body no
+    /// longer names `tools/call` or no longer carries the resolved request
+    /// id or exposed tool name, as a rewrite that changed the call's
+    /// identity would; or no `AuthorizedMcpTool` extension matches the
+    /// resolved target, including a skipped authorization stage.
+    async fn on_selected_upstream_request_body(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+    ) -> Result<SelectedUpstreamBodyOutcome, FilterError> {
+        let Some(pending) = ctx.remove_filter_state::<PendingToolCall>() else {
+            return Ok(SelectedUpstreamBodyOutcome::Continue);
+        };
+        let prepared = PreparedMcpTool {
+            name: pending.tool.original_name.clone(),
+            server_id: pending.tool.server_name.clone(),
+        };
+        let authorized = ctx
+            .extensions
+            .get::<AuthorizedMcpTool>()
+            .is_some_and(|authorized| authorized.matches(&prepared));
+        let cluster_matches = ctx.cluster.as_deref() == Some(pending.tool.cluster.as_str());
+        if !authorized || !cluster_matches {
+            debug!(authorized, cluster_matches, "resolved MCP call cannot be forwarded");
+            return Ok(SelectedUpstreamBodyOutcome::Reject(Rejection::status(500)));
+        }
+        if finalize_pending_call(ctx, body, &pending).is_err() {
+            debug!("buffered MCP request no longer matches the authorized call");
+            return Ok(SelectedUpstreamBodyOutcome::Reject(Rejection::status(500)));
+        }
+        Ok(SelectedUpstreamBodyOutcome::Continue)
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
@@ -1255,10 +1427,7 @@ impl HttpFilter for McpBrokerFilter {
             return Ok(FilterAction::Reject(Rejection::status(400)));
         };
 
-        if !contains_control_chars(method_str) {
-            ctx.record_ai_metadata("json_rpc.method", method_str.clone());
-            ctx.record_ai_metadata("mcp.method", method_str.clone());
-        }
+        record_mcp_method(ctx, method_str);
 
         self.dispatch_method(ctx, &mut value, &envelope, method_str, body).await
     }
@@ -1399,6 +1568,21 @@ impl BackendSessions {
         copy_forwarded_headers(&self.forward_headers, request_headers)
     }
 
+    /// Issue a gateway ID.
+    fn issue_gateway_id(&self) -> Result<String, gateway::IssueError> {
+        self.gateway.issue()
+    }
+
+    /// Check a gateway ID.
+    fn gateway_id_is_live(&self, id: &str) -> bool {
+        self.gateway.is_live(id)
+    }
+
+    /// End a gateway ID.
+    fn end_gateway_id(&self, id: &str) -> bool {
+        self.gateway.end(id)
+    }
+
     /// Return the backend session for `key`, running the handshake when the
     /// key has none or when the caller's credentials differ from the ones
     /// that created it. Concurrent callers for one key share one handshake.
@@ -1410,7 +1594,7 @@ impl BackendSessions {
         callout: &BackendCallout,
     ) -> Result<(Arc<SessionSlot>, BackendInit), McpBackendError> {
         let credential = credential_fingerprint(&callout.forwarded_headers);
-        let slot = self.store.slot(key, || self.gateway.is_live(&key.gateway_session))?;
+        let slot = self.store.slot(key, || self.gateway_id_is_live(&key.gateway_session))?;
         if let Some(init) = slot.current(&credential) {
             return Ok((slot, init));
         }
@@ -1437,10 +1621,6 @@ impl BackendSessions {
 
     /// Run the handshake under the slot's permit. Returns `None` for the
     /// outcome when a concurrent caller published a usable session first.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the key gates the start on its gateway session"
-    )]
     async fn serialized_handshake(
         &self,
         key: &BackendSessionKey,
@@ -1449,7 +1629,7 @@ impl BackendSessions {
         protocol_version: &str,
         callout: &BackendCallout,
     ) -> Result<(Option<Publish>, BackendInit), McpBackendError> {
-        let live = || self.gateway.is_live(&key.gateway_session);
+        let live = || self.gateway_id_is_live(&key.gateway_session);
         // A call that waited for the permit while a DELETE ended the gateway
         // session stops here, before any backend I/O or session reuse.
         let _permit = tokio::time::timeout_at(callout.deadline.into(), slot.handshake_permit())
@@ -1691,8 +1871,40 @@ fn callout_depth(iteration_state: Option<&IterationState>, headers: &http::Heade
     )
 }
 
-/// Rewrite a current-profile `tools/call` for its backend and swap the
-/// gateway session for the backend session.
+/// Stage the resolved backend cluster and path, shared by immediate
+/// stateless `require_policy: true` resolution, which stages the cluster
+/// before the authorization stage so the `load_balancer` sees it.
+fn stage_cluster(ctx: &mut HttpFilterContext<'_>, tool: &CatalogTool) {
+    ctx.cluster = Some(Arc::from(tool.cluster.as_str()));
+    ctx.rewritten_path = Some(tool.backend_path.clone());
+}
+
+/// Rewrite a `tools/call`'s `params.name` from the exposed catalog name to
+/// its backend original, when they differ.
+fn rewrite_call_tool_name(value: &mut serde_json::Value, body: &mut Option<Bytes>, tool: &CatalogTool) {
+    if tool.original_name != tool.exposed_name {
+        if let Some(p) = value.get_mut("params").and_then(|p| p.as_object_mut()) {
+            p.insert("name".to_owned(), serde_json::Value::String(tool.original_name.clone()));
+        }
+        *body = Some(Bytes::from(value.to_string()));
+    }
+}
+
+/// Set the backend session and protocol version headers a current-profile
+/// handshake negotiated.
+fn stage_current_session_headers(ctx: &mut HttpFilterContext<'_>, init: &BackendInit) {
+    match init.session_id.as_ref() {
+        Some(session_id) => ctx.request_headers_to_set.push((MCP_SESSION_ID, session_id.clone())),
+        None => ctx.request_headers_to_remove.push(MCP_SESSION_ID),
+    }
+    if let Ok(version) = http::HeaderValue::from_str(&init.protocol_version) {
+        ctx.request_headers_to_set.push((MCP_PROTOCOL_VERSION, version));
+    }
+}
+
+/// Immediately forward a current-profile `tools/call`, rewriting it for its
+/// backend and swapping the gateway session for the backend session. Used
+/// only by a current-profile instance, which has no deferred policy path.
 fn forward_current_tools_call(
     ctx: &mut HttpFilterContext<'_>,
     value: &mut serde_json::Value,
@@ -1707,23 +1919,9 @@ fn forward_current_tools_call(
         server = tool.server_name,
         "routing current-profile tools/call"
     );
-    ctx.cluster = Some(Arc::from(tool.cluster.as_str()));
-    ctx.rewritten_path = Some(tool.backend_path.clone());
-
-    if tool.original_name != tool.exposed_name {
-        if let Some(p) = value.get_mut("params").and_then(|p| p.as_object_mut()) {
-            p.insert("name".to_owned(), serde_json::Value::String(tool.original_name.clone()));
-        }
-        *body = Some(Bytes::from(value.to_string()));
-    }
-
-    match init.session_id.as_ref() {
-        Some(session_id) => ctx.request_headers_to_set.push((MCP_SESSION_ID, session_id.clone())),
-        None => ctx.request_headers_to_remove.push(MCP_SESSION_ID),
-    }
-    if let Ok(version) = http::HeaderValue::from_str(&init.protocol_version) {
-        ctx.request_headers_to_set.push((MCP_PROTOCOL_VERSION, version));
-    }
+    stage_cluster(ctx, tool);
+    rewrite_call_tool_name(value, body, tool);
+    stage_current_session_headers(ctx, init);
 }
 
 /// Record a forwarded call so the header phase can pin its session's endpoint
@@ -1733,18 +1931,124 @@ fn record_forwarded_call(
     id: serde_json::Value,
     key: BackendSessionKey,
     slot: Arc<SessionSlot>,
-    init: BackendInit,
+    init: &BackendInit,
 ) {
+    // Only the two cheap, refcounted fields this instance's own completion
+    // handling needs are cloned; the caller keeps `init` (and its
+    // heap-allocated protocol version) to move elsewhere without copying it.
+    let session_id = init.session_id.clone();
     // A backend that issued no session holds no endpoint state to pin to.
-    let endpoint = init.session_id.as_ref().and(init.endpoint);
+    let endpoint = session_id.as_ref().and_then(|_| init.endpoint.clone());
     ctx.insert_filter_state(ForwardedCall {
         answered: false,
         id,
         key,
         slot,
-        session_id: init.session_id,
+        session_id,
         endpoint,
     });
+}
+
+/// Immediately rewrite a stateless `tools/call` for its backend cluster.
+/// Used only by a stateless instance without `require_policy`; policy-required
+/// calls defer the rewrite to `on_selected_upstream_request_body`.
+fn finalize_stateless_call(
+    ctx: &mut HttpFilterContext<'_>,
+    value: &serde_json::Value,
+    body: &mut Option<Bytes>,
+    tool: &CatalogTool,
+) {
+    stage_cluster(ctx, tool);
+
+    let mut mutated = value.clone();
+    if let Some(p) = mutated.get_mut("params").and_then(|p| p.as_object_mut()) {
+        p.insert("name".to_owned(), serde_json::Value::String(tool.original_name.clone()));
+    }
+    *body = Some(Bytes::from(mutated.to_string()));
+
+    ctx.request_headers_to_set.push((
+        http::header::HeaderName::from_static("mcp-name"),
+        encode_mcp_name(&tool.original_name),
+    ));
+
+    trace!(
+        exposed = tool.exposed_name,
+        original = tool.original_name,
+        cluster = tool.cluster,
+        server = tool.server_name,
+        "routing stateless tools/call"
+    );
+}
+
+/// Publish the trusted [`PreparedMcpTool`] facts a request-policy
+/// authorization stage reads, and the public exposed tool name as current
+/// trusted metadata, for a stateless `tools/call` this instance resolved.
+///
+/// Fails closed when a resolution already published facts for this request:
+/// a second resolver match (an operator misconfiguration a conditional
+/// resolve chain should prevent) must never let authorization or
+/// finalization evaluate a different target than the one it first published.
+fn publish_prepared_tool(ctx: &mut HttpFilterContext<'_>, tool: &discovery::ToolRef) -> Result<(), FilterAction> {
+    if ctx.extensions.get::<PreparedMcpTool>().is_some() {
+        return Err(FilterAction::Reject(Rejection::status(500)));
+    }
+    ctx.extensions.insert(PreparedMcpTool {
+        name: tool.original_name.clone(),
+        server_id: tool.server_name.clone(),
+    });
+    if !contains_control_chars(&tool.exposed_name) && tool.exposed_name.len() <= MAX_DYNAMIC_VALUE_LEN {
+        ctx.record_ai_metadata("mcp.name", tool.exposed_name.clone());
+    }
+    Ok(())
+}
+
+/// Rewrite a `tools/call`'s backend tool name on the current request body,
+/// once authorization has approved [`PendingToolCall::tool`].
+///
+/// Parses the body passed in, not a value cached at resolution time, so a
+/// filter that enriched the body between resolution and this call (such as
+/// prompt enrichment) is preserved rather than overwritten. Fails when the
+/// current body no longer names `tools/call`, or no longer carries the
+/// resolved request id or exposed tool name, as a rewrite that changed the
+/// call's identity would.
+fn finalize_pending_body(body: &mut Option<Bytes>, pending: &PendingToolCall) -> Result<(), ()> {
+    let mut value: serde_json::Value = body
+        .as_ref()
+        .and_then(|bytes| serde_json::from_slice(bytes).ok())
+        .ok_or(())?;
+    let method_matches = value.get("method").and_then(serde_json::Value::as_str) == Some("tools/call");
+    let id_matches = value.get("id").is_some_and(|id| *id == pending.request_id);
+    let name_matches = value
+        .get("params")
+        .and_then(|params| params.get("name"))
+        .and_then(serde_json::Value::as_str)
+        == Some(pending.exposed_name.as_str());
+    if !method_matches || !id_matches || !name_matches {
+        return Err(());
+    }
+    if let Some(params) = value.get_mut("params").and_then(|p| p.as_object_mut()) {
+        params.insert(
+            "name".to_owned(),
+            serde_json::Value::String(pending.tool.original_name.clone()),
+        );
+    }
+    *body = Some(Bytes::from(value.to_string()));
+    Ok(())
+}
+
+/// Finishes a stateless `tools/call` after the authorization stage approves
+/// the target resolved earlier in the request body phase.
+fn finalize_pending_call(
+    ctx: &mut HttpFilterContext<'_>,
+    body: &mut Option<Bytes>,
+    pending: &PendingToolCall,
+) -> Result<(), ()> {
+    finalize_pending_body(body, pending)?;
+    ctx.request_headers_to_set.push((
+        http::header::HeaderName::from_static("mcp-name"),
+        encode_mcp_name(&pending.tool.original_name),
+    ));
+    Ok(())
 }
 
 /// The client's gateway `Mcp-Session-Id`, when present and well formed.
@@ -1757,6 +2061,19 @@ fn gateway_session_id<'a>(ctx: &'a HttpFilterContext<'_>) -> Option<&'a str> {
     }
     value.to_str().ok()
 }
+
+/// Require a verified identity before stateless `require_policy: true`
+/// triggers discovery. `RequestPolicyStage::Resolve` ensures config load
+/// rejects chains that do not authenticate ahead of resolution; this request
+/// check fails closed if the stage did not run.
+fn require_verified_identity(ctx: &HttpFilterContext<'_>) -> Result<(), FilterAction> {
+    if ctx.extensions.get::<AuthenticatedIdentity>().is_some() {
+        Ok(())
+    } else {
+        Err(FilterAction::Reject(Rejection::status(401)))
+    }
+}
+
 
 impl From<SlotUnavailable> for McpBackendError {
     fn from(unavailable: SlotUnavailable) -> Self {
@@ -2094,6 +2411,14 @@ fn handle_notification(envelope: &JsonRpcEnvelope) -> FilterAction {
         FilterAction::Reject(Rejection::status(202))
     } else {
         invalid_request_action(envelope)
+    }
+}
+
+/// Record the parsed protocol method as trusted request metadata.
+fn record_mcp_method(ctx: &mut HttpFilterContext<'_>, method: &str) {
+    if !contains_control_chars(method) {
+        ctx.record_ai_metadata("json_rpc.method", method.to_owned());
+        ctx.record_ai_metadata("mcp.method", method.to_owned());
     }
 }
 

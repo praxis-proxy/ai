@@ -1,0 +1,6 @@
+# Public demo values: mcp-demo-alice and mcp-demo-bob. Do not use in production.
+keys:
+  - hash: sha256:3bf23421e8a26de93d2517fbd2c368a0962fe571018575f35e2dcaec3ccdaa94
+    user: alice
+  - hash: sha256:930d7b2ea3a8003dbb96d1e59173b35865091f55256e6261042232a610f1eb95
+    user: bob
