@@ -51,7 +51,7 @@ impl praxis_filter::HttpFilter for FinalMessageOnly {
         praxis_filter::BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut praxis_filter::HttpFilterContext<'_>,
         body: &mut Option<bytes::Bytes>,

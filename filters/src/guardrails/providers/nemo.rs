@@ -17,8 +17,8 @@ use praxis_ai_apis::{
 };
 use praxis_core::connectivity::{PreparedTarget, UrlResolutionPolicy, UrlTargetError, prepare_url_target_with_policy};
 use praxis_filter::{
-    CalloutOutcome, CalloutResponse, DeferredCredential, FilterError, FilteredSubrequestExecutor, PendingCredentials,
-    RequestExtensions, StagedUpstream, StagedUpstreamFallback,
+    CalloutOutcome, CalloutResponse, CalloutTransportFailure, DeferredCredential, FilterError,
+    FilteredSubrequestExecutor, PendingCredentials, RequestExtensions, StagedUpstream, StagedUpstreamFallback,
 };
 use praxis_tls::{CaConfig, CachedClusterTls, ClusterTls};
 use serde::{Deserialize, Serialize};
@@ -371,15 +371,13 @@ impl NemoProvider {
         kind: Option<ReasoningKind>,
     ) -> Result<NemoVerdict, FilterError> {
         let request = build_request(&self.model, messages, phase, self.guardrails.as_ref(), kind)?;
-        let response = Box::pin(self.execute_callout(request, runtime)).await?;
-        ensure_success_status(&response)?;
-        let nemo_response: NemoResponse = serde_json::from_slice(&response.body).map_err(|error| -> FilterError {
-            format!("ai_guardrails (nemo): failed to parse response: {error}").into()
-        })?;
-        map_nemo_response(nemo_response)
+        Box::pin(self.execute_callout(request, phase, runtime)).await
     }
 
-    /// Execute one `NeMo` request through the bound outbound filter chain.
+    /// Prepare the callout target, then observe only the HTTP dispatch.
+    ///
+    /// Token staging and endpoint resolution run before attempt metrics so a
+    /// preparation failure is not counted as provider traffic.
     #[expect(
         clippy::too_many_lines,
         reason = "target pinning and classified response mapping form one operation"
@@ -391,8 +389,9 @@ impl NemoProvider {
     async fn execute_callout(
         &self,
         request: SubRequest,
+        phase: GuardPhase,
         runtime: &GuardCalloutRuntime<'_>,
-    ) -> Result<SubResponse, FilterError> {
+    ) -> Result<NemoVerdict, FilterError> {
         let mut extensions = RequestExtensions::default();
         stage_service_account_token(self.service_account.as_ref(), &mut extensions)?;
 
@@ -426,20 +425,46 @@ impl NemoProvider {
             self.timeout,
         );
 
-        match Box::pin(executor.run_classified(runtime.outbound, prepared.request(), extensions, runtime.deadline))
-            .await?
-        {
-            CalloutOutcome::Response(CalloutResponse::Buffered(response)) => Ok(response),
-            CalloutOutcome::Response(CalloutResponse::Streaming { .. }) => {
-                Err("ai_guardrails (nemo): streaming NeMo responses are not supported".into())
-            },
-            CalloutOutcome::ResponseTooLarge { actual, limit } => Err(format!(
-                "ai_guardrails (nemo): provider response exceeded size limit ({} bytes, limit {limit} bytes)",
-                actual.map_or_else(|| "unknown".to_owned(), |size| size.to_string())
-            )
-            .into()),
-            _ => Err("ai_guardrails (nemo): unsupported provider response mode".into()),
-        }
+        crate::guardrails::metrics::observe_nemo_callout(phase, async {
+            let classified = Box::pin(executor.run_classified_detailed(
+                runtime.outbound,
+                prepared.request(),
+                extensions,
+                runtime.deadline,
+            ))
+            .await?;
+            crate::guardrails::metrics::record_nemo_attempts(phase, classified.dial_attempts);
+            let response = match classified.outcome {
+                CalloutOutcome::Response(CalloutResponse::Buffered(response)) => response,
+                CalloutOutcome::Response(CalloutResponse::Streaming { .. }) => {
+                    return Err("ai_guardrails (nemo): streaming NeMo responses are not supported".into());
+                },
+                CalloutOutcome::ResponseTooLarge { actual, limit } => {
+                    return Err(format!(
+                        "ai_guardrails (nemo): provider response exceeded size limit ({} bytes, limit {limit} bytes)",
+                        actual.map_or_else(|| "unknown".to_owned(), |size| size.to_string())
+                    )
+                    .into());
+                },
+                _ => return Err("ai_guardrails (nemo): unsupported provider response mode".into()),
+            };
+            ensure_success_status(&response, classified.transport_failure)?;
+            let nemo_response: NemoResponse =
+                serde_json::from_slice(&response.body).map_err(|error| -> FilterError {
+                    format!("ai_guardrails (nemo): failed to parse response: {error}").into()
+                })?;
+            let verdict = map_nemo_response(nemo_response)?;
+            crate::guardrails::metrics::record_nemo_verdict(
+                phase,
+                match &verdict {
+                    NemoVerdict::Pass => crate::guardrails::metrics::CalloutResult::Passed,
+                    NemoVerdict::Block { .. } => crate::guardrails::metrics::CalloutResult::Blocked,
+                    NemoVerdict::Modified { .. } => crate::guardrails::metrics::CalloutResult::Modified,
+                },
+            );
+            Ok(verdict)
+        })
+        .await
     }
 }
 
@@ -913,15 +938,35 @@ fn map_url_target_error(error: UrlTargetError) -> FilterError {
 }
 
 /// Reject non-2xx HTTP responses from the provider.
-fn ensure_success_status(response: &SubResponse) -> Result<(), FilterError> {
-    if !(200..300).contains(&response.status) {
+///
+/// Core's `transport_failure` distinguishes a synthesized gateway response from
+/// a genuine upstream status with the same code (including empty 503/504 bodies).
+/// Check that cause first: an outbound response filter can rewrite a failed
+/// callout to 2xx, and a well-formed pass body must not hide the transport
+/// failure.
+fn ensure_success_status(
+    response: &SubResponse,
+    transport_failure: Option<CalloutTransportFailure>,
+) -> Result<(), FilterError> {
+    if let Some(failure) = transport_failure {
+        let kind = match failure {
+            CalloutTransportFailure::DeadlineExceeded => "timeout",
+            _ => "transport",
+        };
         return Err(format!(
-            "ai_guardrails (nemo): provider returned HTTP status code {}",
+            "ai_guardrails (nemo): callout {kind} failure (status {})",
             response.status
         )
         .into());
     }
-    Ok(())
+    if (200..300).contains(&response.status) {
+        return Ok(());
+    }
+    Err(format!(
+        "ai_guardrails (nemo): provider returned HTTP status code {}",
+        response.status
+    )
+    .into())
 }
 
 /// One `/v1/checks` verdict before it is attached to a conversation index.
@@ -1032,6 +1077,87 @@ mod tests {
         let path = dir.path().join("token");
         std::fs::write(&path, contents).unwrap();
         (dir, path.to_str().unwrap().to_owned())
+    }
+
+    fn synthetic_response(status: u16) -> SubResponse {
+        SubResponse {
+            status,
+            version: http::Version::HTTP_11,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+            trailers: None,
+        }
+    }
+
+    fn provider_http_response(status: u16, body: &'static [u8]) -> SubResponse {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        SubResponse {
+            status,
+            version: http::Version::HTTP_11,
+            headers,
+            body: Bytes::from_static(body),
+            trailers: None,
+        }
+    }
+
+    #[test]
+    fn ensure_success_status_maps_core_transport_failure() {
+        let timeout = ensure_success_status(
+            &synthetic_response(504),
+            Some(CalloutTransportFailure::DeadlineExceeded),
+        )
+        .unwrap_err();
+        assert!(timeout.to_string().contains("callout timeout failure"), "{timeout}");
+        let transport =
+            ensure_success_status(&synthetic_response(502), Some(CalloutTransportFailure::Connect)).unwrap_err();
+        assert!(
+            transport.to_string().contains("callout transport failure"),
+            "{transport}"
+        );
+        assert!(ensure_success_status(&provider_http_response(200, b"ok"), None).is_ok());
+    }
+
+    #[test]
+    fn ensure_success_status_prefers_transport_failure_over_rewritten_2xx() {
+        let rewritten = ensure_success_status(
+            &provider_http_response(200, b"ok"),
+            Some(CalloutTransportFailure::Connect),
+        )
+        .unwrap_err();
+        assert!(
+            rewritten.to_string().contains("callout transport failure"),
+            "a transport failure rewritten to 2xx must still fail closed: {rewritten}"
+        );
+    }
+
+    #[test]
+    fn ensure_success_status_treats_empty_real_http_as_provider_error() {
+        // Empty 503/504 without Core's transport_failure must stay an HTTP error, not synthetic.
+        let empty_real_504 = ensure_success_status(&synthetic_response(504), None).unwrap_err();
+        assert!(
+            empty_real_504
+                .to_string()
+                .contains("provider returned HTTP status code 504"),
+            "{empty_real_504}"
+        );
+        let empty_real_503 = ensure_success_status(&synthetic_response(503), None).unwrap_err();
+        assert!(
+            empty_real_503
+                .to_string()
+                .contains("provider returned HTTP status code 503"),
+            "{empty_real_503}"
+        );
+        let real_504 = ensure_success_status(&provider_http_response(504, b"gateway timeout"), None).unwrap_err();
+        assert!(
+            real_504.to_string().contains("provider returned HTTP status code 504"),
+            "{real_504}"
+        );
+        let real_503 = ensure_success_status(&provider_http_response(503, b"unavailable"), None).unwrap_err();
+        assert!(
+            real_503.to_string().contains("provider returned HTTP status code 503"),
+            "{real_503}"
+        );
     }
 
     #[test]

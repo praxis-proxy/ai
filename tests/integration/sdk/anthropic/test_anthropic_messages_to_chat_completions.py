@@ -116,6 +116,7 @@ class RecordingBackend(BaseHTTPRequestHandler):
     reasoning_reply_once = False
     reasoning_stream_once = False
     fragmented_stream_once = False
+    fragmented_finish_gate = threading.Event()
     usage_first_chunk_stream_once = False
     late_usage_stream_once = False
     cleared_cache_stream_once = False
@@ -148,17 +149,19 @@ class RecordingBackend(BaseHTTPRequestHandler):
         if body.get("stream") and RecordingBackend.fragmented_stream_once:
             RecordingBackend.fragmented_stream_once = False
             text = "é🌍" * 2048
-            event = {"id": "chatcmpl-stub", "model": MODEL,
-                     "choices": [{"index": 0, "delta": {"content": text},
-                                  "finish_reason": "stop"}]}
-            payload = ("data: " + json.dumps(event, ensure_ascii=False)
-                       + "\r\n\r\ndata: [DONE]\r\n\r\n").encode()
+            event = stub_stream_chunk({"role": "assistant", "content": text}, None)
+            payload = f"data: {json.dumps(event, ensure_ascii=False)}\r\n\r\n".encode()
+            stop = stub_stream_chunk({}, "stop")
+            terminal = f"data: {json.dumps(stop)}\r\n\r\ndata: [DONE]\r\n\r\n".encode()
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
-            self.send_header("content-length", str(len(payload)))
+            self.send_header("content-length", str(len(payload) + len(terminal)))
             self.end_headers()
             for offset in range(0, len(payload), 127):
                 self.wfile.write(payload[offset:offset + 127])
+                self.wfile.flush()
+            if RecordingBackend.fragmented_finish_gate.wait(timeout=10):
+                self.wfile.write(terminal)
                 self.wfile.flush()
             return
         if body.get("stream"):
@@ -1626,17 +1629,24 @@ class TestResponseValidation:
 
 class TestStreamingResponseValidation:
     def test_fragmented_utf8_crlf_stream(self, anthropic_client):
+        """The SDK must receive the translated text before the upstream finishes."""
+        RecordingBackend.fragmented_finish_gate.clear()
         RecordingBackend.fragmented_stream_once = True
         try:
             with anthropic_client.messages.stream(
                 model=MODEL, max_tokens=8192,
                 messages=[{"role": "user", "content": "hello"}],
             ) as stream:
-                text = "".join(stream.text_stream)
+                chunks = iter(stream.text_stream)
+                first = next(chunks)
+                assert first
+                RecordingBackend.fragmented_finish_gate.set()
+                text = first + "".join(chunks)
                 message = stream.get_final_message()
             assert text == "é🌍" * 2048
             assert message.stop_reason == "end_turn"
         finally:
+            RecordingBackend.fragmented_finish_gate.set()
             RecordingBackend.fragmented_stream_once = False
 
     def test_message_start_reports_usage_from_first_chunk(self, anthropic_client):

@@ -51,7 +51,7 @@ pub use callout::HttpCalloutFilter;
 pub use catalog::ModelCatalogFilter;
 #[cfg(feature = "gcp-adc-filter")]
 pub use gcp::GcpAdcFilter;
-pub use guardrails::AiGuardrailsFilter;
+pub use guardrails::{AiGuardrailsFilter, seed_guardrail_callout_metrics};
 pub use identity_guard::IdentityHeaderGuardFilter;
 pub use inference::{
     LlmisvcModelProviderResolverFilter, ModelSelectionFilter, ModelToHeaderFilter, ModelToProviderFilter,
@@ -99,6 +99,23 @@ pub(crate) mod test_utils {
 
     /// Deterministic ID generator for tests (seed=0).
     static TEST_ID_GENERATOR: LazyLock<IdGenerator> = LazyLock::new(|| IdGenerator::with_seed(0));
+
+    /// Record the response hook's metrics on whichever thread polls it.
+    pub(crate) async fn record_response_metrics(
+        filter: &dyn praxis_filter::HttpFilter,
+        ctx: &mut HttpFilterContext<'_>,
+        mut body: Option<bytes::Bytes>,
+        end_of_stream: bool,
+    ) -> metrics_util::debugging::Snapshotter {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let mut hook = filter.on_response_body(ctx, &mut body, end_of_stream);
+        // The recorder is thread-local. Restore it before each suspension.
+        let action = std::future::poll_fn(|cx| metrics::with_local_recorder(&recorder, || hook.as_mut().poll(cx)))
+            .await
+            .expect("response hook should succeed");
+        drop(action);
+        recorder.snapshotter()
+    }
 
     /// Build a minimal request for filter unit tests.
     pub(crate) fn make_request(method: Method, path: &str) -> Request {
@@ -152,6 +169,7 @@ pub(crate) mod test_utils {
             filter_state: std::collections::HashMap::new(),
             health_registry: None,
             id_generator: &TEST_ID_GENERATOR,
+            job_handle: None,
             kv_stores: None,
             session_stores: None,
             metrics_route: None,

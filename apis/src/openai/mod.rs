@@ -12,8 +12,13 @@ pub(crate) mod api_client;
 pub(crate) mod chat_completions;
 pub(crate) mod conversations;
 pub(crate) mod decisions;
-#[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
+#[cfg(any(
+    feature = "openai-conversations",
+    feature = "openai-files",
+    feature = "openai-vector-stores"
+))]
 pub(crate) mod error;
+pub(crate) mod error_envelope;
 pub(crate) mod error_response_formatter;
 pub mod files;
 #[cfg(feature = "store")]
@@ -80,6 +85,8 @@ pub use responses::{
 };
 #[cfg(feature = "store")]
 pub use responses::{RehydrateFilter, ResponseStoreFilter};
+#[cfg(feature = "openai-vector-stores")]
+pub use vector_stores::implementation_openapi_json as vector_stores_openapi_json;
 pub use vector_stores::routes::{
     VectorStoresOperation, VectorStoresOperationSpec, operation_specs as vector_stores_operation_specs,
 };

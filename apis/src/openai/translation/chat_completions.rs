@@ -2531,7 +2531,7 @@ fn build_usage(obj: &Map<String, Value>) -> Value {
 fn build_usage_from_value(usage: Option<&Value>) -> Value {
     let input_tokens = usage_tokens(usage, "prompt_tokens");
     let output_tokens = usage_tokens(usage, "completion_tokens");
-    let total_tokens = usage_tokens(usage, "total_tokens");
+    let total_tokens = usage_total_tokens(usage, input_tokens, output_tokens);
     let cached_tokens = usage
         .and_then(|usage| usage.get("prompt_tokens_details"))
         .and_then(|details| details.get("cached_tokens"))
@@ -2560,6 +2560,17 @@ fn build_usage_from_value(usage: Option<&Value>) -> Value {
         },
         "total_tokens": total_tokens
     })
+}
+
+/// Preserve a provider total, or derive one without allowing overflow.
+fn usage_total_tokens(usage: Option<&Value>, input_tokens: u64, output_tokens: u64) -> u64 {
+    // Chat providers commonly omit total_tokens in streaming usage chunks.
+    // Preserve an explicit provider total, even if it disagrees with the
+    // components; only derive a total when it was not reported.
+    usage
+        .and_then(|usage| usage.get("total_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens))
 }
 
 /// Extract a token count from a Chat Completions usage object.

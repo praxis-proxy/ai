@@ -473,7 +473,7 @@ pub(crate) struct ResponsesState {
     ///
     /// [`emit_deferred_terminal`] sets this the moment it canonicalizes
     /// [`Self::response_object`] and appends that non-end-of-stream terminal
-    /// frame, so the store persists synchronously BEFORE releasing the chunk
+    /// frame, so the store awaits persistence before releasing the chunk
     /// (failing closed on error) and then skips the redundant end-of-stream
     /// persist. A request-phase local completion uses the separate
     /// `local_stream_terminal_emitted` flag because IRR can deliver its

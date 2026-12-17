@@ -192,18 +192,22 @@ class WorkflowWiringTest(unittest.TestCase):
                                "AWS_SECURITY_GROUP_ID", "US_EAST_2_SG_ID",
                                "AWS_GPU_FALLBACK_SUBNET_IDS", "vars.AWS_REGION"):
                     self.assertNotIn(legacy, workflow)
-                start_job = re.search(r"\n  ([a-z0-9-]+):\n(?:(?!\n  [a-z]).)*?"
-                                      r"uses: \./\.github/actions/start-ec2-runner", workflow, re.S).group(1)
-                start = job_body(workflow, start_job)
-                self.assertIn("launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}", start)
-                self.assertIn("ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}", start)
-                stops = workflow.count("uses: ./.github/actions/stop-ec2-runner")
-                self.assertEqual(stops, 1)
-                self.assertIn(f"aws-region: ${{{{ needs.{start_job}.outputs.ec2-instance-region }}}}", workflow)
-                stop_job = re.search(r"\n  ([a-z0-9-]+):\n(?:(?!\n  [a-z]).)*?"
-                                     r"uses: \./\.github/actions/stop-ec2-runner", workflow, re.S).group(1)
-                condition = " ".join(job_body(workflow, stop_job).split("    steps:", 1)[0].split())
-                self.assertIn(f"needs.{start_job}.outputs.ec2-instance-id != ''", condition)
+                jobs = {job: job_body(workflow, job)
+                        for job in re.findall(r"\n  ([a-z0-9-]+):\n", workflow)}
+                starts = {job: body for job, body in jobs.items()
+                          if "uses: ./.github/actions/start-ec2-runner" in body}
+                stops = [body for body in jobs.values()
+                         if "uses: ./.github/actions/stop-ec2-runner" in body]
+                self.assertEqual(len(starts), 2 if name == "vllm-integration.yaml" else 1)
+                self.assertEqual(len(stops), len(starts))
+                for start_job, start in starts.items():
+                    self.assertIn("launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}", start)
+                    self.assertIn("ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}", start)
+                    region = f"aws-region: ${{{{ needs.{start_job}.outputs.ec2-instance-region }}}}"
+                    matching_stops = [stop for stop in stops if region in stop]
+                    self.assertEqual(len(matching_stops), 1)
+                    condition = " ".join(matching_stops[0].split("    steps:", 1)[0].split())
+                    self.assertIn(f"needs.{start_job}.outputs.ec2-instance-id != ''", condition)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ WORKFLOWS = (
     ("release.yaml", "Release test gate", "Unit, schema, and integration test steps"),
     ("tests.yaml", "Tests", "Rust unit tests, lint, feature matrix, and report checks"),
     ("integration.yaml", "Integration", "Schema, inference fixtures, integration, and SDK/client tests"),
+    ("real-epp.yaml", "Real EPP integration", "Worker selection, prefix-cache reuse, failure recovery, queue rejection, and P/D header ownership with llm-d EPP"),
     ("postgres.yaml", "PostgreSQL store", "PostgreSQL unit and integration tests"),
     ("valkey.yaml", "Valkey rate limits", "Valkey backend unit and integration tests"),
     ("vllm-integration.yaml", "vLLM integration", "Simulator, live CPU including Decisions and System One, and optional GPU/client jobs"),

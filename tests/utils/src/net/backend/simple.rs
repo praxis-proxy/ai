@@ -6,6 +6,7 @@
 use std::{
     io::{Read as _, Write as _},
     net::{TcpListener, TcpStream},
+    sync::Arc,
     time::Duration,
 };
 
@@ -25,7 +26,7 @@ pub struct Backend {
     status: u16,
 
     /// Response body content.
-    body: String,
+    body: Vec<u8>,
 
     /// Extra response headers as `(name, value)` pairs.
     headers: Vec<(String, String)>,
@@ -36,7 +37,7 @@ impl Backend {
     pub fn fixed(body: &str) -> Self {
         Self {
             status: 200,
-            body: body.to_owned(),
+            body: body.as_bytes().to_vec(),
             headers: Vec::new(),
         }
     }
@@ -45,7 +46,17 @@ impl Backend {
     pub fn status(code: u16, body: &str) -> Self {
         Self {
             status: code,
-            body: body.to_owned(),
+            body: body.as_bytes().to_vec(),
+            headers: Vec::new(),
+        }
+    }
+
+    /// Create a backend returning a custom status and a raw body, for
+    /// payloads that are not valid UTF-8 (for example compressed bytes).
+    pub fn status_bytes(code: u16, body: Vec<u8>) -> Self {
+        Self {
+            status: code,
+            body,
             headers: Vec::new(),
         }
     }
@@ -68,35 +79,42 @@ impl Backend {
         self
     }
 
+    /// Serialize the fixed response into wire bytes, built once before
+    /// connections are accepted so each handler clones only an `Arc`
+    /// to the finished response.
+    fn wire_bytes(&self) -> Vec<u8> {
+        let reason = reason_phrase(self.status);
+        let mut resp = format!(
+            "HTTP/1.1 {} {reason}\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             Server: praxis-test-backend\r\n",
+            self.status,
+            self.body.len()
+        );
+        for (name, value) in &self.headers {
+            use std::fmt::Write as _;
+            let _written = write!(resp, "{name}: {value}\r\n");
+        }
+        resp.push_str("\r\n");
+        let mut wire = Vec::with_capacity(resp.len() + self.body.len());
+        wire.extend_from_slice(resp.as_bytes());
+        wire.extend_from_slice(&self.body);
+        wire
+    }
+
     /// Start the backend and return the port.
     ///
     /// # Panics
     ///
     /// Panics if the server fails to bind or accept connections.
     pub fn start(self) -> u16 {
-        let status = self.status;
-        let reason = reason_phrase(status);
-        let body = self.body;
-        let headers = self.headers;
+        let wire = Arc::new(self.wire_bytes());
 
         spawn_tcp_server(move |mut stream| {
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let _headers = read_until_headers_complete(&mut stream);
-
-            let mut resp = format!(
-                "HTTP/1.1 {status} {reason}\r\n\
-                 Content-Length: {}\r\n\
-                 Connection: close\r\n\
-                 Server: praxis-test-backend\r\n",
-                body.len()
-            );
-            for (name, value) in &headers {
-                use std::fmt::Write as _;
-                let _written = write!(resp, "{name}: {value}\r\n");
-            }
-            resp.push_str("\r\n");
-            resp.push_str(&body);
-            let _sent = stream.write_all(resp.as_bytes());
+            let _sent = stream.write_all(&wire);
         })
     }
 
@@ -107,29 +125,12 @@ impl Backend {
     ///
     /// Panics if the server fails to bind.
     pub fn start_with_shutdown(self) -> BackendGuard {
-        let status = self.status;
-        let reason = reason_phrase(status);
-        let body = self.body;
-        let headers = self.headers;
+        let wire = Arc::new(self.wire_bytes());
 
         spawn_tcp_server_with_shutdown(move |mut stream| {
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let _headers = read_until_headers_complete(&mut stream);
-
-            let mut resp = format!(
-                "HTTP/1.1 {status} {reason}\r\n\
-                 Content-Length: {}\r\n\
-                 Connection: close\r\n\
-                 Server: praxis-test-backend\r\n",
-                body.len()
-            );
-            for (name, value) in &headers {
-                use std::fmt::Write as _;
-                let _written = write!(resp, "{name}: {value}\r\n");
-            }
-            resp.push_str("\r\n");
-            resp.push_str(&body);
-            let _sent = stream.write_all(resp.as_bytes());
+            let _sent = stream.write_all(&wire);
         })
     }
 }
@@ -419,7 +420,7 @@ pub struct StatefulCapturingGuard {
     /// Inner backend guard that shuts down the listener on drop.
     guard: BackendGuard,
     /// All captured requests in order.
-    requests: std::sync::Arc<std::sync::Mutex<Vec<CapturedRequest>>>,
+    requests: Arc<std::sync::Mutex<Vec<CapturedRequest>>>,
 }
 
 impl StatefulCapturingGuard {
@@ -484,7 +485,7 @@ impl StatefulCapturingBackend {
     }
 }
 
-/// Start a backend whose response is selected from the captured request body.
+/// Start a backend whose response is selected from the captured request.
 ///
 /// The returned guard captures every request, while the handler makes response
 /// selection independent of concurrent request arrival order.
@@ -493,8 +494,8 @@ impl StatefulCapturingBackend {
 ///
 /// Panics if the backend cannot bind or if the handler panics while serving a
 /// request.
-pub fn start_body_aware_backend(
-    handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+fn start_request_aware_backend(
+    handler: impl Fn(&CapturedRequest) -> (u16, String) + Send + Sync + 'static,
 ) -> StatefulCapturingGuard {
     use std::sync::{Arc, Mutex};
 
@@ -508,22 +509,21 @@ pub fn start_body_aware_backend(
         let raw = read_full_request(&mut stream);
         let (method, uri, headers, body) = parse_raw_request(&raw);
 
-        captured_clone
-            .lock()
-            .expect("captured requests mutex not poisoned")
-            .push(CapturedRequest {
-                method: method.clone(),
-                uri: uri.clone(),
-                headers,
-                body: body.clone(),
-            });
+        let request = CapturedRequest {
+            method: method.clone(),
+            uri: uri.clone(),
+            headers,
+            body,
+        };
 
         if is_probe_request(&method, &uri) {
+            capture_request(&captured_clone, request);
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nOK");
             return;
         }
 
-        let (status, response_body) = handler_clone(&body);
+        let (status, response_body) = handler_clone(&request);
+        capture_request(&captured_clone, request);
         let response = format_http_response(status, &response_body);
         let _ = stream.write_all(&response);
     });
@@ -532,6 +532,29 @@ pub fn start_body_aware_backend(
         guard,
         requests: captured,
     }
+}
+
+/// Store one request in the backend's capture log.
+fn capture_request(captured: &std::sync::Mutex<Vec<CapturedRequest>>, request: CapturedRequest) {
+    captured
+        .lock()
+        .expect("captured requests mutex not poisoned")
+        .push(request);
+}
+
+/// Start a backend whose response is selected from the captured request body.
+///
+/// This is a convenience wrapper around the internal request-aware backend for
+/// tests that do not need request metadata.
+///
+/// # Panics
+///
+/// Panics if the backend cannot bind or if the handler panics while serving a
+/// request.
+pub fn start_body_aware_backend(
+    handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+) -> StatefulCapturingGuard {
+    start_request_aware_backend(move |request| handler(&request.body))
 }
 
 /// Check if request is a probe.

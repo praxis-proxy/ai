@@ -34,6 +34,14 @@
 #   curl -X POST http://localhost:8080/v1/chat/completions \
 #     -H "Content-Type: application/json" \
 #     -d '{"model":"test","messages":[{"role":"user","content":"My SSN is 123-45-6789"}]}'
+#
+# Scrape NeMo callout metrics from the health/metrics listener:
+#   curl http://127.0.0.1:9901/metrics | rg praxis_ai_guardrail_callout
+
+# Health and metrics endpoints (/healthy, /ready, /metrics). Attempt counters
+# start at zero before any NeMo traffic.
+admin:
+  metrics_address: "127.0.0.1:9901"
 
 listeners:
   - name: gateway
