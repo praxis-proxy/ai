@@ -42,6 +42,9 @@ const EPP_REQUEST_HEADERS: &[&str] = &[
     "x-gateway-base-model-name",
     "x-llm-d-inference-objective",
     "x-gateway-inference-objective",
+    "x-llm-d-inference-fairness-id",
+    "x-gateway-inference-fairness-id",
+    "x-llm-d-inference-priority-class",
     "x-llm-d-model-name-rewrite",
     "x-gateway-model-name-rewrite",
 ];

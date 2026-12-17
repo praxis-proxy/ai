@@ -68,6 +68,8 @@ bodies can still stream.
 | `X-Gateway-Model-Name` | Gateway-owned. Configure `model_to_header` to derive it from the request body and replace any incoming value before policy checks. |
 | `X-Gateway-Base-Model-Name` | Optional for adapters. The model or adapter policy supplies the trusted base model when that capability is enabled. EPP receives the effective value when set. |
 | `x-llm-d-inference-objective` (`x-gateway-inference-objective` on older routers) | Gateway policy can name an `InferenceObjective` for the request. |
+| `x-llm-d-inference-fairness-id` (`x-gateway-inference-fairness-id` on older routers) | Gateway policy supplies the trusted fairness identity used by flow control. |
+| `x-llm-d-inference-priority-class` | Gateway policy supplies the request admission class, `critical` or `sheddable`. |
 | `x-llm-d-model-name-rewrite` (`x-gateway-model-name-rewrite` on older routers) | Gateway policy can supply the model name the authorized route uses on the worker. |
 | `x-gateway-destination-endpoint` | Reserved for the gateway and EPP. The outbound picker request omits it. Praxis uses the endpoint returned by EPP. |
 
@@ -77,12 +79,10 @@ if both are present. See the [llm-d header reference](https://llm-d.ai/docs/0.10
 
 The option defaults to `false`, which keeps the incremental request-body
 exchange for existing configurations. Use deferred mode when the first EPP
-message needs the inference headers listed above.
-
-In deferred mode, the EPP allowlist omits the optional fairness header
-(`x-llm-d-inference-fairness-id`), the per-request latency SLO headers
-(`x-llm-d-slo-ttft-ms` and `x-llm-d-slo-tpot-ms`), and their legacy aliases.
-For ordinary request headers, deferred mode applies an EPP reply action of
+message needs the inference headers listed above. Deferred mode still omits
+credentials, arbitrary request headers, the reserved destination header, and
+the per-request latency SLO headers and their legacy aliases. For ordinary
+request headers, deferred mode applies an EPP reply action of
 `AppendIfExistsOrAdd` as a header set in the request phase. The reserved
 destination header follows the selector handoff described above.
 
