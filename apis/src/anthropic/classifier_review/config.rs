@@ -3,11 +3,11 @@
 
 //! Configuration for the `anthropic_classifier_review` filter.
 
+use std::num::{NonZeroU64, NonZeroUsize};
+
 use praxis_core::config::ChainRef;
 use praxis_filter::FilterError;
 use serde::Deserialize;
-
-use crate::callout_policy;
 
 /// Registered filter name.
 pub(super) const FILTER_NAME: &str = "anthropic_classifier_review";
@@ -17,27 +17,43 @@ pub(super) const FILTER_NAME: &str = "anthropic_classifier_review";
 /// Claude Code 2.1.332 gives its own classifier model requests 60 seconds per
 /// attempt. A timeout denies the turn's calls, so the default matches the
 /// client rather than cutting a slower classifier model short.
-const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_TIMEOUT_MS: NonZeroU64 = match NonZeroU64::new(60_000) {
+    Some(value) => value,
+    // The default is non-zero, so this arm is unreachable.
+    None => NonZeroU64::MIN,
+};
 
 /// Default bound on a buffered response, one SSE event, and the accumulated
 /// tool-call input of one response.
 ///
 /// Matches the 16 MiB event and body bounds of
 /// `openai_chat_completions_to_anthropic` and the MCP SSE transport.
-const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_BODY_BYTES: NonZeroUsize = match NonZeroUsize::new(16 * 1024 * 1024) {
+    Some(value) => value,
+    // The default is non-zero, so this arm is unreachable.
+    None => NonZeroUsize::MIN,
+};
 
 /// Default bound on the serialized classifier prompt.
 ///
 /// Claude Code 2.1.332 budgets `classifier_context` alone to 256,000 bytes
 /// and withholds it above 1,040,000 bytes, so 1 MiB holds the largest context
 /// the client sends; the user text and tool calls share what remains.
-const DEFAULT_MAX_CLASSIFIER_INPUT_BYTES: usize = 1024 * 1024;
+const DEFAULT_MAX_CLASSIFIER_INPUT_BYTES: NonZeroUsize = match NonZeroUsize::new(1024 * 1024) {
+    Some(value) => value,
+    // The default is non-zero, so this arm is unreachable.
+    None => NonZeroUsize::MIN,
+};
 
 /// Default bound on the classifier's buffered response.
 ///
 /// Matches the 1 MiB bound on the other model-backed callouts, Responses
 /// compaction and the `NeMo` guardrails provider.
-const DEFAULT_MAX_CLASSIFIER_RESPONSE_BYTES: usize = 1024 * 1024;
+const DEFAULT_MAX_CLASSIFIER_RESPONSE_BYTES: NonZeroUsize = match NonZeroUsize::new(1024 * 1024) {
+    Some(value) => value,
+    // The default is non-zero, so this arm is unreachable.
+    None => NonZeroUsize::MIN,
+};
 
 // -----------------------------------------------------------------------------
 // Raw Config
@@ -68,32 +84,36 @@ pub(super) struct ClassifierReviewConfig {
     /// the filter parses.
     pub system_prompt: String,
 
-    /// Classifier callout timeout in milliseconds. Defaults to 60000.
-    #[serde(default)]
-    pub timeout_ms: Option<u64>,
+    /// Classifier callout timeout in milliseconds, greater than 0. Defaults to
+    /// 60000.
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: NonZeroU64,
 
     /// What the client is told when the classifier gives no usable answer.
     #[serde(default)]
     pub on_failure: ReviewFailure,
 
-    /// Bound on a buffered response, one SSE event, and the tool-call input of
-    /// one response. A larger response is forwarded without
-    /// `safeguard_results`. Defaults to 16 MiB.
-    #[serde(default)]
-    pub max_body_bytes: Option<usize>,
+    /// Size bound, greater than 0, with three outcomes. A buffered JSON
+    /// response larger than this is forwarded unchanged, without
+    /// `safeguard_results`. A streamed response whose tool-call input adds up
+    /// to more gets `input_too_long` verdicts without a classifier call. A
+    /// stream with a larger single event, or whose tool-call ids alone exceed
+    /// it, ends with an Anthropic `error` event. Defaults to 16 MiB.
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: NonZeroUsize,
 
-    /// Bound on the serialized classifier prompt. Recent user text fills what
-    /// the context and tool calls leave; a review whose context and calls
-    /// exceed it is reported to the client as `input_too_long` without a
-    /// callout. Size it to the classifier model's context window. Defaults to
-    /// 1 MiB.
-    #[serde(default)]
-    pub max_classifier_input_bytes: Option<usize>,
+    /// Bound on the serialized classifier prompt, greater than 0. Recent user
+    /// text fills what the context and tool calls leave; a review whose
+    /// context and calls exceed it is reported to the client as
+    /// `input_too_long` without a callout. Size it to the classifier model's
+    /// context window. Defaults to 1 MiB.
+    #[serde(default = "default_max_classifier_input_bytes")]
+    pub max_classifier_input_bytes: NonZeroUsize,
 
-    /// Bound on the classifier's response body. A larger response counts as a
-    /// classifier failure. Defaults to 1 MiB.
-    #[serde(default)]
-    pub max_classifier_response_bytes: Option<usize>,
+    /// Bound on the classifier's response body, greater than 0. A larger
+    /// response counts as a classifier failure. Defaults to 1 MiB.
+    #[serde(default = "default_max_classifier_response_bytes")]
+    pub max_classifier_response_bytes: NonZeroUsize,
 }
 
 /// Classifier failure policy.
@@ -115,6 +135,26 @@ fn default_path() -> String {
     "/v1/chat/completions".to_owned()
 }
 
+/// Serde default for [`ClassifierReviewConfig::timeout_ms`].
+const fn default_timeout_ms() -> NonZeroU64 {
+    DEFAULT_TIMEOUT_MS
+}
+
+/// Serde default for [`ClassifierReviewConfig::max_body_bytes`].
+const fn default_max_body_bytes() -> NonZeroUsize {
+    DEFAULT_MAX_BODY_BYTES
+}
+
+/// Serde default for [`ClassifierReviewConfig::max_classifier_input_bytes`].
+const fn default_max_classifier_input_bytes() -> NonZeroUsize {
+    DEFAULT_MAX_CLASSIFIER_INPUT_BYTES
+}
+
+/// Serde default for [`ClassifierReviewConfig::max_classifier_response_bytes`].
+const fn default_max_classifier_response_bytes() -> NonZeroUsize {
+    DEFAULT_MAX_CLASSIFIER_RESPONSE_BYTES
+}
+
 /// Run the cluster callout even when no outbound filters are configured.
 fn default_outbound_chain() -> ChainRef {
     ChainRef::Inline {
@@ -127,7 +167,7 @@ fn default_outbound_chain() -> ChainRef {
 // Validated Config
 // -----------------------------------------------------------------------------
 
-/// Validated configuration with defaults applied.
+/// Validated configuration.
 #[derive(Debug)]
 pub(super) struct ValidatedConfig {
     /// Origin-form path on the classifier cluster.
@@ -148,36 +188,24 @@ pub(super) struct ValidatedConfig {
     pub max_classifier_response_bytes: usize,
 }
 
-/// Validate raw config and apply defaults.
+/// Validate raw config.
 ///
 /// # Errors
 ///
-/// Returns [`FilterError`] when the cluster, model, or system prompt is empty,
-/// the path is not origin-form, `timeout_ms` is zero, or a byte bound is zero.
+/// Returns [`FilterError`] when the cluster, model, or system prompt is empty
+/// or the path is not origin-form.
 pub(super) fn build_config(raw: &ClassifierReviewConfig) -> Result<ValidatedConfig, FilterError> {
     validate_names(raw)?;
     let path = validate_path(&raw.path, &raw.cluster)?;
-    let timeout_ms = callout_policy::validate_timeout_ms(FILTER_NAME, raw.timeout_ms, DEFAULT_TIMEOUT_MS)?;
-    let max_body_bytes = nonzero("max_body_bytes", raw.max_body_bytes, DEFAULT_MAX_BODY_BYTES)?;
-    let max_classifier_input_bytes = nonzero(
-        "max_classifier_input_bytes",
-        raw.max_classifier_input_bytes,
-        DEFAULT_MAX_CLASSIFIER_INPUT_BYTES,
-    )?;
-    let max_classifier_response_bytes = nonzero(
-        "max_classifier_response_bytes",
-        raw.max_classifier_response_bytes,
-        DEFAULT_MAX_CLASSIFIER_RESPONSE_BYTES,
-    )?;
     Ok(ValidatedConfig {
         path,
         model: raw.model.clone(),
         system_prompt: raw.system_prompt.clone(),
-        timeout: std::time::Duration::from_millis(timeout_ms),
+        timeout: std::time::Duration::from_millis(raw.timeout_ms.get()),
         on_failure: raw.on_failure,
-        max_body_bytes,
-        max_classifier_input_bytes,
-        max_classifier_response_bytes,
+        max_body_bytes: raw.max_body_bytes.get(),
+        max_classifier_input_bytes: raw.max_classifier_input_bytes.get(),
+        max_classifier_response_bytes: raw.max_classifier_response_bytes.get(),
     })
 }
 
@@ -193,14 +221,6 @@ fn validate_names(raw: &ClassifierReviewConfig) -> Result<(), FilterError> {
         return Err(format!("{FILTER_NAME}: system_prompt must not be empty").into());
     }
     Ok(())
-}
-
-/// Apply a default and reject zero.
-fn nonzero(field: &str, raw: Option<usize>, default: usize) -> Result<usize, FilterError> {
-    match raw.unwrap_or(default) {
-        0 => Err(format!("{FILTER_NAME}: {field} must be greater than 0").into()),
-        value => Ok(value),
-    }
 }
 
 /// Parse an origin-form request path for the configured cluster.

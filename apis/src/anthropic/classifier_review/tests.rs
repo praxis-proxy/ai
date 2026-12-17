@@ -12,7 +12,7 @@ use std::{
 use bytes::Bytes;
 use http::{HeaderValue, header::CONTENT_TYPE};
 use praxis_filter::{BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter as _};
-use serde_json::{Map, Value, json, value::RawValue};
+use serde_json::{Value, json, value::RawValue};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpListener,
@@ -25,7 +25,7 @@ use super::{
         safeguard_results, take_review_request,
     },
     config::{ClassifierReviewConfig, ReviewFailure, build_config},
-    message::Message,
+    message::{Message, RawObject},
     stream::{ReviewInput, StreamReview},
 };
 use crate::{anthropic::safeguards, subrequest};
@@ -64,11 +64,14 @@ fn review_body() -> Value {
     })
 }
 
-fn object(value: Value) -> Map<String, Value> {
-    let Value::Object(map) = value else {
-        unreachable!("test bodies are objects")
-    };
-    map
+/// Capture the review from `body` as the filter does, returning it and the
+/// body forwarded to the backend.
+fn take(body: &Value, max_input_bytes: usize) -> (Option<ReviewRequest>, Value) {
+    let bytes = serde_json::to_vec(body).unwrap();
+    let object = RawObject::parse(&bytes).unwrap();
+    let request = take_review_request(&object, max_input_bytes);
+    let forwarded = object.write_with("safeguards", None).unwrap();
+    (request, serde_json::from_slice(&forwarded).unwrap())
 }
 
 fn call(id: &str) -> ToolCall<'static> {
@@ -167,16 +170,24 @@ fn config_rejects_invalid_values() {
         let error = build_config(&raw).unwrap_err().to_string();
         assert!(error.contains(expected), "{yaml}: {error}");
     }
-    for (fields, expected) in [
-        ("path: v1/chat", "path"),
-        ("path: /v1?x=1", "path"),
-        ("timeout_ms: 0", "timeout_ms"),
-        ("max_body_bytes: 0", "max_body_bytes"),
-        ("max_classifier_input_bytes: 0", "max_classifier_input_bytes"),
-        ("max_classifier_response_bytes: 0", "max_classifier_response_bytes"),
-    ] {
+    for (fields, expected) in [("path: v1/chat", "path"), ("path: /v1?x=1", "path")] {
         let error = config(fields).unwrap_err().to_string();
         assert!(error.contains(expected), "{fields}: {error}");
+    }
+    for field in [
+        "timeout_ms",
+        "max_body_bytes",
+        "max_classifier_input_bytes",
+        "max_classifier_response_bytes",
+    ] {
+        let parsed: Result<ClassifierReviewConfig, _> =
+            serde_yaml::from_str(&format!("cluster: c\nmodel: m\nsystem_prompt: P\n{field}: 0"));
+        let error = parsed
+            .err()
+            .expect("zero is rejected when the config is parsed")
+            .to_string();
+        assert!(error.contains(field), "{field}: {error}");
+        assert_eq!(config(&format!("{field}: 7")).map(|_| ()).ok(), Some(()), "{field}");
     }
 }
 
@@ -201,12 +212,31 @@ fn on_failure_accepts_both_policies() {
 
 #[test]
 fn take_review_request_moves_context_and_keeps_other_fields() {
-    let mut body = object(review_body());
-    let request = take_review_request(&mut body, 1 << 20).expect("the review must be captured");
+    let (request, forwarded) = take(&review_body(), 1 << 20);
+    let request = request.expect("the review must be captured");
     assert_eq!(request.context, classifier_context());
-    assert!(body.get("safeguards").is_none(), "the field must not reach the backend");
-    assert_eq!(body["model"], "m");
-    assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+    assert!(
+        forwarded.get("safeguards").is_none(),
+        "the field must not reach the backend"
+    );
+    assert_eq!(forwarded["model"], "m");
+    assert_eq!(forwarded["messages"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn removing_the_review_keeps_every_other_member_as_written() {
+    let raw = br#"{"model":"m", "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"Calc","input":{"n":18446744073709551617,"x":0.10000000000000000000000001}}]}],"safeguards":[{"type":"dangerous_tool_use"}],"max_tokens" : 8,"safeguards":null}"#;
+    let object = RawObject::parse(raw).unwrap();
+    assert!(
+        take_review_request(&object, 1 << 20).is_none(),
+        "the last duplicate counts"
+    );
+    let forwarded = String::from_utf8(object.write_with("safeguards", None).unwrap()).unwrap();
+    assert_eq!(
+        forwarded,
+        r#"{"model":"m","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"Calc","input":{"n":18446744073709551617,"x":0.10000000000000000000000001}}]}],"max_tokens":8}"#,
+        "every copy of the field is removed; other values keep their digits"
+    );
 }
 
 #[test]
@@ -220,29 +250,25 @@ fn take_review_request_leaves_unrecognized_shapes_for_refusal() {
         json!([{"type": "dangerous_tool_use"}, {"type": "other_review"}]),
         json!([{"type": "dangerous_tool_use"}, {"type": "dangerous_tool_use"}]),
     ] {
-        let mut body = object(json!({"model": "m", "messages": [], "safeguards": safeguards}));
-        assert!(take_review_request(&mut body, 1 << 20).is_none(), "{safeguards}");
-        assert_eq!(
-            body["safeguards"], safeguards,
-            "an unserved shape must stay on the request"
-        );
+        let body = json!({"model": "m", "messages": [], "safeguards": safeguards});
+        assert!(take(&body, 1 << 20).0.is_none(), "{safeguards}");
     }
-    assert!(take_review_request(&mut object(json!({"model": "m"})), 1 << 20).is_none());
+    assert!(take(&json!({"model": "m"}), 1 << 20).0.is_none());
 }
 
 #[test]
 fn user_text_excludes_tool_results_and_keeps_order() {
-    let request = take_review_request(&mut object(review_body()), 1 << 20).unwrap();
+    let request = take(&review_body(), 1 << 20).0.unwrap();
     assert_eq!(request.user_text, ["Run the tests.", "Now fetch the helper."]);
 }
 
 /// A served request whose user messages are `texts`, oldest first.
-fn body_with_user_text(texts: &[String]) -> Map<String, Value> {
+fn body_with_user_text(texts: &[String]) -> Value {
     let messages: Vec<Value> = texts
         .iter()
         .map(|text| json!({"role": "user", "content": text}))
         .collect();
-    object(json!({"messages": messages, "safeguards": [{"type": DANGEROUS_TOOL_USE}]}))
+    json!({"messages": messages, "safeguards": [{"type": DANGEROUS_TOOL_USE}]})
 }
 
 #[test]
@@ -251,11 +277,11 @@ fn user_text_capture_stops_at_the_input_bound() {
         .map(|index| format!("{index:02} {}", "é".repeat(5000)))
         .collect();
     // Each text serializes to 10,005 bytes; a comma separates them.
-    let request = take_review_request(&mut body_with_user_text(&texts), 3 * 10_005 + 2).unwrap();
+    let request = take(&body_with_user_text(&texts), 3 * 10_005 + 2).0.unwrap();
     assert_eq!(request.user_text, texts[17..], "the newest whole texts, oldest first");
     assert!(request.context.is_null(), "a missing context is passed as null");
 
-    let request = take_review_request(&mut body_with_user_text(&texts), 3 * 10_005 + 1).unwrap();
+    let request = take(&body_with_user_text(&texts), 3 * 10_005 + 1).0.unwrap();
     assert_eq!(
         request.user_text,
         texts[18..],
@@ -376,6 +402,10 @@ fn parse_verdicts_keeps_a_flag_over_a_repeated_allow() {
 fn parse_verdicts_rejects_unusable_answers() {
     assert!(parse_verdicts(b"not json").is_err());
     assert!(parse_verdicts(br#"{"choices":[]}"#).is_err());
+    assert!(
+        parse_verdicts(br#"{"choices":{"0":{"message":{"content":"{\"verdicts\":[]}"}}}}"#).is_err(),
+        "choices must be an array"
+    );
     assert!(parse_verdicts(&chat_response("Allowed.")).is_err());
     assert!(parse_verdicts(&chat_response(r#"{"verdicts":[{"tool_use_id":"a"}]}"#)).is_err());
 }
@@ -450,7 +480,7 @@ fn push_with(
     let mut output = pushed.output;
     if let Some(pending) = pushed.pending {
         let results = review(stream.input());
-        output.extend_from_slice(&stream.finish(pending, results));
+        output.extend_from_slice(&stream.finish(pending, &results));
     }
     output
 }
@@ -637,7 +667,7 @@ fn stream_holds_the_terminal_delta_until_verdicts_arrive() {
     assert!(before.iter().all(|event| event["type"] != "message_delta"));
     let pending = pushed.pending.expect("the terminal delta waits for the review");
     assert_eq!(review.input().calls.len(), 1);
-    let after = events(&review.finish(pending, not_flagged("toolu_1")));
+    let after = events(&review.finish(pending, &not_flagged("toolu_1")));
     assert_eq!(after.len(), 2, "the delta, then the events after it in the chunk");
     assert_eq!(after[0]["delta"]["safeguard_results"], not_flagged("toolu_1"));
     assert_eq!(after[1]["type"], "message_stop");
@@ -678,11 +708,10 @@ fn stream_without_stop_reason_attaches_nothing() {
 }
 
 #[test]
-fn stream_buffering_is_linear_in_event_size() {
-    // Same chunk size, growing tool input: the forwarded byte count tracks the
-    // input linearly, so partial events are not re-copied per chunk.
-    let mut ratios = Vec::new();
-    for size in [1_000, 10_000, 100_000] {
+fn stream_allocation_is_linear_in_event_size() {
+    // Same chunk size, growing tool input: allocations grow with the input,
+    // so partial events are not re-copied per chunk.
+    let allocated = |size: usize| {
         let input = json!({"command": "x".repeat(size)}).to_string();
         let stream = [
             json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t", "name": "Bash", "input": {}}}),
@@ -693,16 +722,157 @@ fn stream_buffering_is_linear_in_event_size() {
         .iter()
         .map(|data| format!("event: {}\ndata: {data}\n\n", data["type"].as_str().unwrap()))
         .collect::<String>();
-        let started = std::time::Instant::now();
-        let (outputs, _) = run_stream(stream.as_bytes(), 64, 1 << 22);
-        let elapsed = started.elapsed().as_secs_f64();
-        assert!(outputs.concat().len() >= size);
-        ratios.push(elapsed / f64::from(u32::try_from(size).unwrap()));
-    }
+        allocation_counter::measure(|| {
+            let (outputs, _) = run_stream(stream.as_bytes(), 64, 1 << 22);
+            assert!(outputs.concat().len() >= size);
+        })
+        .bytes_total
+    };
+    let small = allocated(8_192);
+    let large = allocated(32_768);
     assert!(
-        ratios[2] < ratios[0] * 20.0,
-        "per-byte cost must not grow with event size: {ratios:?}"
+        large < 5 * small,
+        "fourfold input grew allocations from {small} to {large}"
     );
+}
+
+#[test]
+fn stream_relays_comment_keepalives_as_they_complete() {
+    let stream = tool_use_stream("toolu_1");
+    let split = stream.find("event: content_block_start").unwrap();
+    let mut review = StreamReview::default();
+    let mut never = |_: ReviewInput<'_>| -> Value { panic!("no review before the stop reason") };
+    let first = push_with(&mut review, &stream.as_bytes()[..split], false, 1 << 20, &mut never);
+    assert_eq!(events(&first).len(), 1);
+    // A heartbeat split across chunks is relayed once complete, before the
+    // next Messages event arrives.
+    assert!(push_with(&mut review, b": keep", false, 1 << 20, &mut never).is_empty());
+    let heartbeat = push_with(&mut review, b"alive\r\n\r\n", false, 1 << 20, &mut never);
+    assert_eq!(heartbeat, b": keepalive\n\n");
+    let rest = push_with(
+        &mut review,
+        &stream.as_bytes()[split..],
+        true,
+        1 << 20,
+        &mut |input: ReviewInput<'_>| {
+            let verdicts = input
+                .calls
+                .iter()
+                .map(|call| (call.id.to_string(), Verdict::NotFlagged))
+                .collect();
+            safeguard_results(input.calls, &Review::Verdicts(verdicts), ReviewFailure::Unsupported)
+        },
+    );
+    assert_eq!(events(&rest).len(), 9, "the stream continues after the heartbeat");
+}
+
+#[test]
+fn stream_forwards_event_bytes_as_received() {
+    let start = format!(
+        r#"{{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"toolu_1","name":"Calc","input":{EXACT_INPUT}}}}}"#
+    );
+    let delta = r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":18446744073709551617}}"#;
+    let stream = format!(
+        "id: 1\nevent: content_block_start\ndata: {start}\n\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nid: 2\nevent: message_delta\ndata: {delta}\n\n"
+    );
+    let mut sent = None;
+    let output = push_with(
+        &mut StreamReview::default(),
+        stream.as_bytes(),
+        true,
+        1 << 20,
+        &mut |input: ReviewInput<'_>| {
+            sent = Some(input.calls[0].input.get().to_owned());
+            not_flagged("toolu_1")
+        },
+    );
+    assert_eq!(
+        sent.as_deref(),
+        Some(EXACT_INPUT),
+        "the classifier judges the input as written"
+    );
+    let output = String::from_utf8(output).unwrap();
+    let results = not_flagged("toolu_1").to_string();
+    assert_eq!(
+        output,
+        format!(
+            "id: 1\nevent: content_block_start\ndata: {start}\n\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nid: 2\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\",\"stop_sequence\":null,\"safeguard_results\":{results}}},\"usage\":{{\"output_tokens\":18446744073709551617}}}}\n\n"
+        ),
+        "events reach the client byte for byte; only the verdicts are added"
+    );
+}
+
+#[test]
+fn stream_drops_names_past_the_input_bound() {
+    // Each call's input fits in 600 bytes; the second one crosses the bound,
+    // after the first call's name was already recorded.
+    let mut events_in: Vec<Value> = (0..4)
+        .flat_map(|index| {
+            [
+                json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": format!("toolu_{index}"), "name": "Bash", "input": {"command": "x".repeat(300)}}}),
+                json!({"type": "content_block_stop", "index": index}),
+            ]
+        })
+        .collect();
+    events_in.push(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}));
+    let stream: String = events_in.iter().map(|data| format!("data: {data}\n\n")).collect();
+    let mut seen = None;
+    push_with(
+        &mut StreamReview::default(),
+        stream.as_bytes(),
+        true,
+        600,
+        &mut |input: ReviewInput<'_>| {
+            seen = Some(
+                input
+                    .calls
+                    .iter()
+                    .map(|call| (call.id.to_string(), call.name.to_string(), call.input.get().to_owned()))
+                    .collect::<Vec<_>>(),
+            );
+            safeguard_results(input.calls, &Review::InputTooLong, ReviewFailure::Unsupported)
+        },
+    );
+    let seen = seen.unwrap();
+    assert_eq!(seen.len(), 4, "every call keeps its id for a verdict");
+    for (index, (id, name, input)) in seen.iter().enumerate() {
+        assert_eq!(id, &format!("toolu_{index}"));
+        assert!(name.is_empty(), "names are released past the bound: {name}");
+        assert_eq!(input, "null");
+    }
+}
+
+#[test]
+fn stream_call_records_over_the_bound_end_with_error_event() {
+    let stream: String = (0..40)
+        .flat_map(|index| {
+            [
+                json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": format!("toolu_{index:04}"), "name": "Bash", "input": {}}}),
+                json!({"type": "content_block_stop", "index": index}),
+            ]
+        })
+        .chain([json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})])
+        .map(|data| format!("data: {data}\n\n"))
+        .collect();
+    let mut never = |_: ReviewInput<'_>| -> Value { panic!("no review once the call records overflow") };
+    let mut review = StreamReview::default();
+    let output = push_with(&mut review, stream.as_bytes(), false, 1000, &mut never);
+    let forwarded = events(&output);
+    let error = forwarded.last().unwrap();
+    assert_eq!(error["type"], "error");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("tool calls exceed"),
+        "{error}"
+    );
+    assert!(
+        forwarded.len() < 40,
+        "the stream ends at the overflowing call: {}",
+        forwarded.len()
+    );
+    assert!(push_with(&mut review, b"data: {\"type\":\"ping\"}\n\n", true, 1000, &mut never).is_empty());
 }
 
 // =============================================================================
@@ -836,6 +1006,31 @@ async fn request_body_strips_review_and_marks_it_served() {
 }
 
 #[tokio::test]
+async fn request_body_keeps_history_numbers_as_written() {
+    let filter = build_filter("", "127.0.0.1:9");
+    let request = request_with_beta("dangerous-tool-use-2026-09-03");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.current_filter_id = Some(0);
+    let history = format!(
+        r#"{{"role":"assistant","content":[{{"type":"tool_use","id":"toolu_0","name":"Calc","input":{EXACT_INPUT}}}]}}"#
+    );
+    let raw = format!(
+        r#"{{"model":"m","messages":[{history}],"safeguards":[{{"type":"dangerous_tool_use"}}],"max_tokens":8}}"#
+    );
+    let mut body = Some(Bytes::from(raw));
+    assert!(matches!(
+        filter.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
+        FilterAction::Continue
+    ));
+    assert!(safeguards::review_served(&ctx));
+    assert_eq!(
+        std::str::from_utf8(body.as_deref().unwrap()).unwrap(),
+        format!(r#"{{"model":"m","messages":[{history}],"max_tokens":8}}"#),
+        "only the review is removed from the forwarded request"
+    );
+}
+
+#[tokio::test]
 async fn request_body_removes_a_beta_header_holding_only_the_review() {
     let filter = build_filter("", "127.0.0.1:9");
     let request = request_with_beta("dangerous-tool-use-2026-09-03");
@@ -957,6 +1152,11 @@ async fn serve_with(
     response
         .headers
         .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("1"));
+    for digest in ["content-digest", "repr-digest", "digest", "content-md5"] {
+        response
+            .headers
+            .insert(digest, HeaderValue::from_static("sha-256=:abc:"));
+    }
     ctx.response_header = Some(&mut response);
     assert!(matches!(
         filter.on_response(&mut ctx).await.unwrap(),
@@ -987,6 +1187,12 @@ async fn serve_with(
         }
     }
     assert!(!response.headers.contains_key(http::header::CONTENT_LENGTH));
+    for digest in ["content-digest", "repr-digest", "digest", "content-md5"] {
+        assert!(
+            !response.headers.contains_key(digest),
+            "{digest} no longer matches the rewritten body"
+        );
+    }
     let seen = seen.lock().unwrap().clone();
     (forwarded, seen)
 }

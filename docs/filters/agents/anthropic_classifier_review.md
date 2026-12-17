@@ -13,7 +13,7 @@ Place it before `anthropic_messages_protocol` and any translation filter, so it 
 
 Praxis ships no classifier policy: `system_prompt` decides which calls run without approval. Evaluate it and the classifier model against your developers' workloads before enabling auto mode. The classifier sees the calls, the `classifier_context`, and the most recent user-authored text that fits in `max_classifier_input_bytes`; tool results and assistant text are never sent.
 
-When the classifier gives no usable answer, `on_failure: unsupported` tells the client the review does not run for this session, and `on_failure: unavailable` refuses only the calls of that response. Calls the classifier leaves out are refused as `unavailable`, and calls whose `classifier_context` and inputs alone exceed `max_classifier_input_bytes` as `input_too_long`. A call the classifier judges more than once is flagged if any verdict flags it. A streaming response ends with an Anthropic `error` event when it is malformed or an event exceeds `max_body_bytes`.
+When the classifier gives no usable answer, `on_failure: unsupported` tells the client the review does not run for this session, and `on_failure: unavailable` refuses only the calls of that response. Calls the classifier leaves out are refused as `unavailable`, and calls whose `classifier_context` and inputs alone exceed `max_classifier_input_bytes` as `input_too_long`. A call the classifier judges more than once is flagged if any verdict flags it. A streaming response ends with an Anthropic `error` event when it is malformed, or an event or its tool-call ids exceed `max_body_bytes`.
 
 The request is buffered within the top-level `body_limits.max_request_bytes`; Praxis rejects a larger request with HTTP 413 rather than forwarding it unreviewed. The classifier call runs when the response's stop reason arrives, so it adds its latency before the client sees the end of the turn.
 
@@ -26,11 +26,11 @@ The request is buffered within the top-level `body_limits.max_request_bytes`; Pr
 | `model` | string | yes | Model name sent to the classifier cluster. |
 | `outbound_chain` | string \| object | no | Inline filter chain or named chain applied to each classifier request. Use credential injection here for operator authentication. |
 | `system_prompt` | string | yes | Classifier policy prompt, sent as the system message. It decides which calls run without approval, and must ask for the JSON verdict object the filter parses. |
-| `timeout_ms` | integer | no | Classifier callout timeout in milliseconds. Defaults to 60000. |
+| `timeout_ms` | NonZeroU64 | no | Classifier callout timeout in milliseconds, greater than 0. Defaults to 60000. |
 | `on_failure` | `unsupported` \| `unavailable` | no | What the client is told when the classifier gives no usable answer. |
-| `max_body_bytes` | integer | no | Bound on a buffered response, one SSE event, and the tool-call input of one response. A larger response is forwarded without `safeguard_results`. Defaults to 16 MiB. |
-| `max_classifier_input_bytes` | integer | no | Bound on the serialized classifier prompt. Recent user text fills what the context and tool calls leave; a review whose context and calls exceed it is reported to the client as `input_too_long` without a callout. Size it to the classifier model's context window. Defaults to 1 MiB. |
-| `max_classifier_response_bytes` | integer | no | Bound on the classifier's response body. A larger response counts as a classifier failure. Defaults to 1 MiB. |
+| `max_body_bytes` | NonZeroUsize | no | Size bound, greater than 0, with three outcomes. A buffered JSON response larger than this is forwarded unchanged, without `safeguard_results`. A streamed response whose tool-call input adds up to more gets `input_too_long` verdicts without a classifier call. A stream with a larger single event, or whose tool-call ids alone exceed it, ends with an Anthropic `error` event. Defaults to 16 MiB. |
+| `max_classifier_input_bytes` | NonZeroUsize | no | Bound on the serialized classifier prompt, greater than 0. Recent user text fills what the context and tool calls leave; a review whose context and calls exceed it is reported to the client as `input_too_long` without a callout. Size it to the classifier model's context window. Defaults to 1 MiB. |
+| `max_classifier_response_bytes` | NonZeroUsize | no | Bound on the classifier's response body, greater than 0. A larger response counts as a classifier failure. Defaults to 1 MiB. |
 
 ## Examples
 

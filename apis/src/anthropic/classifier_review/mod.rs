@@ -45,7 +45,7 @@ use tracing::{debug, warn};
 use self::{
     classify::{Review, ReviewRequest, ToolCall, Verdict},
     config::{ClassifierReviewConfig, FILTER_NAME, ValidatedConfig, build_config},
-    message::Message,
+    message::{Message, RawObject},
     stream::StreamReview,
 };
 use super::{has_identity_encoding, safeguards};
@@ -124,7 +124,8 @@ enum ResponseMode {
 /// `classifier_context` and inputs alone exceed `max_classifier_input_bytes`
 /// as `input_too_long`. A call the classifier judges more than once is flagged
 /// if any verdict flags it. A streaming response ends with an Anthropic
-/// `error` event when it is malformed or an event exceeds `max_body_bytes`.
+/// `error` event when it is malformed, or an event or its tool-call ids
+/// exceed `max_body_bytes`.
 ///
 /// The request is buffered within the top-level
 /// `body_limits.max_request_bytes`; Praxis rejects a larger request with HTTP
@@ -206,15 +207,19 @@ impl AnthropicClassifierReviewFilter {
     /// Take a served review off a request body, returning the body to forward
     /// and what to review, or `None` when the body does not ask for a review
     /// this filter serves.
+    ///
+    /// Only the `safeguards` member is removed; every other member is
+    /// forwarded as the client wrote it.
     fn take_review(&self, bytes: &[u8]) -> Result<Option<ServedRequest>, FilterError> {
-        let Ok(Value::Object(mut object)) = serde_json::from_slice::<Value>(bytes) else {
+        let Some(object) = RawObject::parse(bytes) else {
             return Ok(None);
         };
-        let Some(request) = classify::take_review_request(&mut object, self.config.max_classifier_input_bytes) else {
+        let Some(request) = classify::take_review_request(&object, self.config.max_classifier_input_bytes) else {
             return Ok(None);
         };
-        let rebuilt = serde_json::to_vec(&object)
-            .map_err(|error| FilterError::from(format!("{FILTER_NAME}: request serialization failed: {error}")))?;
+        let rebuilt = object
+            .write_with(safeguards::SAFEGUARDS_FIELD, None)
+            .ok_or_else(|| FilterError::from(format!("{FILTER_NAME}: request serialization failed")))?;
         Ok(Some(ServedRequest {
             body: rebuilt,
             review: request,
@@ -425,7 +430,7 @@ impl AnthropicClassifierReviewFilter {
         if let Some(pending) = pushed.pending {
             let input = review.input();
             let results = self.review(runtime, &state.request, input.calls, input.too_long).await;
-            output.extend_from_slice(&review.finish(pending, results));
+            output.extend_from_slice(&review.finish(pending, &results));
         }
         *body = Some(Bytes::from(output));
         if end_of_stream && !review.reviewed() {
@@ -528,8 +533,13 @@ impl HttpFilter for AnthropicClassifierReviewFilter {
         let mode = response_mode(response);
         let rewrites = !matches!(mode, ResponseMode::Passthrough);
         if rewrites {
+            // Adding `safeguard_results` changes the representation, so its
+            // length, validator, and digests no longer match.
             response.headers.remove(http::header::CONTENT_LENGTH);
             response.headers.remove(http::header::ETAG);
+            for header in ["content-digest", "content-md5", "digest", "repr-digest"] {
+                response.headers.remove(header);
+            }
             ctx.response_headers_modified = true;
         } else {
             debug!("response cannot be reviewed; forwarding without safeguard_results");

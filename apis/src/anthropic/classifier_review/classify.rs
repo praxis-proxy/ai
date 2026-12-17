@@ -18,7 +18,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json, value::RawValue};
 
-use super::config::ReviewFailure;
+use super::{config::ReviewFailure, message::RawObject};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -53,41 +53,35 @@ pub(super) struct ReviewRequest {
     pub user_text: Vec<String>,
 }
 
-/// Move a served `safeguards` request out of `body`.
+/// Read a served `safeguards` request from `body`.
 ///
 /// Serves only a list whose single entry is `dangerous_tool_use`. Returns
-/// `None`, leaving the body unchanged, for any other value, including a list
-/// that also holds other entries: the filter cannot serve those, and removing
-/// the field would drop them without the refusal that names them.
+/// `None` for any other value, including a list that also holds other
+/// entries: the filter cannot serve those, and removing the field would drop
+/// them without the refusal that names them. The caller removes the field
+/// from the forwarded body.
 ///
 /// `max_input_bytes` bounds the user text kept: text that cannot fit in the
 /// classifier input on its own is never sent.
-pub(super) fn take_review_request(body: &mut Map<String, Value>, max_input_bytes: usize) -> Option<ReviewRequest> {
-    let [entry] = body
-        .get(super::super::safeguards::SAFEGUARDS_FIELD)?
-        .as_array()?
-        .as_slice()
-    else {
+pub(super) fn take_review_request(body: &RawObject<'_>, max_input_bytes: usize) -> Option<ReviewRequest> {
+    let raw = body.get(super::super::safeguards::SAFEGUARDS_FIELD)?;
+    let Value::Array(entries) = serde_json::from_str(raw.get()).ok()? else {
         return None;
     };
+    let [entry] = <[Value; 1]>::try_from(entries).ok()?;
     if entry.get("type").and_then(Value::as_str) != Some(DANGEROUS_TOOL_USE) {
         return None;
     }
-    let Some(Value::Array(entries)) = body.remove(super::super::safeguards::SAFEGUARDS_FIELD) else {
-        return None;
+    let context = match entry {
+        Value::Object(mut entry) => entry.remove("classifier_context").unwrap_or(Value::Null),
+        _ => Value::Null,
     };
-    let context = entries
-        .into_iter()
-        .next()
-        .and_then(|mut entry| {
-            entry
-                .as_object_mut()
-                .and_then(|entry| entry.remove("classifier_context"))
-        })
-        .unwrap_or(Value::Null);
+    let messages: Option<Value> = body
+        .get("messages")
+        .and_then(|raw| serde_json::from_str(raw.get()).ok());
     Some(ReviewRequest {
         context,
-        user_text: recent_user_text(body, max_input_bytes),
+        user_text: recent_user_text(messages.as_ref(), max_input_bytes),
     })
 }
 
@@ -96,8 +90,8 @@ pub(super) fn take_review_request(body: &mut Map<String, Value>, max_input_bytes
 ///
 /// Stops at the first block that does not fit, so the classifier sees an
 /// unbroken run of the latest user text rather than older fragments.
-fn recent_user_text(body: &Map<String, Value>, budget: usize) -> Vec<String> {
-    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+fn recent_user_text(messages: Option<&Value>, budget: usize) -> Vec<String> {
+    let Some(messages) = messages.and_then(Value::as_array) else {
         return Vec::new();
     };
     let newest_first = messages
@@ -342,7 +336,10 @@ impl VerdictEntry {
 pub(super) fn parse_verdicts(body: &[u8]) -> Result<HashMap<String, Verdict>, &'static str> {
     let response: Value = serde_json::from_slice(body).map_err(|_not_json| "response is not JSON")?;
     let content = response
-        .pointer("/choices/0/message/content")
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.pointer("/message/content"))
         .and_then(Value::as_str)
         .ok_or("response has no choices[0].message.content")?;
     let doc: VerdictsDoc =

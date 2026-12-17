@@ -3,30 +3,38 @@
 
 //! Incremental review of a streamed Messages response.
 //!
-//! Every event is forwarded as it completes. `tool_use` blocks are assembled
-//! from their deltas. [`StreamReview::push`] stops at the `message_delta` that
-//! carries the stop reason and returns it as a [`PendingReview`]; the filter
-//! awaits the classifier, and [`StreamReview::finish`] forwards that event with
+//! Every event block is forwarded as it completes, byte for byte, including
+//! comment-only keep-alives. `tool_use` blocks are assembled from their
+//! deltas. [`StreamReview::push`] stops at the `message_delta` that carries
+//! the stop reason and returns it as a [`PendingReview`]; the filter awaits
+//! the classifier, and [`StreamReview::finish`] forwards that event with
 //! `safeguard_results` added to its `delta`, where Claude Code reads the
 //! verdicts, followed by the events after it.
 
 use std::{borrow::Cow, collections::HashMap};
 
-use serde_json::{Map, Value, value::RawValue};
+use serde_json::{Value, value::RawValue};
 
 use super::{
-    super::tool_stream::{SseEvent, SseParser, StreamError},
+    super::tool_stream::{SseParser, StreamError, collect_data_field},
     classify::{SAFEGUARD_RESULTS, ToolCall},
+    message::RawObject,
 };
+
+/// Bytes charged per tool call, besides its id, against the retained call
+/// records: an upper bound on the serialized size of its `unavailable`
+/// verdict, `"<id>":{"type":"unavailable","reason":"input_too_long"},`.
+const CALL_RECORD_BYTES: usize = 64;
 
 /// A `tool_use` block whose input is still streaming.
 struct OpenCall {
     /// `tool_use` id.
     id: String,
-    /// Tool name.
+    /// Tool name; empty once the input bound is exceeded.
     name: String,
-    /// Input given in `content_block_start`, used when no delta follows.
-    initial: Value,
+    /// Input given in `content_block_start`, as written, used when no delta
+    /// follows.
+    initial: Option<Box<RawValue>>,
     /// Concatenated `input_json_delta` fragments.
     partial: String,
 }
@@ -51,10 +59,10 @@ pub(super) struct Pushed {
 
 /// The terminal `message_delta`, held while the classifier runs.
 pub(super) struct PendingReview {
-    /// The terminal event's `delta` object, where the verdicts go.
-    event: Value,
-    /// Events of the same chunk that followed it.
-    rest: std::vec::IntoIter<SseEvent>,
+    /// The terminal event block, where the verdicts go.
+    block: String,
+    /// Event blocks of the same chunk that followed it.
+    rest: std::vec::IntoIter<String>,
     /// Whether the chunk ended the stream.
     end_of_stream: bool,
 }
@@ -70,7 +78,9 @@ pub(super) struct StreamReview {
     calls: Vec<ToolCall<'static>>,
     /// Bytes of tool input accumulated so far.
     input_bytes: usize,
-    /// Tool input exceeded the bound; inputs are no longer retained.
+    /// Bytes of call records (ids and their verdict slots) retained so far.
+    record_bytes: usize,
+    /// Tool input exceeded the bound; only call ids are retained.
     too_long: bool,
     /// Progress through the response.
     phase: Phase,
@@ -82,9 +92,10 @@ enum Phase {
     /// Tool calls are being collected.
     #[default]
     Observing,
-    /// Verdicts were attached; later events pass through unexamined.
+    /// Verdicts were attached; later events are forwarded unexamined.
     Reviewed,
-    /// A malformed stream ended processing; later bytes are dropped.
+    /// A malformed or oversized stream ended processing; later bytes are
+    /// dropped.
     Failed,
 }
 
@@ -104,10 +115,10 @@ impl StreamReview {
 
     /// Feed one response chunk.
     ///
-    /// `limit` bounds one SSE event and the response's accumulated tool input.
-    /// Returns the bytes to forward now and, when the chunk reached the
-    /// terminal `message_delta`, the [`PendingReview`] to pass to
-    /// [`Self::finish`] with the verdicts.
+    /// `limit` bounds one SSE event, the response's accumulated tool input,
+    /// and its retained call records. Returns the bytes to forward now and,
+    /// when the chunk reached the terminal `message_delta`, the
+    /// [`PendingReview`] to pass to [`Self::finish`] with the verdicts.
     pub(super) fn push(&mut self, chunk: &[u8], end_of_stream: bool, limit: usize) -> Pushed {
         if self.phase == Phase::Failed {
             return Pushed {
@@ -115,65 +126,69 @@ impl StreamReview {
                 pending: None,
             };
         }
-        let events = match self.parser.push(chunk, end_of_stream, limit) {
-            Ok(events) => events,
+        let blocks = match self.parser.push_raw(chunk, end_of_stream, limit) {
+            Ok(blocks) => blocks,
             Err(error) => {
-                self.phase = Phase::Failed;
-                self.release();
                 return Pushed {
-                    output: error_event(&error),
+                    output: self.fail(&error),
                     pending: None,
                 };
             },
         };
         let mut output = Vec::with_capacity(chunk.len());
-        let pending = self.forward(events.into_iter(), end_of_stream, limit, &mut output);
+        let pending = match self.forward(blocks.into_iter(), end_of_stream, limit, &mut output) {
+            Ok(pending) => pending,
+            Err(error) => {
+                output.extend_from_slice(&self.fail(&error));
+                None
+            },
+        };
         if pending.is_none() && end_of_stream {
             self.release();
         }
         Pushed { output, pending }
     }
 
-    /// Write `events` to `output` up to the terminal `message_delta`, which is
-    /// returned with the events after it.
+    /// Write `blocks` to `output` up to the terminal `message_delta`, which is
+    /// returned with the blocks after it.
     fn forward(
         &mut self,
-        mut events: std::vec::IntoIter<SseEvent>,
+        mut blocks: std::vec::IntoIter<String>,
         end_of_stream: bool,
         limit: usize,
         output: &mut Vec<u8>,
-    ) -> Option<PendingReview> {
-        while let Some(event) = events.next() {
-            if self.phase == Phase::Observing && self.observe(&event.data, limit) {
-                return Some(PendingReview {
-                    event: event.data,
-                    rest: events,
+    ) -> Result<Option<PendingReview>, StreamError> {
+        while let Some(block) = blocks.next() {
+            if self.inspect(&block, limit)? {
+                return Ok(Some(PendingReview {
+                    block,
+                    rest: blocks,
                     end_of_stream,
-                });
+                }));
             }
-            write_event(output, &event.data);
+            write_block(output, &block);
         }
-        None
+        Ok(None)
     }
 
     /// Forward the held terminal event with `results` added to its `delta`,
     /// then the events that followed it.
-    pub(super) fn finish(&mut self, pending: PendingReview, results: Value) -> Vec<u8> {
+    pub(super) fn finish(&mut self, pending: PendingReview, results: &Value) -> Vec<u8> {
         let PendingReview {
-            mut event,
+            block,
             rest,
             end_of_stream,
         } = pending;
-        // `observe` holds only an event whose `delta` is an object.
-        if let Some(delta) = event.get_mut("delta").and_then(Value::as_object_mut) {
-            delta.insert(SAFEGUARD_RESULTS.to_owned(), results);
-        }
         self.phase = Phase::Reviewed;
         self.release();
         let mut output = Vec::new();
-        write_event(&mut output, &event);
-        for event in rest {
-            write_event(&mut output, &event.data);
+        // `inspect` holds only an event whose `delta` is an object.
+        match collect_data_field(&block).and_then(|data| with_delta_results(&data, results)) {
+            Some(data) => write_block_with_data(&mut output, &block, &data),
+            None => write_block(&mut output, &block),
+        }
+        for block in rest {
+            write_block(&mut output, &block);
         }
         if end_of_stream {
             self.release();
@@ -181,72 +196,117 @@ impl StreamReview {
         output
     }
 
-    /// Track tool calls. Returns `true` for the terminal `message_delta`,
-    /// after closing any open blocks so every call is ready for review.
-    fn observe(&mut self, data: &Value, limit: usize) -> bool {
-        match data.get("type").and_then(Value::as_str) {
-            Some("content_block_start") => self.open_block(data, limit),
-            Some("content_block_delta") => self.append_delta(data, limit),
-            Some("content_block_stop") => {
-                if let Some(index) = data.get("index").and_then(Value::as_u64) {
+    /// End processing with a terminal `error` event.
+    fn fail(&mut self, error: &StreamError) -> Vec<u8> {
+        self.phase = Phase::Failed;
+        self.release();
+        error_event(error)
+    }
+
+    /// Validate one event block and, while observing, track tool calls.
+    /// Returns `true` for the terminal `message_delta`, after closing any
+    /// open blocks so every call is ready for review.
+    fn inspect(&mut self, block: &str, limit: usize) -> Result<bool, StreamError> {
+        // A block without `data`, such as a comment keep-alive, carries no event.
+        let Some(data) = collect_data_field(block) else {
+            return Ok(false);
+        };
+        let event = RawObject::parse(data.as_bytes()).ok_or(StreamError::MalformedEvent)?;
+        let kind = event.str("type").ok_or(StreamError::MalformedEvent)?;
+        if self.phase != Phase::Observing {
+            return Ok(false);
+        }
+        match &*kind {
+            "content_block_start" => self.open_block(&event, limit)?,
+            "content_block_delta" => self.append_delta(&event, limit),
+            "content_block_stop" => {
+                if let Some(index) = block_index(&event) {
                     self.close_block(index);
                 }
             },
-            Some("message_delta") if is_terminal_delta(data) => {
+            "message_delta" if is_terminal_delta(&event) => {
                 let mut open: Vec<u64> = self.open.keys().copied().collect();
                 open.sort_unstable();
                 for index in open {
                     self.close_block(index);
                 }
-                return true;
+                return Ok(true);
             },
             _ => {},
         }
-        false
+        Ok(false)
     }
 
     /// Record a `tool_use` block start.
-    fn open_block(&mut self, data: &Value, limit: usize) {
-        let (Some(index), Some(block)) = (data.get("index").and_then(Value::as_u64), data.get("content_block")) else {
-            return;
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamError::Oversized`] when the response's call records no
+    /// longer fit in `limit`.
+    fn open_block(&mut self, event: &RawObject<'_>, limit: usize) -> Result<(), StreamError> {
+        let (Some(index), Some(block)) = (block_index(event), event.object("content_block")) else {
+            return Ok(());
         };
-        if block.get("type").and_then(Value::as_str) != Some("tool_use") {
-            return;
+        if block.str("type").as_deref() != Some("tool_use") {
+            return Ok(());
         }
-        let Some(id) = block.get("id").and_then(Value::as_str) else {
-            return;
+        let Some(id) = block.str("id") else {
+            return Ok(());
         };
+        self.charge_record(id.len(), limit)?;
+        let input = block.get("input");
+        let size = input.map_or(0, |raw| raw.get().len());
         // The event is forwarded unchanged, so the review keeps its own copy.
-        let initial = block.get("input").cloned().unwrap_or(Value::Null);
-        let size = praxis_filter::json_size::serialized_len(&initial).unwrap_or(usize::MAX);
         // Over the bound the call is still recorded, so it gets an
-        // `input_too_long` verdict; only its input is dropped.
+        // `input_too_long` verdict; only its id is kept.
         let initial = if self.charge(id.len().saturating_add(size), limit) {
-            initial
+            input.map(ToOwned::to_owned)
         } else {
-            Value::Null
+            None
+        };
+        let name = if self.too_long {
+            String::new()
+        } else {
+            block.str("name").unwrap_or_default().into_owned()
         };
         self.open.insert(
             index,
             OpenCall {
-                id: id.to_owned(),
-                name: block.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                id: id.into_owned(),
+                name,
                 initial,
                 partial: String::new(),
             },
         );
+        Ok(())
+    }
+
+    /// Account one call record. Every call keeps its id for a verdict, even
+    /// past the input bound, so the ids themselves are bounded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamError::Oversized`] when the records exceed `limit`.
+    fn charge_record(&mut self, id_len: usize, limit: usize) -> Result<(), StreamError> {
+        self.record_bytes = self
+            .record_bytes
+            .saturating_add(id_len)
+            .saturating_add(CALL_RECORD_BYTES);
+        if self.record_bytes > limit {
+            return Err(StreamError::Oversized);
+        }
+        Ok(())
     }
 
     /// Append an `input_json_delta` fragment to its open block.
-    fn append_delta(&mut self, data: &Value, limit: usize) {
-        let Some(index) = data.get("index").and_then(Value::as_u64) else {
+    fn append_delta(&mut self, event: &RawObject<'_>, limit: usize) {
+        let Some(index) = block_index(event) else {
             return;
         };
-        let Some(fragment) = data
-            .get("delta")
-            .filter(|delta| delta.get("type").and_then(Value::as_str) == Some("input_json_delta"))
-            .and_then(|delta| delta.get("partial_json"))
-            .and_then(Value::as_str)
+        let Some(fragment) = event
+            .object("delta")
+            .filter(|delta| delta.str("type").as_deref() == Some("input_json_delta"))
+            .and_then(|delta| delta.str("partial_json"))
         else {
             return;
         };
@@ -254,11 +314,12 @@ impl StreamReview {
             return;
         }
         if let Some(call) = self.open.get_mut(&index) {
-            call.partial.push_str(fragment);
+            call.partial.push_str(&fragment);
         }
     }
 
-    /// Account `bytes` of retained tool input; past `limit`, drop all inputs.
+    /// Account `bytes` of retained tool input; past `limit`, drop every input
+    /// and name, keeping only the ids the verdicts need.
     fn charge(&mut self, bytes: usize, limit: usize) -> bool {
         if self.too_long {
             return false;
@@ -268,10 +329,12 @@ impl StreamReview {
             self.too_long = true;
             for call in self.open.values_mut() {
                 call.partial = String::new();
-                call.initial = Value::Null;
+                call.initial = None;
+                call.name = String::new();
             }
             for call in &mut self.calls {
                 call.input = Cow::Borrowed(RawValue::NULL);
+                call.name = Cow::Borrowed("");
             }
             return false;
         }
@@ -280,56 +343,86 @@ impl StreamReview {
 
     /// Move a finished block to the completed calls.
     ///
-    /// Streamed input is kept as the model wrote it, so the classifier judges
-    /// the same text the client parses, including numbers `serde_json` cannot
-    /// hold exactly. Input that is not valid JSON is sent as a JSON string.
+    /// Input is kept as the model wrote it, so the classifier judges the same
+    /// text the client parses, including numbers `serde_json` cannot hold
+    /// exactly. Streamed input that is not valid JSON is sent as a JSON
+    /// string.
     fn close_block(&mut self, index: u64) {
         let Some(call) = self.open.remove(&index) else {
             return;
         };
         let input = if call.partial.is_empty() {
-            serde_json::value::to_raw_value(&call.initial)
+            call.initial.map_or(Cow::Borrowed(RawValue::NULL), Cow::Owned)
         } else if serde_json::from_str::<&RawValue>(&call.partial).is_ok() {
-            RawValue::from_string(call.partial)
+            RawValue::from_string(call.partial).map_or(Cow::Borrowed(RawValue::NULL), Cow::Owned)
         } else {
-            serde_json::value::to_raw_value(&call.partial)
+            serde_json::value::to_raw_value(&call.partial).map_or(Cow::Borrowed(RawValue::NULL), Cow::Owned)
         };
         self.calls.push(ToolCall {
             id: Cow::Owned(call.id),
             name: Cow::Owned(call.name),
-            input: input.map_or(Cow::Borrowed(RawValue::NULL), Cow::Owned),
+            input,
         });
     }
 
-    /// Release retained tool input once it can no longer be reviewed.
+    /// Release retained tool calls once they can no longer be reviewed.
     fn release(&mut self) {
         self.open = HashMap::new();
         self.calls = Vec::new();
     }
 }
 
-/// Whether `data` is the `message_delta` that carries the stop reason, with
-/// the `delta` object the verdicts are added to.
-fn is_terminal_delta(data: &Value) -> bool {
-    data.get("delta")
-        .and_then(Value::as_object)
-        .and_then(|delta: &Map<String, Value>| delta.get("stop_reason"))
-        .is_some_and(Value::is_string)
+/// The event's content block index.
+fn block_index(event: &RawObject<'_>) -> Option<u64> {
+    serde_json::from_str(event.get("index")?.get()).ok()
 }
 
-/// Append one SSE event, named after its `type`.
-fn write_event(output: &mut Vec<u8>, data: &Value) {
-    if let Some(kind) = data.get("type").and_then(Value::as_str) {
-        output.extend_from_slice(b"event: ");
-        output.extend_from_slice(kind.as_bytes());
+/// Whether `event` is the `message_delta` that carries the stop reason, with
+/// the `delta` object the verdicts are added to.
+fn is_terminal_delta(event: &RawObject<'_>) -> bool {
+    event
+        .object("delta")
+        .and_then(|delta| delta.get("stop_reason"))
+        .is_some_and(|reason| reason.get().starts_with('"'))
+}
+
+/// The terminal event's `data` with `results` set as `delta.safeguard_results`,
+/// every other value kept as written.
+fn with_delta_results(data: &str, results: &Value) -> Option<Vec<u8>> {
+    let event = RawObject::parse(data.as_bytes())?;
+    let results = serde_json::to_vec(results).ok()?;
+    let delta = event.object("delta")?.write_with(SAFEGUARD_RESULTS, Some(&results))?;
+    event.write_with("delta", Some(&delta))
+}
+
+/// Append one event block as received, with the blank line that ends it.
+fn write_block(output: &mut Vec<u8>, block: &str) {
+    output.extend_from_slice(block.as_bytes());
+    output.extend_from_slice(b"\n\n");
+}
+
+/// Append `block` with its `data` field replaced by `data`, keeping its other
+/// fields in order.
+fn write_block_with_data(output: &mut Vec<u8>, block: &str, data: &[u8]) {
+    let mut written = false;
+    for line in block.split('\n') {
+        if line == "data" || line.starts_with("data:") {
+            if !written {
+                // JSON holds a raw newline only as whitespace, so each line
+                // becomes its own `data` field and rejoins to the same value.
+                for part in data.split(|byte| *byte == b'\n') {
+                    output.extend_from_slice(b"data: ");
+                    output.extend_from_slice(part);
+                    output.push(b'\n');
+                }
+                written = true;
+            }
+            continue;
+        }
+        output.extend_from_slice(line.as_bytes());
         output.push(b'\n');
     }
-    output.extend_from_slice(b"data: ");
-    // Serializing a `Value` into a `Vec` cannot fail.
-    if serde_json::to_writer(&mut *output, data).is_err() {
-        output.extend_from_slice(b"null");
-    }
-    output.extend_from_slice(b"\n\n");
+    output.push(b'\n');
 }
 
 /// Terminal Anthropic `error` event for a stream that cannot be reviewed.
@@ -338,11 +431,13 @@ fn error_event(error: &StreamError) -> Vec<u8> {
         "the response stream could not be reviewed by the auto-mode classifier ({})",
         stream_error_label(error)
     );
-    let mut output = Vec::new();
-    write_event(
-        &mut output,
-        &serde_json::json!({"type": "error", "error": {"type": "api_error", "message": message}}),
-    );
+    let data = serde_json::json!({"type": "error", "error": {"type": "api_error", "message": message}});
+    let mut output = b"event: error\ndata: ".to_vec();
+    // Serializing a `Value` into a `Vec` cannot fail.
+    if serde_json::to_writer(&mut output, &data).is_err() {
+        output.extend_from_slice(b"null");
+    }
+    output.extend_from_slice(b"\n\n");
     output
 }
 
@@ -351,6 +446,7 @@ fn stream_error_label(error: &StreamError) -> &'static str {
     match error {
         StreamError::MalformedUtf8 => "malformed UTF-8",
         StreamError::OversizedPartialEvent => "an event exceeds a size limit set by the platform administrator",
+        StreamError::Oversized => "its tool calls exceed a size limit set by the platform administrator",
         _ => "malformed event",
     }
 }

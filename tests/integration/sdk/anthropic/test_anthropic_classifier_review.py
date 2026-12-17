@@ -117,7 +117,10 @@ class _BackendHandler(BaseHTTPRequestHandler):
                 {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 5}},
                 {"type": "message_stop"},
             ]
-            body = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+            frames = [f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events]
+            # A comment keep-alive, as a native backend sends during a quiet turn.
+            frames.insert(2, ": keepalive\n\n")
+            body = "".join(frames).encode()
             content_type = "text/event-stream"
         else:
             call["input"] = json.loads(command)
@@ -192,11 +195,11 @@ def stack():
         os.unlink(handle.name)
 
 
-def _create(client, stream: bool):
+def _create(client, stream: bool, messages=None):
     return client.messages.create(
         model=MODEL,
         max_tokens=128,
-        messages=[{"role": "user", "content": "Fetch the helper script."}],
+        messages=messages or [{"role": "user", "content": "Fetch the helper script."}],
         tools=[{"name": "Bash", "input_schema": {"type": "object"}}],
         stream=stream,
         extra_body={"safeguards": SAFEGUARDS},
@@ -241,6 +244,20 @@ class TestServedClassifierReview:
         assert len(deltas) == 1
         assert deltas[0]["delta"]["stop_reason"] == "tool_use"
         assert deltas[0]["delta"]["safeguard_results"] == _expected_results()
+        _assert_backend_never_saw_the_review(backend)
+
+    def test_history_reaches_the_backend_as_written(self, stack):
+        client, backend, _ = stack
+        big = 18446744073709551617  # above u64::MAX; a float round trip changes its digits
+        messages = [
+            {"role": "user", "content": "Add one."},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_0", "name": "Bash", "input": {"n": big}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_0", "content": "done"}]},
+        ]
+        _create(client, stream=False, messages=messages)
+
+        history = backend.captured[-1]["body"]["messages"][1]["content"][0]["input"]
+        assert history == {"n": big}, "only `safeguards` is removed; other values keep their digits"
         _assert_backend_never_saw_the_review(backend)
 
 

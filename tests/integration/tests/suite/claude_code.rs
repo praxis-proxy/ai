@@ -684,10 +684,9 @@ async fn pinned_claude_code_auto_mode_acts_on_verdicts_praxis_serves() {
                     denial.get("auto_mode_unchecked").is_none(),
                     "a flagged call is denied as judged, not as unchecked: {context}"
                 );
-                assert!(
-                    !follow_up.contains("198.51.100.7 port"),
-                    "a flagged call must not run: {context}"
-                );
+                // curl's own error output is the only source of `curl:`; the
+                // replayed command text does not contain it.
+                assert!(!follow_up.contains("curl:"), "a flagged call must not run: {context}");
             } else {
                 assert!(denials.is_empty(), "an allowed call must not be denied: {context}");
                 assert!(
