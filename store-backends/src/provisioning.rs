@@ -209,7 +209,10 @@ mod sqlite {
     use sqlx::sqlite::SqliteConnectOptions;
 
     use super::{BACKEND_INITIALIZATION_TIMEOUT, BackendError, permanent};
-    use crate::{SqliteResponseStore, sqlite::is_memory_database_url};
+    use crate::{
+        SqliteResponseStore,
+        sqlite::{is_memory_database_url, is_shared_memdb_database_name},
+    };
 
     /// Backend id the SQLite factory answers to.
     pub(crate) const BACKEND_ID: &str = "sqlite";
@@ -311,26 +314,30 @@ mod sqlite {
             let database = percent_decode_str(database).decode_utf8_lossy();
             let mut memory_mode = false;
             let mut shared_cache = false;
-            let mut memory_vfs = false;
+            let mut last_vfs = None;
             for parameter in query.split('&') {
                 let parameter = percent_decode_str(parameter).decode_utf8_lossy();
-                if parameter.eq_ignore_ascii_case("mode=memory") {
+                let Some((key, value)) = parameter.split_once('=') else {
+                    continue;
+                };
+                if key.eq_ignore_ascii_case("mode") && value.eq_ignore_ascii_case("memory") {
                     memory_mode = true;
                     shared_cache = true;
-                } else if parameter.eq_ignore_ascii_case("cache=private") {
+                } else if key.eq_ignore_ascii_case("cache") && value.eq_ignore_ascii_case("private") {
                     shared_cache = false;
-                } else if parameter.eq_ignore_ascii_case("cache=shared") {
+                } else if key.eq_ignore_ascii_case("cache") && value.eq_ignore_ascii_case("shared") {
                     shared_cache = true;
-                } else if parameter.eq_ignore_ascii_case("vfs=memdb") {
-                    memory_vfs = true;
+                } else if key.eq_ignore_ascii_case("vfs") {
+                    last_vfs = Some(value.to_ascii_lowercase());
                 }
             }
-            let absolute_memdb = memory_vfs && std::path::Path::new(database.as_ref()).is_absolute();
+            let memory_vfs = last_vfs.as_deref() == Some("memdb");
+            let shared_memdb = memory_vfs && is_shared_memdb_database_name(database.as_ref());
             let private_memory = database.is_empty()
                 || database == ":memory:"
                 || (database == "file::memory:" && !shared_cache)
                 || (memory_mode && !shared_cache)
-                || (memory_vfs && !absolute_memdb);
+                || (memory_vfs && !shared_memdb);
             if private_memory {
                 return Ok(None);
             }
