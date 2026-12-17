@@ -19,15 +19,18 @@ pub(super) fn validate_guardrail_writers(
     listener: &str,
     build: impl Fn(&mut [FilterEntry]) -> Result<praxis_filter::FilterPipeline, praxis_filter::FilterError>,
 ) -> Result<(), praxis_filter::FilterError> {
-    let Some(guard) = entries
-        .iter()
-        .rposition(|entry| entry.filter_type == "ai_guardrails" && config_bool(entry, "defer_request_processing"))
-    else {
+    let deferred_guardrail =
+        |entry: &FilterEntry| entry.filter_type == "ai_guardrails" && config_bool(entry, "defer_request_processing");
+    let Some(guard) = entries.iter().rposition(deferred_guardrail) else {
         return Ok(());
     };
     // Core exposes per-filter hook participation and pipeline-wide writability.
     // Probe only earlier participants; read-only route verifiers remain compatible.
     for (entry, filter) in entries.iter().zip(pipeline.introspection()).take(guard) {
+        // Deferred guardrails commit the same final screened buffer at dispatch.
+        if deferred_guardrail(entry) {
+            continue;
+        }
         if filter.phases.contains(&"selected_upstream_request_body")
             && build(&mut [entry.clone()])?
                 .body_capabilities()
