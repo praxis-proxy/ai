@@ -25,7 +25,6 @@ END = "<!-- praxis:native-vllm-qualification:end -->"
 OUTCOMES = ("passed", "failed", "skipped", "xfailed", "xpassed", "unexecuted")
 LIMITATIONS = [
     {"text": "Selected text and tool behavior over native Responses and Responses-to-Chat HTTP/SSE paths; no complete OpenAI API conformance claim.", "url": None},
-    {"text": "Streamed Conversation append remains outside the supported contract.", "url": "https://github.com/praxis-proxy/ai/issues/410"},
     {"text": "Background, WebSockets, and multimodal models are excluded.", "url": None},
     {"text": "Credentialed provider tests and optional client acceptance are separate evidence.", "url": None},
 ]
@@ -623,7 +622,7 @@ def render(report, detailed=False):
                             reason = (str(item.get("reason", "")).splitlines() or [""])[0][:160]
                             lines.append(f"  - `{item['id']}`: {item.get('outcome')} | {reason}")
     else:
-        lines += ["", "Limitations: selected text and tool behavior over native Responses and Responses-to-Chat HTTP/SSE paths only; [streamed Conversation append](https://github.com/praxis-proxy/ai/issues/410) and multimodal/background/WebSocket paths are excluded. See the attached `qualification.json` for case reasons and separate client/tool results."]
+        lines += ["", "Limitations: selected text and tool behavior over native Responses and Responses-to-Chat HTTP/SSE paths only; multimodal/background/WebSocket paths are excluded. See the attached `qualification.json` for case reasons and separate client/tool results."]
     lines += [END, ""]
     return "\n".join(lines)
 

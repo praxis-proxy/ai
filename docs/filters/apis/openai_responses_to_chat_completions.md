@@ -11,6 +11,8 @@ The filter consumes the classification metadata and `ResponsesState` produced by
 
 Token logprobs require integer arrays for `bytes` on both the token and every top alternative. Chat's nullable byte representation cannot be carried faithfully into Responses: finite translation fails closed, and streaming translation emits `response.failed` before emitting the unsupported token. Retry without requesting logprobs when the backend cannot provide byte arrays.
 
+Only `createResponse` has a Chat Completions translation. Any other Responses HTTP operation that reaches this filter (compact, count input tokens, cancel, get, delete, list input items) is rejected with a 400 naming the operation rather than forwarded to the Chat backend. An operation an earlier filter answers first (for example `openai_responses_store` serving the cancel, get, delete, and list-input-items operations where configured) never reaches this guard. WebSocket upgrades never reach it.
+
 Configure `path_rewrite` after this filter when the upstream endpoint must change from `/v1/responses` to `/v1/chat/completions`.
 
 Requests using `previous_response_id` require `openai_responses_store` and `openai_responses_rehydrate` earlier in the request pipeline. The filter fails closed if stored history has not been resolved, preventing a continuation from silently losing prior turns. For finite web-search loops, place `openai_web_search_dispatch` and `openai_agentic_loop` before this filter in an iterative-router step. The reverse response order then restores the hosted call before those filters inspect it.

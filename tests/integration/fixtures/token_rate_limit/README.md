@@ -55,6 +55,13 @@ The standalone phase stops only its own Sentinels and removes Sentinel endpoint
 variables so the fixed-endpoint contracts cannot depend on failover. Each HA
 phase starts a fresh topology with all three Sentinels active.
 
+The `SENTINEL_*` knobs below are make-target variables on
+`test-token-rate-limit-sentinel-integration`: make maps each to the
+`TOKEN_RATE_LIMIT_SENTINEL_*` environment variable the fixture and tests
+read, so the short names take effect only through that target and are inert
+when the script runs directly. `TOKEN_RATE_LIMIT_SENTINEL_DEBUG` and the
+password overrides are environment variables the fixture reads directly.
+
 Set `SENTINEL_DEAD_ENDPOINT=redis://127.0.0.1:1` to prepend an unavailable
 Sentinel endpoint. The real client must skip it and discover through the
 remaining healthy endpoints.

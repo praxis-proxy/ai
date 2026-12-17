@@ -50,10 +50,14 @@ use crate::{
     RecordAiMetadata as _,
     classifier::is_responses_create,
     json_body::MAX_JSON_BODY_BYTES,
-    openai::translation::{
-        chat_completions::{ResponseContext, chat_response_to_response_resource, responses_state_to_chat_request},
-        reasoning::{ReasoningOptions, validate_requested_reasoning},
+    openai::{
+        responses::routes::{self as responses_routes, ResponsesOperation},
+        translation::{
+            chat_completions::{ResponseContext, chat_response_to_response_resource, responses_state_to_chat_request},
+            reasoning::{ReasoningOptions, validate_requested_reasoning},
+        },
     },
+    operation::Transport,
 };
 
 /// Conservative allowance for the owned Chat request tree and its serialized body.
@@ -137,6 +141,15 @@ struct ChatStreamOutputHandoff(usize);
 /// faithfully into Responses: finite translation fails closed, and streaming
 /// translation emits `response.failed` before emitting the unsupported token.
 /// Retry without requesting logprobs when the backend cannot provide byte arrays.
+///
+/// Only `createResponse` has a Chat Completions translation. Any other
+/// Responses HTTP operation that reaches this filter (compact, count input
+/// tokens, cancel, get, delete, list input items) is rejected with a 400
+/// naming the operation rather than forwarded to the Chat backend. An
+/// operation an earlier filter answers first (for example
+/// `openai_responses_store` serving the cancel, get, delete, and
+/// list-input-items operations where configured) never reaches this guard.
+/// WebSocket upgrades never reach it.
 ///
 /// Configure `path_rewrite` after this filter when the upstream endpoint must
 /// change from `/v1/responses` to `/v1/chat/completions`.
@@ -920,7 +933,7 @@ fn select_terminal_response_mode(ctx: &mut HttpFilterContext<'_>, stream: bool) 
 /// untouched, or fail closed.
 fn request_disposition(ctx: &HttpFilterContext<'_>) -> Option<SelectedUpstreamBodyOutcome> {
     if !is_responses_create(&ctx.request.method, ctx.request.uri.path()) {
-        return Some(SelectedUpstreamBodyOutcome::Continue);
+        return Some(reject_untranslatable_operation(ctx));
     }
     match ctx.filter_metadata.get("openai_responses_request.format") {
         Some("openai_responses") => None,
@@ -1230,6 +1243,58 @@ fn non_ok_sse_rejection() -> FilterAction {
         "server_error",
         "upstream provider returned an error event stream. Ask your platform administrator to check why the backend returned an SSE response for an HTTP error.",
     ))
+}
+
+/// Reject a non-create Responses HTTP operation, or pass through traffic
+/// that is not a Responses operation at all.
+///
+/// Matches the route registry under `Transport::Http` so the guard does not
+/// depend on `ai_operation` being in the pipeline. WebSocket upgrades never
+/// reach this point; how the surrounding pipeline keeps them away (native
+/// WebSocket route, `iterative_request_router` body requirement, or exact-path
+/// router) is config-specific and documented in the filter's pipeline notes.
+fn reject_untranslatable_operation(ctx: &HttpFilterContext<'_>) -> SelectedUpstreamBodyOutcome {
+    if let Some(matched) =
+        responses_routes::match_route(ctx.request.method.as_str(), ctx.request.uri.path(), Transport::Http)
+        && matched.spec.operation != ResponsesOperation::CreateResponse
+    {
+        debug!(
+            operation_id = matched.spec.operation_id(),
+            "rejecting Responses operation with no Chat Completions translation"
+        );
+        return SelectedUpstreamBodyOutcome::Reject(untranslatable_rejection(matched.spec.operation));
+    }
+    // No registry match under `Transport::Http` (e.g. a plain `GET /v1/responses`,
+    // which is registered only as the WebSocket handshake) passes through
+    // unchanged, as does non-Responses traffic.
+    SelectedUpstreamBodyOutcome::Continue
+}
+
+/// Client-facing label for a rejected Responses operation.
+fn client_facing_operation_label(operation: ResponsesOperation) -> &'static str {
+    match operation {
+        ResponsesOperation::CompactConversation => "compact",
+        ResponsesOperation::CountInputTokens => "count input tokens",
+        ResponsesOperation::CancelResponse => "cancel",
+        ResponsesOperation::GetResponse => "get response",
+        ResponsesOperation::DeleteResponse => "delete response",
+        ResponsesOperation::ListInputItems => "list input items",
+        ResponsesOperation::CreateResponse | ResponsesOperation::CreateResponseWebSocket => "create response",
+    }
+}
+
+/// Build the rejection for an untranslatable Responses operation.
+fn untranslatable_rejection(operation: ResponsesOperation) -> Rejection {
+    let label = client_facing_operation_label(operation);
+    responses_error_rejection(
+        400,
+        "invalid_request_error",
+        &format!(
+            "The '{label}' operation is not supported on this route. \
+             Ask your administrator to configure a native Responses endpoint \
+             for this operation.",
+        ),
+    )
 }
 
 /// Build the fail-closed [`Rejection`] for missing classifier or validator state.

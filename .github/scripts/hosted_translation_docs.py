@@ -83,7 +83,7 @@ It runs the Responses completion and streaming cases from the
 [OpenAI SDK suite](../../tests/integration/sdk/openai/test_openai_chat_completions_live.py).
 Praxis injects the provider key and translates requests to official OpenAI
 Chat Completions. The checks cover completed text and usage, streaming text
-the terminal completion event, and stateless tool-result continuation, with `store: false`.
+through the terminal completion event, and stateless tool-result continuation, with `store: false`.
 For a buffered unknown-model request, the SDK receives HTTP 404 with the translated
 Responses error code `invalid_prompt` and the model name in the message. The
 `hosted-responses-to-chat-results` artifact contains JUnit results and gateway logs.
@@ -94,7 +94,8 @@ The Anthropic job runs on Mondays at cron `{anthropic_cron}` (UTC) and
 on manual dispatch. It uses the `ANTHROPIC_API_KEY` Actions secret and the
 [local gateway fixture](../../tests/integration/fixtures/anthropic/chat-to-anthropic-live.yaml).
 The [SDK case](../../tests/integration/sdk/anthropic/test_official_anthropic_live.py)
-uses `claude-haiku-4-5-20251001` and API version `2023-06-01`. Two round
+uses `claude-haiku-4-5-20251001`; requests carry the SDK's default
+`anthropic-version` (`2023-06-01`). Two round
 trips cover buffered tool calls with streamed results and streamed tool-call
 arguments with buffered results. The suite checks tool IDs, arguments, finish
 reasons, and usage. It makes at most four inference requests with a 64-token

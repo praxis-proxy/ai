@@ -1,7 +1,7 @@
 # OpenAI Conformance
 
 This directory tracks Praxis AI conformance against selected OpenAI API
-surfaces: Conversations, Responses and Files. Use it when you change
+surfaces: Conversations, Responses, Files and Vector Stores. Use it when you change
 OpenAI-compatible behavior and need to regenerate the report and pass the CI
 gate.
 
@@ -11,7 +11,9 @@ For verified CLI edits, permission modes and compaction outcomes by model and AP
 
 For the external OpenResponses runtime suite, see
 [full acceptance](openresponses-acceptance.md) and the separately scoped
-[translation coverage](openresponses-translation.md). The directory also
+[translation coverage](openresponses-translation.md). For provider translation
+compatibility and known gaps across surfaces, see the
+[translation support matrix](translation-matrix.md). The directory also
 vendors the Anthropic Messages OpenAPI document; see
 [Anthropic Messages Reference Spec](#anthropic-messages-reference-spec).
 
@@ -38,6 +40,11 @@ registry (operation identity and declared contract), the DTOs in
 `files_openapi_json()` document. No trimmed or hand-maintained copy of the
 Files spec exists.
 
+Vector Stores follows the same chain: the pinned full spec projected to
+`/vector_stores` minus `/vector_stores/{vector_store_id}/file_batches`, then the
+`vector_stores_operations!` registry, the DTOs in `vector_stores/contracts.rs`,
+and the generated `vector_stores_openapi_json()` document.
+
 ```text
 Pinned complete OpenAI spec -> semantic area projections ----------------+
                                                                          |
@@ -62,14 +69,18 @@ Area registry + Rust operation registry + shared contract types          |
   `tests.rs` play the same roles for Files: the `files_operations!` registry,
   the wire DTOs, the generated implementation document, and the
   `conformance_files_` runtime checks.
+- `apis/src/openai/vector_stores/routes/` (`mod.rs`), `contracts.rs`,
+  `openapi.rs`, and `tests.rs` do the same for Vector Stores, with
+  `conformance_vector_stores_` runtime checks.
 - `apis/src/openai/operation.rs` provides handling modes and reusable
   parameter, media-type, request, response, and OpenAPI generation metadata.
 - `xtask/src/openai_conformance/area.rs` registers each area selector,
   implementation adapter, support claims, and focused runtime suite.
 - `xtask/src/openai_conformance/` verifies the full pinned reference, derives
   semantic area projections, runs `oasdiff` and runtime checks, and writes the
-  report. `files_registry.rs` there implements
-  `cargo xtask check-files-registry`.
+  report. `files_registry.rs` and `vector_stores_registry.rs` there implement
+  `cargo xtask check-files-registry` and
+  `cargo xtask check-vector-stores-registry`.
 - `docs/conformance/specs/` contains the exact complete upstream document and
   its immutable source manifest.
 - `docs/conformance/openai-conformance-report.json` is the generated snapshot
@@ -89,7 +100,9 @@ Every operation has one proxy-boundary mode:
 Operations with an owned mode (`transform` or `local`) or a declared
 contract enter owned-contract OpenAPI comparison. The generator emits every
 operation that declares a contract, so the comparison covers exactly what is
-generated. All eight current Conversations operations are `local`.
+generated. All eight current Conversations operations are `local`, and all
+twelve in-scope Vector Stores operations are `passthrough` with a declared
+contract.
 
 The five Files operations are `passthrough` in the production registry and
 declare contracts that oasdiff compares against the pinned Files projection.
@@ -120,6 +133,33 @@ generated operation identity three ways and runs in `make lint`.
   uses `without_inherited_security()` so the pinned global bearer requirement
   is not compared against the passthrough routes, which do not authenticate.
 
+### Vector Stores contract
+
+- **Handling mode versus contract.** All 12 operations are `passthrough` and
+  declare a contract. The four `file_batches` routes stay routed without a
+  contract and are excluded from the projection, the generated document, and
+  the comparison. The release support report names the excluded
+  `file_batches` path in its scope statement, so the operation count is not
+  read as covering them.
+- **Schema deviations from the pin**, recorded as
+  `VECTOR_STORES_CONTRACT_EXCEPTIONS` in
+  `xtask/src/openai_conformance/area.rs`: `UpdateVectorStoreRequest.expires_after`
+  is emitted as `anyOf: [$ref, {type: null}]` because OpenAPI 3.1 has no
+  `nullable`; and the pin's no-op `minItems: 1` on the string items of `query`
+  and `search_query` is reproduced, with utoipa's default `items: {}` beside it.
+  The DTO does not enforce `minItems`.
+- **Serialization choices within the pinned schema** (not exceptions):
+  `first_id` and `last_id` are `""` on an empty page; optional non-nullable
+  fields are omitted when absent; required nullable fields (`last_active_at`,
+  `last_error`, `metadata`, `next_page`) are always emitted. Pin quirks such
+  as list responses without `type: object` and unmapped discriminators are
+  reproduced verbatim.
+- **Error responses.** Each operation declares its pinned statuses with the
+  shared `ErrorResponse` envelope. `409` and `429` also declare the optional
+  integer `Retry-After` header, and only `listVectorStores` declares `503`.
+- **Authentication.** Deployment-owned, as for Files. The scope uses
+  `without_inherited_security()`.
+
 ### Rate-limit response ownership
 
 The pinned reference declares a `429` on all eight Conversations operations:
@@ -132,7 +172,8 @@ runs after classification and trusted owner resolution and before store
 access, and wraps the limiter's `Retry-After` and rate-limit headers in the
 OpenAI JSON error envelope. The operation registry declares the shared 429
 body and optional retry header from runtime contract types. This producer rule
-applies to `local` operations; `passthrough` contracts (Files) describe the
+applies to `local` operations; `passthrough` contracts (Files, Vector
+Stores) describe the
 forwarded wire contract. For `mode: global`, `mode: per_ip`, scope, and the
 other settings, see the [`openai_conversations` filter](../filters/agents/openai_conversations.md).
 This is request admission, not a distributed or owner-specific quota
@@ -212,19 +253,21 @@ When Conversations is selected, conformance generation runs this check before
 comparing schemas, so the runtime validator and the generated implementation
 document cannot drift from the pinned item union.
 
-Check Files operation identity three ways (pinned specification, runtime
-registry, generated document):
+Check Files and Vector Stores operation identity three ways (pinned
+specification, runtime registry, generated document):
 
 ```console
 cargo xtask check-files-registry
+cargo xtask check-vector-stores-registry
 ```
 
-It compares `(method, path, operationId)`, fails if any source disagrees, and
-runs in `make lint`; schemas are left to oasdiff. The Files report area also
-runs the `conformance_files_` tests, which cover route dispatch, success
+Each compares `(method, path, operationId)`, fails if any source disagrees, and
+runs in `make lint`; schemas are left to oasdiff. The Vector Stores check also
+requires the `file_batches` routes to be exactly the uncontracted runtime
+operations. Each report area also runs its `conformance_<area>_` tests, which cover route dispatch, success
 payloads against the generated response schemas, and a sensitivity check that
 the schema validation rejects an invalid payload. Each test prints a
-`PRAXIS_CONFORMANCE_OK files <check>` sentinel that the report requires as
+`PRAXIS_CONFORMANCE_OK <area> <check>` sentinel that the report requires as
 evidence; a missing test or sentinel fails the report run.
 
 ## Reference Refresh
@@ -376,28 +419,29 @@ When OpenAI-compatible behavior changes:
 6. Commit code, the generated report, and reference artifacts only when the
    upstream pin was intentionally changed.
 
-### Changing the Files contract
-
-1. Edit the registry entry in `files/routes/mod.rs` and/or the DTOs in
-   `files/contracts.rs`.
-2. Run `cargo xtask check-files-registry`.
-3. Run the `conformance_files_` tests.
-4. Regenerate `openai-conformance-report.json`. Oasdiff drift must be fixed or
-   carry an evidence-backed contract exception.
-
-### Refreshing the upstream pin for Files
-
-1. Run `cargo xtask openai-conformance-reference --revision <sha>`.
-2. Run `cargo xtask check-files-registry`; it flags operation drift.
-3. Regenerate the report; oasdiff shows Files schema drift.
-4. Update the DTOs, and update or remove any exception that the
-   stale-exception rule flags.
-
 A new API area adds one data-driven path selector, operation registry adapter,
 generated owned-contract document, and focused runtime suite. It reuses the
 global OpenAI pin, semantic projector, shared operation metadata, and report
 pipeline instead of adding another reference artifact, scanning Rust source,
 or maintaining a handwritten implementation specification.
+
+### Files and Vector Stores
+
+These areas also check operation identity three ways, so after step 3 and
+before step 5 run, for Files:
+
+1. `cargo xtask check-files-registry`.
+2. The `conformance_files_` tests.
+
+For Vector Stores:
+
+1. `cargo xtask check-vector-stores-registry`.
+2. The `conformance_vector_stores_` tests.
+
+Oasdiff drift in the regenerated report must be fixed or carry an
+evidence-backed contract exception. When refreshing the upstream pin, the
+registry check flags operation drift and oasdiff shows schema drift. Update the
+DTOs, and update or remove any exception that the stale-exception rule flags.
 
 ## Anthropic Messages Reference Spec
 

@@ -1,8 +1,3 @@
-<!--
-SPDX-License-Identifier: Apache-2.0
-Copyright (c) 2026 Praxis Contributors
--->
-
 # Stored-session replay fixtures
 
 These fixtures are sanitized examples shaped like stored agent sessions.
@@ -164,15 +159,15 @@ generated fixture before committing it.
 ## Coverage targets
 
 Add fixtures when a real stored Claude or Codex session shows a shape the
-gateway should keep handling. Useful next examples include:
+gateway should keep handling. Shapes already covered above belong in new
+fixtures only when they harden a different behavior. Useful next examples
+include:
 
-- Anthropic Messages with `tools`, `tool_use`, and `tool_result` content.
 - OpenAI Responses with function tools, tool calls, and tool outputs.
-- Mixed content arrays with text plus non-text blocks.
 - Additional Anthropic reasoning variants, such as `redacted_thinking` blocks
   or thinking signatures mixed with tool calls.
 - Structured output requests with nested JSON schemas.
-- Responses using `previous_response_id` or stored-response retrieval.
+- Responses using `previous_response_id`.
 - Requests with `store: false`, null fields, booleans, arrays, and numeric
   usage fields.
 - Refusal, incomplete, or error-shaped provider responses.

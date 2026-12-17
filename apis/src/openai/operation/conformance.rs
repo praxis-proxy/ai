@@ -147,13 +147,31 @@ pub(crate) fn schema_matches_value(spec: &Value, schema: &Value, value: &Value) 
         }
     }
 
-    if let Some(items_schema) = schema.get("items") {
-        let Some(items) = value.as_array() else {
-            return false;
-        };
-        if !items.iter().all(|item| schema_matches_value(spec, items_schema, item)) {
+    // Numeric bounds constrain numbers only.
+    if let Some(number) = value.as_f64() {
+        if schema
+            .get("minimum")
+            .and_then(Value::as_f64)
+            .is_some_and(|min| number < min)
+        {
             return false;
         }
+        if schema
+            .get("maximum")
+            .and_then(Value::as_f64)
+            .is_some_and(|max| number > max)
+        {
+            return false;
+        }
+    }
+
+    // Per JSON Schema, `items` constrains arrays only; a non-array fails
+    // through `type`. The Vector Stores pin carries `items` on a string schema.
+    if let Some(items_schema) = schema.get("items")
+        && let Some(items) = value.as_array()
+        && !items.iter().all(|item| schema_matches_value(spec, items_schema, item))
+    {
+        return false;
     }
 
     let Some(object) = value.as_object() else {
