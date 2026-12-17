@@ -274,13 +274,15 @@ struct PendingToolCall {
 /// backend sessions expire.
 ///
 /// A server with `discover: true` contributes the tools its own `tools/list`
-/// returns instead of `tools:`, cached per caller. In the current profile
-/// the listing runs inside the caller's backend session (which needs
-/// `backend_sessions`); the stateless profile forwards no client header. A
-/// `tool_overrides` entry replaces a listed tool's description or hides it
-/// (`hidden: true`), and never adds a tool. A listing older than
-/// `discovery.max_age_ms` is rediscovered before it is used; a failure keeps
-/// it for at most 30 seconds more, and a backend `401` or `403` drops it.
+/// returns instead of `tools:`. In the current profile the listing runs inside
+/// the caller's backend session (which needs `backend_sessions`). Stateless
+/// discovery forwards no client headers. With `require_policy: true`, it shares
+/// cached listings across authenticated callers only when the discovery chain
+/// has no filters. An outbound filter can read caller context, so a nonempty
+/// chain discovers afresh. A `tool_overrides` entry replaces a listed tool's
+/// description or hides it (`hidden: true`), and never adds a tool. A listing
+/// older than `discovery.max_age_ms` is rediscovered before use; a failure
+/// keeps it for at most 30 seconds more, and a backend `401` or `403` drops it.
 ///
 /// When every server discovers its tools and none has a listing for the
 /// caller because each discovery failed, `tools/list` answers JSON-RPC
@@ -783,7 +785,16 @@ impl McpBrokerFilter {
             (true, ProtocolProfile::Current, RunScope::Session { gateway, .. }) => {
                 discovery.cached_for_gateway_session(gateway)
             },
-            (true, ProtocolProfile::Stateless, _) => discovery.uncached(),
+            (true, ProtocolProfile::Stateless, _) => {
+                // Stateless discovery sends no client headers, but a bound
+                // outbound filter can still read downstream context. Only
+                // share a listing when there are no outbound filters.
+                if discovery.stateless_chain().is_some_and(FilterPipeline::is_empty) {
+                    discovery.cached(&http::HeaderMap::new())
+                } else {
+                    discovery.uncached()
+                }
+            },
             _ => {
                 let forwarded = callout.as_ref().map_or_else(
                     || copy_forwarded_headers(settings.forward_headers, &ctx.request.headers),

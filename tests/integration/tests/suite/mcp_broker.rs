@@ -1276,6 +1276,101 @@ mod stateless_policy {
     const KEY_PREFIX: &str = "mcp-test-";
 
     #[test]
+    fn stateless_discovery_with_outbound_filters_does_not_share_the_catalog() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use praxis_filter::{FilterAction, FilterError, HttpFilter, HttpFilterContext};
+        use praxis_test_utils::{registry_with, start_proxy_with_registry};
+
+        // The subrequest carries no caller credentials. Its outbound chain
+        // can still select credentials or a catalog using downstream context.
+        struct DiscoveryCaller;
+        #[async_trait::async_trait]
+        impl HttpFilter for DiscoveryCaller {
+            fn name(&self) -> &'static str {
+                "discovery_caller"
+            }
+
+            async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                let port = ctx.client_socket_addr.expect("downstream socket address").port();
+                ctx.request_headers_to_set
+                    .push((http::HeaderName::from_static("x-discovery-caller"), port.into()));
+                Ok(FilterAction::Continue)
+            }
+        }
+
+        let requests = AtomicUsize::new(0);
+        let weather = start_body_aware_backend(move |body| {
+            let request: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(request["method"], "tools/list");
+            let tool = match requests.fetch_add(1, Ordering::Relaxed) {
+                0 => "alice_only",
+                1 => "bob_only",
+                _ => panic!("unexpected discovery request"),
+            };
+            (
+                200,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "resultType": "complete",
+                        "tools": [{"name": tool, "inputSchema": {"type": "object"}}],
+                        "ttlMs": 300_000,
+                        "cacheScope": "public"
+                    }
+                })
+                .to_string(),
+            )
+        });
+        let dir = tempfile::tempdir().unwrap();
+        write_policy(dir.path(), "");
+        let config = stateless_policy_config(
+            free_port(),
+            &dir.path().join("policy.yaml"),
+            &[("weather-mcp", weather.port())],
+            r#"      - filter: mcp
+        require_policy: true
+        path: /mcp
+        protocol_profile: stateless
+        discovery:
+          outbound_filters:
+            - filter: discovery_caller
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            discover: true"#,
+        );
+        let registry = registry_with("discovery_caller", || Box::new(DiscoveryCaller));
+        let proxy = start_proxy_with_registry(&config, &registry);
+
+        let alice = TcpStream::connect(proxy.addr()).unwrap();
+        let bob = TcpStream::connect(proxy.addr()).unwrap();
+        for (index, (mut stream, caller, expected)) in [(alice, "alice", "alice_only"), (bob, "bob", "bob_only")]
+            .into_iter()
+            .enumerate()
+        {
+            let port = stream.local_addr().unwrap().port().to_string();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let body = stateless_rpc_body(1, "tools/list", None);
+            let post = policy_post("localhost", caller, &body, "tools/list", None);
+            stream.write_all(post.as_bytes()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert_eq!(parse_status(&response), 200, "{caller}: {response}");
+            let listed: Value = serde_json::from_str(&parse_body(&response)).unwrap();
+            assert_eq!(listed["result"]["tools"][0]["name"], expected, "{caller}: {listed}");
+
+            let captured = weather.requests();
+            assert_eq!(captured.len(), index + 1, "{caller} needs a separate discovery");
+            let headers = &captured[index].headers;
+            assert!(captured_header_values(headers, "x-discovery-caller").eq([port.as_str()]));
+            assert_eq!(captured_header_values(headers, "authorization").next(), None);
+        }
+    }
+
+    #[test]
     fn access_log_records_allowed_and_denied_tool_calls() {
         const TOOL: &str = "weather_get_weather";
 

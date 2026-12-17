@@ -72,9 +72,9 @@ pub(crate) const STALE_GRACE: Duration = Duration::from_secs(30);
 
 /// Legacy callers are scoped by the fingerprint of their forwarded credential
 /// headers, the same value backend sessions are bound to. Policy-bound
-/// stateful lookups are scoped by gateway session; stateless lookups bypass
-/// this cache because their outbound chain can observe identity not represented
-/// in the forwarded-header key.
+/// stateful lookups are scoped by gateway session. Policy-bound stateless
+/// lookups with outbound filters bypass this cache because those filters can
+/// observe identity not represented in the forwarded-header key.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum CatalogCaller {
     /// Legacy caller scope derived from forwarded headers.

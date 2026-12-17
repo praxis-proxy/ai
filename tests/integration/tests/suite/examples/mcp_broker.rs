@@ -320,42 +320,52 @@ fn mcp_broker_cel_example_authorizes_the_resolved_tool() {
     let invalid = call(1, "weather_lookup", "mcp-demo-invalid", "weather");
     assert_eq!(parse_status(&invalid), 401, "{invalid}");
     assert!(weather.requests().is_empty() && calendar.requests().is_empty());
-    let denied = call(2, "calendar_lookup", "mcp-demo-alice", "weather");
+    let list = stateless_post("/mcp", &stateless_rpc_body(2, "tools/list"), "tools/list", None).replacen(
+        "Host: localhost\r\n",
+        "Host: localhost\r\nAuthorization: Bearer mcp-demo-alice\r\n",
+        1,
+    );
+    let listed = http_send(proxy.addr(), &list);
+    assert_eq!(parse_status(&listed), 200, "{listed}");
+    let listed: Value = serde_json::from_str(&parse_body(&listed)).unwrap();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert!(tools.iter().any(|tool| tool["name"] == "weather_lookup"));
+    assert!(tools.iter().any(|tool| tool["name"] == "calendar_lookup"));
+    assert_eq!(weather.requests().len(), 1);
+    assert_eq!(calendar.requests().len(), 1);
+
+    let invalid = call(3, "calendar_lookup", "mcp-demo-invalid", "calendar");
+    assert_eq!(parse_status(&invalid), 401, "{invalid}");
+    assert_eq!(weather.requests().len(), 1);
+    assert_eq!(calendar.requests().len(), 1);
+
+    let denied = call(4, "calendar_lookup", "mcp-demo-alice", "weather");
     assert_eq!(parse_status(&denied), 200, "{denied}");
     let denied: Value = serde_json::from_str(&parse_body(&denied)).unwrap();
     assert_eq!(denied["error"]["code"], -32001);
-    assert!(
-        calendar
-            .requests()
-            .iter()
-            .any(|request| { serde_json::from_str::<Value>(&request.body).unwrap()["method"] == "tools/list" })
-    );
-    assert!(
-        weather
-            .requests()
-            .iter()
-            .chain(&calendar.requests())
-            .all(|request| { serde_json::from_str::<Value>(&request.body).unwrap()["method"] != "tools/call" })
-    );
+    assert_eq!(weather.requests().len(), 1, "denied Alice call must stay local");
+    assert_eq!(calendar.requests().len(), 1, "denied Alice call must stay local");
+
     for (id, tool, key, claimed_server) in [
-        (3, "weather_lookup", "mcp-demo-alice", "calendar"),
-        (4, "calendar_lookup", "mcp-demo-bob", "weather"),
+        (5, "weather_lookup", "mcp-demo-alice", "calendar"),
+        (6, "calendar_lookup", "mcp-demo-bob", "weather"),
     ] {
         let allowed = call(id, tool, key, claimed_server);
         assert_eq!(parse_status(&allowed), 200, "{allowed}");
         let allowed: Value = serde_json::from_str(&parse_body(&allowed)).unwrap();
         assert_eq!(allowed["result"]["content"][0]["text"], "lookup");
     }
-    let denied = call(5, "weather_lookup", "mcp-demo-bob", "calendar");
+    let denied = call(7, "weather_lookup", "mcp-demo-bob", "calendar");
     assert_eq!(parse_status(&denied), 200, "{denied}");
     let denied: Value = serde_json::from_str(&parse_body(&denied)).unwrap();
     assert_eq!(denied["error"]["code"], -32001);
-    for (backend, expected_credential) in [
-        (&weather, concat!("Bearer ", "mcp-demo-weather-upstream")),
-        (&calendar, concat!("Bearer ", "mcp-demo-calendar-upstream")),
+    for (backend, expected_id, expected_credential) in [
+        (&weather, 5, concat!("Bearer ", "mcp-demo-weather-upstream")),
+        (&calendar, 6, concat!("Bearer ", "mcp-demo-calendar-upstream")),
     ] {
         let requests = backend.requests();
-        let mut discovered = false;
+        let mut discoveries = 0;
         let mut calls = 0;
         for request in requests {
             let body: Value = serde_json::from_str(&request.body).unwrap();
@@ -367,18 +377,22 @@ fn mcp_broker_cel_example_authorizes_the_resolved_tool() {
                 .map(|(_, value)| value.trim());
             match body["method"].as_str() {
                 Some("tools/list") => {
-                    discovered = true;
+                    discoveries += 1;
                     assert_eq!(credentials.next(), None, "discovery must not forward the caller token");
                 },
                 Some("tools/call") => {
                     calls += 1;
+                    assert_eq!(
+                        body["id"], expected_id,
+                        "only the approved call should reach this backend"
+                    );
                     assert_eq!(credentials.next(), Some(expected_credential));
                     assert_eq!(credentials.next(), None, "only the backend credential may be forwarded");
                 },
                 method => panic!("unexpected method: {method:?}"),
             }
         }
-        assert!(discovered);
+        assert_eq!(discoveries, 1, "only the priming tools/list should reach this backend");
         assert_eq!(calls, 1);
     }
 }
