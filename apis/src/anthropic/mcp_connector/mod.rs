@@ -64,7 +64,7 @@ use crate::{
         fingerprint::{
             bind_credential_context, bind_forwarded_header_context, bind_owner_context, is_connector_tool_entry,
         },
-        forwarded_headers::forwarded_callout_headers,
+        forwarded_headers::{agent_iteration, forwarded_callout_headers},
         naming::{McpToolIndex, ResolvedMcpTools, index_resolved_tools},
         tool_map::{admit_tools, insert_tools, protected_exclusion, tool_policy_for_entry},
     },
@@ -302,7 +302,7 @@ impl AnthropicMcpConnectorFilter {
     /// connector's `outbound_chain` needs the inbound verified identity on
     /// every round.
     fn forwarded_headers(&self, ctx: &mut HttpFilterContext<'_>) -> http::HeaderMap {
-        forwarded_callout_headers(ctx, &self.config.forward_headers)
+        forwarded_callout_headers(ctx, &self.config.forward_headers, agent_iteration(ctx))
     }
 
     // -------------------------------------------------------------------------
