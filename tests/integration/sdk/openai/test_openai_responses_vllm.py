@@ -13234,6 +13234,10 @@ def chat_logprob_bytes_client(tmp_path, request, null_target):
 def test_chat_logprob_bytes_contract(chat_logprob_bytes_client, null_target, stream):
     """Legal nullable Chat bytes must never become invalid Responses logprobs."""
     client, captured, database_path = chat_logprob_bytes_client
+    expected_message = (
+        "upstream token logprobs cannot be translated to Responses: "
+        "bytes must be integer arrays. Retry without requesting logprobs."
+    )
     options = dict(
         model="synthetic-chat-logprobs", input="Hi", store=True, stream=stream,
         top_logprobs=1, include=["message.output_text.logprobs"],
@@ -13242,6 +13246,11 @@ def test_chat_logprob_bytes_contract(chat_logprob_bytes_client, null_target, str
         with pytest.raises(APIStatusError) as error:
             client.responses.create(**options)
         assert error.value.status_code == 500, error.value
+        assert error.value.response.headers["content-type"].split(";")[0] == "application/json"
+        assert error.value.response.json() == {"error": {
+            "message": expected_message, "type": "server_error",
+            "param": None, "code": "server_error",
+        }}
         if database_path is not None:
             with closing(sqlite3.connect(database_path)) as store:
                 assert store.execute("SELECT COUNT(*) FROM openai_responses").fetchone()[0] == 0
@@ -13261,7 +13270,7 @@ def test_chat_logprob_bytes_contract(chat_logprob_bytes_client, null_target, str
         if null_target:
             assert response.status == "failed"
             assert response.output == []
-            assert "bytes must be integer arrays" in response.error.message
+            assert response.error.message == expected_message
         else:
             assert response.status == "completed"
             assert response.output_text == ("AHello" if stream else "Hello")

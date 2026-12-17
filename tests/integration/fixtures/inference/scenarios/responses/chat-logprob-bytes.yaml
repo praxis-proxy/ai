@@ -51,7 +51,7 @@ turns:
         - message.output_text.logprobs
   expect:
     client_status: 500
-    client_body_kind: empty
+    client_body_kind: json
     upstream_path: /v1/chat/completions
     upstream_body_kind: json
     client_sse_events: []
@@ -75,7 +75,7 @@ turns:
         - message.output_text.logprobs
   expect:
     client_status: 500
-    client_body_kind: empty
+    client_body_kind: json
     upstream_path: /v1/chat/completions
     upstream_body_kind: json
     client_sse_events: []
@@ -99,7 +99,7 @@ turns:
         - message.output_text.logprobs
   expect:
     client_status: 500
-    client_body_kind: empty
+    client_body_kind: json
     upstream_path: /v1/chat/completions
     upstream_body_kind: json
     client_sse_events: []

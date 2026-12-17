@@ -97,9 +97,15 @@ fn openai_responses_to_chat_completions_rejects_unrepresentable_logprob_bytes() 
                 chat["choices"][0]["logprobs"]["content"]
             );
         } else {
+            let error: serde_json::Value = serde_json::from_str(&body)?;
+            assert_eq!(error["error"]["type"], "server_error");
+            assert_eq!(error["error"]["code"], "server_error");
+            assert!(error["error"]["param"].is_null());
+            let message = error["error"]["message"].as_str().unwrap();
             assert!(
-                body.is_empty(),
-                "unsupported token records must not reach the client: {body}"
+                message.contains("bytes must be integer arrays")
+                    && message.contains("Retry without requesting logprobs"),
+                "unsupported token records must produce actionable errors: {body}"
             );
         }
         let requests = backend.requests();

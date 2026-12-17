@@ -261,9 +261,21 @@
         },
         "response": {
           "status": 500,
-          "headers": {},
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
           "body": {
-            "kind": "empty"
+            "kind": "json",
+            "value": {
+              "error": {
+                "message": "upstream token logprobs cannot be translated to Responses: bytes must be integer arrays. Retry without requesting logprobs.",
+                "type": "server_error",
+                "param": null,
+                "code": "server_error"
+              }
+            }
           }
         }
       },
@@ -370,9 +382,21 @@
         },
         "response": {
           "status": 500,
-          "headers": {},
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
           "body": {
-            "kind": "empty"
+            "kind": "json",
+            "value": {
+              "error": {
+                "message": "upstream token logprobs cannot be translated to Responses: bytes must be integer arrays. Retry without requesting logprobs.",
+                "type": "server_error",
+                "param": null,
+                "code": "server_error"
+              }
+            }
           }
         }
       },
@@ -479,9 +503,21 @@
         },
         "response": {
           "status": 500,
-          "headers": {},
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
           "body": {
-            "kind": "empty"
+            "kind": "json",
+            "value": {
+              "error": {
+                "message": "upstream token logprobs cannot be translated to Responses: bytes must be integer arrays. Retry without requesting logprobs.",
+                "type": "server_error",
+                "param": null,
+                "code": "server_error"
+              }
+            }
           }
         }
       },
