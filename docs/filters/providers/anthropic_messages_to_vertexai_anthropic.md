@@ -21,8 +21,18 @@ Experimental: requires the `vertex-anthropic-filter` cargo feature, which is off
 |-------|------|---------|-------------|
 | `project` | string | yes | GCP project the upstream URL is built against. |
 | `location` | string | no | Vertex location; `global` routes through the multi-region endpoint and is the recommended default. |
-| `beta_allowlist` | string[] | no | Allowed `anthropic-beta` flag values. An empty list (the default) forwards the header untouched; a non-empty list keeps only the listed comma-separated flags and drops the header if nothing remains. |
+| `beta_allowlist` | string[] | no | **Deprecated, ignored.** Kept so existing configs load; a non-empty value logs a deprecation warning at config load. Will be rejected in a future release. |
 | `max_body_bytes` | integer | no | Maximum buffered request or JSON response size, and maximum in-flight SSE frame size, in bytes. |
+
+## Header handling
+
+The `anthropic-beta` request header is forwarded verbatim. The former
+`beta_allowlist` filtering (which stripped unknown flag values) is deprecated and
+ignored: a beta flag travels paired with a body field, so stripping the header while
+forwarding the body produces a 400 that clients cannot recover from, while forwarding
+verbatim lets Vertex's own validation reject unknown values with the same named
+`Unexpected value(s) ... for the anthropic-beta header` error as api.anthropic.com,
+which clients such as Claude Code already recognize and retry without.
 
 ## Examples
 
@@ -39,6 +49,5 @@ project: my-gcp-project
 filter: anthropic_messages_to_vertexai_anthropic
 project: my-gcp-project
 location: global
-beta_allowlist: [context-1m-2025-08-07, interleaved-thinking-2025-05-14]
 max_body_bytes: 33554432
 ```
