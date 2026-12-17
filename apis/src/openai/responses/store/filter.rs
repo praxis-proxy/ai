@@ -62,7 +62,7 @@ use tracing::{debug, trace, warn};
 use super::{
     super::{
         DEFAULT_STORE_NAME, bound_body_outcome,
-        error::responses_error_rejection,
+        error::{response_not_found_message, responses_error_rejection},
         file_search_dispatch::citations::{persist_citation_files, strip_stored_citation_files},
         request_input::input_echo_value,
         state::ResponsesState,
@@ -799,11 +799,7 @@ fn delete_success_rejection(id: &str) -> Result<Rejection, FilterError> {
 
 /// Build the 404 rejection for a missing response.
 fn delete_not_found_rejection(id: &str) -> Rejection {
-    responses_error_rejection(
-        404,
-        "invalid_request_error",
-        &format!("No response found with id '{id}'."),
-    )
+    responses_error_rejection(404, "invalid_request_error", &response_not_found_message(id))
 }
 
 // -----------------------------------------------------------------------------
@@ -1919,11 +1915,7 @@ fn parse_starting_after(value: &str) -> Result<u64, String> {
 
 /// Build a 404 rejection with a Responses API error body.
 fn reject_not_found(id: &str) -> Rejection {
-    responses_error_rejection(
-        404,
-        "invalid_request_error",
-        &format!("No response found with id '{id}'."),
-    )
+    responses_error_rejection(404, "invalid_request_error", &response_not_found_message(id))
 }
 
 /// Build a 404 when `after` names an item that is not on this response.

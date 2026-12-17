@@ -1941,6 +1941,9 @@ fn replay_preserves_client_owned_shell_and_tool_search_history() {
             .all(|item| !matches!(item["type"].as_str(), Some("web_search_call" | "file_search_call"))),
         "hosted output items must not replay as request input: {replay:?}"
     );
+    // Positional: works because all hosted items are appended after the
+    // client-owned prefix. If a hosted item is inserted mid-history, the
+    // persisted index must track the offset shift.
     for index in 0..replay.len() {
         assert!(
             replay.shares_item_with(index, &persisted, index),

@@ -1027,6 +1027,39 @@ fn compaction_source_accepts_text_only_messages_and_function_outputs() {
 }
 
 #[test]
+fn compaction_source_accepts_typed_tool_items() {
+    let messages = [
+        json!({"type": "message", "role": "user", "content": "hello"}),
+        json!({"type": "custom_tool_call", "call_id": "call_1", "name": "do_work", "input": "data"}),
+        json!({"type": "custom_tool_call_output", "call_id": "call_1", "output": "result"}),
+        json!({"type": "shell_call", "call_id": "call_sh", "action": {"commands": ["ls"]}, "environment": {"type": "local"}, "id": "sh_1", "status": "completed"}),
+        json!({"type": "shell_call_output", "call_id": "call_sh", "output": [{"stdout": "file.txt", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]}),
+        json!({"type": "tool_search_call", "call_id": "call_ts", "arguments": {"query": "weather"}, "execution": "client", "id": "tsc_1"}),
+        json!({"type": "tool_search_output", "call_id": "call_ts", "tools": []}),
+    ];
+    validate_compaction_source(messages.iter()).expect("typed tool items must be compactable");
+}
+
+#[test]
+fn build_conversation_text_renders_typed_tool_items() {
+    let messages = [
+        json!({"type": "custom_tool_call", "call_id": "call_1", "name": "do_work", "input": "data"}),
+        json!({"type": "custom_tool_call_output", "call_id": "call_1", "output": "result"}),
+        json!({"type": "shell_call", "call_id": "call_sh", "action": {"commands": ["ls", "pwd"]}, "environment": {"type": "local"}, "id": "sh_1", "status": "completed"}),
+        json!({"type": "shell_call_output", "call_id": "call_sh", "output": [{"stdout": "file.txt", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]}),
+        json!({"type": "tool_search_call", "call_id": "call_ts", "arguments": {"query": "weather"}, "execution": "client", "id": "tsc_1"}),
+        json!({"type": "tool_search_output", "call_id": "call_ts", "tools": [{"name": "get_weather"}]}),
+    ];
+    let text = build_conversation_text(messages.iter());
+    assert!(text.contains("do_work(data)"), "custom_tool_call should render: {text}");
+    assert!(text.contains("result"), "custom_tool_call_output should render: {text}");
+    assert!(text.contains("shell(ls; pwd)"), "shell_call should join commands: {text}");
+    assert!(text.contains("file.txt"), "shell_call_output stdout should render: {text}");
+    assert!(text.contains("tool_search(weather)"), "tool_search_call should render: {text}");
+    assert!(text.contains("[1 tools found]"), "tool_search_output should render tool count: {text}");
+}
+
+#[test]
 fn compaction_source_keeps_safe_reasoning_summary_and_omits_raw_reasoning() {
     let messages = [
         json!({

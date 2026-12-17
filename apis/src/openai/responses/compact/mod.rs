@@ -64,7 +64,7 @@ use super::{
         budget::{SimpleBudget, input_charge},
     },
     bound_body_outcome,
-    error::responses_error_rejection,
+    error::{response_not_found_message, responses_error_rejection},
     history::MessageHistory,
     is_explicit_compact_request,
     state::{ResponsesState, mark_local_compaction_item},
@@ -1326,7 +1326,7 @@ async fn fetch_response(
             }
             Ok(r)
         },
-        Ok(None) => Err(reject_compact(404, "invalid_request_error", "response not found")),
+        Ok(None) => Err(reject_compact(404, "invalid_request_error", &response_not_found_message(response_id))),
         Err(StoreError::PayloadTooLarge) if budget.is_some() => Err(reject_compaction_budget()),
         Err(e) => {
             warn!(error = %e, "failed to fetch response for compact");
@@ -1350,6 +1350,8 @@ fn stored_message_array(messages: Value) -> Vec<Value> {
 /// images, files, audio, and other non-text items from being silently discarded.
 /// Reasoning items have explicit handling below: safe summaries are rendered,
 /// while raw reasoning text is deliberately omitted and encrypted state fails closed.
+/// Client-owned typed tool items (custom, shell, tool-search) are accepted
+/// because [`append_item`] renders them as text via the function-call format.
 fn validate_compaction_source<I>(messages: I) -> Result<(), FilterAction>
 where
     I: IntoIterator,
@@ -1358,7 +1360,15 @@ where
     for (idx, item) in messages.into_iter().enumerate() {
         let item = &*item;
         match item.get("type").and_then(Value::as_str) {
-            Some("function_call") => {},
+            Some(
+                "function_call"
+                | "custom_tool_call"
+                | "custom_tool_call_output"
+                | "shell_call"
+                | "shell_call_output"
+                | "tool_search_call"
+                | "tool_search_output",
+            ) => {},
             Some("compaction") if decode_compaction_summary(item).is_some() => {},
             Some("compaction") => return Err(reject_unrepresentable_item(idx, "compaction")),
             Some("function_call_output") => {
@@ -2020,7 +2030,8 @@ fn build_context_overhead_text(request_body: &Value) -> String {
 /// Format a message array as readable text for the summarization prompt.
 ///
 /// Each message becomes `<label>: <text>`, separated by blank lines.
-/// Handles regular messages, tool calls, tool outputs, reasoning summaries, and prior compaction items.
+/// Handles regular messages, function/custom/shell/tool-search calls and
+/// outputs, reasoning summaries, and prior compaction items.
 fn build_conversation_text<'a>(messages: impl IntoIterator<Item = &'a Value> + 'a) -> String {
     let messages = messages.into_iter();
     let mut buf = String::with_capacity(messages.size_hint().0 * 100);
@@ -2031,6 +2042,7 @@ fn build_conversation_text<'a>(messages: impl IntoIterator<Item = &'a Value> + '
 }
 
 /// Append a single conversation item to the text buffer.
+#[expect(clippy::too_many_lines, reason = "flat match dispatch; splitting arms obscures the parallel structure")]
 fn append_item(buf: &mut String, msg: &Value) {
     match msg.get("type").and_then(Value::as_str) {
         Some("compaction") => append_compaction_summary(buf, msg),
@@ -2047,6 +2059,62 @@ fn append_item(buf: &mut String, msg: &Value) {
             if !output.is_empty() {
                 append_line(buf, "function_call_output", &output);
             }
+        },
+        Some("custom_tool_call") => {
+            let name = msg.get("name").and_then(Value::as_str).unwrap_or("unknown");
+            let input = msg.get("input").and_then(Value::as_str).unwrap_or("");
+            append_function_call(buf, name, input);
+        },
+        Some("custom_tool_call_output") => {
+            let output = extract_text_parts(msg.get("output"));
+            if !output.is_empty() {
+                append_line(buf, "function_call_output", &output);
+            }
+        },
+        Some("shell_call") => {
+            let commands = msg
+                .get("action")
+                .and_then(|a| a.get("commands"))
+                .and_then(Value::as_array)
+                .map(|cmds| {
+                    cmds.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .unwrap_or_default();
+            append_function_call(buf, "shell", &commands);
+        },
+        Some("shell_call_output") => {
+            let output = msg
+                .get("output")
+                .and_then(Value::as_array)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|e| e.get("stdout").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            if !output.is_empty() {
+                append_line(buf, "function_call_output", &output);
+            }
+        },
+        Some("tool_search_call") => {
+            let query = msg
+                .get("arguments")
+                .and_then(|a| a.get("query"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            append_function_call(buf, "tool_search", query);
+        },
+        Some("tool_search_output") => {
+            let count = msg
+                .get("tools")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            append_line(buf, "function_call_output", &format!("[{count} tools found]"));
         },
         _ => {
             let role = msg.get("role").and_then(Value::as_str).unwrap_or("unknown");

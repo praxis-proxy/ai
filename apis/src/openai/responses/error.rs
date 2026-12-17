@@ -102,6 +102,15 @@ pub(crate) fn responses_error_rejection_with_param(
         .with_body(responses_error_body_with_param(error_type, code, param, message))
 }
 
+/// Format the standard 404 message for a missing response.
+///
+/// Single owner for the client-visible "not found" wording so the message
+/// cannot drift between the store, rehydrate, and compact modules.
+#[cfg(feature = "store")]
+pub(crate) fn response_not_found_message(id: &str) -> String {
+    format!("No response found with id '{id}'.")
+}
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------

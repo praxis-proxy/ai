@@ -703,8 +703,14 @@ fn promote_boolean_results(
 /// before they reach the backend, and dropping them during replay would silently
 /// lose prior client-tool execution context on stored continuations (#1764,
 /// #2048). Server-owned variants (container `shell_call`, server-executed
-/// `tool_search_call`) pass through unchanged — the backend produced them, so
-/// it accepts them back.
+/// `tool_search_call`) pass through unlowered. This is safe on native Responses
+/// backends that produced them, but will fail on Chat Completions translation
+/// chains and function-only backends without `openai_client_tool_compat`. See
+/// [`state::is_client_executed_tool_call`] for which variants are lowerable.
+///
+/// `local_shell_call`/`local_shell_call_output` are included so they reach
+/// the adapter's explicit `reject_unsupported_history_items` rejection rather
+/// than being silently dropped during replay.
 ///
 /// This is the single source of truth for both replay paths: the rehydrate
 /// shared fast path ([`rehydrate::replay_messages_from_stored`]) and the owning
@@ -727,6 +733,8 @@ pub(crate) fn is_canonical_openresponses_replay_type(item: &serde_json::Value) -
                 | "shell_call_output"
                 | "tool_search_call"
                 | "tool_search_output"
+                | "local_shell_call"
+                | "local_shell_call_output"
         )
     )
 }
