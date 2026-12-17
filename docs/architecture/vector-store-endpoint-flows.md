@@ -23,6 +23,7 @@ sequenceDiagram
     H->>S: create with validated settings and file IDs
     S->>D: create_with_files with resolved chunking<br/>and embedding profile
     D->>D: Begin transaction and insert store<br/>with last_active_at null
+    D->>D: Derive any deadline from creation time
     D->>D: Check capacity and source readiness for initial files
     alt An initial file is rejected
         D->>D: Roll back the whole create
@@ -100,11 +101,28 @@ sequenceDiagram
     C->>H: Store ID and changes to name,<br/>metadata or expires_after
     H->>S: update with supplied changes<br/>null clears a field
     S->>D: update_store
-    D->>D: Apply changes and derive deadline<br/>from the updated policy and activity, then commit
-    D-->>S: Updated store record
-    S-->>H: StoreInfo
-    H-->>C: 200 vector_store
+    D->>D: Lock the store and check its status<br/>and existing deadline against catalog time
+    alt Already expired or existing deadline reached
+        D->>D: Commit expiry if needed without applying changes
+        D-->>S: StoreExpired
+        S-->>H: StoreExpired
+        H-->>C: 400 OpenAI error
+    else Store is live
+        D->>D: Apply changes and clear or recalculate<br/>the deadline without recording activity
+        opt New deadline is at or before catalog time
+            D->>D: Mark expired, remove memberships<br/>and retire generations in the same transaction
+        end
+        D->>D: Commit
+        D-->>S: Updated store record
+        S-->>H: StoreInfo
+        H-->>C: 200 vector_store with final status
+    end
 ```
+
+At or after the existing deadline, clearing or extending the policy returns
+[400](../conformance/specs/openai-openapi.yaml#L26765) even if the sweep has
+yet to run. If a new policy immediately expires a live store, the update returns
+200 with `status: "expired"`. See [store expiry](vector-stores.md#store-expiry).
 
 ### Delete a store
 
@@ -116,7 +134,7 @@ sequenceDiagram
     participant H as HTTP handler
     participant S as VectorStoreService
     participant D as SQL catalog
-    participant W as Cleanup worker
+    participant W as Reaper
     participant I as VectorIndex
 
     C->>H: Store ID

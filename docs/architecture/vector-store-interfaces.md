@@ -184,9 +184,13 @@ classDiagram
 
 ## Reaper
 
-The reaper claims retired generations from the catalog. Each claim carries the
-generation key and a cleanup lease token. The reaper acknowledges the claim
-after the index discards the generation and fences future writes and seals.
+On each scheduled tick, `Reaper` calls `expire_due_stores(limit)` even when no
+cleanup claims are pending. The catalog applies the same [store expiry](vector-stores.md#store-expiry)
+transition as `update_store`.
+
+`Reaper` claims retired generations separately. Each claim carries the generation
+key and a cleanup lease token. The worker acknowledges the claim after the
+index discards the generation and fences future writes and seals.
 [Retirement and cleanup](vector-stores.md#ingestion-and-content)
 
 ```mermaid
@@ -197,6 +201,7 @@ classDiagram
 
     class VectorStoreCatalog {
         <<interface>>
+        +expire_due_stores(limit)
         +claim_cleanup(lease_for)
         +finish_cleanup(claim)
     }
@@ -206,6 +211,6 @@ classDiagram
         +discard(generation)
     }
 
-    Reaper ..> VectorStoreCatalog : claims and acknowledgments
+    Reaper ..> VectorStoreCatalog : scheduled expiry and cleanup claims
     Reaper ..> VectorIndex : discard indexed chunks
 ```

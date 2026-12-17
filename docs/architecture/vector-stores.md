@@ -210,24 +210,51 @@ file rolls back the whole create. There is one live membership per `(tenant, sto
 Each admission stores the effective chunk sizes and the store's embedding profile so a
 worker retry uses the same inputs. [Create request](../conformance/specs/openai-openapi.yaml#L50776) · [Files visibility](../../store/src/files/catalog.rs#L93)
 
-**Deletion and expiry.** With a shared SQL backend, the Files deletion transition
+**Deletion.** With a shared SQL backend, the Files deletion transition
 invalidates every membership for that source and retires its generations in the same
 transaction. The same rule applies when Files marks an expired source for deletion.
 Admission, publication, and reads use the Files ready/unexpired predicate, including
 the interval before its sweeper runs. Detach affects one membership. Deleting a store
-hides the store and all its memberships. Expiring a store keeps an observable
-`expired` store, removes its memberships, and retires their generations. The catalog
-checks the store deadline on the request path, before looking up an attachment on
-expiry-sensitive operations. [Delete source file](https://developers.openai.com/api/reference/resources/files/methods/delete.md) · [Files deletion transition](../../store/src/files/catalog.rs#L113) · [Expiration policies](https://developers.openai.com/api/docs/guides/retrieval#expiration-policies)
+hides the store and all its memberships. [Delete source file](https://developers.openai.com/api/reference/resources/files/methods/delete.md) · [Files deletion transition](../../store/src/files/catalog.rs#L113)
 
-**Activity and aggregates.** The proposed activity policy uses creation time until the
-first successful search, then uses the last successful search, including a search with
-zero matches. `last_active_at` starts null. The catalog clock supplies both timestamps and
-computes the deadline. Counts describe visible attachments in each state. Their sum is
-`total`. Store usage is the sum of their published bytes. A live store with pending files is `in_progress`.
-An empty store or one whose files have all reached terminal states is `completed`.
-Failed files remain visible in `file_counts.failed`. These rules define the local
-aggregation and activity behavior.
+**Aggregates.** Counts describe visible attachments in each state. Their sum is
+`total`. Store usage is the sum of their published bytes. A live store with pending
+files is `in_progress`. All other live stores are `completed`, including empty stores.
+Failed files remain visible in `file_counts.failed`.
+
+### Store expiry
+
+The catalog clock supplies `created_at` and `last_active_at`. The catalog adds
+the policy's days to `last_active_at` to compute `expires_at`, using `created_at`
+while `last_active_at` is null. Without a policy there is no deadline.
+[Expiration policies](https://developers.openai.com/api/docs/guides/retrieval#expiration-policies)
+
+Expiry is irreversible. A store is expired if its status is `expired` or it has
+a deadline with `expires_at <= now` on the catalog clock. Even before the next
+sweep, store reads and lists show `expired` with zero file counts and usage.
+The catalog checks expiry before looking up attachments or publishing generations.
+
+The catalog serializes these operations per store. Each checks the current
+status and deadline after locking the store, in the same transaction as its writes.
+
+- `update_store` checks expiry before applying any changes. If the store has
+  expired, the catalog commits the expiry if needed and returns `StoreExpired`.
+  It applies none of the requested changes, including clearing or extending the
+  policy. On a live store, clearing the policy removes the deadline. Setting a
+  policy uses the existing activity anchor. If the new deadline is already due,
+  the catalog commits the changes and expiry together and returns the updated
+  `expired` store.
+- `finish_search` rejects an expired store. Only a successful search updates
+  `last_active_at` and recomputes the deadline, even with zero matches.
+- `expire_due_stores(limit)` rechecks each candidate, skips stores already
+  marked `expired` or no longer due, and returns the number newly expired, up
+  to `limit`. The [`Reaper`](vector-store-interfaces.md#reaper) schedules this sweep.
+
+The expiry transaction marks the store `expired`, removes its memberships,
+cancels pending ingestion and invalidates ingestion leases. It retires published
+and in-flight generations for cleanup and advances the search revision once.
+The store remains readable and deletable. Source files and their memberships
+in other stores are unaffected.
 
 ## Ingestion and content
 
@@ -505,7 +532,8 @@ has its own code and message. [Files error rendering](../../apis/src/openai/file
 | Outcome | Public behavior |
 | --- | --- |
 | Missing store, attachment, or source | Missing and inaccessible resources have the same outcome per operation. A missing initial source on create returns 404. For attach, map an invalid source to 400 on `file_id` and a missing store to 404. A missing store or attachment on content returns 404. [Create-store errors](../conformance/specs/openai-openapi.yaml#L26598) · [Attach errors](../conformance/specs/openai-openapi.yaml#L27614) |
-| Invalid request or expired store | Return 400 for invalid fields and attach capacity limits. The proposed cursor policy returns 400 naming `before` or `after`. Content returns 400 for an expired store or an unready attachment. Search returns 400 for an expired store. A store metadata read can return the `expired` resource. [Content errors](../conformance/specs/openai-openapi.yaml#L28017) · [Search errors](../conformance/specs/openai-openapi.yaml#L28083) |
+| Invalid request | Return 400 for invalid fields, attach capacity limits, or an unready attachment on content retrieval. The proposed cursor policy returns 400 naming `before` or `after`. |
+| `StoreExpired` | Return 400 for [store updates](../conformance/specs/openai-openapi.yaml#L26765), [attach](../conformance/specs/openai-openapi.yaml#L27614), [detach](../conformance/specs/openai-openapi.yaml#L27816), [attribute updates](../conformance/specs/openai-openapi.yaml#L27926), [content retrieval](../conformance/specs/openai-openapi.yaml#L28017), and [search](../conformance/specs/openai-openapi.yaml#L28083). |
 | Access, rate, conflict, or availability | The authorization layer owns the store-update 403. The rate limiter owns 429 and its computed retry delay. For operations with a documented 409, propagate `Retry-After` in positive seconds when a migration supplies a delay. A temporarily unavailable store list returns 503. Backend causes stay internal. [Update authorization](../conformance/specs/openai-openapi.yaml#L26772) · [Conflict header](../conformance/specs/openai-openapi.yaml#L27627) · [Rate-limit response](../conformance/specs/openai-openapi.yaml#L124652) |
 | Files download failure | Retry timeouts, interrupted streams, 429 and 5xx responses within the job budget. Each new claim starts the download from the beginning. Other non-200 responses, including 404 for a missing or inaccessible file, end the job without retry. Permanent or exhausted download failures map to `server_error` for a still-live attachment. Discard HTTP error bodies. |
 | Worker failure | An unsupported format maps to `unsupported_file`. Malformed content or a document exceeding the token limit maps to `invalid_file`. Retry transient parser, embedding, or index failures within the job budget. An exhausted dependency failure maps to `server_error`. Persist only controlled messages. Lease loss ends that worker attempt. [File failure codes](../conformance/specs/openai-openapi.yaml#L81653) |
