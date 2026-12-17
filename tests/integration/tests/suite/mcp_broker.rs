@@ -1750,39 +1750,6 @@ mod stateless_policy {
     }
 
     #[test]
-    fn unselected_resolver_never_falls_through_to_upstream() {
-        const TOOL: &str = "shared_lookup";
-        let weather = mcp_result_backend("weather result");
-        let calendar = mcp_result_backend("calendar result");
-        let dir = tempfile::tempdir().unwrap();
-        write_policy(dir.path(), "routes: []\n");
-        let proxy = start_proxy(&stateless_policy_config(
-            free_port(),
-            &dir.path().join("policy.yaml"),
-            &[("weather-mcp", weather.port()), ("calendar-mcp", calendar.port())],
-            CONDITIONAL_FACT_BROKERS,
-        ));
-        let body = tool_call_body(1, TOOL, json!({}));
-        let request = policy_post("unmatched.test", "alice", &body, "tools/call", Some(TOOL));
-        let raw = http_send(proxy.addr(), &request);
-
-        if parse_status(&raw) == 200 {
-            let response: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
-            assert!(
-                response["error"].is_object(),
-                "unresolved call unexpectedly succeeded: {raw}"
-            );
-        } else {
-            assert!(
-                parse_status(&raw) >= 400,
-                "unresolved call unexpectedly succeeded: {raw}"
-            );
-        }
-        assert!(weather.requests().is_empty());
-        assert!(calendar.requests().is_empty());
-    }
-
-    #[test]
     fn cel_false_denies_before_stateless_dispatch() {
         const TOOL: &str = "weather_get_weather";
 
@@ -1880,71 +1847,6 @@ mod stateless_policy {
             1,
             "no applicable CEL route must not add a restriction"
         );
-    }
-
-    #[test]
-    fn host_conditional_brokers_authorize_same_exposed_tool_by_server_id() {
-        const TOOL: &str = "shared_lookup";
-
-        let weather = mcp_result_backend("weather result");
-        let calendar = mcp_result_backend("calendar result");
-        let dir = tempfile::tempdir().unwrap();
-        write_policy(
-            dir.path(),
-            r#"routes:
-  - tool: shared_lookup
-    authorization:
-      pre_invocation:
-        - cel:
-            expr: >-
-              custom.mcp.method == 'tools/call' &&
-              mcp.tool.name == 'lookup' && mcp.tool.server_id == 'weather'
-"#,
-        );
-        let proxy = start_proxy(&stateless_policy_config(
-            free_port(),
-            &dir.path().join("policy.yaml"),
-            &[("weather-mcp", weather.port()), ("calendar-mcp", calendar.port())],
-            CONDITIONAL_FACT_BROKERS,
-        ));
-        let call = |id, host| {
-            let body = tool_call_body(id, TOOL, json!({"query": "status"}));
-            let request = policy_post(host, "alice", &body, "tools/call", Some(TOOL));
-            http_send(proxy.addr(), &request)
-        };
-
-        let calendar_denied = call(1, "calendar.test");
-        assert_eq!(
-            parse_status(&calendar_denied),
-            200,
-            "calendar broker should return a policy denial: {calendar_denied}"
-        );
-        let denial: Value = serde_json::from_str(&parse_body(&calendar_denied)).unwrap();
-        assert_eq!(
-            denial["error"]["code"], -32001,
-            "the selected calendar broker must not inherit weather authorization"
-        );
-        assert!(
-            tool_calls(&calendar).is_empty(),
-            "the denied call must not reach the calendar backend"
-        );
-        assert!(
-            tool_calls(&weather).is_empty(),
-            "the call must not fall through to the other conditional broker"
-        );
-
-        let weather_allowed = call(2, "weather.test");
-        assert_eq!(
-            parse_status(&weather_allowed),
-            200,
-            "weather broker should be authorized: {weather_allowed}"
-        );
-        let response: Value = serde_json::from_str(&parse_body(&weather_allowed)).unwrap();
-        assert_eq!(response["result"]["content"][0]["text"], "weather result");
-        let calls = tool_calls(&weather);
-        assert_eq!(calls.len(), 1, "weather backend should receive one authorized call");
-        assert_eq!(calls[0]["params"]["name"], "lookup");
-        assert!(tool_calls(&calendar).is_empty());
     }
 
     #[test]
@@ -2208,39 +2110,6 @@ mod stateless_policy {
             tools:
               - name: get_weather
                 description: Get current weather"#;
-
-    const CONDITIONAL_FACT_BROKERS: &str = r#"      - filter: mcp
-        name: weather-broker
-        conditions:
-          - when:
-              headers: {host: weather.test}
-        path: /mcp
-        protocol_profile: stateless
-        require_policy: true
-        servers:
-          - name: weather
-            cluster: weather-mcp
-            path: /mcp
-            tool_prefix: "shared_"
-            tools:
-              - name: lookup
-                description: Weather lookup
-      - filter: mcp
-        name: calendar-broker
-        conditions:
-          - when:
-              headers: {host: calendar.test}
-        path: /mcp
-        protocol_profile: stateless
-        require_policy: true
-        servers:
-          - name: calendar
-            cluster: calendar-mcp
-            path: /mcp
-            tool_prefix: "shared_"
-            tools:
-              - name: lookup
-                description: Calendar lookup"#;
 
     const PER_HOST_BROKERS: &str = r#"      - filter: mcp
         name: alerts-broker

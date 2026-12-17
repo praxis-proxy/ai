@@ -218,7 +218,6 @@ fn broker_from_yaml(mock: Arc<MockBackend>, yaml: &str) -> McpBrokerFilter {
         Some(crate::isolated_subrequest_client(1)),
         &settings,
         validated.supported_versions.clone(),
-        validated.require_policy,
     )
     .unwrap();
     *McpBrokerFilter::build(&validated, catalog, &servers, Some(backend), None)

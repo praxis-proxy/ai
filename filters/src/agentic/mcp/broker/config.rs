@@ -178,10 +178,8 @@ pub(super) struct McpServerConfig {
 /// Settings shared by every server with `discover: true`.
 ///
 /// Current-profile discovery runs inside the caller's backend sessions, so
-/// its transport and response ceiling come from `backend_sessions`. When
-/// `require_policy: true`, `forward_headers` must be empty; only
-/// cluster/operator outbound authentication is sent. The stateless-only
-/// fields configure the stateless profile's transport, which forwards no
+/// its transport and response ceiling come from `backend_sessions`. The
+/// stateless-only fields configure that profile's transport, which forwards no
 /// client header.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -324,6 +322,7 @@ pub(super) struct McpBrokerConfig {
     pub cache_ttl_ms: Option<u64>,
     /// Require a downstream request-policy authorization stage to approve
     /// this instance's resolved `tools/call` target before it is forwarded.
+    /// Supported only with `protocol_profile: stateless`.
     /// See `praxis_filter::RequestPolicyStage`.
     #[serde(default)]
     pub require_policy: bool,
@@ -367,6 +366,7 @@ pub(super) struct ValidatedBrokerConfig {
     pub cache_ttl_ms: u64,
     /// Require a downstream request-policy authorization stage to approve
     /// this instance's resolved `tools/call` target before it is forwarded.
+    /// Supported only with `protocol_profile: stateless`.
     pub require_policy: bool,
     /// Fallback MCP protocol version.
     pub default_version: String,
@@ -517,22 +517,13 @@ pub(super) fn build_config(cfg: McpBrokerConfig) -> Result<(ValidatedBrokerConfi
     Ok((validated, catalog))
 }
 
-/// Validate profile settings and the discovery credential boundary
-/// `require_policy: true` imposes.
+/// Validate profile settings, including the stateless-only
+/// `require_policy: true` boundary.
 fn validate_broker_profile(cfg: &McpBrokerConfig) -> Result<Option<ValidatedBackendSessions>, FilterError> {
-    let require_scoped_sessions = cfg.require_policy && cfg.protocol_profile == ProtocolProfile::Current;
-    if require_scoped_sessions && cfg.backend_sessions.is_none() {
-        return Err("mcp: require_policy: true requires backend_sessions in protocol_profile 'current'".into());
+    if cfg.require_policy && cfg.protocol_profile != ProtocolProfile::Stateless {
+        return Err("mcp: require_policy: true requires protocol_profile 'stateless'".into());
     }
-    let backend_sessions = validate_profile_fields(cfg.protocol_profile, cfg)?;
-    if require_scoped_sessions
-        && backend_sessions
-            .as_ref()
-            .is_some_and(|settings| !settings.forward_headers.is_empty())
-    {
-        return Err("mcp: backend_sessions.forward_headers must be empty when require_policy is enabled".into());
-    }
-    Ok(backend_sessions)
+    validate_profile_fields(cfg.protocol_profile, cfg)
 }
 
 /// Validate server definitions and build the static tool catalog.
@@ -1663,36 +1654,21 @@ cache_ttl_ms: 120000
     }
 
     #[test]
-    fn require_policy_requires_current_sessions_and_empty_forward_headers() {
-        let current_without_sessions: McpBrokerConfig = serde_yaml::from_str("require_policy: true").unwrap();
-        assert!(
-            build_config(current_without_sessions)
-                .unwrap_err()
-                .to_string()
-                .contains("require_policy: true requires backend_sessions")
-        );
-
-        let current_with_default_headers: McpBrokerConfig =
-            serde_yaml::from_str("require_policy: true\nbackend_sessions: {}").unwrap();
-        assert!(
-            build_config(current_with_default_headers)
-                .unwrap_err()
-                .to_string()
-                .contains("backend_sessions.forward_headers must be empty")
-        );
-
-        let current_with_forwarded_headers: McpBrokerConfig =
-            serde_yaml::from_str("require_policy: true\nbackend_sessions:\n  forward_headers: [x-user]").unwrap();
-        assert!(
-            build_config(current_with_forwarded_headers)
-                .unwrap_err()
-                .to_string()
-                .contains("backend_sessions.forward_headers must be empty")
-        );
-
-        let current: McpBrokerConfig =
-            serde_yaml::from_str("require_policy: true\nbackend_sessions:\n  forward_headers: []").unwrap();
-        assert!(build_config(current).is_ok());
+    fn require_policy_requires_stateless_profile() {
+        for yaml in [
+            "require_policy: true",
+            "protocol_profile: current\nrequire_policy: true",
+            "protocol_profile: current\nrequire_policy: true\nbackend_sessions:\n  forward_headers: []",
+        ] {
+            let cfg: McpBrokerConfig = serde_yaml::from_str(yaml).unwrap();
+            assert!(
+                build_config(cfg)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("require_policy: true requires protocol_profile 'stateless'"),
+                "configuration must reject current-profile require_policy: {yaml}"
+            );
+        }
 
         let stateless: McpBrokerConfig =
             serde_yaml::from_str("protocol_profile: stateless\nrequire_policy: true").unwrap();

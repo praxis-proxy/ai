@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! MCP static catalog filter: static tool catalog, prefix management, broker
-//! behavior for `tools/list`, current-profile `initialize`, `ping`, and
-//! `notifications`, stateless-profile `tools/call` routing, and
-//! current-profile `tools/call` routing over lazily initialized backend
-//! sessions.
+//! MCP broker: static and discovered tool catalogs, current-profile session
+//! management, and stateless-profile `tools/call` routing.
 
 mod backend;
 pub(crate) mod config;
@@ -179,8 +176,6 @@ struct BackendSessions {
     handshake_timeout: Duration,
     /// Gateway → backend session map.
     store: BackendSessionStore,
-    /// Whether gateway IDs are scoped to the resolving subject.
-    subject_scoped: bool,
     /// Protocol versions a backend may negotiate.
     supported_versions: Vec<String>,
 }
@@ -212,15 +207,14 @@ struct ForwardedCall {
     endpoint: Option<Arc<str>>,
 }
 
-/// The exact catalog target this `require_policy: true` instance resolved
-/// for one request's `tools/call`, held in this instance's own filter state
-/// from `on_request_body` until `on_selected_upstream_request_body` finishes
-/// the call once a downstream authorization stage has approved it.
+/// The exact catalog target a stateless `require_policy: true` instance
+/// resolved for one request's `tools/call`, held in this instance's own filter
+/// state until the authorization stage approves forwarding.
 ///
 /// Lives in `filter_state`, not request extensions: the same instance
 /// resolves and finishes a given request, so no other instance needs to read
-/// it. [`PreparedMcpTool`] is still published to request extensions, since
-/// that is what the separate authorization stage reads.
+/// it. [`PreparedMcpTool`] is also published to request extensions for the
+/// policy filter to evaluate.
 struct PendingToolCall {
     /// Listing snapshot and target selected before authorization.
     tool: discovery::ToolRef,
@@ -228,10 +222,6 @@ struct PendingToolCall {
     exposed_name: String,
     /// JSON-RPC request id binding this resolution to one invocation.
     request_id: serde_json::Value,
-    /// Current-profile backend handshake completed during resolution, so
-    /// finishing forwards on the session already pinned instead of acquiring
-    /// one itself. `None` in the stateless profile, which has no sessions.
-    current: Option<BackendInit>,
 }
 
 // -----------------------------------------------------------------------------
@@ -267,22 +257,22 @@ struct PendingToolCall {
 /// and a request carrying a well-formed id the broker did not issue, or one
 /// a `DELETE` ended, gets HTTP `404` on every method; the client sends a new
 /// `initialize` without the header. A malformed header (empty, too long, or
-/// with characters outside visible ASCII) gets `400`. A `DELETE` that would end a session still holding backend
-/// sessions created with other credentials answers `409` and leaves it usable.
-/// Ownership follows the forwarded credential, so a caller whose token was
-/// refreshed or re-minted gets `409` on its own session until the older
-/// backend sessions expire.
+/// with characters outside visible ASCII) gets `400`. A `DELETE` that would
+/// end a session still holding backend sessions created with other credentials
+/// answers `409` and leaves it usable. Ownership follows the forwarded
+/// credential, so a caller whose token was refreshed or re-minted gets `409`
+/// on its own session until the older backend sessions expire.
 ///
 /// A server with `discover: true` contributes the tools its own `tools/list`
 /// returns instead of `tools:`. In the current profile the listing runs inside
 /// the caller's backend session (which needs `backend_sessions`). Stateless
-/// discovery forwards no client headers. With `require_policy: true`, it shares
-/// cached listings across authenticated callers only when the discovery chain
-/// has no filters. An outbound filter can read caller context, so a nonempty
-/// chain discovers afresh. A `tool_overrides` entry replaces a listed tool's
-/// description or hides it (`hidden: true`), and never adds a tool. A listing
-/// older than `discovery.max_age_ms` is rediscovered before use; a failure
-/// keeps it for at most 30 seconds more, and a backend `401` or `403` drops it.
+/// discovery forwards no client headers. With stateless `require_policy: true`,
+/// it shares cached listings only when the discovery chain has no filters. An
+/// outbound filter can read caller context, so a nonempty chain discovers
+/// afresh. A `tool_overrides` entry replaces a listed tool's description or hides it
+/// (`hidden: true`), and never adds a tool. A listing older than
+/// `discovery.max_age_ms` is rediscovered before use; a failure keeps it for
+/// at most 30 seconds more, and a backend `401` or `403` drops it.
 ///
 /// When every server discovers its tools and none has a listing for the
 /// caller because each discovery failed, `tools/list` answers JSON-RPC
@@ -413,7 +403,6 @@ impl McpBrokerFilter {
                     fallback_client.clone(),
                     settings,
                     validated.supported_versions.clone(),
-                    validated.require_policy,
                 )?)
             },
             _ => None,
@@ -622,12 +611,7 @@ impl McpBrokerFilter {
     ) -> FilterAction {
         record_client_protocol_version(ctx, value);
         let response_version = negotiate_protocol_version(value, &self.supported_versions, &self.default_version);
-        let subject_id = authenticated_subject_id(ctx);
-        let session_id = match self
-            .backend
-            .as_ref()
-            .map(|backend| backend.issue_gateway_id(subject_id))
-        {
+        let session_id = match self.backend.as_ref().map(BackendSessions::issue_gateway_id) {
             Some(Ok(id)) => id,
             Some(Err(error)) => {
                 warn!(%error, "mcp gateway session issuance failed");
@@ -664,38 +648,7 @@ impl McpBrokerFilter {
     // Current-Profile Backend Sessions
     // -------------------------------------------------------------------------
 
-    /// Resolves the catalog target and acquires its backend session before
-    /// either forwarding immediately or saving the target for dispatch.
-    async fn acquire_current_call_session(
-        &self,
-        ctx: &HttpFilterContext<'_>,
-        value: &serde_json::Value,
-        envelope: &JsonRpcEnvelope,
-        backend: &BackendSessions,
-    ) -> Result<(discovery::ToolRef, BackendSessionKey, Arc<SessionSlot>, BackendInit), FilterAction> {
-        let tool = self.find_call_tool(ctx, value, envelope).await?;
-        let (server, key, version) = self.current_call_route(ctx, &tool, envelope)?;
-        let Some(callout) = backend.callout(ctx) else {
-            return Err(backend_error_action(
-                envelope,
-                &tool.server_name,
-                &McpBackendError::Transport,
-            ));
-        };
-        let target = BackendTarget {
-            cluster: &server.cluster,
-            path: &server.path,
-        };
-        let session = backend
-            .ensure_session(&key, target, version, &callout, authenticated_subject_id(ctx))
-            .await;
-        backend.retire(&self.servers, &callout);
-        let (slot, init) = session.map_err(|error| session_failure_action(envelope, &tool.server_name, &error))?;
-        Ok((tool, key, slot, init))
-    }
-
-    /// Acquire a backend session and either forward now or defer to dispatch
-    /// after policy. This instance owns session completion in both cases.
+    /// Acquire the backend session and forward the selected tool.
     async fn handle_current_tools_call(
         &self,
         ctx: &mut HttpFilterContext<'_>,
@@ -703,35 +656,33 @@ impl McpBrokerFilter {
         envelope: &JsonRpcEnvelope,
         body: &mut Option<Bytes>,
     ) -> FilterAction {
-        if self.require_policy
-            && let Err(action) = require_verified_identity(ctx)
-        {
-            return action;
-        }
         let Some(backend) = self.backend.as_ref() else {
             return json_rpc_error_action(envelope, -32601, "method not yet supported");
         };
-        let (tool, key, slot, init) = match self.acquire_current_call_session(ctx, value, envelope, backend).await {
-            Ok(acquired) => acquired,
+        let tool = match self.find_call_tool(ctx, value, envelope).await {
+            Ok(tool) => tool,
             Err(action) => return action,
         };
+        let (server, key, version) = match self.current_call_route(ctx, &tool, envelope) {
+            Ok(route) => route,
+            Err(action) => return action,
+        };
+        let Some(callout) = backend.callout(ctx) else {
+            return backend_error_action(envelope, &tool.server_name, &McpBackendError::Transport);
+        };
+        let target = BackendTarget {
+            cluster: &server.cluster,
+            path: &server.path,
+        };
+        let session = backend.ensure_session(&key, target, version, &callout).await;
+        backend.retire(&self.servers, &callout);
+        let (slot, init) = match session {
+            Ok(session) => session,
+            Err(error) => return session_failure_action(envelope, &tool.server_name, &error),
+        };
         record_forwarded_call(ctx, id_value(envelope), key, slot, &init);
-        if self.require_policy {
-            if let Err(action) = publish_prepared_tool(ctx, &tool) {
-                return action;
-            }
-            stage_cluster(ctx, &tool);
-            ctx.insert_filter_state(PendingToolCall {
-                exposed_name: tool.exposed_name.clone(),
-                request_id: id_value(envelope),
-                tool,
-                current: Some(init),
-            });
-            FilterAction::Continue
-        } else {
-            forward_current_tools_call(ctx, value, body, &tool, &init);
-            FilterAction::Release
-        }
+        forward_current_tools_call(ctx, value, body, &tool, &init);
+        FilterAction::Release
     }
 
     /// The catalog the caller sees.
@@ -781,27 +732,21 @@ impl McpBrokerFilter {
         };
         let scope = self.discovery_scope(ctx, envelope)?;
         let callout = request_callout(ctx, settings.fallback_client, settings.forward_headers, settings.budget);
-        let mut listings = match (self.require_policy, self.protocol_profile, scope) {
-            (true, ProtocolProfile::Current, RunScope::Session { gateway, .. }) => {
-                discovery.cached_for_gateway_session(gateway)
-            },
-            (true, ProtocolProfile::Stateless, _) => {
-                // Stateless discovery sends no client headers, but a bound
-                // outbound filter can still read downstream context. Only
-                // share a listing when there are no outbound filters.
-                if discovery.stateless_chain().is_some_and(FilterPipeline::is_empty) {
-                    discovery.cached(&http::HeaderMap::new())
-                } else {
-                    discovery.uncached()
-                }
-            },
-            _ => {
-                let forwarded = callout.as_ref().map_or_else(
-                    || copy_forwarded_headers(settings.forward_headers, &ctx.request.headers),
-                    |callout| callout.forwarded_headers.clone(),
-                );
-                discovery.cached(&forwarded)
-            },
+        let mut listings = if self.require_policy && self.protocol_profile == ProtocolProfile::Stateless {
+            // Stateless discovery sends no client headers, but a bound
+            // outbound filter can still read downstream context. Only share
+            // a listing when there are no outbound filters.
+            if discovery.stateless_chain().is_some_and(FilterPipeline::is_empty) {
+                discovery.cached(&http::HeaderMap::new())
+            } else {
+                discovery.uncached()
+            }
+        } else {
+            let forwarded = callout.as_ref().map_or_else(
+                || copy_forwarded_headers(settings.forward_headers, &ctx.request.headers),
+                |callout| callout.forwarded_headers.clone(),
+            );
+            discovery.cached(&forwarded)
         };
         if let Some(owner) = wanted.and_then(|name| listings.owner_of(view, name)) {
             listings.only(owner);
@@ -839,8 +784,7 @@ impl McpBrokerFilter {
         let gateway = gateway_session_id(ctx).ok_or_else(|| {
             json_rpc_error_action_with_status(envelope, 400, ERR_INVALID_REQUEST, "missing or invalid Mcp-Session-Id")
         })?;
-        let subject_id = authenticated_subject_id(ctx);
-        if !backend.gateway_id_is_live(gateway, subject_id) {
+        if !backend.gateway_id_is_live(gateway) {
             return Err(json_rpc_error_action_with_status(
                 envelope,
                 404,
@@ -852,7 +796,6 @@ impl McpBrokerFilter {
         Ok(RunScope::Session {
             backend,
             gateway,
-            subject_id,
             version,
         })
     }
@@ -1002,7 +945,7 @@ impl McpBrokerFilter {
         let Some(gateway) = gateway_session_id(ctx) else {
             return Some((400, "missing or invalid Mcp-Session-Id"));
         };
-        if backend.gateway_id_is_live(gateway, authenticated_subject_id(ctx)) {
+        if backend.gateway_id_is_live(gateway) {
             return None;
         }
         debug!("mcp gateway session unknown or ended");
@@ -1031,14 +974,13 @@ impl McpBrokerFilter {
             Some(callout) => credential_fingerprint(&callout.forwarded_headers),
             None => credential_fingerprint(&backend.forwarded_headers(&ctx.request.headers)),
         };
-        let subject_id = authenticated_subject_id(ctx);
         // Ending the id under the map lock orders it with every handshake
         // start: a later handshake sees the id ended and opens nothing.
         let removal = backend.store.remove_gateway(
             gateway,
             &credential,
-            || backend.gateway_id_is_live(gateway, subject_id),
-            || backend.end_gateway_id(gateway, subject_id),
+            || backend.gateway_id_is_live(gateway),
+            || backend.end_gateway_id(gateway),
         );
         let status = match (removal.foreign, removal.ended) {
             (true, _) => 409,
@@ -1241,9 +1183,7 @@ impl McpBrokerFilter {
     }
 
     /// Resolves a stateless `tools/call`'s target without forwarding it, for
-    /// `require_policy: true`. The stateless profile has no backend
-    /// sessions, so unlike the current profile there is nothing further to
-    /// acquire.
+    /// `require_policy: true`.
     async fn resolve_stateless_tools_call(
         &self,
         ctx: &mut HttpFilterContext<'_>,
@@ -1265,7 +1205,6 @@ impl McpBrokerFilter {
             exposed_name: tool.exposed_name.clone(),
             request_id: id_value(envelope),
             tool,
-            current: None,
         });
         FilterAction::Continue
     }
@@ -1356,11 +1295,10 @@ impl HttpFilter for McpBrokerFilter {
         BodyAccess::ReadWrite(BodyRequirement::Optional)
     }
 
-    /// Declares that a verified identity must exist before this instance's
-    /// body phase resolves a `tools/call` target, so Core can validate the
-    /// chain carries an authorization stage that authenticates ahead of it.
-    /// A standalone instance (the default) participates in no such chain and
-    /// declares none.
+    /// Declares that a verified identity must exist before a stateless
+    /// `require_policy: true` instance resolves a `tools/call` target, so Core
+    /// can validate the chain carries an authorization stage that
+    /// authenticates ahead of it.
     fn request_policy_stage(&self) -> Option<RequestPolicyStage> {
         self.require_policy.then_some(RequestPolicyStage::Resolve)
     }
@@ -1371,11 +1309,11 @@ impl HttpFilter for McpBrokerFilter {
         }
     }
 
-    /// `require_policy: true` defers a resolved `tools/call`'s body rewrite
-    /// to `on_selected_upstream_request_body`, so the rewrite that selects
-    /// the backend tool never runs before a request-policy authorization
-    /// stage has approved it. A standalone instance already finishes the
-    /// rewrite in its own body phase and needs no further access here.
+    /// Stateless `require_policy: true` defers a resolved `tools/call`'s
+    /// body rewrite to `on_selected_upstream_request_body`, so the rewrite
+    /// that selects the backend tool never runs before a request-policy
+    /// authorization stage has approved it. Other broker requests need no
+    /// further body access here.
     fn selected_upstream_request_body_access(&self) -> BodyAccess {
         if self.require_policy {
             BodyAccess::ReadWrite(BodyRequirement::Optional)
@@ -1577,7 +1515,6 @@ impl BackendSessions {
         fallback_client: Option<SubRequestClient>,
         settings: &ValidatedBackendSessions,
         supported_versions: Vec<String>,
-        subject_scoped: bool,
     ) -> Result<Self, FilterError> {
         Ok(Self {
             cleanup: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CLEANUPS)),
@@ -1587,7 +1524,6 @@ impl BackendSessions {
             gateway: GatewaySessions::new().map_err(|error| format!("mcp: backend_sessions: {error}"))?,
             handshake_timeout: settings.handshake_timeout,
             store: BackendSessionStore::new(settings.max_sessions, settings.idle_timeout),
-            subject_scoped,
             supported_versions,
         })
     }
@@ -1632,57 +1568,38 @@ impl BackendSessions {
         copy_forwarded_headers(&self.forward_headers, request_headers)
     }
 
-    /// Issue a gateway ID in this broker's configured identity scope.
-    fn issue_gateway_id(&self, subject_id: Option<&str>) -> Result<String, gateway::IssueError> {
-        if self.subject_scoped {
-            self.gateway.issue_scoped(subject_id)
-        } else {
-            self.gateway.issue()
-        }
+    /// Issue a gateway ID.
+    fn issue_gateway_id(&self) -> Result<String, gateway::IssueError> {
+        self.gateway.issue()
     }
 
-    /// Check a gateway ID in this broker's configured identity scope.
-    fn gateway_id_is_live(&self, id: &str, subject_id: Option<&str>) -> bool {
-        if self.subject_scoped {
-            self.gateway.is_live_scoped(id, subject_id)
-        } else {
-            self.gateway.is_live(id)
-        }
+    /// Check a gateway ID.
+    fn gateway_id_is_live(&self, id: &str) -> bool {
+        self.gateway.is_live(id)
     }
 
-    /// End a gateway ID in this broker's configured identity scope.
-    fn end_gateway_id(&self, id: &str, subject_id: Option<&str>) -> bool {
-        if self.subject_scoped {
-            self.gateway.end_scoped(id, subject_id)
-        } else {
-            self.gateway.end(id)
-        }
+    /// End a gateway ID.
+    fn end_gateway_id(&self, id: &str) -> bool {
+        self.gateway.end(id)
     }
 
     /// Return the backend session for `key`, running the handshake when the
     /// key has none or when the caller's credentials differ from the ones
     /// that created it. Concurrent callers for one key share one handshake.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "session acquisition checks the verified gateway subject under lock"
-    )]
     async fn ensure_session(
         &self,
         key: &BackendSessionKey,
         target: BackendTarget<'_>,
         protocol_version: &str,
         callout: &BackendCallout,
-        subject_id: Option<&str>,
     ) -> Result<(Arc<SessionSlot>, BackendInit), McpBackendError> {
         let credential = credential_fingerprint(&callout.forwarded_headers);
-        let slot = self
-            .store
-            .slot(key, || self.gateway_id_is_live(&key.gateway_session, subject_id))?;
+        let slot = self.store.slot(key, || self.gateway_id_is_live(&key.gateway_session))?;
         if let Some(init) = slot.current(&credential) {
             return Ok((slot, init));
         }
         let (outcome, init) = self
-            .serialized_handshake(key, &slot, target, protocol_version, callout, subject_id)
+            .serialized_handshake(key, &slot, target, protocol_version, callout)
             .await?;
         match outcome {
             None => Ok((slot, init)),
@@ -1704,10 +1621,6 @@ impl BackendSessions {
 
     /// Run the handshake under the slot's permit. Returns `None` for the
     /// outcome when a concurrent caller published a usable session first.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the key gates the start on its gateway session"
-    )]
     async fn serialized_handshake(
         &self,
         key: &BackendSessionKey,
@@ -1715,9 +1628,8 @@ impl BackendSessions {
         target: BackendTarget<'_>,
         protocol_version: &str,
         callout: &BackendCallout,
-        subject_id: Option<&str>,
     ) -> Result<(Option<Publish>, BackendInit), McpBackendError> {
-        let live = || self.gateway_id_is_live(&key.gateway_session, subject_id);
+        let live = || self.gateway_id_is_live(&key.gateway_session);
         // A call that waited for the permit while a DELETE ended the gateway
         // session stops here, before any backend I/O or session reuse.
         let _permit = tokio::time::timeout_at(callout.deadline.into(), slot.handshake_permit())
@@ -1960,9 +1872,8 @@ fn callout_depth(iteration_state: Option<&IterationState>, headers: &http::Heade
 }
 
 /// Stage the resolved backend cluster and path, shared by immediate
-/// forwarding and `require_policy: true` resolution, which stages the
-/// cluster before a downstream authorization stage runs so the
-/// `load_balancer` later in this phase sees it either way.
+/// stateless `require_policy: true` resolution, which stages the cluster
+/// before the authorization stage so the `load_balancer` sees it.
 fn stage_cluster(ctx: &mut HttpFilterContext<'_>, tool: &CatalogTool) {
     ctx.cluster = Some(Arc::from(tool.cluster.as_str()));
     ctx.rewritten_path = Some(tool.backend_path.clone());
@@ -1993,8 +1904,7 @@ fn stage_current_session_headers(ctx: &mut HttpFilterContext<'_>, init: &Backend
 
 /// Immediately forward a current-profile `tools/call`, rewriting it for its
 /// backend and swapping the gateway session for the backend session. Used
-/// only by a standalone instance; `require_policy: true` stages the cluster
-/// at resolution and defers the rest to `on_selected_upstream_request_body`.
+/// only by a current-profile instance, which has no deferred policy path.
 fn forward_current_tools_call(
     ctx: &mut HttpFilterContext<'_>,
     value: &mut serde_json::Value,
@@ -2040,9 +1950,8 @@ fn record_forwarded_call(
 }
 
 /// Immediately rewrite a stateless `tools/call` for its backend cluster.
-/// Used only by a standalone instance; `require_policy: true` stages the
-/// cluster at resolution and defers the rest to
-/// `on_selected_upstream_request_body`.
+/// Used only by a stateless instance without `require_policy`; policy-required
+/// calls defer the rewrite to `on_selected_upstream_request_body`.
 fn finalize_stateless_call(
     ctx: &mut HttpFilterContext<'_>,
     value: &serde_json::Value,
@@ -2073,8 +1982,7 @@ fn finalize_stateless_call(
 
 /// Publish the trusted [`PreparedMcpTool`] facts a request-policy
 /// authorization stage reads, and the public exposed tool name as current
-/// trusted metadata, for a `tools/call` this `require_policy: true` instance
-/// resolved.
+/// trusted metadata, for a stateless `tools/call` this instance resolved.
 ///
 /// Fails closed when a resolution already published facts for this request:
 /// a second resolver match (an operator misconfiguration a conditional
@@ -2128,27 +2036,18 @@ fn finalize_pending_body(body: &mut Option<Bytes>, pending: &PendingToolCall) ->
     Ok(())
 }
 
-/// Finishes a `tools/call` this instance resolved earlier in its own body
-/// phase: rewrites the backend tool name on the current request body and
-/// applies the session/protocol-version or `Mcp-Name` header the resolution
-/// negotiated.
-///
-/// Does not check authorization: [`HttpFilter::on_selected_upstream_request_body`]
-/// checks it before calling this, so finishing never runs on an
-/// unauthorized target.
+/// Finishes a stateless `tools/call` after the authorization stage approves
+/// the target resolved earlier in the request body phase.
 fn finalize_pending_call(
     ctx: &mut HttpFilterContext<'_>,
     body: &mut Option<Bytes>,
     pending: &PendingToolCall,
 ) -> Result<(), ()> {
     finalize_pending_body(body, pending)?;
-    match &pending.current {
-        Some(init) => stage_current_session_headers(ctx, init),
-        None => ctx.request_headers_to_set.push((
-            http::header::HeaderName::from_static("mcp-name"),
-            encode_mcp_name(&pending.tool.original_name),
-        )),
-    }
+    ctx.request_headers_to_set.push((
+        http::header::HeaderName::from_static("mcp-name"),
+        encode_mcp_name(&pending.tool.original_name),
+    ));
     Ok(())
 }
 
@@ -2163,25 +2062,10 @@ fn gateway_session_id<'a>(ctx: &'a HttpFilterContext<'_>) -> Option<&'a str> {
     value.to_str().ok()
 }
 
-/// The trusted normalized subject from the policy/authentication extension.
-///
-/// The extension is absent for anonymous requests; client headers are never
-/// used as an identity source.
-fn authenticated_subject_id<'a>(ctx: &'a HttpFilterContext<'_>) -> Option<&'a str> {
-    ctx.extensions
-        .get::<AuthenticatedIdentity>()
-        .map(AuthenticatedIdentity::subject_id)
-}
-
-/// Require a verified identity before `require_policy: true` triggers any
-/// discovery or backend handshake.
-///
-/// `RequestPolicyStage::Resolve` validates at config load that this chain
-/// carries an authorization stage that authenticates ahead of it; this is
-/// the request-time enforcement for it: an anonymous request reaching
-/// resolution means that stage did not run (or ran only against a different
-/// request), and resolution must not act on its behalf, including the
-/// implicit "anonymous" scope subject-scoped sessions otherwise permit.
+/// Require a verified identity before stateless `require_policy: true`
+/// triggers discovery. `RequestPolicyStage::Resolve` ensures config load
+/// rejects chains that do not authenticate ahead of resolution; this request
+/// check fails closed if the stage did not run.
 fn require_verified_identity(ctx: &HttpFilterContext<'_>) -> Result<(), FilterAction> {
     if ctx.extensions.get::<AuthenticatedIdentity>().is_some() {
         Ok(())

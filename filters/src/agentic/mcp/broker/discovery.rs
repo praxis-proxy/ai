@@ -35,9 +35,8 @@ use std::{
 use async_trait::async_trait;
 use http::HeaderMap;
 use metrics::counter;
-use praxis_ai_apis::{
-    hash::Sha256,
-    mcp_session::{MAX_LISTING_RESPONSE_BYTES, McpListingError, McpListingLimits, McpToolPage, paginate_tools},
+use praxis_ai_apis::mcp_session::{
+    MAX_LISTING_RESPONSE_BYTES, McpListingError, McpListingLimits, McpToolPage, paginate_tools,
 };
 use praxis_core::subrequest::SubRequestClient;
 use praxis_filter::FilterPipeline;
@@ -70,31 +69,15 @@ pub(crate) const STALE_GRACE: Duration = Duration::from_secs(30);
 // CatalogCaller
 // -----------------------------------------------------------------------------
 
-/// Legacy callers are scoped by the fingerprint of their forwarded credential
-/// headers, the same value backend sessions are bound to. Policy-bound
-/// stateful lookups are scoped by gateway session. Policy-bound stateless
-/// lookups with outbound filters bypass this cache because those filters can
-/// observe identity not represented in the forwarded-header key.
+/// Callers are scoped by the fingerprint of their forwarded credential
+/// headers, the same value backend sessions are bound to.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum CatalogCaller {
-    /// Legacy caller scope derived from forwarded headers.
-    Forwarded(CredentialFingerprint),
-    /// Policy-bound scope derived from a signed gateway session.
-    GatewaySession(CredentialFingerprint),
-}
+pub(crate) struct CatalogCaller(CredentialFingerprint);
 
 impl CatalogCaller {
     /// The caller presenting `forwarded` credential headers.
     pub(crate) fn from_forwarded(forwarded: &HeaderMap) -> Self {
-        Self::Forwarded(credential_fingerprint(forwarded))
-    }
-
-    /// A policy-bound stateful caller identified by its gateway session.
-    pub(crate) fn from_gateway_session(gateway: &str) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(b"praxis-ai/mcp-broker/discovery-cache/gateway-session/v1\0");
-        hasher.update(gateway.as_bytes());
-        Self::GatewaySession(hasher.finish())
+        Self(credential_fingerprint(forwarded))
     }
 }
 
@@ -748,8 +731,6 @@ pub(crate) enum RunScope<'a> {
         backend: &'a BackendSessions,
         /// Client gateway session id.
         gateway: &'a str,
-        /// Trusted subject bound to the gateway session, or `None` for anonymous.
-        subject_id: Option<&'a str>,
         /// Protocol version offered to backends.
         version: &'a str,
     },
@@ -842,11 +823,6 @@ impl Discovery {
     /// The caller's cached listings, marking them used.
     pub(crate) fn cached(&self, forwarded: &HeaderMap) -> CallerListings {
         self.cached_for(CatalogCaller::from_forwarded(forwarded))
-    }
-
-    /// The policy-bound stateful caller's listings, keyed by gateway session.
-    pub(crate) fn cached_for_gateway_session(&self, gateway: &str) -> CallerListings {
-        self.cached_for(CatalogCaller::from_gateway_session(gateway))
     }
 
     /// Read all server entries in the caller's catalog namespace.
@@ -986,7 +962,6 @@ impl Discovery {
             RunScope::Session {
                 backend,
                 gateway,
-                subject_id,
                 version,
             } => {
                 let key = BackendSessionKey {
@@ -996,7 +971,6 @@ impl Discovery {
                 let session = SessionListing {
                     backend,
                     key: &key,
-                    subject_id,
                     version,
                 };
                 Box::pin(session.list(backend.pages(), target, &run.callout, self.limits)).await
@@ -1131,8 +1105,6 @@ struct SessionListing<'a> {
     backend: &'a BackendSessions,
     /// Session map key.
     key: &'a BackendSessionKey,
-    /// Trusted subject bound to the gateway session, or `None` for anonymous.
-    subject_id: Option<&'a str>,
     /// Protocol version offered when a session is opened.
     version: &'a str,
 }
@@ -1154,7 +1126,7 @@ impl SessionListing<'_> {
         loop {
             let (slot, init) = self
                 .backend
-                .ensure_session(self.key, target, self.version, callout, self.subject_id)
+                .ensure_session(self.key, target, self.version, callout)
                 .await
                 .map_err(DiscoveryError::Backend)?;
             let result = list_server_tools(pages, target, ListingScope::Session(&init), callout, limits).await;

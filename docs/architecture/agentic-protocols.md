@@ -105,13 +105,16 @@ configured servers as one catalog.
 
 ### CEL authorization for tool calls
 
-Configure `mcp` with `require_policy: true` before a `policy` filter with
-`authenticate_at_head: required`. Use one PPE file for authentication and
-global CEL authorization. You do not need `tool:` routes or a static catalog.
+`require_policy: true` is supported only with
+`protocol_profile: stateless`. The default/current profile rejects it during
+configuration loading. Configure one `mcp` filter before one `policy` filter
+with `authenticate_at_head: required`, then `load_balancer`. Use one PPE file
+for authentication and global CEL authorization. You do not need `tool:`
+routes or a static catalog.
 
 Policy authenticates before MCP reads the body or discovers tools. MCP then
-validates the call and picks its target. Policy uses the verified caller and
-the resolved target to run CEL. If allowed, the call goes to that target
+validates the call and resolves its target. Policy uses the verified caller
+and resolved target to run CEL. If allowed, the call goes to that target
 without a second lookup. With required head authentication, invalid
 credentials can take precedence over MCP path or method errors.
 
@@ -122,16 +125,13 @@ server name as `mcp.tool.server_id`, and the JSON-RPC method as
 
 CEL `false` or an evaluation error denies under PPE's default settings. If no
 CEL rule applies, the rest of the policy still governs the call. A skipped
-authorization check cannot forward the call. This chain does not filter `tools/list`.
+authorization check cannot forward the call. This chain does not filter
+`tools/list`.
 
-Discovery runs after authentication and may open a backend session in the
-current profile. Use cluster or outbound-chain credentials. In the current
-profile, set `backend_sessions.forward_headers: []` to keep the inbound bearer
-out of discovery. A denial never sends the tool invocation or its arguments.
-
-In the current profile, the broker caches discoveries per gateway session.
-Map distinct callers to distinct subject IDs so the broker can isolate their
-sessions.
+Discovery runs after authentication. It uses cluster or outbound-chain
+credentials, not the caller's bearer. A denial never sends the tool
+invocation or its arguments. If the discovery outbound chain can read
+caller identity, the broker does not share its discovery cache across callers.
 
 The [stateless CEL example](../../examples/configs/mcp-broker-cel.yaml) uses
 two discovery-only backends. Each allowed invocation gets the credential for
