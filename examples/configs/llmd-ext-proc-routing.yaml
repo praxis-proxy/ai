@@ -23,7 +23,10 @@ filter_chains:
       - filter: headers
         request_remove:
           - x-gateway-base-model-name
+          - x-llm-d-inference-fairness-id
+          - x-gateway-inference-fairness-id
           - x-gateway-inference-objective
+          - x-llm-d-inference-priority-class
           - x-llm-d-inference-objective
           - x-gateway-model-name-rewrite
           - x-llm-d-model-name-rewrite

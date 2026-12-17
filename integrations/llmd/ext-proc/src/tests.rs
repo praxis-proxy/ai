@@ -8350,18 +8350,34 @@ fn deferred_request_projects_contract_headers_after_policy_edits() {
 #[test]
 fn deferred_request_preserves_contract_header_value_shapes() {
     let mut req = make_request(Method::POST, "/v1/chat/completions");
-    req.headers
-        .insert("X-LLM-D-Inference-Fairness-Id", http::HeaderValue::from_static(""));
+    req.headers.insert(
+        "X-LLM-D-Inference-Fairness-Id",
+        http::HeaderValue::from_static("client-fairness"),
+    );
     req.headers.insert(
         "X-Gateway-Inference-Fairness-Id",
-        http::HeaderValue::from_static("tenant-a,tenant-b"),
+        http::HeaderValue::from_static("client-fairness"),
     );
     req.headers.insert(
         "X-LLM-D-Inference-Priority-Class",
-        http::HeaderValue::from_static("critical,sheddable"),
+        http::HeaderValue::from_static("client-priority"),
     );
 
     let mut ctx = make_ctx(&req);
+    ctx.request_headers_to_set.extend([
+        (
+            http::HeaderName::from_static("x-llm-d-inference-fairness-id"),
+            http::HeaderValue::from_static(""),
+        ),
+        (
+            http::HeaderName::from_static("x-gateway-inference-fairness-id"),
+            http::HeaderValue::from_static("tenant-a,tenant-b"),
+        ),
+        (
+            http::HeaderName::from_static("x-llm-d-inference-priority-class"),
+            http::HeaderValue::from_static("critical,sheddable"),
+        ),
+    ]);
     let sent = mutations::prepare_deferred_request(&mut ctx);
     assert_eq!(
         deferred_header_values(&sent, "x-llm-d-inference-fairness-id"),
@@ -8377,6 +8393,60 @@ fn deferred_request_preserves_contract_header_value_shapes() {
         deferred_header_values(&sent, "x-llm-d-inference-priority-class"),
         vec!["critical,sheddable".to_owned()],
         "a comma-joined priority value must not be split or normalized"
+    );
+}
+
+#[test]
+fn deferred_request_omits_contract_headers_policy_does_not_set() {
+    let mut req = make_request(Method::POST, "/v1/chat/completions");
+    req.headers.insert(
+        "X-LLM-D-Inference-Fairness-Id",
+        http::HeaderValue::from_static("client-fairness"),
+    );
+    req.headers.insert(
+        "X-Gateway-Inference-Fairness-Id",
+        http::HeaderValue::from_static("client-legacy-fairness"),
+    );
+    req.headers.insert(
+        "X-LLM-D-Inference-Priority-Class",
+        http::HeaderValue::from_static("critical"),
+    );
+
+    let mut ctx = make_ctx(&req);
+    ctx.request_headers_to_set.push((
+        http::HeaderName::from_static("x-gateway-inference-fairness-id"),
+        http::HeaderValue::from_static("tenant-a"),
+    ));
+
+    let sent = mutations::prepare_deferred_request(&mut ctx);
+    assert!(
+        deferred_header_values(&sent, "x-llm-d-inference-fairness-id").is_empty(),
+        "a client canonical fairness value must not accompany a policy-set legacy alias"
+    );
+    assert_eq!(
+        deferred_header_values(&sent, "x-gateway-inference-fairness-id"),
+        vec!["tenant-a".to_owned()],
+        "the policy-set legacy fairness alias must reach deferred EPP"
+    );
+    assert!(
+        deferred_header_values(&sent, "x-llm-d-inference-priority-class").is_empty(),
+        "a client priority class must not reach deferred EPP without a policy set"
+    );
+
+    ctx.request_headers_to_set.clear();
+    ctx.request_headers_to_set.push((
+        http::HeaderName::from_static("x-llm-d-inference-fairness-id"),
+        http::HeaderValue::from_static("tenant-b"),
+    ));
+    let sent = mutations::prepare_deferred_request(&mut ctx);
+    assert_eq!(
+        deferred_header_values(&sent, "x-llm-d-inference-fairness-id"),
+        vec!["tenant-b".to_owned()],
+        "the policy-set canonical fairness header must reach deferred EPP"
+    );
+    assert!(
+        deferred_header_values(&sent, "x-gateway-inference-fairness-id").is_empty(),
+        "a client legacy fairness value must not accompany a policy-set canonical header"
     );
 }
 

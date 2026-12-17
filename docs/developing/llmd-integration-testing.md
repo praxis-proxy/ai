@@ -46,7 +46,8 @@ includes `model_selection`, configure each deferred EPP's `required_pool` to
 match its routed cluster. The picker checks Core's route result before opening
 the gRPC stream. Standalone EPP configurations can omit this field.
 The [llm-d routing example](../../examples/configs/llmd-ext-proc-routing.yaml)
-strips client-supplied base-model, objective, and model-rewrite headers.
+strips client-supplied base-model, objective, fairness, priority-class, and
+model-rewrite headers.
 Configure a trusted request-header policy after that cleanup to supply the
 values permitted for the authorized route.
 
@@ -68,14 +69,19 @@ bodies can still stream.
 | `X-Gateway-Model-Name` | Gateway-owned. Configure `model_to_header` to derive it from the request body and replace any incoming value before policy checks. |
 | `X-Gateway-Base-Model-Name` | Optional for adapters. The model or adapter policy supplies the trusted base model when that capability is enabled. EPP receives the effective value when set. |
 | `x-llm-d-inference-objective` (`x-gateway-inference-objective` on older routers) | Gateway policy can name an `InferenceObjective` for the request. |
-| `x-llm-d-inference-fairness-id` (`x-gateway-inference-fairness-id` on older routers) | Gateway policy supplies the trusted fairness identity used by flow control. |
-| `x-llm-d-inference-priority-class` | Gateway policy supplies the request admission class, `critical` or `sheddable`. |
+| `x-llm-d-inference-fairness-id` (`x-gateway-inference-fairness-id` on older routers) | Trusted policy explicitly sets the fairness identity used by flow control. |
+| `x-llm-d-inference-priority-class` | Trusted policy explicitly sets the request admission class, `critical` or `sheddable`. |
 | `x-llm-d-model-name-rewrite` (`x-gateway-model-name-rewrite` on older routers) | Gateway policy can supply the model name the authorized route uses on the worker. |
 | `x-gateway-destination-endpoint` | Reserved for the gateway and EPP. The outbound picker request omits it. Praxis uses the endpoint returned by EPP. |
 
 Use the `x-llm-d-*` spellings with llm-d Router v0.9.0 or later. Praxis
 forwards both spellings when set, and the router prefers the canonical spelling
 if both are present. See the [llm-d header reference](https://llm-d.ai/docs/0.10/api-reference/epp-http-headers#deprecated-aliases).
+
+The deferred request projects the fairness spellings and priority class only when
+trusted policy explicitly sets that exact header. An untouched client value is
+omitted, including either fairness spelling when policy sets only the other
+spelling.
 
 The option defaults to `false`, which keeps the incremental request-body
 exchange for existing configurations. Use deferred mode when the first EPP

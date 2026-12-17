@@ -49,6 +49,13 @@ const EPP_REQUEST_HEADERS: &[&str] = &[
     "x-gateway-model-name-rewrite",
 ];
 
+/// Contract headers that only trusted policy edits may contribute to deferred EPP.
+const POLICY_OWNED_EPP_REQUEST_HEADERS: &[&str] = &[
+    "x-llm-d-inference-fairness-id",
+    "x-gateway-inference-fairness-id",
+    "x-llm-d-inference-priority-class",
+];
+
 // -----------------------------------------------------------------------------
 // Request -> Proto
 // -----------------------------------------------------------------------------
@@ -133,7 +140,7 @@ fn serialize_request_headers(
     }
 
     for (name, value) in request_headers {
-        if epp_only && !EPP_REQUEST_HEADERS.contains(&name.as_str()) {
+        if epp_only && !epp_request_header_allowed(ctx, name) {
             continue;
         }
         headers.push(proto_header_value(name.as_str(), value));
@@ -149,6 +156,27 @@ fn serialize_request_headers(
         headers: Some(HeaderMap { headers }),
         end_of_stream: false,
     }
+}
+
+/// Whether deferred EPP may see `name` in its current post-policy state.
+fn epp_request_header_allowed(ctx: &HttpFilterContext<'_>, name: &http::HeaderName) -> bool {
+    if !EPP_REQUEST_HEADERS.contains(&name.as_str()) {
+        return false;
+    }
+    !POLICY_OWNED_EPP_REQUEST_HEADERS.contains(&name.as_str()) || policy_sets_request_header(ctx, name)
+}
+
+/// Whether trusted policy explicitly set `name`, rather than only forwarding a client value.
+fn policy_sets_request_header(ctx: &HttpFilterContext<'_>, name: &http::HeaderName) -> bool {
+    ctx.request_headers_to_set.iter().any(|(header, _)| header == name)
+        || ctx
+            .request_header_mutations
+            .iter()
+            .any(|mutation| matches!(mutation, TrustedHeaderMutation::Set(header, _) if header == name))
+        || ctx
+            .pre_read_mutations
+            .iter()
+            .any(|mutation| matches!(mutation, TrustedHeaderMutation::Set(header, _) if header == name))
 }
 
 /// Build [`HttpHeaders`] from the upstream response context.
