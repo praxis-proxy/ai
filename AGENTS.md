@@ -213,6 +213,11 @@ New capabilities require:
 4. Functional integration test for the example config
 5. Generated example and filter documentation kept in sync
 
+When you add, rename, or remove a test lane, a `test-*` Make target, or a
+workflow under `.github/workflows/` that runs tests, update
+`docs/developing/testing.md` in the same PR so its lane tables keep matching
+the Makefile and workflow triggers.
+
 When changing anything under `apis/src/openai/`, always add or extend
 integration tests exercised through the OpenAI client where possible, in
 `tests/integration/sdk/openai/test_openai_conversations.py` or
