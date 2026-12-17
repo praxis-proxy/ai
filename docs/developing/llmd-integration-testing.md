@@ -120,9 +120,19 @@ The eight environment tests:
 | `epp_prefiller_header_reaches_selected_decode_backend` | EPP replaces a client Prefill target before the selected Decode backend receives the request |
 | `epp_encoder_header_reaches_selected_decode_backend` | EPP replaces a client Encode target before the selected Decode backend receives the request |
 
+Run the routing example's Rust integration suite with
+`make test-environment-suite`. It covers a stalled pick and slow worker headers
+and first text. The target builds an `llmd-ext-proc`-enabled Praxis binary so
+the disconnect test can check the worker read error in its logs and verify
+that the next request succeeds. The tests distinguish the 500 ms picker
+message timeout, the 2-second picker lifecycle deadline, and the 4-second
+worker read timeout. In the slow-response test, the worker waits for the
+client to see the first text before it sends `[DONE]`, so buffering the
+full response fails the test.
+
 ## Running the real EPP suite
 
-The [Real EPP integration workflow] runs all seven cases on pull requests
+The [Real EPP integration workflow] runs all eight cases on pull requests
 that change the llm-d ext_proc crate, the model-to-header filter, the routing
 example, the gateway server or build inputs, the real-EPP tests, or the
 workflow itself.
@@ -162,7 +172,11 @@ outage and for both EPP queue rejections, then verifies routing after each
 restore. It allows up to 15 seconds for failure responses and up to 120
 seconds for generation on CPU.
 
-After those six cases, the runner reuses the same Kind cluster, Praxis image,
+The kind streaming case verifies that EPP picked the worker that served the
+request and that the stream contains text, a finish reason, and `[DONE]`.
+It reports time to first text for diagnostics.
+
+After those seven cases, the runner reuses the same kind cluster, Praxis image,
 Praxis deployment, EPP deployment, CRDs, diagnostics, and port-forwarding
 helpers for one P/D contract case. It scales down the CPU vLLM workers and
 replaces the `InferencePool` and switches the EPP configuration to small
@@ -171,6 +185,7 @@ selects the Prefill target, Praxis preserves that EPP-owned header, the Decode
 simulator calls Prefill, and Decode rejects a direct client-supplied target.
 This is a header and route-contract test; it does not claim NIXL or
 external-KV transfer.
+
 Rollouts have separate deadlines and report their elapsed time. Failures
 print pod state, image IDs, restart details, events and a bounded tail of
 current and previous container logs before cleanup. Scale-down and

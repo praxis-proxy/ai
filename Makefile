@@ -428,6 +428,8 @@ test-environment-real-epp:
 # split into its own parallel CI job so it no longer serializes behind the
 # ext-proc and environment crates.
 test-environment-suite:
+	cargo build -p praxis-ai-proxy --bin praxis-ai --features llmd-ext-proc
+	PRAXIS_AI_BIN=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) \
 	cargo test -p praxis-tests-integration --features llmd-ext-proc llmd_ext_proc $(_NOCAPTURE)
 
 # -------------------------------------------------------------------

@@ -8,16 +8,16 @@ use std::{
     error::Error,
     io::{self, Read as _, Write as _},
     net::TcpListener,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use praxis_test_utils::{
-    Backend, HttpReadOutcome, StatefulCapturingBackend, free_port, http_post, http_send, http_send_with_outcome,
-    json_post, json_post_with_header,
+    Backend, HttpReadOutcome, PraxisProcess, StatefulCapturingBackend, free_port, http_post, http_send,
+    http_send_with_outcome, json_post, json_post_with_header,
     net::ext_proc_mock::{
         ExplicitOverwrite, start_mock_endpoint_picker_processor_overwriting_response_header,
         start_mock_processor_without_destination, start_mock_routing_processor_with_body_replacement,
-        start_mock_routing_processor_with_reply_header,
+        start_mock_routing_processor_with_reply_header, start_stalled_mock_routing_processor,
     },
     parse_body, parse_header, parse_header_all, parse_status, start_backend_with_shutdown, start_capturing_backend,
     start_header_echo_backend, start_mock_endpoint_picker_processor,
@@ -26,10 +26,192 @@ use praxis_test_utils::{
     start_mock_endpoint_picker_processor_rewriting_request_destination,
     start_mock_endpoint_picker_processor_with_metadata, start_mock_routing_processor, start_proxy,
 };
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
 /// A chat completion request that the example pipeline routes through EPP.
 const CHAT_REQUEST: &str = r#"{"model":"llmd-demo","messages":[{"role":"user","content":"hello"}]}"#;
+const STREAM_REQUEST: &str = r#"{"model":"llmd-demo","stream":true,"messages":[{"role":"user","content":"hello"}]}"#;
+const CHAT_PATH: &str = "/v1/chat/completions";
+const SSE_HEADERS: &str =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+const FIRST_TEXT: &str = "data: {\"id\":\"chatcmpl-472\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n";
+const SSE_DONE: &str = "data: [DONE]\n\n";
+const PICK_MESSAGE_TIMEOUT: Duration = Duration::from_millis(500);
+const PICK_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(2);
+const WORKER_READ_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Shorten the request-phase picker deadline while giving the worker time to respond.
+fn streaming_example(picker_port: u16) -> praxis_core::config::Config {
+    let mut config = super::load_example_config(
+        "llmd-ext-proc-routing.yaml",
+        free_port(),
+        HashMap::from([("127.0.0.1:3001", picker_port)]),
+    );
+    for entry in &mut config.filter_chains[0].filters {
+        match entry.filter_type.as_str() {
+            "ext_proc" => {
+                entry.config["message_timeout_ms"] = u64::try_from(PICK_MESSAGE_TIMEOUT.as_millis())
+                    .expect("test timeout fits u64")
+                    .into();
+                entry.config["lifecycle_timeout_ms"] = u64::try_from(PICK_LIFECYCLE_TIMEOUT.as_millis())
+                    .expect("test timeout fits u64")
+                    .into();
+            },
+            "endpoint_selector" => {
+                entry.config["connection"]["read_timeout_ms"] = u64::try_from(WORKER_READ_TIMEOUT.as_millis())
+                    .expect("test timeout fits u64")
+                    .into();
+            },
+            _ => {},
+        }
+    }
+    config
+}
+
+async fn accept_streaming_request(listener: &tokio::net::TcpListener) -> Result<tokio::net::TcpStream, Box<dyn Error>> {
+    let (stream, _) = listener.accept().await?;
+    let mut stream = BufReader::new(stream);
+    let headers = read_http_head(&mut stream).await?;
+    assert!(
+        headers.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"),
+        "the picked worker must receive the chat request"
+    );
+    let length = parse_header(&headers, "content-length")
+        .ok_or_else(|| io::Error::other("missing worker request Content-Length"))?
+        .parse::<usize>()?;
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).await?;
+    assert_eq!(
+        body,
+        STREAM_REQUEST.as_bytes(),
+        "the picked worker must receive the full chat body"
+    );
+    Ok(stream.into_inner())
+}
+
+async fn write_sse_chunk(stream: &mut tokio::net::TcpStream, data: &str) -> io::Result<()> {
+    stream
+        .write_all(format!("{:x}\r\n{data}\r\n", data.len()).as_bytes())
+        .await
+}
+
+async fn finish_sse(stream: &mut tokio::net::TcpStream) -> io::Result<()> {
+    write_sse_chunk(stream, SSE_DONE).await?;
+    stream.write_all(b"0\r\n\r\n").await?;
+    stream.shutdown().await
+}
+
+async fn request_sse(proxy_addr: &str) -> io::Result<BufReader<tokio::net::TcpStream>> {
+    let mut stream = tokio::net::TcpStream::connect(proxy_addr).await?;
+    stream
+        .write_all(json_post(CHAT_PATH, STREAM_REQUEST).as_bytes())
+        .await?;
+    Ok(BufReader::new(stream))
+}
+
+/// Read the request or response head, leaving the body buffered in the reader.
+async fn read_http_head<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<String> {
+    let mut head = String::new();
+    loop {
+        let line_start = head.len();
+        if reader.read_line(&mut head).await? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "HTTP head ended before its blank line",
+            ));
+        }
+        if head.get(line_start..) == Some("\r\n") {
+            return Ok(head);
+        }
+    }
+}
+
+async fn assert_sse_head<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<()> {
+    let head = read_http_head(reader).await?;
+    assert_eq!(parse_status(&head), 200, "the chat stream must succeed");
+    assert_eq!(
+        parse_header_all(&head, "transfer-encoding"),
+        ["chunked"],
+        "the fixture response must retain HTTP chunked framing"
+    );
+    assert!(
+        parse_header(&head, "content-length").is_none(),
+        "a chunked response must omit Content-Length"
+    );
+    assert_eq!(
+        parse_header(&head, "content-type").as_deref(),
+        Some("text/event-stream"),
+        "the chat stream must keep its SSE content type"
+    );
+    Ok(())
+}
+
+/// Decode one HTTP chunk from the trailer-free SSE fixture.
+/// EOF or a reset before the final chunk stays distinct from invalid framing.
+async fn read_sse_chunk<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    let read = reader.read_until(b'\n', &mut line).await;
+    if line.is_empty() {
+        read?;
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "missing final HTTP chunk"));
+    }
+    // Validate partial input before propagating a reset or reporting EOF.
+    let digits = line
+        .strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\r"))
+        .unwrap_or(&line);
+    let size = std::str::from_utf8(digits)
+        .ok()
+        .filter(|size| !size.is_empty() && size.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .and_then(|size| usize::from_str_radix(size, 16).ok())
+        .filter(|&size| size <= FIRST_TEXT.len() + SSE_DONE.len())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid fixture HTTP chunk size"))?;
+    read?;
+    if !line.ends_with(b"\r\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated HTTP chunk size",
+        ));
+    }
+    let mut body = vec![0; size];
+    reader.read_exact(&mut body).await?;
+    for &expected in b"\r\n" {
+        if reader.read_u8().await? != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid HTTP chunk delimiter",
+            ));
+        }
+    }
+    Ok((size != 0).then_some(body))
+}
+
+async fn assert_sse_data<R: AsyncBufRead + Unpin>(reader: &mut R, mut expected: &[u8]) -> io::Result<()> {
+    while !expected.is_empty() {
+        let chunk = read_sse_chunk(reader)
+            .await?
+            .expect("HTTP ended before the expected SSE event");
+        expected = expected
+            .strip_prefix(chunk.as_slice())
+            .expect("unexpected SSE bytes in HTTP chunk");
+    }
+    Ok(())
+}
+
+async fn assert_sse_end<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<()> {
+    assert_eq!(
+        read_sse_chunk(reader).await?,
+        None,
+        "[DONE] must be followed by the final HTTP chunk"
+    );
+    let mut trailing = [0; 1];
+    assert_eq!(
+        reader.read(&mut trailing).await?,
+        0,
+        "HTTP must end after the final chunk"
+    );
+    Ok(())
+}
 
 /// Join reported response-body events into the bytes EPP accounted for.
 fn concat_bodies(messages: &[(Vec<u8>, bool)]) -> Vec<u8> {
@@ -946,6 +1128,277 @@ fn llmd_ext_proc_routing_example_aborts_a_late_epp_rejection_after_committing_he
         None,
         "the EPP fixture should observe a valid lifecycle through its late rejection"
     );
+}
+
+fn assert_chat_survives_worker_pause(send_headers_first: bool) -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let processor = start_mock_endpoint_picker_processor(&listener.local_addr()?.to_string());
+    let proxy = start_proxy(&streaming_example(processor.port()));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let (first_text_seen, wait_for_client) = tokio::sync::oneshot::channel();
+        let worker = async {
+            let mut stream = accept_streaming_request(&listener).await?;
+            if send_headers_first {
+                stream.write_all(SSE_HEADERS.as_bytes()).await?;
+            }
+            // Prefill may take longer than the budget for selecting a worker.
+            tokio::time::sleep(PICK_LIFECYCLE_TIMEOUT + Duration::from_millis(100)).await;
+            if !send_headers_first {
+                stream.write_all(SSE_HEADERS.as_bytes()).await?;
+            }
+            write_sse_chunk(&mut stream, FIRST_TEXT).await?;
+            wait_for_client.await?;
+            finish_sse(&mut stream).await?;
+            Ok::<(), Box<dyn Error>>(())
+        };
+        let client = async {
+            let mut stream = request_sse(proxy.addr()).await?;
+            assert_sse_head(&mut stream).await?;
+            assert_sse_data(&mut stream, FIRST_TEXT.as_bytes()).await?;
+            first_text_seen
+                .send(())
+                .expect("the worker must wait for the client to see first text");
+            assert_sse_data(&mut stream, SSE_DONE.as_bytes()).await?;
+            assert_sse_end(&mut stream).await?;
+            Ok::<(), Box<dyn Error>>(())
+        };
+        tokio::time::timeout(Duration::from_secs(6), async { tokio::try_join!(worker, client) })
+            .await
+            .expect("the client must receive first text after the pause and before the worker finishes")?;
+        Ok::<(), Box<dyn Error>>(())
+    })?;
+    assert_eq!(
+        processor.completions(),
+        1,
+        "EPP must record exactly one completion after the pause"
+    );
+    assert_eq!(
+        processor.protocol_error(),
+        None,
+        "the paused worker must preserve the EPP response lifecycle"
+    );
+    Ok(())
+}
+
+#[test]
+fn llmd_ext_proc_stream_survives_slow_worker_headers() -> Result<(), Box<dyn Error>> {
+    assert_chat_survives_worker_pause(false)
+}
+
+#[test]
+fn llmd_ext_proc_stream_survives_slow_first_text() -> Result<(), Box<dyn Error>> {
+    assert_chat_survives_worker_pause(true)
+}
+
+#[tokio::test]
+async fn llmd_ext_proc_sse_reader_distinguishes_truncated_and_malformed_chunks() {
+    for (wire, expected_kind) in [
+        ("", io::ErrorKind::UnexpectedEof),
+        ("3", io::ErrorKind::UnexpectedEof),
+        ("3\r", io::ErrorKind::UnexpectedEof),
+        ("3\r\nxy", io::ErrorKind::UnexpectedEof),
+        ("3\r\nxyz\r", io::ErrorKind::UnexpectedEof),
+        ("invalid", io::ErrorKind::InvalidData),
+        ("invalid\r\n", io::ErrorKind::InvalidData),
+        ("3\nxyz\r\n", io::ErrorKind::InvalidData),
+        ("3\r\nxyzx", io::ErrorKind::InvalidData),
+        ("3\r\nxyznn0\r\n\r\n", io::ErrorKind::InvalidData),
+        ("0\r\nx", io::ErrorKind::InvalidData),
+    ] {
+        let mut reader = io::Cursor::new(wire.as_bytes());
+        let error = read_sse_chunk(&mut reader)
+            .await
+            .expect_err("invalid fixture framing must fail");
+        assert_eq!(error.kind(), expected_kind, "unexpected result for {wire:?}");
+    }
+}
+
+#[test]
+fn llmd_ext_proc_stalled_picker_returns_503_before_client_timeout() -> Result<(), serde_yaml::Error> {
+    let backend = StatefulCapturingBackend::new(vec![(200, "backend-must-not-run".to_owned())]).start_with_shutdown();
+    let processor = start_stalled_mock_routing_processor();
+    let mut config = streaming_example(processor.port());
+    let selector = config.filter_chains[0]
+        .filters
+        .iter_mut()
+        .find(|entry| entry.filter_type == "endpoint_selector")
+        .expect("the example must include an endpoint selector");
+    selector.config["status_on_required_failure"] = 424.into();
+    config.filter_chains[0].filters.insert(
+        1,
+        serde_yaml::from_str(&format!(
+            "
+filter: headers
+request_set:
+  - name: x-gateway-destination-endpoint
+    value: '127.0.0.1:{}'
+",
+            backend.port(),
+        ))?,
+    );
+    let proxy = start_proxy(&config);
+    let start = Instant::now();
+    let HttpReadOutcome::Eof(raw) = http_send_with_outcome(proxy.addr(), &json_post(CHAT_PATH, STREAM_REQUEST)) else {
+        panic!("Praxis must deliver a complete error response to the HTTP client");
+    };
+    let elapsed = start.elapsed();
+    assert_eq!(processor.stream_count(), 1, "the request must open one picker exchange");
+    assert_eq!(
+        processor.take_request_bodies(),
+        [STREAM_REQUEST.as_bytes()],
+        "the picker must stall after receiving the complete chat body"
+    );
+    assert!(backend.requests().is_empty(), "a stalled pick must fail closed");
+    assert_eq!(
+        parse_status(&raw),
+        503,
+        "ext_proc must reject the stalled pick before endpoint selection"
+    );
+    assert!(!raw.contains("data: "), "a failed pick must precede any SSE events");
+    assert!(
+        (PICK_LIFECYCLE_TIMEOUT..WORKER_READ_TIMEOUT).contains(&elapsed),
+        "expected HTTP 503 at the {PICK_LIFECYCLE_TIMEOUT:?} lifecycle deadline, got {elapsed:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn llmd_ext_proc_selected_worker_stall_returns_504_at_worker_read_deadline() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let processor = start_mock_endpoint_picker_processor(&listener.local_addr()?.to_string());
+    let proxy = start_proxy(&streaming_example(processor.port()));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let (request_received, wait_for_request) = tokio::sync::oneshot::channel();
+        let (error_seen, wait_for_client) = tokio::sync::oneshot::channel();
+        let worker = async {
+            let _stream = accept_streaming_request(&listener).await?;
+            request_received
+                .send(Instant::now())
+                .expect("the client must wait for the worker to receive the request");
+            wait_for_client.await?;
+            Ok::<(), Box<dyn Error>>(())
+        };
+        let client = async {
+            let mut stream = request_sse(proxy.addr()).await?;
+            let start = wait_for_request.await?;
+            let mut response = read_http_head(&mut stream).await?;
+            let elapsed = start.elapsed();
+            assert_eq!(
+                parse_status(&response),
+                504,
+                "the selected worker must time out before sending headers"
+            );
+            let tolerance = Duration::from_millis(500);
+            let expected = (WORKER_READ_TIMEOUT - tolerance)..=(WORKER_READ_TIMEOUT + tolerance);
+            assert!(
+                expected.contains(&elapsed),
+                "expected HTTP 504 within {expected:?} of worker request receipt, got {elapsed:?}"
+            );
+            stream.read_to_string(&mut response).await?;
+            let problem: serde_json::Value = serde_json::from_str(&parse_body(&response))?;
+            assert_eq!(
+                problem["detail"], "Upstream read timed out",
+                "the 504 must identify a worker read timeout"
+            );
+            error_seen
+                .send(())
+                .expect("the worker must still be connected when the timeout arrives");
+            Ok::<(), Box<dyn Error>>(())
+        };
+        tokio::time::timeout(Duration::from_secs(7), async { tokio::try_join!(worker, client) })
+            .await
+            .expect("Praxis must time out while the selected worker still holds the connection open")?;
+        Ok::<(), Box<dyn Error>>(())
+    })?;
+    assert_eq!(
+        processor.stream_count(),
+        1,
+        "timeout must follow a successful worker selection"
+    );
+    Ok(())
+}
+
+#[test]
+fn llmd_ext_proc_worker_disconnect_leaves_incomplete_stream_and_next_chat_succeeds() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let worker_addr = listener.local_addr()?.to_string();
+    let processor = start_mock_endpoint_picker_processor(&worker_addr);
+    let mut config = streaming_example(processor.port());
+    config.runtime.logging.non_blocking = false;
+    config.runtime.log_overrides.insert(
+        "praxis_protocol::http::pingora::handler::fail_to_proxy".to_owned(),
+        "error".to_owned(),
+    );
+    let proxy_addr = &config.listeners[0].address;
+    let proxy = PraxisProcess::spawn(&serde_yaml::to_string(&config)?, proxy_addr);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let (first_text_seen, wait_for_client) = tokio::sync::oneshot::channel();
+        let worker = async {
+            let mut stream = accept_streaming_request(&listener).await?;
+            stream.write_all(SSE_HEADERS.as_bytes()).await?;
+            write_sse_chunk(&mut stream, FIRST_TEXT).await?;
+            wait_for_client.await?;
+            // Reset the socket after text delivery to exercise the upstream read error.
+            stream.set_zero_linger()?;
+            drop(stream);
+
+            let mut stream = accept_streaming_request(&listener).await?;
+            stream.write_all(SSE_HEADERS.as_bytes()).await?;
+            write_sse_chunk(&mut stream, FIRST_TEXT).await?;
+            finish_sse(&mut stream).await?;
+            Ok::<(), Box<dyn Error>>(())
+        };
+        let client = async {
+            let mut stream = request_sse(proxy_addr).await?;
+            assert_sse_head(&mut stream).await?;
+            assert_sse_data(&mut stream, FIRST_TEXT.as_bytes()).await?;
+            first_text_seen
+                .send(())
+                .expect("the worker should wait for the first text");
+            let next_byte = stream.read_u8().await;
+            assert!(
+                matches!(
+                    &next_byte,
+                    Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset)
+                ),
+                "the reset must close the stream after the first text with no trailing bytes, got {next_byte:?}"
+            );
+
+            let logs = proxy.logs();
+            assert!(
+                logs.lines().any(|line| {
+                    line.contains("error_code") && line.contains("upstream_read_error") && line.contains(&worker_addr)
+                }),
+                "Praxis must report an upstream read error for the disconnected worker {worker_addr}:\n{logs}"
+            );
+
+            let mut stream = request_sse(proxy_addr).await?;
+            assert_sse_head(&mut stream).await?;
+            assert_sse_data(&mut stream, format!("{FIRST_TEXT}{SSE_DONE}").as_bytes()).await?;
+            assert_sse_end(&mut stream).await?;
+            Ok::<(), Box<dyn Error>>(())
+        };
+        tokio::time::timeout(Duration::from_secs(8), async { tokio::try_join!(worker, client) })
+            .await
+            .expect("both streams should end promptly")?;
+        Ok::<(), Box<dyn Error>>(())
+    })?;
+    assert_eq!(
+        processor.stream_count(),
+        2,
+        "each chat must use its own picker exchange"
+    );
+    assert_eq!(processor.completions(), 1, "only the recovery stream completes");
+    Ok(())
 }
 
 /// Route a normal request to the worker returned by the mock processor.

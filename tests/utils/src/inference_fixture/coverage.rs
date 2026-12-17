@@ -1260,6 +1260,7 @@ mod tests {
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
+                vec!["messages_to_chat_completions"],
                 vec!["messages_native_passthrough"],
                 vec!["messages_native_passthrough"],
                 vec!["messages_native_passthrough"],
@@ -1397,6 +1398,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
@@ -1500,9 +1502,9 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 128, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 97, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 102, "manifest recording inventory count");
+        assert_eq!(report.features_total, 129, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 98, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 103, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1520,6 +1522,7 @@ mod tests {
                 "messages/image-input",
                 "messages/image-text-only",
                 "messages/invalid-tool-id",
+                "messages/leading-bom-stream",
                 "messages/malformed-success",
                 "messages/malformed-tool-arguments",
                 "messages/mcp-model-tool-stream",
@@ -1605,7 +1608,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 128, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 129, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1695,6 +1698,10 @@ mod tests {
                 (
                     &"messages.streaming.usage_first_chunk".to_owned(),
                     &vec!["messages/first-chunk-usage-stream".to_owned()]
+                ),
+                (
+                    &"messages.streaming.leading_bom".to_owned(),
+                    &vec!["messages/leading-bom-stream".to_owned()]
                 ),
                 (
                     &"messages.error.upstream".to_owned(),
@@ -2364,6 +2371,13 @@ mod tests {
                 "message_delta",
                 "message_stop",
             ],
+        );
+        let leading_bom =
+            WireFixture::load(&root.join("recordings/synthetic/messages/leading-bom-stream.json")).unwrap();
+        let leading_bom_wire = leading_bom.turns[0].upstream.response.body.render().unwrap();
+        assert!(
+            leading_bom_wire.starts_with(b"\xef\xbb\xbfdata: "),
+            "the fixture must retain the raw opening BOM rather than canonicalize it into SSE frames"
         );
         let error = InferenceScenario::load(&root.join("scenarios/messages/upstream-error.yaml")).unwrap();
         assert_scenario(

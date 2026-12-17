@@ -3723,26 +3723,36 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn get_stream_503_is_retryable_http_status() {
+    /// RFC 6585 §4 (429), RFC 9110 §15.6.4 (503), RFC 9110 §10.2.3 (`Retry-After`).
+    async fn assert_get_stream_retryable(status: u16, retry_after: Option<&'static str>) {
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let body: Box<dyn StreamingResponseBody> = Box::new(
             crate::mcp_client::sse_adapter::FakeStreamingBody::from_chunks([], Arc::clone(&cancelled)),
         );
-        let response = sub_response(503, None, b"");
+        let mut response = sub_response(status, None, b"");
+        if let Some(value) = retry_after {
+            response
+                .headers
+                .insert(http::header::RETRY_AFTER, HeaderValue::from_static(value));
+        }
         let result = client()
             .classify_get_stream_response(response, Some(body), test_signal().into())
             .await;
-        match result {
-            Err(StreamableHttpError::HttpStatus(error)) => {
-                assert_eq!(error.status, 503, "transient GET must keep the HTTP status");
-            },
-            Err(_) => panic!("expected retryable HttpStatus for GET 503"),
-            Ok(_) => panic!("expected an error for GET 503, not an SSE stream"),
-        }
+        let Err(StreamableHttpError::HttpStatus(error)) = result else {
+            panic!("expected retryable HttpStatus for GET {status}");
+        };
+        assert_eq!(error.status, status, "transient GET must keep HTTP {status}");
+        assert_eq!(error.retry_after.as_deref(), retry_after);
         assert!(
             cancelled.load(std::sync::atomic::Ordering::SeqCst),
-            "non-forward branch cancels the body"
+            "non-forward branch cancels the body for HTTP {status}"
         );
+    }
+
+    #[tokio::test]
+    async fn get_stream_transient_statuses_are_retryable_http_status() {
+        for (status, retry_after) in [(429, None), (429, Some("12")), (503, None), (503, Some("5"))] {
+            assert_get_stream_retryable(status, retry_after).await;
+        }
     }
 }
