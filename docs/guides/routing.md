@@ -74,11 +74,13 @@ of the router filter. Steps after the first start without the caller's headers,
 so the `policy` in a step only sets the provider's key, as in the
 [fallback example](../../examples/configs/inference/fallback-with-provider-translation.yaml).
 
-`credential_inject` is deprecated and logs a warning at startup. Two cases still
-need it: FIPS builds, which have no `policy` filter, and Secrets that appear
+`credential_inject` is deprecated and logs a warning at startup. Three cases
+still need it: FIPS builds, which have no `policy` filter; Secrets that appear
 after startup, as in the
-[projected-secret example](../../examples/configs/intelligent-route-projected-credentials.yaml).
-A pipeline cannot use it together with a `policy` that sets provider keys. Core
+[projected-secret example](../../examples/configs/intelligent-route-projected-credentials.yaml);
+and a pipeline that routes to keyed providers and also runs `aws_sigv4_sign`,
+`azure_ad` or `gcp_adc`. A pipeline cannot use any of these filters together
+with a `policy` that sets provider keys. Core
 `credential_injection` is a different mechanism, for a key tied to one cluster.
 
 ### Eligibility and affinity

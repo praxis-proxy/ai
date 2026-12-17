@@ -58,8 +58,9 @@
 - `credential_inject`. Set provider keys with a `policy` filter after the
   router; the
   [provider credentials guide](https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/provider-credentials.md)
-  shows how to move each entry. FIPS builds and
-  `projected_credential_mount_base` have no replacement yet.
+  shows how to move each entry. FIPS builds,
+  `projected_credential_mount_base` and pipelines that also run
+  `aws_sigv4_sign`, `azure_ad` or `gcp_adc` have no replacement yet.
 
 ### Fixed
 

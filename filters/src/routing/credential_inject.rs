@@ -125,7 +125,8 @@ use super::{
 
 /// Logged whenever the filter is configured.
 const DEPRECATED: &str = "credential_inject is deprecated; set provider credentials with a `policy` filter after the \
-     router. FIPS builds and projected_credential_mount_base have no replacement yet";
+     router. FIPS builds, projected_credential_mount_base and pipelines that also sign for a cloud provider have no \
+     replacement yet";
 
 /// Maximum credential references accepted by one filter instance.
 const MAX_CREDENTIALS: usize = 1024;
@@ -373,8 +374,10 @@ fn trim_projected_cache(entries: &mut ProjectedCacheEntries, target_len: usize) 
 /// also decides which route and caller may use it. The
 /// [provider credentials guide](https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/provider-credentials.md)
 /// shows how to move each entry. Keep this filter for now in FIPS builds, which
-/// have no `policy` filter, and with `projected_credential_mount_base`, which
-/// resolves Secrets the configuration does not name.
+/// have no `policy` filter, with `projected_credential_mount_base`, which
+/// resolves Secrets the configuration does not name, and in a pipeline that also
+/// runs `aws_sigv4_sign`, `azure_ad` or `gcp_adc`, since a `policy` that sets
+/// keys cannot share a pipeline with them.
 ///
 /// Reads `intelligent_route.credential.*` filter metadata written by the preceding
 /// routing filter, looks up the configured token, removes caller authorization,
