@@ -22,9 +22,9 @@ sequenceDiagram
     C->>H: Create settings, optional file IDs<br/>and initial chunking strategy
     H->>S: create with validated settings and file IDs
     S->>D: create_with_files with resolved chunking<br/>and embedding profile
-    D->>D: Begin transaction and insert store<br/>with last_active_at null
-    D->>D: Derive any deadline from creation time
-    D->>D: Check capacity and source readiness for initial files
+    D->>D: Begin transaction and lock initial source rows<br/>FOR SHARE in ascending file ID order
+    D->>D: Insert store with last_active_at null<br/>and derive any deadline from creation time
+    D->>D: Check source readiness, expiry and capacity<br/>for all initial files
     alt An initial file is rejected
         D->>D: Roll back the whole create
         D-->>S: Admission error
@@ -247,7 +247,8 @@ sequenceDiagram
     C->>H: Store ID, file_id, optional attributes and chunking
     H->>S: attach with validated input
     S->>D: attach_pending with resolved chunking
-    D->>D: Check store deadline, source readiness and capacity<br/>and enforce one live membership per file in the store
+    D->>D: Begin transaction and lock the source FOR SHARE<br/>then lock the store FOR UPDATE
+    D->>D: Recheck source readiness and both deadlines<br/>then count memberships and enforce capacity and uniqueness
     D->>D: Commit membership and pending job<br/>with effective chunking and embedding profile
     D-->>S: Pending attachment record
     S-->>H: AttachmentInfo
@@ -255,7 +256,7 @@ sequenceDiagram
 ```
 
 An invalid source returns 400 on `file_id`. A missing store returns 404.
-[Admission](vector-stores.md#sql-catalog-and-visibility)
+[Admission and source deletion](vector-stores.md#admission-and-source-deletion)
 
 #### Background ingestion
 

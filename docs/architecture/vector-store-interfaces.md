@@ -5,7 +5,12 @@ Each diagram shows the operations its caller uses. See the
 
 ## VectorStoreService
 
-HTTP handlers pass a trusted `StateOwner`. For [parsed content](vector-stores.md#streaming-parsed-content),
+HTTP handlers pass a trusted `StateOwner`. The catalog coordinates
+`create_with_files` and `attach_pending` with `FileCatalog::mark_for_deletion`
+and `FileCatalog::mark_expired_for_deletion` through
+[locks on the same source rows](vector-stores.md#admission-and-source-deletion).
+
+For [parsed content](vector-stores.md#streaming-parsed-content),
 the catalog returns the published generation and its `ContentManifest`.
 The service opens an ordered stream of chunks without embeddings. The shared
 `ContentAssembler` emits non-overlapping text parts and checks the chunk count

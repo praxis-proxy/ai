@@ -208,25 +208,53 @@ trait VectorStoreCatalog {
 }
 ```
 
-**Admission.** Create accepts up to 500 initial file IDs. Create and attach share one
-admission operation. In one SQL transaction it verifies the source rows are ready and
-visible to the tenant, enforces store capacity, and inserts each membership with a
-pending job. Create also inserts the store in that transaction. A rejected initial
-file rolls back the whole create. There is one live membership per `(tenant, store, file)`.
-Each admission stores the effective chunk sizes and the store's embedding profile so a
-worker retry uses the same inputs. [Create request](../conformance/specs/openai-openapi.yaml#L50776) · [Files visibility](../../store/src/files/catalog.rs#L93)
-
-**Deletion.** With a shared SQL backend, the Files deletion transition
-invalidates every membership for that source and retires its generations in the same
-transaction. The same rule applies when Files marks an expired source for deletion.
-Admission, publication, and reads use the Files ready/unexpired predicate, including
-the interval before its sweeper runs. Detach affects one membership. Deleting a store
-hides the store and all its memberships. [Delete source file](https://developers.openai.com/api/reference/resources/files/methods/delete.md) · [Files deletion transition](../../store/src/files/catalog.rs#L113)
-
 **Aggregates.** Counts describe visible attachments in each state. Their sum is
 `total`. Store usage is the sum of their published bytes. A live store with pending
 files is `in_progress`. All other live stores are `completed`, including empty stores.
 Failed files remain visible in `file_counts.failed`.
+
+### Admission and source deletion
+
+Create accepts up to [500 initial file IDs](../conformance/specs/openai-openapi.yaml#L50776).
+`create_with_files` and `attach_pending` each run one transaction. On PostgreSQL
+they use the [Files catalog's `READ COMMITTED` isolation](../../store-backends/src/postgres_files/mod.rs#L185)
+and hold [row locks](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS)
+until commit or rollback.
+
+1. Lock the tenant's source rows `FOR SHARE` in ascending file ID order,
+   regardless of request order. Then insert the new store or lock the existing
+   store `FOR UPDATE`.
+2. After acquiring the locks, use a new statement to count memberships and
+   check capacity for the whole request. Verify that every source is
+   [ready and unexpired](../../store/src/files/catalog.rs#L93) and the store is
+   live at [`statement_timestamp()`](https://www.postgresql.org/docs/current/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT).
+3. Insert each membership and pending job with the effective chunk sizes and
+   store embedding profile. Enforce one live membership per `(tenant, store, file)`.
+   A rejected initial file rolls back the whole create.
+
+On the shared SQL backend, [Files deletion](../../store-backends/src/postgres_files/request.rs#L424)
+and [source expiry](../../store-backends/src/postgres_files/cleanup.rs#L65) update
+the same source rows. The update conflicts with `FOR SHARE`. If it commits first,
+admission rejects the source. The expiry sweep revisits rows skipped by
+`SKIP LOCKED` on a later pass.
+
+After marking sources for deletion, scan their memberships in a
+[new statement](https://www.postgresql.org/docs/current/transaction-iso.html#XACT-READ-COMMITTED)
+so the cascade sees admissions that committed during a lock wait. Lock affected
+stores in ascending `(tenant, store)` order. In the same transaction, invalidate
+all matching memberships, cancel pending jobs, revoke ingestion leases and
+retire generations.
+
+Publication and reads require ready, unexpired sources even before the sweep runs.
+Detach affects one membership. Deleting a store hides it and all its memberships.
+[Delete source file](https://developers.openai.com/api/reference/resources/files/methods/delete.md)
+
+**Concurrency tests.** In separate PostgreSQL transactions, race attachment
+against source deletion and expiry in both orders. After the cascade, verify
+directly in SQL that no live membership, pending job or ingestion lease remains
+for that source. Concurrent creates with reversed file lists must complete
+without deadlock. Two files competing for the last slot must yield exactly
+one membership and one job.
 
 ### Store expiry
 
