@@ -355,12 +355,14 @@ surfaces:
           token counts.
         evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:687-697; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:798-816; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1218-1224
       cache-accounting:
-        status: translated-lossy
+        status: translated
         note: >-
-          cache_read_input_tokens maps correctly; cache_creation_input_tokens
-          is hardcoded null because Chat Completions has no cache-write
-          counter, so cache-write billing is invisible.
-        evidence: apis/src/anthropic/wire.rs:200-214; apis/src/anthropic/messages_to_chat_completions/response.rs:285-309; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1074-1094
+          prompt_tokens_details.cached_tokens maps to cache_read_input_tokens
+          and prompt_tokens_details.cache_write_tokens maps to
+          cache_creation_input_tokens on the finite response, message_start,
+          and the terminal message_delta. input_tokens excludes both counts.
+          A counter absent upstream stays null.
+        evidence: apis/src/anthropic/wire.rs:201-251; apis/src/anthropic/messages_to_chat_completions/response.rs:309-333; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:822-838; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1228-1256
       reasoning-content:
         status: translated-lossy
         note: >-
@@ -373,7 +375,7 @@ surfaces:
           without requiring an opt-in. The finite path rejects
           non-string reasoning and non-null `refusal` fields with a 500. A non-null
           streaming `delta.refusal` emits a terminal Anthropic error.
-        evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:991-995; apis/src/anthropic/messages_to_chat_completions/request.rs:1526-1548; apis/src/anthropic/messages_to_chat_completions/request.rs:1674-1702; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:858-882; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1212-1292
+        evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:1041-1045; apis/src/anthropic/messages_to_chat_completions/request.rs:1614-1622; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1287-1345
       request-reasoning-cache-controls:
         status: rejected
         note: >-
@@ -980,15 +982,6 @@ surfaces:
 # a reader does not have to infer the pattern from repeated cells.
 # ---------------------------------------------------------------------------
 cross_surface_gaps:
-  - id: reasoning-and-cache-tokens-vanish
-    affects: [anthropic-messages-to-chat-completions, chat-completions-to-bedrock-converse]
-    summary: >-
-      Both translations surface reasoning text, but neither carries a
-      replayable reasoning signature, so extended-thinking tool loops cannot
-      continue against the native provider API. Anthropic also maps cache
-      reads while omitting the cache-write counter.
-    blocker: https://github.com/praxis-proxy/ai/issues/2555
-
   - id: oversized-body-generic-413
     affects: [anthropic-messages-to-chat-completions, responses-to-chat-completions, chat-completions-to-vertexai-gemini, chat-completions-to-azureai, chat-completions-to-bedrock-converse]
     summary: >-
