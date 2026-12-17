@@ -21,6 +21,10 @@ Usage:
     uv run tests/integration/sdk/openai/test_openai_agentic_guardrail_verdicts.py -s
 
 Set ``PRAXIS_AI_BIN`` to override the binary path.
+
+If the machine-wide uv config is unparseable, run with
+``UV_CONFIG_FILE=/dev/null``; the MCP harness spawns ``uv run`` for the real MCP
+server.
 """
 
 import json
@@ -264,7 +268,6 @@ class Gateway:
     def __init__(self):
         self.state = VerdictState()
         NemoHandler.state = self.state
-        os.environ.setdefault("UV_CONFIG_FILE", "/dev/null")
         self.mcp = McpSdkServer("weather")
         self.model = _start_http(ModelHandler)
         self.nemo = _start_http(NemoHandler)
@@ -314,7 +317,6 @@ def gateway():
 @pytest.fixture(scope="module")
 def unreachable_gateway():
     """A gateway whose screening endpoint refuses connections."""
-    os.environ.setdefault("UV_CONFIG_FILE", "/dev/null")
     mcp = McpSdkServer("weather")
     model = _start_http(ModelHandler)
     port = _free_port()

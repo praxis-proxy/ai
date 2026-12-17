@@ -537,7 +537,8 @@ jobs:
         run: make test-responses-features
 
   # ----------------------------------------------------------------------------
-  # OpenAI Agents SDK function-tool loop over Responses (local scripted backend)
+  # OpenAI Agents SDK function-tool loop over Responses, plus the configured
+  # agentic-loop guardrail verdict suite, both against local scripted services.
   #
   # One required job, not a per-storage/per-SDK-lane matrix: the Agents SDK owns
   # its own compatible `openai` dependency (pinned via PEP 723 in the test), and
@@ -579,6 +580,9 @@ jobs:
 
       - name: Run OpenAI Agents SDK Responses compatibility test
         run: uv run tests/integration/sdk/openai/test_openai_agents_sdk.py -s
+
+      - name: Run agentic-loop guardrail verdict SDK tests
+        run: uv run tests/integration/sdk/openai/test_openai_agentic_guardrail_verdicts.py -s
 
       - name: Run You.com web-search result preservation E2E tests
         run: uv run tests/integration/sdk/test_you_web_search.py -s
