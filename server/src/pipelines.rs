@@ -1085,7 +1085,16 @@ filter_chains:
             "{error}"
         );
         entries.reverse();
-        build(&mut entries).expect("a selected-upstream writer may translate the screened body after the guardrail");
+        build(&mut entries.clone())
+            .expect("a selected-upstream writer may translate the screened body after the guardrail");
+        entries.push(entries[0].clone());
+        let error = build(&mut entries)
+            .err()
+            .expect("a writer between deferred guardrails must fail at startup");
+        assert!(
+            error.to_string().contains("selected-upstream body writer 'ext_proc'"),
+            "{error}"
+        );
     }
 
     #[cfg(feature = "llmd-ext-proc")]

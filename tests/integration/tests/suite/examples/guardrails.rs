@@ -51,6 +51,61 @@ fn model_selection_guardrails_example_defers_redaction_and_blocks_dispatch() {
 }
 
 #[test]
+fn chained_deferred_guardrails_dispatch_the_final_screened_body() {
+    let original = "Alice, ticket 42";
+    for (first_status, after_first, second_status, dispatched) in [
+        ("modified", "[name], ticket 42", "modified", "[name], ticket [id]"),
+        ("modified", "[name], ticket 42", "passed", "[name], ticket 42"),
+        ("passed", original, "modified", "Alice, ticket [id]"),
+    ] {
+        let provider = |status: &str, content: &str| {
+            let verdict = serde_json::json!({"status": status, "content": content});
+            StatefulCapturingBackend::new(vec![(200, verdict.to_string())]).start_with_shutdown()
+        };
+        let first = provider(first_status, after_first);
+        let second = provider(second_status, dispatched);
+        let worker = StatefulCapturingBackend::new(vec![(200, "ok".into())]).start_with_shutdown();
+        let mut config = load_example_config(
+            "model-selection-guardrails.yaml",
+            free_port(),
+            HashMap::from([("127.0.0.1:3000", worker.port()), ("127.0.0.1:3001", first.port())]),
+        );
+        let filters = &mut config.filter_chains[0].filters;
+        let index = filters
+            .iter()
+            .position(|e| e.filter_type == "ai_guardrails")
+            .expect("guardrail fixture");
+        filters[index].name = Some("first".into());
+        let mut next = filters[index].clone();
+        next.name = Some("second".into());
+        next.config["provider"]["endpoint"] = format!("http://127.0.0.1:{}/v1/checks", second.port()).into();
+        filters.insert(index + 1, next);
+        let proxy = start_proxy(&config);
+        let chat = |content: &str| serde_json::json!({"model":"small","messages":[{"role":"user","content":content}]});
+        let (status, response) = http_post(proxy.addr(), "/v1/chat/completions", &chat(original).to_string());
+        assert_eq!(status, 200, "{first_status}/{second_status}: {response}");
+        for (guard, content) in [(&first, original), (&second, after_first)] {
+            let checks = guard.requests();
+            assert_eq!(checks.len(), 1, "each guardrail should screen once");
+            let check: serde_json::Value = serde_json::from_str(&checks[0].body).unwrap();
+            assert_eq!(
+                check["messages"],
+                chat(content)["messages"],
+                "guardrail received the wrong conversation"
+            );
+        }
+        let forwarded = worker.requests();
+        assert_eq!(forwarded.len(), 1, "worker should receive one screened request");
+        let payload: serde_json::Value = serde_json::from_str(&forwarded[0].body).unwrap();
+        assert_eq!(
+            payload,
+            chat(dispatched),
+            "wrong dispatch body for {first_status}/{second_status}"
+        );
+    }
+}
+
+#[test]
 fn deferred_guardrails_provider_error_honors_failure_mode() {
     use praxis_core::config::FailureMode;
 
