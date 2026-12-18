@@ -5,6 +5,7 @@
 
 use std::{collections::HashMap, time::Duration};
 
+use praxis_ai_apis::mcp_session::MAX_LISTING_RESPONSE_BYTES;
 use praxis_core::config::FilterEntry;
 use praxis_filter::{
     FilterError, builtins::http::payload_processing::config_validation::validate_max_body_bytes, has_dot_dot_traversal,
@@ -43,6 +44,9 @@ const MAX_HANDSHAKE_RESPONSE_BYTES_LIMIT: usize = 16 * 1_048_576;
 
 /// Default maximum number of cached `(caller, server)` tool listings.
 const DEFAULT_MAX_DISCOVERY_ENTRIES: usize = 1_024;
+
+/// Default serialized byte budget for cached tool listings (64 MiB).
+const DEFAULT_DISCOVERY_MAX_CACHE_BYTES: usize = 67_108_864;
 
 /// Upper bound on `discovery.max_entries`.
 const MAX_DISCOVERY_ENTRIES_LIMIT: usize = 1_000_000;
@@ -190,9 +194,15 @@ pub(super) struct DiscoveryConfig {
     /// 30 seconds more.
     #[serde(default = "default_discovery_max_age_ms")]
     pub max_age_ms: u64,
-    /// Maximum cached `(caller, server)` tool listings.
+    /// Maximum number of cached `(caller, server)` entries per filter
+    /// instance, including entries for failures with no listing.
     #[serde(default = "default_max_discovery_entries")]
     pub max_entries: usize,
+    /// Total serialized size of cached tool listings per filter instance, in
+    /// bytes. The cache evicts the least recently read listings to stay under
+    /// this cap. Defaults to 64 MiB. Minimum 4 MiB.
+    #[serde(default = "default_discovery_max_cache_bytes")]
+    pub max_cache_bytes: usize,
     /// Response body ceiling for each `tools/list` page, in bytes.
     /// Stateless profile only.
     pub max_response_bytes: Option<usize>,
@@ -202,8 +212,8 @@ pub(super) struct DiscoveryConfig {
     /// Filters run on each discovery subrequest to the server's cluster. Must
     /// not contain `load_balancer`. Stateless profile only.
     pub outbound_filters: Option<Vec<FilterEntry>>,
-    /// Deadline for one request's discovery of every server it needs, in
-    /// milliseconds. Servers are discovered at once.
+    /// Time limit in milliseconds for each background discovery and for a
+    /// request waiting for all the servers it needs.
     #[serde(default = "default_discovery_timeout_ms")]
     pub timeout_ms: u64,
 }
@@ -215,6 +225,8 @@ pub(crate) struct ValidatedDiscovery {
     pub max_age: Duration,
     /// Maximum cached `(caller, server)` tool listings.
     pub max_entries: usize,
+    /// Total serialized byte budget for cached tool listings.
+    pub max_cache_bytes: usize,
     /// Maximum tools one server may list.
     pub max_tools: usize,
     /// Per-server discovery settings, in configuration order; `None` for a
@@ -448,6 +460,11 @@ fn default_max_discovery_entries() -> usize {
     DEFAULT_MAX_DISCOVERY_ENTRIES
 }
 
+/// Default discovery cache byte budget.
+fn default_discovery_max_cache_bytes() -> usize {
+    DEFAULT_DISCOVERY_MAX_CACHE_BYTES
+}
+
 /// Default discovery age.
 fn default_discovery_max_age_ms() -> u64 {
     DEFAULT_DISCOVERY_MAX_AGE_MS
@@ -652,6 +669,7 @@ fn validate_discovery(
     let settings = cfg.discovery.clone().unwrap_or_else(|| DiscoveryConfig {
         max_age_ms: DEFAULT_DISCOVERY_MAX_AGE_MS,
         max_entries: DEFAULT_MAX_DISCOVERY_ENTRIES,
+        max_cache_bytes: DEFAULT_DISCOVERY_MAX_CACHE_BYTES,
         max_response_bytes: None,
         max_tools: DEFAULT_DISCOVERY_MAX_TOOLS,
         outbound_filters: None,
@@ -697,6 +715,7 @@ fn validate_discovery(
     Ok(Some(ValidatedDiscovery {
         max_age: Duration::from_millis(settings.max_age_ms),
         max_entries: settings.max_entries,
+        max_cache_bytes: settings.max_cache_bytes,
         max_tools: settings.max_tools,
         servers,
         stateless,
@@ -740,6 +759,9 @@ fn validate_server_discovery_fields(servers: &[McpServerConfig]) -> Result<(), F
 fn validate_discovery_limits(settings: &DiscoveryConfig) -> Result<(), FilterError> {
     if settings.max_entries == 0 || settings.max_entries > MAX_DISCOVERY_ENTRIES_LIMIT {
         return Err(format!("mcp: discovery.max_entries must be between 1 and {MAX_DISCOVERY_ENTRIES_LIMIT}").into());
+    }
+    if settings.max_cache_bytes < MAX_LISTING_RESPONSE_BYTES {
+        return Err(format!("mcp: discovery.max_cache_bytes must be at least {MAX_LISTING_RESPONSE_BYTES}").into());
     }
     if settings.max_age_ms == 0 {
         return Err("mcp: discovery.max_age_ms must be greater than 0".into());
@@ -1020,6 +1042,28 @@ fn build_catalog_entry(server_index: usize, server: &McpServerConfig, tool: &Too
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_cache_byte_budget_defaults_to_64_mib() {
+        let base = "backend_sessions: {}\nservers:\n  - {name: s, cluster: c, discover: true}\n";
+        for discovery in ["", "discovery: {}\n"] {
+            let cfg = serde_yaml::from_str(&format!("{base}{discovery}")).unwrap();
+            let (validated, _) = build_config(cfg).unwrap();
+            assert_eq!(validated.discovery.unwrap().max_cache_bytes, 67_108_864);
+        }
+    }
+
+    #[test]
+    fn discovery_cache_byte_budget_accepts_4_mib_and_rejects_less() {
+        let base = "backend_sessions: {}\nservers:\n  - {name: s, cluster: c, discover: true}\n";
+        let yaml = format!("{base}discovery: {{max_cache_bytes: 4194304}}");
+        let (validated, _) = build_config(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+        assert_eq!(validated.discovery.unwrap().max_cache_bytes, 4_194_304);
+
+        let yaml = format!("{base}discovery: {{max_cache_bytes: 4194303}}");
+        let error = build_config(serde_yaml::from_str(&yaml).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("discovery.max_cache_bytes"), "{error}");
+    }
 
     #[test]
     fn cache_scope_default_is_public() {
