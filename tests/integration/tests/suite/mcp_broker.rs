@@ -591,6 +591,58 @@ insecure_options:
 }
 
 #[test]
+fn mcp_stateless_concurrent_tools_list_share_one_discovery() {
+    use std::{sync::Barrier, thread, time::Duration};
+
+    use serde_json::{Value, json};
+
+    let backend = start_body_aware_backend(|body| {
+        let request: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(request["method"], "tools/list");
+        // Keep discovery in flight while the other clients reach the broker.
+        thread::sleep(Duration::from_millis(500));
+        let result = json!({
+            "resultType": "complete",
+            "tools": [{"name": "forecast", "inputSchema": {"type": "object"}}],
+            "ttlMs": 300_000,
+            "cacheScope": "public",
+        });
+        (
+            200,
+            json!({"jsonrpc": "2.0", "id": request["id"], "result": result}).to_string(),
+        )
+    });
+    let proxy = start_proxy(&traced_stateless_broker_config(backend.port()));
+
+    let callers_ready = Barrier::new(5);
+    thread::scope(|scope| {
+        for id in 1..=5 {
+            let callers_ready = &callers_ready;
+            let addr = proxy.addr();
+            scope.spawn(move || {
+                let body = stateless_rpc_body(id, "tools/list", None);
+                let request = stateless_post("/mcp", &body, "tools/list", None);
+                callers_ready.wait();
+                let raw = http_send(addr, &request);
+
+                assert_eq!(parse_status(&raw), 200, "tools/list: {raw}");
+                let response: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+                assert_eq!(response["id"], id);
+                assert_eq!(
+                    response["result"]["tools"],
+                    json!([{"name": "weather_forecast", "inputSchema": {"type": "object"}}]),
+                    "tools/list: {response}"
+                );
+            });
+        }
+    });
+
+    let requests = backend.requests();
+    let discoveries = requests.iter().filter(|request| request.method == "POST").count();
+    assert_eq!(discoveries, 1, "the backend should receive one tools/list request");
+}
+
+#[test]
 fn mcp_stateless_tools_list_returns_catalog_with_cache_metadata() {
     let backend_guard = start_backend_with_shutdown("not-reachable-backend");
     let proxy_port = free_port();
