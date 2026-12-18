@@ -226,7 +226,7 @@ Use `make fips-host-check FIPS_HOST_CHECK_ARGS=--require-certified` to require
 an active certificate for the provider builds on the host and in the image.
 The checker matches each build by the version reported by the provider and
 warns about historical or unrecognized builds by default. See the
-[certified-module inventory](https://github.com/praxis-proxy/cargo-fips-check/blob/b55bdc15318b77f1c3f82a1675192852154b9daa/assets/certified-modules.json).
+[certified-module inventory](https://github.com/praxis-proxy/cargo-fips-check/blob/de65a319a9e6408536a094d645578dabb312a8e1/assets/certified-modules.json).
 
 CMVP certificate #4857 covers version `3.0.7-395c1a240fbfffd8` and is historical.
 Active certificate #5573 covers version `3.0.7-cda111b5812c30d4`. Its security
