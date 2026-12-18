@@ -185,7 +185,10 @@ class WorkflowWiringTest(unittest.TestCase):
         self.assertIn(pin, START_ACTION)
         self.assertIn(pin, STOP_ACTION)
         # The fallback gate relies on the ID being published before the
-        # registration wait. Recheck src/index.js and src/aws.js on pin bumps.
+        # registration wait. The action runs dist/index.js: in start(),
+        # setOutput runs before waitForInstanceRunning and
+        # waitForRunnerRegistered. Recheck dist/index.js and src/aws.js on
+        # pin bumps.
 
     def test_every_gpu_workflow_uses_launch_config_and_launch_region(self):
         for name, workflow in self.gpu_workflows().items():
