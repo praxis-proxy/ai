@@ -8,10 +8,12 @@
 
 use std::{collections::BTreeMap, error::Error as _};
 
+use http::StatusCode;
 use serde_json::{Value, json};
 
 use super::{
-    Change, CreateStore, NonEmptyList, Operation, RequestedChunking, ServiceError, UpdateStore,
+    Change, ChunkSizes, CreateStore, DownloadError, FileLookupError, NonEmptyList, Operation, RequestedChunking,
+    ServiceError, SourceFile, UpdateStore, ValidationProblem,
     contracts::{
         AttributeValue, DeleteVectorStoreFileResponse, DeleteVectorStoreResponse, ListVectorStoreFilesResponse,
         ListVectorStoresResponse, VectorStoreFileAttributes, VectorStoreFileContentItem,
@@ -418,4 +420,57 @@ fn backend_errors_retain_their_source_without_displaying_it() {
     };
     assert_eq!(error.source().unwrap().to_string(), "private detail");
     assert!(!error.to_string().contains("private detail"));
+}
+
+#[test]
+fn admission_saves_verified_metadata_and_resolves_chunking() {
+    let source = || SourceFile {
+        id: "file_1".to_owned(),
+        filename: "manual.txt".to_owned(),
+    };
+    let initial = source().into_attachment(None, RequestedChunking::Auto);
+    assert_eq!(initial.file_id, "file_1");
+    assert_eq!(initial.filename, "manual.txt");
+    assert_eq!(initial.attributes, None);
+    assert_eq!(initial.chunking, ChunkSizes::AUTO);
+
+    let sizes = ChunkSizes::new(256, 64).unwrap();
+    let attached = source().into_attachment(Some(BTreeMap::new()), RequestedChunking::Static(sizes));
+    assert_eq!(attached.attributes, Some(BTreeMap::new()));
+    assert_eq!(attached.chunking, sizes);
+}
+
+#[test]
+fn lookup_not_found_identifies_the_original_parameter_by_operation() {
+    assert!(matches!(
+        FileLookupError::NotFound.into_create_error(3),
+        ServiceError::SourceFileNotFound { field } if field == "file_ids[3]"
+    ));
+    assert!(matches!(
+        FileLookupError::NotFound.into_attach_error(),
+        ServiceError::InvalidField { field, problem: ValidationProblem::InvalidValue } if field == "file_id"
+    ));
+}
+
+#[test]
+fn lookup_backend_failures_keep_the_operation_and_private_cause() {
+    let failure = || FileLookupError::Backend("private detail".into());
+    for (error, expected) in [
+        (failure().into_create_error(3), Operation::CreateVectorStore),
+        (failure().into_attach_error(), Operation::CreateVectorStoreFile),
+    ] {
+        assert!(matches!(&error, ServiceError::Backend { operation, .. } if *operation == expected));
+        assert_eq!(error.source().unwrap().to_string(), "private detail");
+        assert!(!error.to_string().contains("private detail"));
+    }
+}
+
+#[test]
+fn missing_download_is_terminal_but_transient_failures_can_retry() {
+    assert!(!DownloadError::Status(StatusCode::NOT_FOUND).is_retryable());
+    assert!(!DownloadError::Status(StatusCode::TEMPORARY_REDIRECT).is_retryable());
+    assert!(DownloadError::Status(StatusCode::TOO_MANY_REQUESTS).is_retryable());
+    assert!(DownloadError::Status(StatusCode::SERVICE_UNAVAILABLE).is_retryable());
+    assert!(DownloadError::Timeout.is_retryable());
+    assert!(DownloadError::Interrupted("early EOF".into()).is_retryable());
 }

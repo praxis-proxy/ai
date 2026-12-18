@@ -12,6 +12,8 @@ pub(crate) mod contracts;
 #[cfg(feature = "openai-vector-stores")]
 mod error;
 #[cfg(feature = "openai-vector-stores")]
+mod files_client;
+#[cfg(feature = "openai-vector-stores")]
 mod ingestion;
 #[cfg(feature = "openai-vector-stores")]
 mod model;
@@ -39,9 +41,11 @@ mod tests;
 #[cfg(feature = "openai-vector-stores")]
 pub use error::{FieldPath, Operation, ServiceError, ServiceResult, ValidationProblem};
 #[cfg(feature = "openai-vector-stores")]
+pub use files_client::{DownloadError, FileLookupError, FilesHttpClient, SourceFile, SourceStream};
+#[cfg(feature = "openai-vector-stores")]
 pub use ingestion::{
-    ChunkError, ChunkResult, Chunker, ContentAssembler, DownloadError, Embedder, EmbeddingError, EmbeddingResult,
-    FileParser, FilesHttpClient, IngestionWorker, ParseError, ParseResult, SourceStream,
+    ChunkError, ChunkResult, Chunker, ContentAssembler, Embedder, EmbeddingError, EmbeddingResult, FileParser,
+    IngestionWorker, ParseError, ParseResult,
 };
 #[cfg(feature = "openai-vector-stores")]
 pub use model::{
@@ -58,8 +62,9 @@ pub use praxis_ai_store::{
         Chunk, ChunkSizes, ComparisonOp, ContentManifest, CursorSide, DependencyError, EmbeddedChunk, EmbeddingProfile,
         EmbeddingVector, ExpirationPolicy, FileCounts, FileId, FileStatus, GenerationKey, IndexError, IndexResult,
         IndexedUsage, IngestionFailure, IngestionFailureCode, IntegerIn, LimitKind, ListOptions, MembershipOp,
-        MembershipValue, Metadata, ModelId, PositiveSeconds, ProfileId, ReportedChunking, SafeClientMessage, Score,
-        SearchFileInfo, SearchScope, StoreStatus, Stream, TokenizerId, VectorIndex, VectorStoreCatalog, VectorStoreId,
+        MembershipValue, Metadata, ModelId, NewAttachment, PositiveSeconds, ProfileId, ReportedChunking,
+        SafeClientMessage, Score, SearchFileInfo, SearchScope, StoreStatus, Stream, TokenizerId, VectorIndex,
+        VectorStoreCatalog, VectorStoreId,
     },
 };
 #[cfg(feature = "openai-vector-stores")]

@@ -32,7 +32,7 @@ pub use search::{
     SearchFileInfo, TokenizerId,
 };
 pub use types::{
-    AttachmentKey, AttachmentState, AttributeValue, Attributes, Change, ChunkSizes, ExpirationPolicy, FileCounts,
-    FileId, FileStatus, GenerationKey, IntegerIn, LeaseToken, ListOptions, Metadata, ReportedChunking, SearchScope,
-    StoreStatus, VectorStoreId,
+    AttachmentKey, AttachmentPolicy, AttachmentState, AttributeValue, Attributes, Change, ChunkSizes, ExpirationPolicy,
+    FileCounts, FileId, FileStatus, GenerationKey, IntegerIn, LeaseToken, ListOptions, Metadata, ReportedChunking,
+    SearchScope, StoreStatus, VectorStoreId,
 };

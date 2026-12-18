@@ -14,13 +14,27 @@ use super::{
 /// Local Vector Stores operations. Each call takes the trusted owner supplied
 /// by the handler. Resources outside the tenant appear missing. All operations
 /// can report [dependency failures](super::ServiceError::Backend).
+///
+/// For [`create`](Self::create) and [`attach`](Self::attach), the service
+/// starts one five-second timeout when it begins checking files. It covers
+/// all Files metadata lookups, including queueing, but not validation or the
+/// catalog transaction. The catalog uses its normal database timeout. The
+/// caller's deadline applies throughout the request.
 #[async_trait]
 pub trait VectorStoreService: Send + Sync {
-    /// Create the store and admit all initial files atomically.
+    /// Verify up to 500 initial IDs with [`get_file`](super::FilesHttpClient::get_file)
+    /// as the caller. Skip lookups and their timeout for an empty list. Keep
+    /// at most 16 lookups in flight per request. Once all succeed, pass the
+    /// verified IDs and filenames in request order to one atomic
+    /// [`create_with_files`](super::VectorStoreCatalog::create_with_files).
     ///
     /// # Errors
     ///
-    /// A rejected source identifies the corresponding `file_ids` element.
+    /// On the first observed lookup error, timeout or cancellation, stop
+    /// dispatching, cancel outstanding lookups and skip the write. Report a
+    /// Files 404 as `SourceFileNotFound` on the original `file_ids[i]` without
+    /// waiting for earlier IDs. Timeouts and other lookup failures are
+    /// backend errors.
     async fn create(&self, owner: &StateOwner, request: CreateStore) -> ServiceResult<StoreInfo>;
 
     /// Retrieve a visible store, including an expired one.
@@ -52,12 +66,16 @@ pub trait VectorStoreService: Send + Sync {
     /// Reports a missing store or a failed visibility change.
     async fn delete(&self, owner: &StateOwner, id: &VectorStoreId) -> ServiceResult<()>;
 
-    /// Admit a file and return its pending membership.
+    /// Verify access with [`get_file`](super::FilesHttpClient::get_file) as
+    /// the caller before passing the returned ID and filename, attributes and
+    /// resolved chunk sizes to [`attach_pending`](super::VectorStoreCatalog::attach_pending).
     ///
     /// # Errors
     ///
-    /// Reports a missing or expired store, an invalid source on `file_id`,
-    /// a capacity limit or a conflict.
+    /// On timeout or client cancellation, cancel the lookup and skip the write.
+    /// A Files 404 is `InvalidField` on `file_id`; timeouts and other lookup
+    /// failures are backend errors. Admission can report a missing or expired
+    /// store, a capacity limit or a conflict.
     async fn attach(
         &self,
         owner: &StateOwner,
@@ -105,7 +123,8 @@ pub trait VectorStoreService: Send + Sync {
     async fn detach(&self, owner: &StateOwner, key: &AttachmentKey) -> ServiceResult<()>;
 
     /// Open the published generation before returning its streaming page.
-    /// If cleanup wins the race to open, resolve the publication again.
+    /// If cleanup wins the race to open, recheck the publication in the
+    /// Vector Stores catalog without calling Files.
     ///
     /// # Errors
     ///

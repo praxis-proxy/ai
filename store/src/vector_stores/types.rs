@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Number;
 
-use super::IngestionFailure;
+use super::{IngestionFailure, PositiveSeconds};
 use crate::SortDirection;
 
 /// Declare distinct opaque identifiers without imposing a backend's encoding.
@@ -121,6 +121,15 @@ pub struct ExpirationPolicy {
     pub days: IntegerIn<1, 365>,
 }
 
+/// Catalog-wide time limits for pending and failed attachments, measured on the catalog clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AttachmentPolicy {
+    /// Time from admission to the ingestion deadline, including queueing, retries and backoff.
+    pub max_ingestion_lifetime: PositiveSeconds,
+    /// Time from terminal failure to automatic detach, including for failures recorded by a late sweep.
+    pub failed_attachment_retention: PositiveSeconds,
+}
+
 /// Effective token limits for a single attachment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChunkSizes {
@@ -220,7 +229,7 @@ pub enum AttachmentState {
         /// Bytes charged for indexed text and embeddings.
         usage_bytes: u64,
     },
-    /// Ingestion failed permanently.
+    /// Ingestion failed permanently. The membership remains visible and occupies a slot until detached.
     Failed {
         /// Failure safe to return to the client.
         last_error: IngestionFailure,

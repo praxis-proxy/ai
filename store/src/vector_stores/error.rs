@@ -5,12 +5,12 @@
 
 use std::{error::Error, num::NonZeroU64};
 
-use super::{FileId, FileStatus};
+use super::FileStatus;
 
 /// Internal cause retained for diagnostics. Never expose this to a client.
 pub type DependencyError = Box<dyn Error + Send + Sync>;
 
-/// Retry delay in whole seconds, always greater than zero.
+/// A finite duration in whole seconds, always greater than zero.
 pub type PositiveSeconds = NonZeroU64;
 
 /// Which cursor failed to resolve.
@@ -44,9 +44,6 @@ pub enum CatalogError {
     /// Membership missing or hidden.
     #[error("attachment not found")]
     AttachmentMissing,
-    /// Source unavailable for admission. The ID identifies the rejected input.
-    #[error("source file unavailable")]
-    SourceMissing(FileId),
     /// A cursor did not resolve in the requested scope.
     #[error("invalid vector store list cursor")]
     InvalidCursor(CursorSide),
@@ -83,7 +80,7 @@ pub enum IngestionFailureCode {
     UnsupportedFile,
     /// Malformed document or source token limit exceeded.
     InvalidFile,
-    /// Permanent or exhausted dependency failure.
+    /// Ingestion timed out or a dependency failed permanently or exhausted retries.
     ServerError,
 }
 
@@ -100,4 +97,12 @@ pub struct IngestionFailure {
     pub code: IngestionFailureCode,
     /// Controlled explanation suitable for the attachment's `last_error`.
     pub message: SafeClientMessage,
+}
+
+impl IngestionFailure {
+    /// Failure recorded by the catalog when a pending attachment reaches its ingestion deadline.
+    pub const TIMEOUT: Self = Self {
+        code: IngestionFailureCode::ServerError,
+        message: SafeClientMessage("Ingestion timed out."),
+    };
 }

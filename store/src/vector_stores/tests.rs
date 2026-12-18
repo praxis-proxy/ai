@@ -3,7 +3,9 @@
 
 //! Boundary checks for shared vector store values.
 
-use super::{ChunkSizes, IntegerIn, ListOptions, Score, VectorStoreId};
+use super::{
+    ChunkSizes, IngestionFailure, IngestionFailureCode, IntegerIn, ListOptions, SafeClientMessage, Score, VectorStoreId,
+};
 use crate::SortDirection;
 
 #[test]
@@ -41,4 +43,13 @@ fn scores_are_finite_and_in_the_closed_unit_interval() {
     for value in [-0.1, 1.1, f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
         assert!(Score::new(value).is_none(), "accepted score {value}");
     }
+}
+
+#[test]
+fn overdue_ingestion_has_a_stable_client_facing_failure() {
+    assert_eq!(IngestionFailure::TIMEOUT.code, IngestionFailureCode::ServerError);
+    assert_eq!(
+        IngestionFailure::TIMEOUT.message,
+        SafeClientMessage("Ingestion timed out.")
+    );
 }

@@ -3,7 +3,7 @@
 
 //! Errors at the handler-facing service boundary.
 
-use super::{CursorSide, DependencyError, FileStatus, LimitKind, PositiveSeconds};
+use super::{CursorSide, DependencyError, FileLookupError, FileStatus, LimitKind, PositiveSeconds};
 
 /// Operation associated with an internal failure.
 pub type Operation = super::routes::VectorStoresOperation;
@@ -57,11 +57,11 @@ pub enum ServiceError {
     /// No attachment is visible at this key.
     #[error("vector store file not found")]
     AttachmentNotFound,
-    /// Missing or inaccessible source. Create and attach have different
-    /// public status codes for this failure.
+    /// Missing or inaccessible initial file on store creation (404).
+    /// A missing source on single-file attach is [`Self::InvalidField`] (400).
     #[error("source file not found")]
     SourceFileNotFound {
-        /// Initial file ID with its index, or the single attachment's `file_id`.
+        /// Original zero-based request path, e.g. `file_ids[3]`.
         field: FieldPath,
     },
     /// A cursor is invalid in the requested scope.
@@ -103,4 +103,35 @@ pub enum ServiceError {
         #[source]
         cause: DependencyError,
     },
+}
+
+impl FileLookupError {
+    /// Map an initial file lookup failure using its request index, not completion order.
+    #[must_use]
+    pub fn into_create_error(self, index: usize) -> ServiceError {
+        match self {
+            Self::NotFound => ServiceError::SourceFileNotFound {
+                field: format!("file_ids[{index}]"),
+            },
+            Self::Backend(cause) => ServiceError::Backend {
+                operation: Operation::CreateVectorStore,
+                cause,
+            },
+        }
+    }
+
+    /// Map a single-file lookup failure without conflating a missing source with a missing store.
+    #[must_use]
+    pub fn into_attach_error(self) -> ServiceError {
+        match self {
+            Self::NotFound => ServiceError::InvalidField {
+                field: "file_id".to_owned(),
+                problem: ValidationProblem::InvalidValue,
+            },
+            Self::Backend(cause) => ServiceError::Backend {
+                operation: Operation::CreateVectorStoreFile,
+                cause,
+            },
+        }
+    }
 }

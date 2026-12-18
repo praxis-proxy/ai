@@ -6,48 +6,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bytes::Bytes;
-use http::StatusCode;
-use praxis_ai_store::StateOwner;
 
 use super::{
-    Chunk, ChunkSizes, ContentManifest, DependencyError, EmbeddingProfile, EmbeddingVector, FileId, IndexError,
-    ServiceError, Stream, TextPart, TokenizerId, VectorIndex, VectorStoreCatalog,
+    Chunk, ChunkSizes, ContentManifest, DependencyError, DownloadError, EmbeddingProfile, EmbeddingVector,
+    FilesHttpClient, IndexError, ServiceError, SourceStream, Stream, TextPart, TokenizerId, VectorIndex,
+    VectorStoreCatalog,
 };
-
-/// Raw bytes from a successful Files content request.
-pub type SourceStream = Stream<Bytes, DownloadError>;
-
-/// Failure opening or consuming a Files download. No HTTP error body is retained.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum DownloadError {
-    /// The request or stream timed out.
-    #[error("file download timed out")]
-    Timeout,
-    /// The body ended before a clean EOF.
-    #[error("file download interrupted")]
-    Interrupted(#[source] DependencyError),
-    /// Non-200 response. Only 429 and 5xx are retryable within the job budget.
-    #[error("file download returned {0}")]
-    Status(StatusCode),
-    /// Other failure issuing the subrequest.
-    #[error("file download failed")]
-    Backend(#[source] DependencyError),
-}
-
-/// Shared client for streaming source files through the filtered Files cluster.
-#[async_trait]
-pub trait FilesHttpClient: Send + Sync {
-    /// GET the file's content with a fresh context for the claim's trusted
-    /// owner. Encode the ID as one path segment and never follow redirects.
-    ///
-    /// # Errors
-    ///
-    /// Only a 200 opens the stream. Propagate subsequent body errors through
-    /// the stream, including when the response has no content length.
-    async fn get_content(&self, owner: &StateOwner, file_id: &FileId) -> Result<SourceStream, DownloadError>;
-}
 
 /// Result of opening or advancing a parser.
 pub type ParseResult<T> = Result<T, ParseError>;
@@ -164,6 +128,9 @@ pub trait ContentAssembler: Send + Sync {
 }
 
 /// Shared dependencies of the worker that ingests claimed attachments.
+/// Download directly with [`FilesHttpClient::get_content`]. A download 404
+/// is terminal, as are other permanent or exhausted download failures. Skip
+/// sealing and report `server_error` for a still-live attachment.
 pub struct IngestionWorker {
     /// Claims, lease renewals and publication.
     pub catalog: Arc<dyn VectorStoreCatalog>,

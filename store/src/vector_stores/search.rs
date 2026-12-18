@@ -113,12 +113,12 @@ impl Score {
     }
 }
 
-/// Current file metadata for a generation eligible at search finalization.
+/// Attachment metadata for a generation eligible at search finalization.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SearchFileInfo {
     /// Public source file identifier.
     pub file_id: FileId,
-    /// Original filename.
+    /// Filename saved at admission, not fetched again during search.
     pub filename: String,
     /// Current attributes of this membership.
     pub attributes: Option<Attributes>,

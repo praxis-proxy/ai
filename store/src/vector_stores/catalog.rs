@@ -20,12 +20,20 @@ use crate::StateOwner;
 
 /// Tenant-scoped vector store catalog. The catalog records the full creating
 /// owner for audit. Resources in another tenant appear missing. Workers claim
-/// jobs and sweep expired stores across tenants.
+/// jobs and sweep stores and attachments across tenants.
 ///
-/// Admission serializes with [source deletion and expiry](crate::FileCatalog).
-/// Lock source rows in ascending file ID order before the store, then recheck
-/// readiness, deadlines, uniqueness and capacity for the whole request.
-/// Reads and publication require a ready, unexpired source.
+/// The service verifies access through the Files API before admission. This
+/// catalog never consults Files or its tables, including during publication,
+/// content reads and search. Source deletion or expiry alone does not hide a
+/// membership or its indexed content; Files requests detach over HTTP.
+///
+/// Admission inserts or locks the store, then checks liveness, capacity for
+/// the whole request and uniqueness per (tenant, store, file). In the same
+/// transaction, save each filename and enqueue ingestion with the resolved
+/// chunk sizes, trusted owner and store profile. Set `ingestion_deadline` to
+/// the attachment's `created_at` plus the configured
+/// [maximum ingestion lifetime](super::AttachmentPolicy::max_ingestion_lifetime).
+/// Queueing, retries and backoff all count toward this deadline.
 ///
 /// The catalog clock determines expiry, even before the sweep. Check the store
 /// deadline before attachment lookup and recheck it under lock before writes.
@@ -37,11 +45,11 @@ use crate::StateOwner;
 #[async_trait]
 pub trait VectorStoreCatalog: Send + Sync {
     /// Atomically create the store, admit all initial files and enqueue their
-    /// ingestion jobs. The first deadline is anchored at creation.
+    /// ingestion jobs. Store expiry is initially anchored at creation.
     ///
     /// # Errors
     ///
-    /// A missing source, capacity limit or conflict aborts the entire create.
+    /// A capacity violation or conflict aborts the entire create.
     #[expect(
         clippy::too_many_arguments,
         reason = "admit the store, pinned profile and initial files in one operation"
@@ -92,12 +100,12 @@ pub trait VectorStoreCatalog: Send + Sync {
     /// Returns `StoreMissing` if the store is absent or already hidden.
     async fn hide_store(&self, owner: &StateOwner, store: &VectorStoreId) -> CatalogResult<()>;
 
-    /// Admit one file and enqueue ingestion with the store's pinned profile.
+    /// Lock the existing store and admit one verified file with its pending job.
     ///
     /// # Errors
     ///
-    /// Rejects missing or expired stores, unavailable sources, duplicate
-    /// memberships and capacity violations.
+    /// Rejects missing or expired stores, duplicate memberships and capacity violations.
+    /// Failed attachments count toward capacity until detached.
     async fn attach_pending(
         &self,
         owner: &StateOwner,
@@ -138,8 +146,9 @@ pub trait VectorStoreCatalog: Send + Sync {
         value: Option<Attributes>,
     ) -> CatalogResult<AttachmentRecord>;
 
-    /// Hide one membership, retire its generations and update aggregates
-    /// and the search revision atomically. Preserve other memberships.
+    /// Atomically hide one membership, cancel pending ingestion, revoke its
+    /// lease, retire its generations and update aggregates and the search
+    /// revision. Preserve the source file and other memberships.
     ///
     /// # Errors
     ///
@@ -147,24 +156,32 @@ pub trait VectorStoreCatalog: Send + Sync {
     async fn hide_attachment(&self, owner: &StateOwner, key: &AttachmentKey) -> CatalogResult<()>;
 
     /// Reserve a fresh generation and lease, retiring any previous attempt
-    /// in the same transaction. Return `None` when no job is due.
+    /// in the same transaction. Only claim before the ingestion deadline and
+    /// cap the lease at that deadline. Return `None` when no job is due.
     ///
     /// # Errors
     ///
     /// Returns a backend error if the reservation fails.
     async fn claim_ingestion(&self, lease_for: Duration) -> CatalogResult<Option<IngestionClaim>>;
 
-    /// Extend a current, unexpired ingestion lease.
+    /// Extend a current, unexpired ingestion lease up to the ingestion deadline.
     ///
     /// # Errors
     ///
     /// Returns `LeaseLost` for an expired or superseded claim.
     async fn renew_ingestion(&self, claim: &IngestionClaim, lease_for: Duration) -> CatalogResult<()>;
 
-    /// Record the outcome once. Publication requires a live membership and
-    /// commits the generation, manifest, counts, usage and revision together.
-    /// Retry and failure retire the attempt. An exact replay succeeds even
-    /// after the lease has been released.
+    /// Record the outcome once. Require the current lease and live attachment
+    /// instance. Neither retry nor publication is allowed at or after the store
+    /// or ingestion deadline, even before a sweep. Publication commits the
+    /// generation, manifest, counts, usage and revision together.
+    ///
+    /// Retry retires the attempt. Any terminal failure, including a timeout,
+    /// atomically ends the job, revokes the lease, retires the generation,
+    /// updates counts and records `last_error` and `detach_at` (failure time
+    /// plus [retention](super::AttachmentPolicy::failed_attachment_retention)).
+    /// An exact replay succeeds even after the lease has been released and
+    /// never resets retention.
     ///
     /// # Errors
     ///
@@ -193,10 +210,10 @@ pub trait VectorStoreCatalog: Send + Sync {
         filter: Option<&AttributeFilter>,
     ) -> CatalogResult<PreparedSearch>;
 
-    /// Recheck publication, source visibility and the scope's filter for the
-    /// supplied hits. Return current file metadata for eligible hits. Only a
-    /// successful finish records activity and resets the deadline, even for
-    /// zero hits. Activity alone leaves the search revision unchanged.
+    /// Recheck membership, publication and the scope's filter for the supplied
+    /// hits. Return the saved filename and current attributes for eligible hits.
+    /// Only a successful finish records activity and resets the deadline, even
+    /// for zero hits. Activity alone leaves the search revision unchanged.
     ///
     /// # Errors
     ///
@@ -217,6 +234,22 @@ pub trait VectorStoreCatalog: Send + Sync {
     ///
     /// Returns a backend error if the sweep fails.
     async fn expire_due_stores(&self, limit: u32) -> CatalogResult<u32>;
+
+    /// Process due attachments earliest deadline first, returning the number
+    /// of transitions up to `limit`. Under the store lock, recheck that the
+    /// store is live and the same attachment instance is still due in the
+    /// expected state. Never fail a completed job or detach a replacement.
+    ///
+    /// At or after `ingestion_deadline`, fail pending jobs (even unclaimed
+    /// ones) with [the timeout failure](super::IngestionFailure::TIMEOUT).
+    /// Retention starts at this transition, not at the missed deadline.
+    /// Failed attachments stay visible in counts and occupy capacity until
+    /// `detach_at` is reached and the sweep applies [detach](Self::hide_attachment).
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if the sweep fails.
+    async fn sweep_due_attachments(&self, limit: u32) -> CatalogResult<u32>;
 
     /// Lease a retired generation for discard, or return `None` if none is due.
     ///

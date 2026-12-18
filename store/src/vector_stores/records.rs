@@ -64,11 +64,13 @@ pub struct StoreRecord {
     pub usage_bytes: u64,
 }
 
-/// Inputs to admission for one source file.
+/// Inputs to admission after the service verifies access through the Files API.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NewAttachment {
     /// Public identifier of the source file.
     pub file_id: FileId,
+    /// Filename returned by Files, saved with this membership for search.
+    pub filename: String,
     /// Initial filterable attributes.
     pub attributes: Option<Attributes>,
     /// Effective chunk sizes pinned for ingestion.
@@ -114,7 +116,7 @@ pub struct RecordPage<T> {
 /// Trusted inputs retained across retries of an ingestion job.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IngestionInput {
-    /// Owner used to retrieve the source from Files.
+    /// Trusted owner for the Files download. Jobs retain no client headers or credentials.
     pub owner: StateOwner,
     /// Membership being indexed.
     pub key: AttachmentKey,
@@ -154,9 +156,9 @@ pub enum IngestionOutcome {
         /// Totals measured by the worker during ingestion.
         manifest: ContentManifest,
     },
-    /// Retire this generation and schedule another attempt after the delay.
+    /// Retire this generation and retry after the delay without extending the ingestion deadline.
     RetryAfter(Duration),
-    /// Retire this generation and record a terminal failure.
+    /// Retire this generation, record the terminal failure and start failure retention.
     Fail(IngestionFailure),
 }
 

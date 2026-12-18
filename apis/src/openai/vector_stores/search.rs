@@ -66,7 +66,7 @@ pub struct SearchRequest {
     pub max_results: IntegerIn<1, 50>,
 }
 
-/// A surviving hit joined with current metadata at search finalization.
+/// A surviving hit joined with the saved filename and current attachment attributes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchMatch {
     /// File information returned by the catalog.
@@ -91,7 +91,8 @@ pub struct SearchPage {
 pub trait Searcher: Send + Sync {
     /// Retrieve and rank candidates in the caller's scope. Retry once on a
     /// revision change, then keep only currently eligible hits. Only successful
-    /// finalization records activity, including for an empty result.
+    /// finalization records activity, including for an empty result. Both
+    /// preparation and finalization use the catalog without calling Files.
     ///
     /// # Errors
     ///

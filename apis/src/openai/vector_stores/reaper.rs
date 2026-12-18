@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Scheduled vector store expiry and retired generation cleanup.
+//! Scheduled store expiry, attachment sweeps and retired generation cleanup.
 
 use std::sync::Arc;
 
 use super::{VectorIndex, VectorStoreCatalog};
 
-/// Scheduled expiry and cleanup dependencies. Expiry runs on every tick,
-/// independently of whether any cleanup claims are available.
+/// On every scheduled tick, call [`VectorStoreCatalog::expire_due_stores`]
+/// then [`VectorStoreCatalog::sweep_due_attachments`], even when no retired
+/// generations await cleanup. Claim and discard retired generations separately.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -20,7 +21,7 @@ use super::{VectorIndex, VectorStoreCatalog};
 /// }
 /// ```
 pub struct Reaper {
-    /// Store expiry, cleanup leases and acknowledgements.
+    /// Store expiry, attachment deadlines, cleanup leases and acknowledgements.
     pub catalog: Arc<dyn VectorStoreCatalog>,
     /// Discard and fence retired generations before acknowledging cleanup.
     pub index: Arc<dyn VectorIndex>,
