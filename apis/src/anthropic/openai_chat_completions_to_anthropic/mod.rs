@@ -3,8 +3,8 @@
 
 //! Provider-selected OpenAI Chat Completions to Anthropic Messages conversion.
 //!
-//! The filter consumes only the trusted profile written by
-//! `intelligent_route` after selecting a candidate. It never infers provider
+//! The filter consumes only the trusted profile and route decision that
+//! `intelligent_route` writes after selecting a candidate. It never infers provider
 //! format from the client model or a client header. The selected profile is
 //! copied into request-scoped metadata before body processing and is the only
 //! source used again by response conversion.
@@ -17,8 +17,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
 use praxis_filter::{
-    BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection,
-    SelectedUpstreamBodyOutcome, parse_filter_config,
+    BodyAccess, BodyMode, CredentialReference, CredentialRequirement, CredentialStrategy, FilterAction, FilterError,
+    HttpFilter, HttpFilterContext, KubernetesSecretReference, Rejection, RouteDecision, SelectedUpstreamBodyOutcome,
+    parse_filter_config,
 };
 pub(crate) use response::{map_stop_reason, total_input_tokens};
 use tracing::warn;
@@ -44,14 +45,6 @@ const ROUTE_PATH: &str = "intelligent_route.path";
 const ROUTE_TARGET_MODEL: &str = "intelligent_route.target_model";
 /// Selected `ExternalModel`'s client-visible name.
 const ROUTE_NAME: &str = "intelligent_route.name";
-/// Selected credential strategy.
-const CREDENTIAL_STRATEGY: &str = "intelligent_route.credential.strategy";
-/// Selected credential Secret name.
-const CREDENTIAL_NAME: &str = "intelligent_route.credential.name";
-/// Selected credential Secret namespace.
-const CREDENTIAL_NAMESPACE: &str = "intelligent_route.credential.namespace";
-/// Selected credential Secret key.
-const CREDENTIAL_KEY: &str = "intelligent_route.credential.key";
 /// Prefix for the request-bound profile fields.
 pub(super) const BOUND_PREFIX: &str = "openai_chat_completions_to_anthropic.bound.";
 /// Request's selected streaming flag.
@@ -82,14 +75,17 @@ struct SelectedProfile {
     target_model: String,
     /// Client-visible `ExternalModel` name.
     candidate_name: String,
-    /// Selected Secret injection strategy.
-    credential_strategy: Option<String>,
-    /// Selected Secret name.
-    credential_name: Option<String>,
-    /// Selected Secret namespace.
-    credential_namespace: Option<String>,
-    /// Selected Secret key.
-    credential_key: Option<String>,
+    /// Credential the provider needs, if any.
+    credential: Option<SelectedCredential>,
+}
+
+/// Credential reference selected with the provider candidate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SelectedCredential {
+    /// Secret entry holding the credential.
+    reference: KubernetesSecretReference,
+    /// How the provider expects the credential to be written.
+    strategy: &'static str,
 }
 
 /// Bounded response bytes retained for one JSON response on one request.
@@ -104,7 +100,8 @@ struct BufferedJsonResponse {
 /// through with their configured path and model.
 ///
 /// The trusted profile is emitted by `intelligent_route`, never inferred from
-/// a request header or model name. The selected Secret is injected later by
+/// a request header or model name. An Anthropic candidate needs an `apikey`
+/// credential, which a later filter sets: `policy`, or the deprecated
 /// `credential_inject`.
 ///
 /// For Anthropic candidates, non-streaming JSON response chunks are retained in
@@ -130,7 +127,7 @@ struct BufferedJsonResponse {
 /// `document` blocks or user text citations that `2026-10-21` rejects.
 ///
 /// Anthropic candidates have the caller's `authorization` and `x-api-key`
-/// removed; `credential_inject` installs the selected provider credential.
+/// removed, so the later filter's provider credential is the only one sent.
 ///
 /// The compatibility contract defaults an omitted token limit to 4096 and
 /// ignores `user` and `seed` after validating their types. An omitted or `null`
@@ -497,7 +494,7 @@ fn selected_profile(ctx: &HttpFilterContext<'_>) -> Result<SelectedProfile, Stri
     let candidate_name = required_metadata(ctx, ROUTE_NAME)?;
     validate_profile_fields(&api_format, &revision, &path, &target_model)?;
     let credential = selected_credential(ctx);
-    validate_profile_credential(&api_format, &credential)?;
+    validate_profile_credential(&api_format, credential.as_ref())?;
     Ok(SelectedProfile {
         stable_id,
         revision,
@@ -505,10 +502,7 @@ fn selected_profile(ctx: &HttpFilterContext<'_>) -> Result<SelectedProfile, Stri
         path,
         target_model,
         candidate_name,
-        credential_strategy: credential.strategy,
-        credential_name: credential.name,
-        credential_namespace: credential.namespace,
-        credential_key: credential.key,
+        credential,
     })
 }
 
@@ -540,40 +534,31 @@ fn validate_profile_fields(api_format: &str, revision: &str, path: &str, target_
     Ok(())
 }
 
-#[derive(Default)]
-/// Secret reference selected with the provider candidate.
-struct SelectedCredential {
-    /// Credential injection strategy.
-    strategy: Option<String>,
-    /// Kubernetes Secret name.
-    name: Option<String>,
-    /// Kubernetes Secret namespace.
-    namespace: Option<String>,
-    /// Kubernetes Secret key.
-    key: Option<String>,
-}
-
-/// Read the selected Secret reference from trusted routing metadata.
-fn selected_credential(ctx: &HttpFilterContext<'_>) -> SelectedCredential {
-    SelectedCredential {
-        strategy: ctx.filter_metadata.get(CREDENTIAL_STRATEGY).map(str::to_owned),
-        name: ctx.filter_metadata.get(CREDENTIAL_NAME).map(str::to_owned),
-        namespace: ctx.filter_metadata.get(CREDENTIAL_NAMESPACE).map(str::to_owned),
-        key: ctx.filter_metadata.get(CREDENTIAL_KEY).map(str::to_owned),
-    }
+/// Read the selected Secret reference from the router's published decision.
+fn selected_credential(ctx: &HttpFilterContext<'_>) -> Option<SelectedCredential> {
+    let CredentialRequirement::Required {
+        reference: CredentialReference::KubernetesSecret(reference),
+        strategy,
+        ..
+    } = ctx.route_decision().map(RouteDecision::credential)?
+    else {
+        return None;
+    };
+    let strategy = match strategy {
+        CredentialStrategy::ApiKey => "apikey",
+        CredentialStrategy::Bearer => "bearer_token",
+        _ => "unsupported",
+    };
+    Some(SelectedCredential {
+        reference: reference.clone(),
+        strategy,
+    })
 }
 
 /// Require the Anthropic credential reference needed for Messages authentication.
-fn validate_profile_credential(api_format: &str, credential: &SelectedCredential) -> Result<(), String> {
-    if api_format == "messages" {
-        if credential.strategy.as_deref() != Some("apikey") {
-            return Err("selected Anthropic provider has no supported API-key credential strategy".to_owned());
-        }
-        for value in [&credential.name, &credential.namespace, &credential.key] {
-            if value.as_deref().is_none_or(str::is_empty) {
-                return Err("selected Anthropic provider has an incomplete credential reference".to_owned());
-            }
-        }
+fn validate_profile_credential(api_format: &str, credential: Option<&SelectedCredential>) -> Result<(), String> {
+    if api_format == "messages" && credential.is_none_or(|credential| credential.strategy != "apikey") {
+        return Err("selected Anthropic provider has no supported API-key credential strategy".to_owned());
     }
     Ok(())
 }
@@ -589,6 +574,8 @@ fn required_metadata(ctx: &HttpFilterContext<'_>, key: &str) -> Result<String, S
 
 /// Return the profile fields stored under the immutable request-bound prefix.
 fn profile_metadata(profile: &SelectedProfile) -> [(&'static str, &str); 10] {
+    let credential = profile.credential.as_ref();
+    let reference = credential.map(|credential| &credential.reference);
     [
         ("stable_id", profile.stable_id.as_str()),
         ("revision", profile.revision.as_str()),
@@ -598,14 +585,14 @@ fn profile_metadata(profile: &SelectedProfile) -> [(&'static str, &str); 10] {
         ("candidate_name", profile.candidate_name.as_str()),
         (
             "credential_strategy",
-            profile.credential_strategy.as_deref().unwrap_or(""),
+            credential.map_or("", |credential| credential.strategy),
         ),
-        ("credential_name", profile.credential_name.as_deref().unwrap_or("")),
+        ("credential_name", reference.map_or("", KubernetesSecretReference::name)),
         (
             "credential_namespace",
-            profile.credential_namespace.as_deref().unwrap_or(""),
+            reference.map_or("", KubernetesSecretReference::namespace),
         ),
-        ("credential_key", profile.credential_key.as_deref().unwrap_or("")),
+        ("credential_key", reference.map_or("", KubernetesSecretReference::key)),
     ]
 }
 
