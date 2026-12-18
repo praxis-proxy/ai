@@ -1,0 +1,31 @@
+# Provider credential policy for provider-route.yaml.
+#
+# Each mapping row pairs a Secret that `provider_route` may name with the
+# mounted key and the only clusters that key may reach.
+
+secrets:
+  providers:
+    mounts: { kind: file, base_dir: /run/secrets/provider-credentials }
+  values:
+    openai_key: { provider: mounts, ref: openai-provider/token }
+    anthropic_key: { provider: mounts, ref: anthropic-provider/api-key }
+
+global:
+  assertions:
+    request:
+      credential:
+        mapping:
+          - ref: { kubernetes_secret: { name: openai-provider, namespace: grid-demo, key: token } }
+            secret: openai_key
+            clusters: [mock-backend]
+            present: bearer
+          - ref: { kubernetes_secret: { name: anthropic-provider, namespace: grid-demo, key: api-key } }
+            secret: anthropic_key
+            clusters: [mock-backend]
+            present: { api_key: x-api-key }
+
+routes:
+  - llm: "*"
+    assertions:
+      request:
+        credential: { allow: [openai_key, anthropic_key] }

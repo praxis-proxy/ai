@@ -100,6 +100,41 @@ pub(crate) mod test_utils {
     /// Deterministic ID generator for tests (seed=0).
     static TEST_ID_GENERATOR: LazyLock<IdGenerator> = LazyLock::new(|| IdGenerator::with_seed(0));
 
+    /// Capture all tracing levels without a formatter's callsite filtering.
+    /// Keep another dispatcher alive so parallel callsite registration consults
+    /// the capture dispatcher instead of another test thread's default.
+    pub(crate) fn capture_log_output(run: impl FnOnce()) -> String {
+        use std::fmt::Write as _;
+
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        struct Capture(std::sync::Arc<std::sync::Mutex<String>>);
+        struct Fields<'a>(&'a mut String);
+
+        impl tracing::field::Visit for Fields<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                write!(self.0, " {}={value:?}", field.name()).expect("write to a string");
+            }
+        }
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+            fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+                let mut line = event.metadata().level().to_string();
+                event.record(&mut Fields(&mut line));
+                let mut output = self.0.lock().expect("capture lock");
+                output.push_str(&line);
+                output.push('\n');
+            }
+        }
+
+        let interest_guard = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let output = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let subscriber = tracing_subscriber::registry().with(Capture(std::sync::Arc::clone(&output)));
+        tracing::subscriber::with_default(subscriber, run);
+        drop(interest_guard);
+        std::mem::take(&mut *output.lock().expect("capture lock"))
+    }
+
     /// Record the response hook's metrics on whichever thread polls it.
     pub(crate) async fn record_response_metrics(
         filter: &dyn praxis_filter::HttpFilter,
@@ -124,6 +159,33 @@ pub(crate) mod test_utils {
             uri: path.parse::<Uri>().expect("invalid URI in test"),
             headers: HeaderMap::new(),
         }
+    }
+
+    /// Assert that the published decision names the same credential as the
+    /// legacy metadata `credential_inject` reads.
+    pub(crate) fn assert_decision_matches_legacy_credential(ctx: &HttpFilterContext<'_>) {
+        use praxis_filter::{CredentialReference, CredentialRequirement, CredentialStrategy};
+
+        let decision = ctx.route_decision().expect("a published decision");
+        let typed = match decision.credential() {
+            CredentialRequirement::NotRequired => [None; 4],
+            CredentialRequirement::Required {
+                reference: CredentialReference::KubernetesSecret(secret),
+                strategy,
+                ..
+            } => {
+                let strategy = match strategy {
+                    CredentialStrategy::ApiKey => "apikey",
+                    CredentialStrategy::Bearer => "bearer_token",
+                    _ => "unknown",
+                };
+                [strategy, secret.name(), secret.namespace(), secret.key()].map(Some)
+            },
+            _ => [Some("unknown"); 4],
+        };
+        let legacy = ["strategy", "name", "namespace", "key"]
+            .map(|key| ctx.filter_metadata.get(&format!("intelligent_route.credential.{key}")));
+        assert_eq!(typed, legacy, "the decision and the legacy metadata must agree");
     }
 
     /// Build a minimal filter context for unit tests.
@@ -168,6 +230,7 @@ pub(crate) mod test_utils {
             filter_results: std::collections::HashMap::new(),
             filter_state: std::collections::HashMap::new(),
             health_registry: None,
+            job_handle: None,
             id_generator: &TEST_ID_GENERATOR,
             kv_stores: None,
             session_stores: None,

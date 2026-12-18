@@ -38,8 +38,8 @@ use super::{
     },
     http_server::{RecordingBody, RecordingHandler, RecordingHttpServer, ResponseDelivery, observe_response_delivery},
     replay::{
-        build_replay_config_with_aliases, load_and_validate_config_source, send_recorded_request_with_header,
-        validate_expectation, validate_scenario_requests,
+        ReplayPorts, build_replay_config_with_aliases, load_and_validate_config_source, replay_policy_dir,
+        send_recorded_request_with_header, validate_expectation, validate_scenario_requests,
     },
     sanitize::{sanitize_fixture_preserving_structure, validate_commit_safe_with_rules_and_credentials},
     schema::{
@@ -348,6 +348,7 @@ pub(super) async fn record_live(
     let config_source = load_and_validate_config_source(&bound)?;
     let client = build_scenario_client()?;
     let expected_turns = bound.turns.len();
+    let policy_dir = replay_policy_dir()?;
 
     // Provider and model provenance must outlive the target moved into the
     // recorder. Credentials remain solely in the moved outbound HeaderMap.
@@ -359,10 +360,13 @@ pub(super) async fn record_live(
     let listener_port = listener.port();
     let config = match build_replay_config_with_aliases(
         &config_source,
-        listener_port,
+        ReplayPorts {
+            listener: listener_port,
+            backend: recorder.addr().port(),
+        },
         &bound.upstream_authority,
         &bound.replay_upstream_aliases,
-        recorder.addr().port(),
+        policy_dir.path(),
     ) {
         Ok(config) => config,
         Err(error) => {

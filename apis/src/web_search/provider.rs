@@ -651,6 +651,11 @@ impl SearchClient {
     ///
     /// Borrow the executor and box its future in a synchronous frame so
     /// constructing the box needs only the callout arguments and future.
+    #[expect(clippy::allow_attributes, reason = "the lint fires on some targets only")]
+    #[allow(
+        clippy::large_stack_frames,
+        reason = "the executor future is built here before it is boxed; it crosses the threshold on Linux only"
+    )]
     fn dispatch_callout<'call>(
         executor: &'call FilteredSubrequestExecutor,
         outbound: &'call Arc<FilterPipeline>,

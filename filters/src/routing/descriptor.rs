@@ -13,13 +13,18 @@
 use std::{collections::HashSet, sync::Arc};
 
 use praxis_ai_apis::hash::{self, Sha256};
-use praxis_filter::FilterError;
+use praxis_filter::{
+    CredentialReference, CredentialRequirement, CredentialStrategy, FilterError, RouteDecision, RouteDecisionError,
+};
 use serde::Deserialize;
 
-use super::metadata::{CandidateCredential, is_supported_strategy};
+use super::metadata::{CandidateCredential, STRATEGY_APIKEY, STRATEGY_BEARER_TOKEN};
 
 /// Maximum number of route candidates.
 const MAX_CANDIDATES: usize = 1024;
+
+/// Router name the candidates' decisions carry.
+pub(crate) const INTELLIGENT_ROUTE: &str = "intelligent_route";
 
 /// Maximum length for identifier strings.
 const MAX_NAME_LEN: usize = 256;
@@ -196,6 +201,9 @@ pub(crate) struct RouteCandidate {
     /// Optional final-hop credential reference.
     pub credential: Option<CandidateCredential>,
 
+    /// The decision published when this candidate is selected.
+    pub decision: RouteDecision,
+
     /// Whether this candidate is fresh. Preserved from overlay/static config;
     /// the configuration producer owns freshness ordering.
     #[cfg_attr(
@@ -325,7 +333,7 @@ fn validate_candidates_with_empty(
         validate_name(&format!("candidates[{i}].name"), &c.name)?;
         validate_name(&format!("candidates[{i}].site"), &c.site)?;
         validate_name(&format!("candidates[{i}].cluster"), &c.cluster)?;
-        validate_credential(i, c.credential.as_ref())?;
+        let requirement = credential_requirement(&format!("routing: candidates[{i}]"), c.credential.as_ref())?;
 
         if !seen.insert((c.kind, c.name.clone(), c.site.clone(), c.cluster.clone())) {
             return Err(format!(
@@ -339,10 +347,13 @@ fn validate_candidates_with_empty(
         }
 
         let stable_id = default_stable_id(c.kind, &c.name, &c.site, &c.cluster);
+        let decision = RouteDecision::new(INTELLIGENT_ROUTE, &c.cluster, &stable_id, requirement)
+            .map_err(|error| FilterError::from(format!("routing: candidates[{i}]: {error}")))?;
         candidates.push(RouteCandidate {
             admission_state: AdmissionState::default(),
             cluster: Arc::from(c.cluster.as_str()),
             credential: c.credential,
+            decision,
             fresh: c.fresh,
             kind: c.kind,
             name: Arc::from(c.name.as_str()),
@@ -359,26 +370,38 @@ fn validate_candidates_with_empty(
     Ok(candidates)
 }
 
-/// Validate credential reference fields on a candidate entry.
-fn validate_credential(index: usize, credential: Option<&CandidateCredential>) -> Result<(), FilterError> {
+/// The typed form of a configured credential reference.
+///
+/// `owner` starts every error, so it names the entry being loaded.
+///
+/// # Errors
+///
+/// Returns [`FilterError`] if the strategy is unsupported or a `secretRef`
+/// field is not a name Kubernetes accepts.
+pub(crate) fn credential_requirement(
+    owner: &str,
+    credential: Option<&CandidateCredential>,
+) -> Result<CredentialRequirement, FilterError> {
     let Some(credential) = credential else {
-        return Ok(());
+        return Ok(CredentialRequirement::NotRequired);
     };
-    if !is_supported_strategy(&credential.strategy) {
-        return Err(format!("routing: candidates[{index}].credential.strategy is unsupported").into());
-    }
-    validate_name(
-        &format!("candidates[{index}].credential.secretRef.name"),
-        &credential.secret_ref.name,
-    )?;
-    validate_name(
-        &format!("candidates[{index}].credential.secretRef.namespace"),
-        &credential.secret_ref.namespace,
-    )?;
-    validate_name(
-        &format!("candidates[{index}].credential.secretRef.key"),
-        &credential.secret_ref.key,
-    )
+    let strategy = match credential.strategy.as_str() {
+        STRATEGY_APIKEY => CredentialStrategy::ApiKey,
+        STRATEGY_BEARER_TOKEN => CredentialStrategy::Bearer,
+        _ => return Err(format!("{owner}.credential.strategy is unsupported").into()),
+    };
+    let secret = &credential.secret_ref;
+    let reference =
+        CredentialReference::kubernetes_secret(&secret.name, &secret.namespace, &secret.key).map_err(|error| {
+            let field = match error {
+                RouteDecisionError::InvalidField { field } => format!(".{field}"),
+                _ => String::new(),
+            };
+            FilterError::from(format!(
+                "{owner}.credential.secretRef{field} is not a name Kubernetes accepts"
+            ))
+        })?;
+    Ok(CredentialRequirement::required(reference, strategy))
 }
 
 /// Validate the promoted model header name.
@@ -408,6 +431,19 @@ pub(crate) fn validate_name(field: &str, value: &str) -> Result<(), FilterError>
         return Err(format!("routing: {field} must be 1-{MAX_NAME_LEN} non-blank characters").into());
     }
     Ok(())
+}
+
+/// A decision for `candidate` in `cluster` that needs no credential.
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "tests pass valid names")]
+pub(crate) fn uncredentialed_decision(cluster: &str, candidate: &str) -> RouteDecision {
+    RouteDecision::new(
+        INTELLIGENT_ROUTE,
+        cluster,
+        candidate,
+        CredentialRequirement::NotRequired,
+    )
+    .expect("test names are valid")
 }
 
 // -----------------------------------------------------------------------------
@@ -673,6 +709,30 @@ mod tests {
                     "error must name the invalid field {field}: {err}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn credential_secret_ref_must_be_a_kubernetes_name() {
+        for (name, namespace, key, field) in [
+            ("OpenAI_Provider", "grid-system", "token", "name"),
+            ("provider-token", "grid.system", "token", "namespace"),
+            ("provider-token", "grid-system", "..token", "key"),
+        ] {
+            let mut entry = candidate("inference_model", "llama", "site-a", "c1");
+            entry.credential = Some(CandidateCredential {
+                strategy: STRATEGY_BEARER_TOKEN.to_owned(),
+                secret_ref: CredentialRef {
+                    name: name.to_owned(),
+                    namespace: namespace.to_owned(),
+                    key: key.to_owned(),
+                },
+            });
+            let error = validate_candidates(vec![entry]).expect_err("Kubernetes would refuse the name");
+            assert_eq!(
+                error.to_string(),
+                format!("routing: candidates[0].credential.secretRef.{field} is not a name Kubernetes accepts")
+            );
         }
     }
 
