@@ -127,6 +127,7 @@ The manifest declares **130 features** across **13 scopes**, linked to **99 scen
 | `openai_chat_completions_to_vertexai_gemini` | `vertex.gemini.response.schema_complete` | `synthetic_only` | `vertex/invalid-content` | `synthetic`: `synthetic_only` |
 | `openai_chat_completions_to_vertexai_gemini` | `vertex.gemini.response.fallback_id` | `synthetic_only` | `vertex/fallback-response-id` | `synthetic`: `synthetic_only` |
 | `openai_chat_completions_to_vertexai_gemini` | `vertex.gemini.response.cached_usage` | `synthetic_only` | `vertex/cached-usage` | `synthetic`: `synthetic_only` |
+| `openai_chat_completions_to_vertexai_gemini` | `vertex.gemini.response.prompt_block` | `synthetic_only` | `vertex/prompt-block` | `synthetic`: `synthetic_only` |
 | `openai_chat_completions_to_vertexai_gemini` | `vertex.gemini.response.reasoning_usage` | `synthetic_only` | `vertex/thought-usage` | `synthetic`: `synthetic_only` |
 | `openai_chat_completions_to_vertexai_gemini` | `vertex.gemini.streaming.candidate_limit` | `synthetic_only` | `vertex/bounded-stream-limits` | `synthetic`: `synthetic_only` |
 | `openai_chat_completions_to_vertexai_gemini` | `vertex.gemini.streaming.tool_slot_limit` | `synthetic_only` | `vertex/bounded-stream-limits` | `synthetic`: `synthetic_only` |

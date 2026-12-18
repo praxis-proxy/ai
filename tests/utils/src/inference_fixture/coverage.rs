@@ -1335,6 +1335,7 @@ mod tests {
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
+                vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["messages_to_chat_completions"],
                 vec!["anthropic_messages_to_vertexai_anthropic"],
                 vec!["anthropic_messages_to_vertexai_anthropic"],
@@ -1502,6 +1503,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
             ]
         );
         assert_eq!(report.features_total, 130, "manifest feature inventory count");
@@ -1608,6 +1610,7 @@ mod tests {
                 "vertex/fallback-response-id",
                 "vertex/invalid-content",
                 "vertex/no-argument-tool-call",
+                "vertex/prompt-block",
                 "vertex/thought-usage",
             ]
         );
@@ -2059,6 +2062,10 @@ mod tests {
                 (
                     &"vertex.gemini.response.cached_usage".to_owned(),
                     &vec!["vertex/cached-usage".to_owned()]
+                ),
+                (
+                    &"vertex.gemini.response.prompt_block".to_owned(),
+                    &vec!["vertex/prompt-block".to_owned()]
                 ),
                 (
                     &"vertex.gemini.response.reasoning_usage".to_owned(),
