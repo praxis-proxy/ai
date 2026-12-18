@@ -321,6 +321,24 @@ async fn sse_empty_body_response_rejected_502() {
         unreachable!("expected Reject, got Continue");
     };
     assert_eq!(rejection.status, 502);
+    assert!(
+        rejection
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("content-type") && value == "application/json")
+    );
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "error": {
+                "message": "Anthropic provider stream ended before delivering any content. Ask your platform administrator to verify that the upstream is configured for Anthropic Messages-format streaming.",
+                "type": "server_error",
+                "code": "internal_error",
+                "param": null,
+            }
+        })
+    );
 }
 
 fn filter(yaml: &str) -> Box<dyn HttpFilter> {

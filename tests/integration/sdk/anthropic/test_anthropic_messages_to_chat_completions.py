@@ -2109,10 +2109,10 @@ class TestStreamingResponseValidation:
         error = excinfo.value
         assert error.body.get("type") == "error", "error envelope type must be error"
         assert error.body.get("error", {}).get("type") == "api_error", "error envelope error type must be api_error"
-        assert error.body.get("error", {}).get("message") == (
-            "upstream response could not be transformed. Ask your platform"
-            " administrator to check whether the Chat Completions backend"
-            " returns valid streaming choices and tool calls."
+        assert (
+            error.body.get("error", {}).get("message")
+            == "upstream response could not be transformed. Ask your platform administrator to check "
+            "whether the Chat Completions backend returns valid streaming choices and tool calls."
         ), "error message must report the failed transformation"
         assert not any(event.type == "message_stop" for event in events), "aborted stream must not emit message_stop"
         assert not any(
@@ -2188,7 +2188,6 @@ class TestStreamingResponseValidation:
             "the error must be exercised through a forwarded streaming request"
         )
 
-
     def test_empty_stream_response_emits_error(self, anthropic_client):
         RecordingBackend.bodies.clear()
         RecordingBackend.empty_stream_response_once = True
@@ -2221,13 +2220,15 @@ class TestStreamingResponseValidation:
         RecordingBackend.eof_without_done_stream_once = True
         events = []
         try:
-            with pytest.raises(APIStatusError) as excinfo:
-                with anthropic_client.messages.stream(
+            with (
+                pytest.raises(APIStatusError) as excinfo,
+                anthropic_client.messages.stream(
                     model=MODEL,
                     max_tokens=64,
                     messages=[{"role": "user", "content": "Hi"}],
-                ) as stream:
-                    events.extend(stream)
+                ) as stream,
+            ):
+                events.extend(stream)
         finally:
             RecordingBackend.eof_without_done_stream_once = False
 

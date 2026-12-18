@@ -823,7 +823,7 @@ class TestVertexGeminiChatCompletions:
         error = exc_info.value
         assert error.status_code == 429, "upstream 429 must surface with its status preserved"
         assert error.body["message"] == "Quota exceeded by fake Vertex backend", "error body must carry the upstream message"
-        assert error.body["type"] == "server_error", "error envelope type must be server_error"
+        assert error.body["type"] == "rate_limit_error", "upstream 429 must use the shared rate-limit category"
         request_body = json.loads(FakeVertexGeminiHandler.last_request_body)
         assert request_body["contents"] == [
             {"role": "user", "parts": [{"text": "Trigger upstream error"}]}
@@ -985,7 +985,7 @@ class TestVertexGeminiChatCompletions:
 
         assert exc_info.value.status_code == 502, "empty SSE stream must produce 502"
         assert "upstream stream ended before delivering any content" in (
-            exc_info.value.body.get("error", {}).get("message", "")
+            exc_info.value.body.get("message", "")
         ), "error message should describe the empty response"
 
     def test_invalid_include_usage_is_rejected(self, openai_client: OpenAI) -> None:
@@ -1171,4 +1171,4 @@ class TestVertexGeminiChatCompletions:
 
 
 if __name__ == "__main__":
-    pytest.main([__file__, *sys.argv[1:]])
+    sys.exit(pytest.main([__file__, *sys.argv[1:]]))
