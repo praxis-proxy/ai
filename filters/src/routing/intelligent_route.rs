@@ -34,11 +34,14 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use http::{HeaderName, HeaderValue};
 use praxis_ai_apis::RecordAiMetadata as _;
-use praxis_filter::{FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection, parse_filter_config};
+use praxis_filter::{
+    CredentialRequirement, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection, RouteDecision,
+    RouteDecisionPublisher, parse_filter_config,
+};
 use serde::Deserialize;
 
 use super::{
-    descriptor::{self, AdmissionState, CandidateConfig, CapabilityKind, RouteCandidate},
+    descriptor::{self, AdmissionState, CandidateConfig, CapabilityKind, INTELLIGENT_ROUTE, RouteCandidate},
     metadata::{
         OVERLAY_REVISION_HEADER, PROVIDER_HOP_REQUEST_ID_HEADER, ROUTE_ADMISSION_STATE, ROUTE_API_FORMAT,
         ROUTE_CANDIDATE_COUNT, ROUTE_CLUSTER, ROUTE_KIND, ROUTE_LOCAL_SITE, ROUTE_NAME, ROUTE_OUTCOME,
@@ -431,6 +434,12 @@ enum AffinityOutcome<'a> {
 /// `admission_state=none` is never eligible. `existing_only` is eligible only
 /// through an already-bound session affinity entry.
 ///
+/// **Route decision:** a selection also publishes a typed decision: the
+/// cluster, the candidate's stable ID, the credential it needs and the
+/// overlay revision. A `policy` filter placed after this one can bind that
+/// credential. A preserved cluster publishes nothing; a management path
+/// publishes a decision that needs no credential.
+///
 /// **Metadata:** every request leaves `intelligent_route.outcome` in the
 /// in-process filter metadata: `routed`, `reused`, `no_candidate`, `invalid`,
 /// `skipped`, `management`, or `preserved`. When a capability lookup happened,
@@ -578,8 +587,11 @@ pub struct IntelligentRouteFilter {
     model_header: HeaderName,
     /// Management/discovery path prefixes that bypass model resolution.
     skip_paths: Vec<Arc<str>>,
-    /// Cluster that serves skipped management paths (None = leave untouched).
-    management_cluster: Option<Arc<str>>,
+    /// Decision for skipped management paths (None = leave the cluster
+    /// untouched).
+    management_decision: Option<RouteDecision>,
+    /// Publishes the selected candidate's decision.
+    publisher: RouteDecisionPublisher,
     /// Watcher handle for overlay hot reload (None in static mode).
     _reload_handle: Option<OverlayReloadHandle>,
     /// In-memory session affinity (None when disabled).
@@ -636,7 +648,7 @@ impl IntelligentRouteFilter {
         let mut cfg: IntelligentRouteConfig = parse_filter_config("intelligent_route", config)?;
         let model_header = descriptor::validate_model_header(&cfg.model_header)?;
         let skip_paths = validate_skip_paths(&cfg.skip_paths)?;
-        let management_cluster = validate_management_cluster(cfg.management_cluster.as_deref(), &skip_paths)?;
+        let management_decision = management_decision(cfg.management_cluster.as_deref(), &skip_paths)?;
         let allowed_clusters = validate_clusters(cfg.clusters.take())?;
         let static_mode = cfg.candidates.is_some();
         let snapshot_gauge = Arc::new(metrics::SnapshotOwner::new());
@@ -644,7 +656,7 @@ impl IntelligentRouteFilter {
         let reported_clusters = reported_clusters(
             allowed_clusters.as_deref(),
             static_mode.then(|| snapshot.load()),
-            management_cluster.as_deref(),
+            management_decision.as_ref().map(RouteDecision::cluster),
         );
         let session_affinity = build_session_affinity(cfg.session_affinity)?;
         let provider_hop_clusters = validate_provider_hop_clusters(cfg.provider_hop_clusters)?;
@@ -652,7 +664,8 @@ impl IntelligentRouteFilter {
         Ok(Box::new(Self {
             model_header,
             skip_paths,
-            management_cluster,
+            management_decision,
+            publisher: RouteDecisionPublisher::new(),
             _reload_handle: reload_handle,
             provider_hop_clusters,
             session_affinity,
@@ -674,26 +687,29 @@ impl IntelligentRouteFilter {
     /// one is configured. A cluster already chosen by an earlier filter is
     /// preserved (never overwritten), matching the non-management path. Returns
     /// `None` for non-management paths, which continue to model resolution.
-    fn try_management_skip(&self, ctx: &mut HttpFilterContext<'_>) -> Option<FilterAction> {
+    ///
+    /// The management cluster is published as a decision that needs no
+    /// credential.
+    fn try_management_skip(&self, ctx: &mut HttpFilterContext<'_>) -> Result<Option<FilterAction>, FilterError> {
         let path = ctx.rewritten_path.as_deref().unwrap_or_else(|| ctx.request.uri.path());
         if !path_is_management(path, &self.skip_paths) {
-            return None;
+            return Ok(None);
         }
         if ctx.cluster.is_some() {
             tracing::debug!(path = %path, "intelligent_route: management path but cluster already set; preserving");
-            return Some(FilterAction::Continue);
+            return Ok(Some(FilterAction::Continue));
         }
-        if let Some(cluster) = &self.management_cluster {
-            ctx.cluster = Some(Arc::clone(cluster));
+        if let Some(decision) = &self.management_decision {
             tracing::debug!(
                 path = %path,
-                cluster = %cluster,
+                cluster = decision.cluster(),
                 "intelligent_route: management path; routing to management_cluster"
             );
+            self.publisher.publish(ctx, decision.clone())?;
         } else {
             tracing::debug!(path = %path, "intelligent_route: management path; skipping model resolution");
         }
-        Some(FilterAction::Continue)
+        Ok(Some(FilterAction::Continue))
     }
 
     /// Core routing path: session affinity lookup, admission filtering,
@@ -716,6 +732,7 @@ impl IntelligentRouteFilter {
             name,
         );
         if let AffinityOutcome::Reused(c) = outcome {
+            self.publisher.publish(ctx, c.decision.clone())?;
             record_outcome(ctx, DecisionOutcome::Reused, Some(kind));
             metrics::record_session_event(SessionEvent::Reused);
             return apply_reused(
@@ -735,6 +752,7 @@ impl IntelligentRouteFilter {
             record_outcome(ctx, DecisionOutcome::NoCandidate, Some(kind));
             return Ok(FilterAction::Reject(Rejection::status(404)));
         };
+        self.publisher.publish(ctx, c.decision.clone())?;
         record_outcome(ctx, DecisionOutcome::Routed, Some(kind));
         metrics::record_selected(c, snap.selection_mode);
         apply_route(
@@ -943,15 +961,15 @@ fn validate_provider_hop_clusters(clusters: Vec<String>) -> Result<BTreeSet<Stri
     Ok(validated)
 }
 
-/// Validate the optional management-path cluster.
+/// Build the decision for the optional management-path cluster.
 ///
 /// A `management_cluster` routes skipped paths to a backend directly, so it is
 /// only meaningful alongside a non-empty `skip_paths`. The cluster name is
 /// validated like any other cluster reference.
-fn validate_management_cluster(
+fn management_decision(
     management_cluster: Option<&str>,
     skip_paths: &[Arc<str>],
-) -> Result<Option<Arc<str>>, FilterError> {
+) -> Result<Option<RouteDecision>, FilterError> {
     let Some(cluster) = management_cluster else {
         return Ok(None);
     };
@@ -959,7 +977,14 @@ fn validate_management_cluster(
     if skip_paths.is_empty() {
         return Err("intelligent_route: management_cluster requires a non-empty skip_paths".into());
     }
-    Ok(Some(Arc::from(cluster)))
+    RouteDecision::new(
+        INTELLIGENT_ROUTE,
+        cluster,
+        "management",
+        CredentialRequirement::NotRequired,
+    )
+    .map(Some)
+    .map_err(|error| format!("intelligent_route: management_cluster: {error}").into())
 }
 
 /// Validate, normalize, and deduplicate the management-path skip prefixes.
@@ -1034,6 +1059,10 @@ impl HttpFilter for IntelligentRouteFilter {
         "intelligent_route"
     }
 
+    fn route_decision_publisher(&self) -> Option<&RouteDecisionPublisher> {
+        Some(&self.publisher)
+    }
+
     /// `intelligent_route` selects `ctx.cluster` from configured candidates.
     ///
     /// Returning `true` here tells the Praxis pipeline validator that this
@@ -1076,7 +1105,7 @@ impl HttpFilter for IntelligentRouteFilter {
             .push(HeaderName::from_static(OVERLAY_REVISION_HEADER));
 
         // Management and discovery endpoints bypass model resolution entirely.
-        if let Some(action) = self.try_management_skip(ctx) {
+        if let Some(action) = self.try_management_skip(ctx)? {
             record_outcome(ctx, DecisionOutcome::Management, None);
             return Ok(action);
         }
@@ -1091,7 +1120,7 @@ impl HttpFilter for IntelligentRouteFilter {
     }
 }
 
-/// Apply a reused (session-affinity-bound) candidate.
+/// Record a published, session-affinity-bound candidate.
 #[expect(
     clippy::too_many_arguments,
     reason = "route application requires immutable snapshot context"
@@ -1104,7 +1133,6 @@ fn apply_reused(
     semantic_revision: Option<&Arc<str>>,
     mode: PickerPolicy,
 ) -> Result<FilterAction, FilterError> {
-    ctx.cluster = Some(Arc::clone(&candidate.cluster));
     record_route_decision(ctx, local_site, candidate, semantic_revision);
     write_provider_context(ctx, candidate, provider_hop_clusters, semantic_revision)?;
     #[cfg(feature = "opentelemetry")]
@@ -1116,7 +1144,7 @@ fn apply_reused(
     Ok(FilterAction::Continue)
 }
 
-/// Set cluster and record route decision metadata.
+/// Record the metadata of a published candidate.
 #[expect(
     clippy::too_many_arguments,
     reason = "route application requires immutable snapshot context"
@@ -1130,7 +1158,6 @@ fn apply_route(
     selection_group: Option<u32>,
     mode: PickerPolicy,
 ) -> Result<(), FilterError> {
-    ctx.cluster = Some(Arc::clone(&candidate.cluster));
     record_route_decision(ctx, local_site, candidate, semantic_revision);
     write_provider_context(ctx, candidate, provider_hop_clusters, semantic_revision)?;
     #[cfg(feature = "opentelemetry")]
@@ -1976,6 +2003,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn without_an_upstream_binding_a_management_path_publishes_a_keyless_decision() {
+        let filter = parse(
+            "local_site: site-a\nmanagement_cluster: management-api\nskip_paths: [/v1/models]\ncandidates:\n  - kind: inference_model\n    name: llama\n    site: site-a\n    cluster: inf\n",
+        )
+        .unwrap();
+        let request = crate::test_utils::make_request(Method::GET, "/v1/models");
+        let mut ctx = crate::test_utils::make_filter_context(&request);
+
+        let _action = filter.on_request(&mut ctx).await.unwrap();
+
+        let decision = ctx.route_decision().expect("a decision");
+        assert_eq!(decision.cluster(), "management-api");
+        assert_eq!(decision.credential(), &CredentialRequirement::NotRequired);
+        assert_eq!(ctx.cluster.as_deref(), Some("management-api"));
+    }
+
+    #[tokio::test]
+    async fn the_published_decision_matches_the_legacy_keys() {
+        let filter = parse(
+            "local_site: site-a\ncandidates:\n  - kind: inference_model\n    name: llama\n    site: site-a\n    cluster: keyed\n    credential:\n      strategy: apikey\n      secretRef: { name: provider-token, namespace: grid-system, key: token }\n  - kind: inference_model\n    name: granite\n    site: site-a\n    cluster: keyless\n",
+        )
+        .unwrap();
+        for model in ["llama", "granite"] {
+            let mut request = crate::test_utils::make_request(Method::POST, "/chat");
+            request.headers.insert("X-Model", HeaderValue::from_static(model));
+            let mut ctx = crate::test_utils::make_filter_context(&request);
+
+            let _action = filter.on_request(&mut ctx).await.unwrap();
+
+            let decision = ctx.route_decision().expect("a decision").clone();
+            assert_eq!(decision.router(), "intelligent_route");
+            assert_eq!(
+                Some(decision.cluster()),
+                ctx.filter_metadata.get(ROUTE_CLUSTER),
+                "{model}"
+            );
+            assert_eq!(Some(decision.cluster()), ctx.cluster.as_deref(), "{model}");
+            assert_eq!(
+                Some(decision.candidate()),
+                ctx.filter_metadata.get(ROUTE_STABLE_ID),
+                "{model}"
+            );
+            crate::test_utils::assert_decision_matches_legacy_credential(&ctx);
+        }
+    }
+
+    #[tokio::test]
     async fn management_cluster_does_not_capture_inference_paths() {
         // The management cluster only applies to skipped paths; a real
         // inference request still resolves to its model's cluster.
@@ -2504,6 +2578,25 @@ mod tests {
     }
 
     #[test]
+    fn a_startup_overlay_with_an_unusable_secret_name_fails_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing-config.json");
+        let overlay = |name: &str| {
+            format!(
+                r#"{{"local_site":"a","candidates":[{{"kind":"inference_model","name":"m","site":"s","cluster":"c","credential":{{"strategy":"bearer_token","secretRef":{{"name":"{name}","namespace":"n","key":"k"}}}}}}]}}"#
+            )
+        };
+        let yaml = format!("overlay_file: {}\nreload:\n  enabled: false\n", path.display());
+
+        std::fs::write(&path, overlay("openai-provider")).unwrap();
+        assert!(parse(&yaml).is_ok(), "a Kubernetes name loads");
+
+        std::fs::write(&path, overlay("OpenAI_Provider")).unwrap();
+        let err = parse_err(&yaml);
+        assert!(err.to_string().contains("secretRef"), "{err}");
+    }
+
+    #[test]
     fn from_config_overlay_file_missing() {
         let yaml = "overlay_file: /nonexistent/routing-config.json\nreload:\n  enabled: false\n";
         let err = parse_err(yaml);
@@ -2556,7 +2649,8 @@ mod tests {
             model_header: HeaderName::from_static("x-model"),
             _reload_handle: None,
             skip_paths: Vec::new(),
-            management_cluster: None,
+            management_decision: None,
+            publisher: RouteDecisionPublisher::new(),
             provider_hop_clusters: BTreeSet::new(),
             session_affinity: None,
             snapshot: Arc::clone(&shared),
@@ -2712,7 +2806,8 @@ mod tests {
             model_header: HeaderName::from_static("x-model"),
             _reload_handle: None,
             skip_paths: Vec::new(),
-            management_cluster: None,
+            management_decision: None,
+            publisher: RouteDecisionPublisher::new(),
             provider_hop_clusters: BTreeSet::new(),
             session_affinity: None,
             snapshot: Arc::clone(&shared),
@@ -3492,7 +3587,8 @@ mod tests {
             model_header: HeaderName::from_static("x-model"),
             _reload_handle: None,
             skip_paths: Vec::new(),
-            management_cluster: None,
+            management_decision: None,
+            publisher: RouteDecisionPublisher::new(),
             provider_hop_clusters: BTreeSet::from(["provider-gateway".to_owned()]),
             session_affinity: Some(make_test_affinity()),
             snapshot,
@@ -3686,7 +3782,8 @@ mod tests {
             model_header: HeaderName::from_static("x-model"),
             _reload_handle: None,
             skip_paths: Vec::new(),
-            management_cluster: None,
+            management_decision: None,
+            publisher: RouteDecisionPublisher::new(),
             provider_hop_clusters: BTreeSet::from(["cluster-a".to_owned()]),
             session_affinity: None,
             snapshot: shared,
@@ -4094,7 +4191,8 @@ mod tests {
                 model_header: HeaderName::from_static("x-model"),
                 _reload_handle: None,
                 skip_paths: Vec::new(),
-                management_cluster: None,
+                management_decision: None,
+                publisher: RouteDecisionPublisher::new(),
                 provider_hop_clusters: BTreeSet::new(),
                 session_affinity: None,
                 snapshot: Arc::new(ArcSwap::from_pointee(make_snapshot("inf-a"))),
@@ -4556,7 +4654,8 @@ mod tests {
             model_header: HeaderName::from_static("x-model"),
             _reload_handle: None,
             skip_paths: Vec::new(),
-            management_cluster: None,
+            management_decision: None,
+            publisher: RouteDecisionPublisher::new(),
             provider_hop_clusters: BTreeSet::new(),
             session_affinity,
             snapshot,
@@ -4572,6 +4671,7 @@ mod tests {
                 admission_state: AdmissionState::from_overlay_str(admission_str).unwrap(),
                 cluster: Arc::from(*cluster),
                 credential: None,
+                decision: descriptor::uncredentialed_decision(cluster, cluster),
                 fresh: true,
                 kind: CapabilityKind::InferenceModel,
                 name: Arc::from("llama"),

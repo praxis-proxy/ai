@@ -17,13 +17,13 @@ mod server;
 pub mod store_provision;
 mod subrequest;
 pub(crate) mod watcher;
-pub use pipelines::resolve_pipelines;
 #[cfg(feature = "complexity-policy")]
 pub use pipelines::validate_complexity_policy_pipeline;
 #[cfg(feature = "_store-backend")]
 pub use pipelines::validate_pipelines_with_store_wiring;
 #[cfg(feature = "openai-responses")]
 pub use pipelines::{agentic_request_body_cap, prepare_agentic_budget_entries};
+pub use pipelines::{build_listener_pipeline, resolve_pipelines};
 pub use praxis_ai_filters::{InFlightRegistry, install_pipeline_extensions, seed_guardrail_callout_metrics};
 pub use praxis_core::logging::init_tracing;
 pub use server::{

@@ -23,7 +23,12 @@ paths=(
   '.github/scripts/scope-environment-tests.sh'
 )
 if [[ "$scope" == "suite" ]]; then
-  paths+=('tests/integration/tests/suite/examples/llmd_ext_proc.rs')
+  paths+=(
+    'examples/configs/llmd-ext-proc-routing.yaml'
+    'filters/src/inference/model_to_header.rs'
+    'server/'
+    'tests/integration/tests/suite/examples/llmd_ext_proc.rs'
+  )
 fi
 
 changed="$(git diff --name-only "$PR_BASE_SHA" HEAD -- "${paths[@]}")"

@@ -41,7 +41,10 @@ Set `defer_request_processing: true` on the `ext_proc` filter when EPP
 needs headers or request data produced by gateway policies. The option
 requires `processing_mode.request_body_mode: full_duplex_streamed`.
 Place `model_to_header`, authorization, quota, guardrails, and header
-policies before `ext_proc`. Place `endpoint_selector` after it.
+policies before `ext_proc`. Place `endpoint_selector` after it. If the pipeline
+includes `model_selection`, configure each deferred EPP's `required_pool` to
+match its routed cluster. The picker checks Core's route result before opening
+the gRPC stream. Standalone EPP configurations can omit this field.
 The [llm-d routing example](../../examples/configs/llmd-ext-proc-routing.yaml)
 strips client-supplied base-model, objective, and model-rewrite headers.
 Configure a trusted request-header policy after that cleanup to supply the
@@ -117,9 +120,19 @@ The eight environment tests:
 | `epp_prefiller_header_reaches_selected_decode_backend` | EPP replaces a client Prefill target before the selected Decode backend receives the request |
 | `epp_encoder_header_reaches_selected_decode_backend` | EPP replaces a client Encode target before the selected Decode backend receives the request |
 
+Run the routing example's Rust integration suite with
+`make test-environment-suite`. It covers a stalled pick and slow worker headers
+and first text. The target builds an `llmd-ext-proc`-enabled Praxis binary so
+the disconnect test can check the worker read error in its logs and verify
+that the next request succeeds. The tests distinguish the 500 ms picker
+message timeout, the 2-second picker lifecycle deadline, and the 4-second
+worker read timeout. In the slow-response test, the worker waits for the
+client to see the first text before it sends `[DONE]`, so buffering the
+full response fails the test.
+
 ## Running the real EPP suite
 
-The [Real EPP integration workflow] runs all seven cases on pull requests
+The [Real EPP integration workflow] runs all eight cases on pull requests
 that change the llm-d ext_proc crate, the model-to-header filter, the routing
 example, the gateway server or build inputs, the real-EPP tests, or the
 workflow itself.
@@ -130,7 +143,8 @@ make test-environment-real-epp
 ```
 
 Requires Linux amd64 with AVX2, Podman, kubectl, curl 7.84 or later, and
-Python 3.10 or later. Use [kind v0.33.0] to match CI. Network access is
+Python 3.10 or later. Use [kind v0.33.0] or later; CI runs the suite with the
+runner's preinstalled kind and records its version. Network access is
 required for the build dependencies, CRDs, images and model.
 Use a host with at least 4 CPUs. The two workers together request 2.5 CPUs
 and 10 GiB of memory. Allow additional memory for Kubernetes, the gateway
@@ -148,13 +162,21 @@ The ordinary-worker chat requests use the same Praxis route, configured with
 `status_on_error: 503` and `status_on_required_failure: 503` from the routing
 example. The suite checks real worker selection and prefix-cache reuse on
 both workers. During scale-down, a stale pick may produce a bounded 502.
+The suite follows worker logs before scaling down so it can check them after
+pod deletion. It accepts a 500 only when the response echoes the request ID
+and carries vLLM's engine-dead error, and the terminating worker logs a 500
+for that request after engine shutdown starts.
 Once Kubernetes and EPP both see an empty pool, the suite requires EPP's
 503 with the no-endpoints reason. It checks worker ingress during an EPP
 outage and for both EPP queue rejections, then verifies routing after each
 restore. It allows up to 15 seconds for failure responses and up to 120
 seconds for generation on CPU.
 
-After those six cases, the runner reuses the same Kind cluster, Praxis image,
+The kind streaming case verifies that EPP picked the worker that served the
+request and that the stream contains text, a finish reason, and `[DONE]`.
+It reports time to first text for diagnostics.
+
+After those seven cases, the runner reuses the same kind cluster, Praxis image,
 Praxis deployment, EPP deployment, CRDs, diagnostics, and port-forwarding
 helpers for one P/D contract case. It scales down the CPU vLLM workers and
 replaces the `InferencePool` and switches the EPP configuration to small
@@ -163,9 +185,13 @@ selects the Prefill target, Praxis preserves that EPP-owned header, the Decode
 simulator calls Prefill, and Decode rejects a direct client-supplied target.
 This is a header and route-contract test; it does not claim NIXL or
 external-KV transfer.
+
 Rollouts have separate deadlines and report their elapsed time. Failures
 print pod state, image IDs, restart details, events and a bounded tail of
-current and previous container logs before cleanup.
+current and previous container logs before cleanup. Scale-down and
+empty-pool failures also print up to 16 KiB of captured logs per worker,
+including workers whose pods have already been deleted, and report any
+log follower exit status observed before cleanup.
 
 [workload manifest]: ../../tests/environment/real_epp/workloads.yaml
 [P/D simulator manifest]: ../../tests/environment/real_epp/pd_workers.yaml

@@ -75,6 +75,7 @@ mod guardrails_service_account;
 mod identity_header_guard;
 #[cfg(feature = "openai-responses")]
 mod inference_fallback;
+#[cfg(feature = "policy-engine")]
 mod inference_fallback_provider;
 #[cfg(feature = "inflight-tracker-filter")]
 mod inflight_tracking;
@@ -194,8 +195,11 @@ mod openai_tool_parse;
 #[cfg(feature = "openai-agentic-loop")]
 #[cfg(feature = "store-sqlite")]
 mod openshell_sandboxed_coding_clients;
+#[cfg(feature = "policy-engine")]
+mod policy_model_authorization;
 mod project_state_owner_headers;
 mod prompt_enrichment;
+#[cfg(feature = "policy-engine")]
 mod provider_route;
 #[cfg(feature = "store-sqlite")]
 mod rehydrate;
@@ -240,3 +244,18 @@ mod web_search_chat_completions;
 mod web_search_file_key;
 #[cfg(feature = "openai-agentic-loop")]
 mod web_search_scoped_credentials;
+
+/// Point an example at a copy of the fixture credential policy, written to
+/// `dir`, that finds its dummy key from any working directory.
+#[cfg(feature = "policy-engine")]
+fn with_fixture_credential_policy(yaml: &str, dir: &std::path::Path) -> String {
+    let keys = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/inference/credentials");
+    let copy = praxis_test_utils::copy_example_policy("openai-selected-provider-fixture.ppe.yaml", &keys, dir)
+        .expect("copy the fixture credential policy");
+    let name = "examples/configs/openai-selected-provider-fixture.ppe.yaml";
+    assert!(
+        yaml.contains(name),
+        "the example must use the fixture credential policy"
+    );
+    yaml.replace(name, copy.to_str().expect("UTF-8 policy path"))
+}

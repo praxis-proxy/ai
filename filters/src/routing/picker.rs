@@ -95,7 +95,7 @@ mod tests {
 
     use super::{
         super::{
-            descriptor::{AdmissionState, CapabilityKind, RouteCandidate},
+            descriptor::{self, AdmissionState, CapabilityKind, RouteCandidate},
             group_index::{self, SelectionGroup},
             overlay::PickerPolicy,
         },
@@ -107,6 +107,7 @@ mod tests {
             admission_state: admission,
             cluster: Arc::from(cluster),
             credential: None,
+            decision: descriptor::uncredentialed_decision(cluster, cluster),
             fresh: true,
             kind: CapabilityKind::InferenceModel,
             name: Arc::from("model"),

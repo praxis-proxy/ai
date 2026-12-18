@@ -202,9 +202,9 @@ native_surfaces:
     evidence: apis/src/anthropic/protocol/mod.rs:141-207; apis/src/anthropic/safeguards.rs:76-84; apis/src/anthropic/routes.rs:195-260; apis/src/anthropic/messages_request/mod.rs:193-219
 
 conformance_claim_caveat: >-
-  The report's "15/15, 100%" counts non-beta Conversations and Responses
-  operations only — 7 of 14 projected Responses operations are scored. Publish
-  the qualified number, never the bare percentage.
+  The report's "20/20, 100%" counts non-beta Conversations, Responses, and
+  Files operations only — 7 of 14 projected Responses operations are scored.
+  Publish the qualified number, never the bare percentage.
 
 # ---------------------------------------------------------------------------
 # Translation surfaces.
@@ -355,12 +355,14 @@ surfaces:
           token counts.
         evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:687-697; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:798-816; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1218-1224
       cache-accounting:
-        status: translated-lossy
+        status: translated
         note: >-
-          cache_read_input_tokens maps correctly; cache_creation_input_tokens
-          is hardcoded null because Chat Completions has no cache-write
-          counter, so cache-write billing is invisible.
-        evidence: apis/src/anthropic/wire.rs:200-214; apis/src/anthropic/messages_to_chat_completions/response.rs:285-309; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1074-1094
+          prompt_tokens_details.cached_tokens maps to cache_read_input_tokens
+          and prompt_tokens_details.cache_write_tokens maps to
+          cache_creation_input_tokens on the finite response, message_start,
+          and the terminal message_delta. input_tokens excludes both counts.
+          A counter absent upstream stays null.
+        evidence: apis/src/anthropic/wire.rs:201-251; apis/src/anthropic/messages_to_chat_completions/response.rs:309-333; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:822-838; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1228-1256
       reasoning-content:
         status: translated-lossy
         note: >-
@@ -373,7 +375,7 @@ surfaces:
           without requiring an opt-in. The finite path rejects
           non-string reasoning and non-null `refusal` fields with a 500. A non-null
           streaming `delta.refusal` emits a terminal Anthropic error.
-        evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:991-995; apis/src/anthropic/messages_to_chat_completions/request.rs:1526-1548; apis/src/anthropic/messages_to_chat_completions/request.rs:1674-1702; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:858-882; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1212-1292
+        evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:1041-1045; apis/src/anthropic/messages_to_chat_completions/request.rs:1614-1622; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1287-1345
       request-reasoning-cache-controls:
         status: rejected
         note: >-
@@ -551,18 +553,17 @@ surfaces:
         blocker: https://github.com/praxis-proxy/ai/issues/2048
         evidence: apis/src/openai/responses/rehydrate/mod.rs:1415-1433; apis/src/openai/responses/mod.rs:738-770; apis/src/openai/responses/rehydrate/mod.rs:1498-1501
       unsupported-operations:
-        status: dropped
+        status: rejected
         note: >-
-          The GET /v1/responses WebSocket upgrade is positively classified as
-          Responses traffic, and POST /v1/responses/compact is too unless
-          openai_responses_compact is in the chain to answer it locally. The
-          translator passes anything that is not POST /v1/responses through
-          untouched, so both reach a Chat-Completions-only backend verbatim. No
-          guard says "this Responses operation has no Chat Completions
-          translation". Accounts for 9 of the 10 templates the OpenResponses
-          manifest marks inapplicable.
-        blocker: https://github.com/praxis-proxy/ai/issues/2049
-        evidence: apis/src/classifier/mod.rs:116-118; apis/src/openai/responses/responses_to_chat_completions/mod.rs:853-856; apis/src/openai/responses/routes/mod.rs:200-208; apis/src/openai/responses/routes/mod.rs:256-264; apis/src/openai/responses/compact/mod.rs:415-599
+          The translator rejects any Responses HTTP operation other than
+          createResponse that reaches it, returning a 400 with an OpenAI-shaped
+          error naming the operation, and WebSocket upgrades never reach it. An
+          operation an earlier filter answers first (e.g. openai_responses_store
+          serving cancel/get/delete/input_items where configured) is not seen by
+          the translator. How each pipeline routes or refuses WebSocket upgrades
+          is config-specific; see
+          docs/filters/apis/openai_responses_to_chat_completions.md.
+        evidence: apis/src/openai/responses/responses_to_chat_completions/mod.rs:927-929; apis/src/openai/responses/responses_to_chat_completions/mod.rs:1249-1291
       error-envelope:
         status: translated-lossy
         note: >-
@@ -981,15 +982,6 @@ surfaces:
 # a reader does not have to infer the pattern from repeated cells.
 # ---------------------------------------------------------------------------
 cross_surface_gaps:
-  - id: reasoning-and-cache-tokens-vanish
-    affects: [anthropic-messages-to-chat-completions, chat-completions-to-bedrock-converse]
-    summary: >-
-      Both translations surface reasoning text, but neither carries a
-      replayable reasoning signature, so extended-thinking tool loops cannot
-      continue against the native provider API. Anthropic also maps cache
-      reads while omitting the cache-write counter.
-    blocker: https://github.com/praxis-proxy/ai/issues/2058
-
   - id: oversized-body-generic-413
     affects: [anthropic-messages-to-chat-completions, responses-to-chat-completions, chat-completions-to-vertexai-gemini, chat-completions-to-azureai, chat-completions-to-bedrock-converse]
     summary: >-

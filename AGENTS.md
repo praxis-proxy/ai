@@ -38,7 +38,7 @@ fields, or process data incrementally.
 ```console
 make setup-hooks    # install git pre-commit hook
 make build          # workspace build
-make test           # all tests
+make test           # workspace unit tests
 make fmt            # format with nightly rustfmt
 make lint           # clippy, fmt, dependency, docs, and example checks
 make doc            # rustdoc with -D warnings
@@ -214,6 +214,11 @@ New capabilities require:
 4. Functional integration test for the example config
 5. Generated example and filter documentation kept in sync
 
+When you add, rename, or remove a test lane, a `test-*` Make target, or a
+workflow under `.github/workflows/` that runs tests, update
+`docs/developing/testing.md` in the same PR so its lane tables keep matching
+the Makefile and workflow triggers.
+
 When changing anything under `apis/src/openai/`, always add or extend
 integration tests exercised through the OpenAI client where possible, in
 `tests/integration/sdk/openai/test_openai_conversations.py` or
@@ -227,7 +232,7 @@ integration tests exercised through the Anthropic client where possible, in
 When a change affects behavior, configuration, CLI flags, or filter
 contracts, update the documentation that describes the affected surface
 in the same PR. Check example configs in `examples/configs/`, generated
-filter docs, architecture docs in `docs/`, and the CLAUDE.md conventions
+filter docs, architecture docs in `docs/`, and the AGENTS.md conventions
 themselves. Do not leave documentation that contradicts the new behavior.
 
 ## Inference Fixture Maintenance

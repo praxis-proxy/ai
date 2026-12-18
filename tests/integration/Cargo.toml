@@ -12,7 +12,7 @@ complexity-policy = ["praxis-ai-proxy/complexity-policy", "praxis-test-utils/com
 # Feature passthroughs mirroring praxis-ai-proxy (see its Cargo.toml). The
 # default is `full`; experimental filter suites require explicit opt-in.
 default = ["full"]
-standard = ["policy-engine", "praxis-ai-proxy/standard", "praxis-test-utils/standard"]
+standard = ["aws-sigv4-filter", "policy-engine", "praxis-ai-proxy/standard", "praxis-test-utils/standard"]
 # The signing filter alone, so the FIPS suite run can enable exactly the
 # feature set the FIPS binary ships (see FIPS_FEATURES in the Makefile).
 aws-sigv4-filter = ["praxis-ai-proxy/aws-sigv4-filter", "praxis-test-utils/aws-sigv4-filter"]

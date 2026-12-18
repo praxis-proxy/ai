@@ -6,6 +6,7 @@
 import concurrent.futures
 import contextlib
 import dataclasses
+from http.client import parse_headers
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,8 @@ import subprocess
 import tempfile
 import time
 import uuid
+
+from request_log import WORKER_ERROR, WORKER_INGRESS
 
 FIXTURE = Path(__file__).resolve().parent
 REPO = FIXTURE.parents[2]
@@ -38,7 +41,10 @@ RUNNING = "llm_d_epp_request_running"
 QUEUED = "llm_d_epp_flow_control_queue_size"
 SUCCESS = "vllm:request_success_total"
 CACHE_HITS = "vllm:prefix_cache_hits_total"
-WORKER_INGRESS = "real-epp chat request "
+ENGINE_STOPPING = "[shutdown] API server: stopping engine client "
+# vLLM v0.34.0 serializes EngineDeadError with this client message even
+# when error stack logging is disabled.
+ENGINE_DEAD_MESSAGE = "The server had an error while processing your request."
 
 # The example allows 10 seconds for the picker lifecycle. Allow a further
 # 5 seconds for failure delivery and scheduling overhead on the test host.
@@ -72,8 +78,9 @@ def run(*args, timeout=30, capture=False, input_text=None, deadline=None):
     ).stdout
 
 
-def wait_for(description, check, timeout=60):
-    deadline = time.monotonic() + timeout
+def wait_for(description, check, timeout=60, *, deadline=None):
+    expires = time.monotonic() + timeout
+    deadline = expires if deadline is None else min(deadline, expires)
     try:
         while True:
             # Check the budget before starting another poll.
@@ -98,6 +105,15 @@ def restore_after(restore, *args):
         raise
     else:
         restore(*args)
+
+
+def stop_process(process):
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def metric_samples(metrics, name):
@@ -136,6 +152,7 @@ class Response:
     drop_reason: str | None
     response_id: str | None
     has_completion: bool
+    engine_dead: bool = False
 
 
 def is_chat_completion(payload):
@@ -159,6 +176,40 @@ def is_chat_completion(payload):
     return True
 
 
+def is_engine_dead_error(payload):
+    try:
+        body = json.loads(payload)
+    except ValueError:
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    return error == {
+        "type": "InternalServerError",
+        "code": 500,
+        "message": ENGINE_DEAD_MESSAGE,
+        "param": None,
+    }
+
+
+def chat_command(port, request_id, timeout):
+    return [
+        "curl",
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--noproxy",
+        "127.0.0.1",
+        "--max-time",
+        str(timeout),
+        "--header",
+        "Content-Type: application/json",
+        "--header",
+        f"X-Request-ID: {request_id}",
+        "--data-binary",
+        "@-",
+        f"http://127.0.0.1:{port}/v1/chat/completions",
+    ]
+
+
 def chat(
     port, case, prompt, *, max_tokens=1, ignore_eos=False, timeout=COMPLETION_TIMEOUT
 ):
@@ -174,23 +225,9 @@ def chat(
     start = time.monotonic()
     try:
         output = run(
-            "curl",
-            "--disable",
-            "--silent",
-            "--show-error",
-            "--noproxy",
-            "127.0.0.1",
-            "--max-time",
-            str(timeout),
-            "--header",
-            "Content-Type: application/json",
-            "--header",
-            f"X-Request-ID: {request_id}",
-            "--data-binary",
-            "@-",
+            *chat_command(port, request_id, timeout),
             "--write-out",
             "\n%{http_code}\n%header{x-llm-d-request-dropped-reason}\n%header{x-request-id}",
-            f"http://127.0.0.1:{port}/v1/chat/completions",
             capture=True,
             input_text=json.dumps(body),
             timeout=timeout,
@@ -211,6 +248,7 @@ def chat(
         drop_reason or None,
         response_id or None,
         status == 200 and is_chat_completion(payload),
+        engine_dead=status == 500 and is_engine_dead_error(payload),
     )
     print(f"{case}: {result}", flush=True)
     require(
@@ -218,6 +256,133 @@ def chat(
         f"{case} request {request_id} exceeded its {timeout}s deadline",
     )
     return result
+
+
+def read_chat_events(stream, label, start):
+    completion_id = None
+    first_text = None
+    text_events = 0
+    finished = False
+    done = False
+    data = []
+    for line in stream:
+        line = line.rstrip(b"\r\n")
+        if line.startswith(b"data:"):
+            data.append(line.removeprefix(b"data:").removeprefix(b" "))
+        if line or not data:
+            continue
+        require(not done, f"{label}: received another event after [DONE]")
+        event = b"\n".join(data)
+        data.clear()
+        if event == b"[DONE]":
+            require(
+                finished,
+                f"{label}: received [DONE] before choice 0 reported a finish reason",
+            )
+            done = True
+            continue
+        try:
+            chunk = json.loads(event)
+        except ValueError as error:
+            raise RuntimeError(f"{label}: invalid SSE JSON") from error
+        require(
+            isinstance(chunk, dict)
+            and chunk.get("object") == "chat.completion.chunk"
+            and "error" not in chunk,
+            f"{label}: expected a chat completion chunk",
+        )
+        chunk_id = chunk.get("id")
+        require(
+            isinstance(chunk_id, str) and chunk_id,
+            f"{label}: expected a nonempty completion ID",
+        )
+        if completion_id is None:
+            completion_id = chunk_id
+        require(
+            chunk_id == completion_id,
+            f"{label}: completion ID changed within the stream",
+        )
+        choices = chunk.get("choices")
+        require(
+            isinstance(choices, list) and len(choices) == 1,
+            f"{label}: expected exactly one choice per chat chunk",
+        )
+        require(not finished, f"{label}: received a choice after it finished")
+        choice = choices[0]
+        index = choice.get("index") if isinstance(choice, dict) else None
+        require(type(index) is int and index == 0, f"{label}: expected choice 0")
+        delta = choice.get("delta")
+        require(isinstance(delta, dict), f"{label}: expected a choice delta")
+        content = delta.get("content")
+        require(
+            content is None or isinstance(content, str),
+            f"{label}: expected text or null in delta.content",
+        )
+        if content:
+            if first_text is None:
+                first_text = time.monotonic() - start
+            text_events += 1
+        reason = choice.get("finish_reason")
+        if reason is not None:
+            require(
+                reason in ("stop", "length"), f"{label}: invalid text finish reason"
+            )
+            finished = True
+    require(done and not data, f"{label}: missing terminal [DONE] or incomplete SSE")
+    require(text_events >= 2, f"{label}: expected multiple generated text events")
+    return first_text, text_events
+
+
+def stream_chat(port, case, prompt):
+    request_id = str(uuid.uuid4())
+    label = f"{case} request {request_id}"
+    body = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": True,
+        "n": 1,
+        "temperature": 0,
+        "max_tokens": 24,
+        "ignore_eos": True,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    start = time.monotonic()
+    with subprocess.Popen(
+        [
+            *chat_command(port, request_id, COMPLETION_TIMEOUT),
+            "--include",
+            "--no-buffer",
+        ],
+        cwd=REPO,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as client:
+        try:
+            with client.stdin:
+                client.stdin.write(json.dumps(body).encode())
+            status_line = client.stdout.readline().split()
+            require(
+                status_line[1:2] == [b"200"],
+                f"{label}: expected HTTP 200, got {status_line}",
+            )
+            headers = parse_headers(client.stdout)
+            require(
+                headers.get_content_type() == "text/event-stream",
+                f"{label}: expected a text/event-stream response",
+            )
+            first_text, text_events = read_chat_events(client.stdout, label, start)
+            code = client.wait()
+            require(code == 0, f"{label}: curl exited with status {code}")
+        finally:
+            if client.poll() is None:
+                client.kill()
+    elapsed = time.monotonic() - start
+    print(
+        f"{label}: text_events={text_events} first_text={first_text:.3f}s "
+        f"elapsed={elapsed:.3f}s done=True",
+        flush=True,
+    )
+    return Response(request_id, 200, elapsed, None, headers.get("x-request-id"), True)
 
 
 class Cluster:
@@ -268,8 +433,14 @@ class Cluster:
         )
         print(f"{name} rollout ready in {time.monotonic() - start:.1f}s", flush=True)
 
-    def scale(self, deployment, replicas):
-        run(*self.kube, "scale", f"deployment/{deployment}", f"--replicas={replicas}")
+    def scale(self, deployment, replicas, *, deadline=None):
+        run(
+            *self.kube,
+            "scale",
+            f"deployment/{deployment}",
+            f"--replicas={replicas}",
+            deadline=deadline,
+        )
 
     def config_map(self, name, key, value):
         data = {
@@ -305,6 +476,68 @@ class Cluster:
             if line.startswith(WORKER_INGRESS):
                 requests.append(json.loads(line.removeprefix(WORKER_INGRESS)))
         return requests
+
+    @contextlib.contextmanager
+    def follow_worker_logs(self, *, deadline):
+        with contextlib.ExitStack() as cleanup:
+            captures = {}
+            followers = {}
+            for pod in self.pods("worker", deadline=deadline):
+                name = pod["metadata"]["name"]
+                log = cleanup.enter_context(tempfile.TemporaryFile())
+                # Drop kubectl's per-request timeout for the streaming call.
+                follower = subprocess.Popen(
+                    (
+                        *self.kube[:-1],
+                        "logs",
+                        f"pod/{name}",
+                        "-c",
+                        "worker",
+                        "--follow",
+                        "--tail=1",
+                    ),
+                    stdout=log,
+                )
+                cleanup.enter_context(restore_after(stop_process, follower))
+                captures[name] = log
+                followers[name] = follower
+
+            def attached(_deadline):
+                for name, follower in followers.items():
+                    require(
+                        follower.poll() is None,
+                        f"kubectl logs exited before scale-down for {name}: {follower.returncode}",
+                    )
+                # The backlog line confirms each follower has attached.
+                return all(os.fstat(log.fileno()).st_size for log in captures.values())
+
+            try:
+                wait_for("worker log followers to attach", attached, deadline=deadline)
+                yield captures
+            except BaseException:
+                limit = 16 * 1024
+                for name, log in captures.items():
+                    exit_code = followers[name].poll()
+                    if exit_code is not None:
+                        print(
+                            f"Worker log follower for {name} exited with status {exit_code}",
+                            flush=True,
+                        )
+                    try:
+                        size = os.fstat(log.fileno()).st_size
+                        tail = os.pread(log.fileno(), limit, max(0, size - limit))
+                        if tail:
+                            print(
+                                f"Captured worker log tail for {name}:\n"
+                                f"{tail.decode(errors='replace').rstrip()}",
+                                flush=True,
+                            )
+                    except OSError as error:
+                        print(
+                            f"Could not read captured logs for {name}: {error}",
+                            flush=True,
+                        )
+                raise
 
     def picker_metrics(self, *, deadline=None):
         pods = self.ready_pods("picker", deadline=deadline)
@@ -369,12 +602,7 @@ class Cluster:
                     ) from error
                 yield port
             finally:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                stop_process(process)
 
     @contextlib.contextmanager
     def gateway_port(self):
@@ -444,12 +672,14 @@ def worker_counters(cluster, pods, *, deadline=None):
     return counters
 
 
-def checked_pick(cluster, port, case, prompt):
+def checked_pick(cluster, port, case, prompt, *, request=None):
+    if request is None:
+        request = chat
     pods = cluster.ready_pods("worker")
     require(len(pods) == 2, f"{case}: expected two ready workers, got {pods}")
     before = worker_counters(cluster, pods)
     picks_before = picker_counts(cluster.picker_metrics())
-    response = chat(port, case, prompt)
+    response = request(port, case, prompt)
     require(response.has_completion, f"{case}: expected HTTP 200 with a completion")
     require(
         response.response_id == response.request_id,
@@ -524,22 +754,71 @@ def check_affinity(cluster, port):
             )
 
 
+def worker_returned_shutdown_error(logs, request_id):
+    error = WORKER_ERROR + json.dumps(request_id)
+    shutting_down = False
+    for line in logs.splitlines():
+        if line == error:
+            return shutting_down
+        if ENGINE_STOPPING in line:
+            shutting_down = True
+    return False
+
+
+def confirm_shutdown_response(cluster, captures, response, *, deadline):
+    def terminating_worker(check_deadline):
+        for name, log in captures.items():
+            output = os.pread(log.fileno(), os.fstat(log.fileno()).st_size, 0)
+            if not worker_returned_shutdown_error(
+                output.decode(errors="replace"), response.request_id
+            ):
+                continue
+            live_workers = {
+                pod["metadata"]["name"]
+                for pod in cluster.pods("worker", deadline=check_deadline)
+                if not pod["metadata"].get("deletionTimestamp")
+            }
+            # The follower can retain the evidence even after the pod disappears.
+            if name not in live_workers:
+                return name
+        return None
+
+    description = f"terminating worker evidence for {response}"
+    try:
+        return wait_for(
+            description, terminating_worker, timeout=FAILURE_TIMEOUT, deadline=deadline
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(f"could not collect {description}: {error}") from error
+
+
 def check_empty_pool(cluster, port):
     def probe_until_empty(deadline):
         if not cluster.pods("worker", deadline=deadline) and cluster.picker_observes(
             READY, 0, deadline=deadline
         ):
             return True
-        # EPP can still advertise a worker whose listener has stopped.
+        # EPP can still advertise a worker while it is shutting down.
         response = chat(
             port,
             "scale down",
             "Say yes.",
             timeout=remaining_time(deadline, FAILURE_TIMEOUT),
         )
+        if response.engine_dead and response.response_id == response.request_id:
+            pod = confirm_shutdown_response(
+                cluster, captures, response, deadline=deadline
+            )
+            print(
+                f"scale down: {pod} returned HTTP 500 during engine shutdown "
+                f"for {response.request_id}",
+                flush=True,
+            )
+            return False
         require(
             response.has_completion or response.status in (502, 503),
-            f"expected a bounded completion or HTTP 502/503 during scale-down, got {response}",
+            "expected a bounded completion, HTTP 502/503, or an HTTP 500 confirmed "
+            f"by terminating worker logs during scale-down, got {response}",
         )
         return False
 
@@ -547,15 +826,21 @@ def check_empty_pool(cluster, port):
         restore_after(cluster.scale, "worker", 2),
         cluster.collect_diagnostics_on_failure(),
     ):
-        cluster.scale("worker", 0)
-        wait_for(
-            "Kubernetes and EPP to report an empty pool", probe_until_empty, timeout=90
-        )
-        response = chat(port, "empty pool", "Say yes.", timeout=FAILURE_TIMEOUT)
-        require(
-            response.status == 503 and response.drop_reason == "rejected-no-endpoints",
-            f"expected EPP to reject the empty pool with HTTP 503, got {response}",
-        )
+        deadline = time.monotonic() + 90
+        with cluster.follow_worker_logs(deadline=deadline) as captures:
+            cluster.scale("worker", 0, deadline=deadline)
+            wait_for(
+                "Kubernetes and EPP to report an empty pool",
+                probe_until_empty,
+                timeout=90,
+                deadline=deadline,
+            )
+            response = chat(port, "empty pool", "Say yes.", timeout=FAILURE_TIMEOUT)
+            require(
+                response.status == 503
+                and response.drop_reason == "rejected-no-endpoints",
+                f"expected EPP to reject the empty pool with HTTP 503, got {response}",
+            )
     cluster.rollout("worker", timeout=660)
     cluster.wait_for_workers(2)
     checked_pick(cluster, port, "empty pool recovery", "Say yes.")
@@ -960,13 +1245,20 @@ def main():
             with cluster.gateway_port() as port:
                 checked_pick(cluster, port, "healthy pick", "Say yes.")
                 check_affinity(cluster, port)
+                checked_pick(
+                    cluster,
+                    port,
+                    "streaming pick",
+                    "Count from one to ten.",
+                    request=stream_chat,
+                )
                 check_empty_pool(cluster, port)
                 check_picker_outage(cluster, port)
                 check_queue(cluster, port, picker, full=True)
                 check_queue(cluster, port, picker, full=False)
             check_pd_contract(cluster)
     print(
-        f"PASS: all seven real-EPP cases in {time.monotonic() - started:.1f}s",
+        f"PASS: all eight real-EPP cases in {time.monotonic() - started:.1f}s",
         flush=True,
     )
 
