@@ -9,7 +9,7 @@ to the human contributor responsible for the change.
 
 ## Requirements
 
-- Rust stable 1.96+
+- Rust 1.100.1 for development (pinned in `rust-toolchain.toml`). MSRV is 1.96.
 - Rust nightly (for `rustfmt`)
 - CMake 3.31+ (for Pingora build via praxis dep)
 - Docker 29.3.0+ or Podman (for container builds and RustFS S3 integration tests)

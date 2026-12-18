@@ -139,7 +139,6 @@ praxis-ai-llmd-ext-proc = { version = "0.15.1", path = "integrations/llmd/ext-pr
 praxis-ai-proxy = { version = "0.15.1", path = "server", default-features = false }
 praxis-ai-filters = { version = "0.15.1", path = "filters", default-features = false }
 praxis-ai-store = { version = "0.15.1", path = "store" }
-praxis-ai-store-backends = { version = "0.15.1", path = "store-backends" }
 praxis-ai-store-lifecycle = { version = "0.15.1", path = "store-lifecycle" }
 praxis-ai-apis = { version = "0.15.1", path = "apis", default-features = false }
 praxis-ai-build-support = { version = "0.15.1", path = "server/build_support" }
@@ -148,11 +147,8 @@ praxis-ai-build-support = { version = "0.15.1", path = "server/build_support" }
 # of the fork in one graph do not share types, and the older one carries its
 # own rustls provider.
 pingora-core = { version = "0.11.0", package = "quixotic-plecostomus-core", features = ["rustls"] }
-pingora-http = { version = "0.11.0", package = "quixotic-plecostomus-http" }
-pingora-proxy = { version = "0.11.0", package = "quixotic-plecostomus-proxy", features = ["rustls"] }
 arc-swap = "1.9.2"
 metrics = "0.25.1"
-metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 metrics-util = { version = "0.21.0", default-features = false, features = ["debugging"] }
 cargo_metadata = "0.23.1"
 
@@ -222,7 +218,6 @@ cloned_instead_of_copied = "deny"
 explicit_into_iter_loop = "deny"
 explicit_iter_loop = "deny"
 flat_map_option = "deny"
-from_iter_instead_of_collect = "deny"
 manual_assert = "deny"
 manual_instant_elapsed = "deny"
 manual_let_else = "deny"

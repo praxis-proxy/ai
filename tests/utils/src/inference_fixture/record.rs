@@ -330,7 +330,6 @@ impl RecordingProxyGuard {
 
 /// Records one complete scenario through a live recording proxy.
 #[expect(
-    clippy::large_stack_frames,
     clippy::too_many_lines,
     reason = "the explicit startup, sequential turn, join, finish, and sanitize order is the lifecycle contract"
 )]
@@ -2246,7 +2245,7 @@ mod tests {
         for _ in 0..CHUNK_COUNT {
             provider_tx
                 .unbounded_send(Ok(Bytes::from_owner(TrackedByte {
-                    byte: [b'b'],
+                    byte: *b"b",
                     dropped: Arc::clone(&dropped),
                 })))
                 .unwrap();

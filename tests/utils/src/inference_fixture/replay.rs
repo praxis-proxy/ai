@@ -76,7 +76,6 @@ impl ScenarioRunner {
     /// invalid custom redaction rules.
     #[expect(
         clippy::too_many_lines,
-        clippy::large_stack_frames,
         reason = "the scenario lifecycle keeps ownership and one-time sanitization order explicit"
     )]
     pub async fn materialize_with_rules(

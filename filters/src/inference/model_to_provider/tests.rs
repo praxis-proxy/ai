@@ -5,7 +5,6 @@
 
 use bytes::Bytes;
 use http::Method;
-use praxis_ai_apis::RecordAiMetadata as _;
 use praxis_filter::FilterAction;
 use serde_json::json;
 

@@ -329,7 +329,6 @@ impl ApiClient {
 
     /// Send a bounded GET to the pinned cluster through the outbound chain.
     #[cfg(feature = "openai-file-resolve-filter")]
-    #[expect(clippy::large_stack_frames, reason = "executor future is boxed at the call boundary")]
     pub(crate) async fn get_via_chain(
         &self,
         path: &str,

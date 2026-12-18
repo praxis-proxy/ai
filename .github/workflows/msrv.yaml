@@ -30,6 +30,8 @@ jobs:
   msrv:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: "1.96.0"
     permissions:
       contents: read
     steps:
@@ -38,8 +40,9 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust (MSRV)
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@90a2c06c5e77d154178aae9d07844e2003ce5e6d # conventions PR #81
         with:
+          rust-version: ${{ env.RUSTUP_TOOLCHAIN }}
           cache-suffix: msrv
 
       - name: Check workspace compiles on MSRV

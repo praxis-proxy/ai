@@ -461,7 +461,7 @@ lint-clippy: setup-lint-toolchains
 	$(LINT_FMT_CARGO) fmt --all -- --check
 	$(LINT_CARGO) machete --with-metadata .
 
-# Match setup-rust-lint in CI: an old local nightly must not silently pass.
+# Refresh the same lint toolchains locally and in CI.
 # Refresh failures are fatal, rather than falling back to cached toolchains.
 setup-lint-toolchains:
 	@test -n "$(LINT_RUST_VERSION)" || { echo "ERROR: missing channel in rust-toolchain.toml" >&2; exit 1; }
