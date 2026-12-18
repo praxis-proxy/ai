@@ -84,8 +84,8 @@ use self::{
     },
     config::{CacheScope, CatalogTool, McpBrokerConfig, McpServerConfig, ValidatedBackendSessions, build_config},
     discovery::{
-        BrokerView, CallerCatalog, CalloutSettings, Discovery, DiscoveryError, DiscoveryRun, McpToolPages, RunScope,
-        ServerFailure, ServerTools,
+        BrokerView, CallerCatalog, CalloutSettings, Discovery, DiscoveryError, McpToolPages, RunScope, ServerFailure,
+        ServerTools,
     },
     gateway::GatewaySessions,
     sessions::{
@@ -289,7 +289,7 @@ struct ForwardedCall {
 /// ```
 pub(crate) struct McpBrokerFilter {
     /// Current-profile backend session runtime, when configured.
-    backend: Option<BackendSessions>,
+    backend: Option<Arc<BackendSessions>>,
     /// Cache scope for stateless responses.
     cache_scope: CacheScope,
     /// Cache TTL in milliseconds for stateless responses.
@@ -307,7 +307,7 @@ pub(crate) struct McpBrokerFilter {
     /// Public path this MCP broker handles (e.g. `/mcp`).
     public_path: String,
     /// Configured servers in configuration order.
-    servers: Vec<BrokerServer>,
+    servers: Arc<[BrokerServer]>,
     /// The catalog every caller sees without discovery.
     static_catalog: CallerCatalog,
     /// Each server's static tools, in configuration order.
@@ -427,7 +427,7 @@ impl McpBrokerFilter {
         let static_catalog = CallerCatalog::assemble(&static_tools);
 
         Box::new(Self {
-            backend,
+            backend: backend.map(Arc::new),
             // Discovered tools are per caller, so no intermediary may share
             // a stateless listing between callers.
             cache_scope: if discovery.is_some() {
@@ -706,11 +706,10 @@ impl McpBrokerFilter {
         };
         let scope = self.discovery_scope(ctx, envelope)?;
         let callout = request_callout(ctx, settings.fallback_client, settings.forward_headers, settings.budget);
-        let forwarded = callout.as_ref().map_or_else(
-            || copy_forwarded_headers(settings.forward_headers, &ctx.request.headers),
-            |callout| callout.forwarded_headers.clone(),
-        );
-        let mut listings = discovery.cached(&forwarded);
+        let mut listings = match callout.as_ref() {
+            Some(callout) => discovery.cached(&callout.forwarded_headers),
+            None => discovery.cached(&copy_forwarded_headers(settings.forward_headers, &ctx.request.headers)),
+        };
         if let Some(owner) = wanted.and_then(|name| listings.owner_of(view, name)) {
             listings.only(owner);
         }
@@ -725,11 +724,7 @@ impl McpBrokerFilter {
             );
             return Ok(discovery.catalog(view, &listings, wanted.is_none()));
         };
-        let run = DiscoveryRun { callout, scope };
-        Box::pin(discovery.discover(view, &run, &mut listings)).await;
-        if let RunScope::Session { backend, .. } = run.scope {
-            backend.retire(&self.servers, &run.callout);
-        }
+        Box::pin(discovery.discover(view, scope, callout, &mut listings)).await;
         Ok(discovery.catalog(view, &listings, wanted.is_none()))
     }
 
@@ -1158,7 +1153,14 @@ impl HttpFilter for McpBrokerFilter {
     /// endpoints the way the main proxy path does.
     fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
         if let Some(backend) = self.backend.as_mut() {
-            backend.visit_nested_pipelines(visitor);
+            if let Some(backend) = Arc::get_mut(backend) {
+                backend.visit_nested_pipelines(visitor);
+            } else {
+                debug_assert!(
+                    false,
+                    "mcp backend sessions must be uniquely owned during configuration"
+                );
+            }
         }
         if let Some(discovery) = self.discovery.as_mut() {
             discovery.visit_nested_pipelines(visitor);

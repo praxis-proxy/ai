@@ -777,11 +777,11 @@ fn vet_tool(
 /// Per-caller discovery runtime of one broker instance.
 pub(crate) struct Discovery {
     /// Cached listings.
-    cache: DiscoveryCache,
+    cache: Arc<DiscoveryCache>,
     /// Bounds on one server's listing.
     limits: McpListingLimits,
     /// Per-server settings in configuration order; `None` without discovery.
-    servers: Vec<Option<ServerDiscovery>>,
+    servers: Vec<Option<Arc<ServerDiscovery>>>,
     /// Stateless-profile transport settings.
     stateless: Option<StatelessTransport>,
     /// Deadline for one request's discovery of every server it needs.
@@ -812,17 +812,9 @@ pub(crate) struct CalloutSettings<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct BrokerView<'a> {
     /// Configured servers in configuration order.
-    pub servers: &'a [BrokerServer],
+    pub servers: &'a Arc<[BrokerServer]>,
     /// Each server's static tools, in configuration order.
     pub static_tools: &'a [ServerTools],
-}
-
-/// Request-scoped facts discovery runs with.
-pub(crate) struct DiscoveryRun<'a> {
-    /// Callout carrying the caller's forwarded credential and the deadline.
-    pub callout: BackendCallout,
-    /// Profile-specific scope.
-    pub scope: RunScope<'a>,
 }
 
 /// Where a request's discoveries run.
@@ -831,7 +823,7 @@ pub(crate) enum RunScope<'a> {
     /// In the caller's backend sessions of `gateway`.
     Session {
         /// Backend session runtime.
-        backend: &'a BackendSessions,
+        backend: &'a Arc<BackendSessions>,
         /// Client gateway session id.
         gateway: &'a str,
         /// Protocol version offered to backends.
@@ -842,6 +834,48 @@ pub(crate) enum RunScope<'a> {
         /// Protocol version the request declares.
         version: &'a str,
     },
+}
+
+/// Request inputs shared by all of its discovery jobs.
+struct DiscoveryRun {
+    /// Callout carrying the caller's forwarded credential and deadline.
+    callout: BackendCallout,
+    /// Profile-specific scope.
+    scope: JobScope,
+}
+
+/// Owned profile inputs for a discovery job.
+enum JobScope {
+    /// Discover inside the caller's backend session.
+    Session {
+        /// Backend session runtime.
+        backend: Arc<BackendSessions>,
+        /// Client gateway session id.
+        gateway: Box<str>,
+        /// Protocol version offered to backends.
+        version: Box<str>,
+    },
+    /// Discover without a backend session.
+    Stateless {
+        /// Transport for stateless `tools/list` pages.
+        pages: Arc<dyn McpToolPages>,
+        /// Protocol version the request declares.
+        version: Box<str>,
+    },
+}
+
+/// One server's complete discovery, from fetching pages to vetting tools.
+struct DiscoveryJob {
+    /// Configured servers in configuration order.
+    servers: Arc<[BrokerServer]>,
+    /// Index of the server being discovered.
+    index: usize,
+    /// Tool validation and overrides for this server.
+    settings: Arc<ServerDiscovery>,
+    /// Bounds on this server's listing.
+    limits: McpListingLimits,
+    /// Owned request inputs for the network exchanges.
+    run: Arc<DiscoveryRun>,
 }
 
 /// The caller's current listings and the servers that need discovery.
@@ -871,12 +905,21 @@ impl Discovery {
         fallback_client: Option<SubRequestClient>,
     ) -> Self {
         Self {
-            cache: DiscoveryCache::new(settings.max_entries, settings.max_cache_bytes, settings.max_age),
+            cache: Arc::new(DiscoveryCache::new(
+                settings.max_entries,
+                settings.max_cache_bytes,
+                settings.max_age,
+            )),
             limits: McpListingLimits {
                 max_tools: settings.max_tools,
                 max_bytes: MAX_LISTING_RESPONSE_BYTES,
             },
-            servers: settings.servers.clone(),
+            servers: settings
+                .servers
+                .iter()
+                .cloned()
+                .map(|server| server.map(Arc::new))
+                .collect(),
             stateless: settings
                 .stateless
                 .as_ref()
@@ -956,12 +999,61 @@ impl Discovery {
     /// passes vetting. A failure is logged and counted; the server keeps its
     /// previous listing within [`STALE_GRACE`], unless the backend refused
     /// the caller.
-    pub(crate) async fn discover(&self, view: BrokerView<'_>, run: &DiscoveryRun<'_>, listings: &mut CallerListings) {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "runs discovery, updates the cache and retires sessions in order"
+    )]
+    pub(crate) async fn discover(
+        &self,
+        view: BrokerView<'_>,
+        scope: RunScope<'_>,
+        callout: BackendCallout,
+        listings: &mut CallerListings,
+    ) {
+        let scope = match scope {
+            RunScope::Session {
+                backend,
+                gateway,
+                version,
+            } => JobScope::Session {
+                backend: Arc::clone(backend),
+                gateway: Box::from(gateway),
+                version: Box::from(version),
+            },
+            RunScope::Stateless { version } => {
+                let Some(stateless) = self.stateless.as_ref() else {
+                    self.fail_needed(view, listings, &DiscoveryError::Backend(McpBackendError::Transport));
+                    return;
+                };
+                JobScope::Stateless {
+                    pages: Arc::clone(&stateless.pages),
+                    version: Box::from(version),
+                }
+            },
+        };
+        let run = Arc::new(DiscoveryRun { callout, scope });
         let needed = std::mem::take(&mut listings.needed);
-        let results = discover_concurrently(needed, |index| self.discover_server(view, run, index)).await;
+        let results = discover_concurrently(needed, |index| {
+            let job = self
+                .servers
+                .get(index)
+                .and_then(Option::as_ref)
+                .map(|settings| DiscoveryJob {
+                    servers: Arc::clone(view.servers),
+                    index,
+                    settings: Arc::clone(settings),
+                    limits: self.limits,
+                    run: Arc::clone(&run),
+                });
+            async move {
+                let job = job.ok_or(DiscoveryError::Backend(McpBackendError::Transport))?;
+                job.run().await
+            }
+        })
+        .await;
         let now = Instant::now();
         for (index, result) in results {
-            match result.and_then(|listing| self.vet_listing(view, index, listing)) {
+            match result {
                 Ok(tools) => {
                     self.cache.store(listings.caller, index, Arc::clone(&tools), now);
                     listings.stale.retain(|stale| *stale != index);
@@ -979,6 +1071,9 @@ impl Discovery {
                     record_server_failure(view, index, &error);
                 },
             }
+        }
+        if let JobScope::Session { backend, .. } = &run.scope {
+            backend.retire(view.servers, &run.callout);
         }
     }
 
@@ -1011,71 +1106,52 @@ impl Discovery {
         }
         catalog
     }
+}
 
-    /// Discover one server's listing.
-    #[expect(clippy::too_many_lines, reason = "one match over the two profiles")]
-    async fn discover_server(
-        &self,
-        view: BrokerView<'_>,
-        run: &DiscoveryRun<'_>,
-        index: usize,
-    ) -> Result<Vec<serde_json::Value>, DiscoveryError> {
-        let server = view
+impl DiscoveryJob {
+    /// Fetch and vet the listing for this server.
+    #[expect(clippy::too_many_lines, reason = "lists tools in either profile before vetting")]
+    async fn run(self) -> Result<ServerTools, DiscoveryError> {
+        let server = self
             .servers
-            .get(index)
+            .get(self.index)
             .ok_or(DiscoveryError::Backend(McpBackendError::Transport))?;
         let target = BackendTarget {
             cluster: &server.cluster,
             path: &server.path,
         };
-        match run.scope {
-            RunScope::Session {
+        let listing = match &self.run.scope {
+            JobScope::Session {
                 backend,
                 gateway,
                 version,
             } => {
                 let key = BackendSessionKey {
-                    gateway_session: Box::from(gateway),
-                    server: index,
+                    gateway_session: Box::from(gateway.as_ref()),
+                    server: self.index,
                 };
                 let session = SessionListing {
                     backend,
                     key: &key,
                     version,
                 };
-                Box::pin(session.list(backend.pages(), target, &run.callout, self.limits)).await
+                Box::pin(session.list(backend.pages(), target, &self.run.callout, self.limits)).await
             },
-            RunScope::Stateless { version } => {
+            JobScope::Stateless { pages, version } => {
                 let scope = ListingScope::Stateless {
                     protocol_version: version,
                 };
-                let stateless = self
-                    .stateless
-                    .as_ref()
-                    .ok_or(DiscoveryError::Backend(McpBackendError::Transport))?;
-                list_server_tools(&*stateless.pages, target, scope, &run.callout, self.limits).await
+                list_server_tools(&**pages, target, scope, &self.run.callout, self.limits).await
             },
-        }
-    }
-
-    /// Vet a server's listing into its caller-visible tools.
-    fn vet_listing(
-        &self,
-        view: BrokerView<'_>,
-        index: usize,
-        listing: Vec<serde_json::Value>,
-    ) -> Result<ServerTools, DiscoveryError> {
-        let (Some(server), Some(Some(settings))) = (view.servers.get(index), self.servers.get(index)) else {
-            return Err(DiscoveryError::Backend(McpBackendError::Transport));
-        };
+        }?;
         let listed = ListedServer {
-            index,
+            index: self.index,
             name: &server.name,
             cluster: &server.cluster,
             path: &server.path,
             tool_prefix: server.tool_prefix.as_deref(),
         };
-        build_server_tools(listed, settings, listing)
+        build_server_tools(listed, &self.settings, listing)
     }
 }
 
@@ -1699,6 +1775,12 @@ mod tests {
             "an entry that can no longer be served is swept"
         );
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn discovery_job_future_is_send_and_static() {
+        fn assert_send_and_static<F: Future + Send + 'static>(_: fn(DiscoveryJob) -> F) {}
+        assert_send_and_static(DiscoveryJob::run);
     }
 
     /// Pages served in order; records each requested cursor.
