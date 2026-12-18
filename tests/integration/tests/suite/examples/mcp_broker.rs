@@ -294,13 +294,13 @@ fn mcp_stateless_broker_example_routes_tools_call() {
 // Test Utilities
 // -----------------------------------------------------------------------------
 
-fn stateless_rpc_body(id: u64, method: &str) -> String {
+pub(super) fn stateless_rpc_body(id: u64, method: &str) -> String {
     format!(
         r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"_meta":{{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{{"name":"test","version":"1.0"}},"io.modelcontextprotocol/clientCapabilities":{{}}}}}}}}"#,
     )
 }
 
-fn stateless_rpc_body_with_params(id: u64, method: &str, extra_params: &str) -> String {
+pub(super) fn stateless_rpc_body_with_params(id: u64, method: &str, extra_params: &str) -> String {
     format!(
         r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"_meta":{{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{{"name":"test","version":"1.0"}},"io.modelcontextprotocol/clientCapabilities":{{}}}},{extra_params}}}}}"#,
     )

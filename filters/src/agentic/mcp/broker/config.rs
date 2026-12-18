@@ -104,6 +104,28 @@ pub(crate) enum InvalidToolPolicy {
 }
 
 // -----------------------------------------------------------------------------
+// DiscoveryAuth
+// -----------------------------------------------------------------------------
+
+/// Credential source for one discovering server's `tools/list`.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DiscoveryAuth {
+    /// Discover through the broker's configured discovery transport
+    /// (`discovery.outbound_filters`), the same for every caller.
+    #[default]
+    Shared,
+    /// Forward the requesting caller's own `Authorization: Bearer` header
+    /// instead of a shared credential, and cache the listing per caller.
+    /// Requires `discover: true` and `protocol_profile: stateless`. Runs
+    /// through a dedicated discovery chain that carries no configured
+    /// `outbound_filters`, so no operator-installed credential (such as
+    /// `credential_injection`) can ever replace the caller's bearer; other
+    /// servers keep using `discovery.outbound_filters` unchanged.
+    CallerBearer,
+}
+
+// -----------------------------------------------------------------------------
 // ToolConfig
 // -----------------------------------------------------------------------------
 
@@ -161,6 +183,9 @@ pub(super) struct McpServerConfig {
     /// `tools`.
     #[serde(default)]
     pub discover: bool,
+    /// Credential source for this server's discovery. Requires `discover`.
+    #[serde(default)]
+    pub discovery_auth: DiscoveryAuth,
     /// Tool prefix for this server.
     pub tool_prefix: Option<String>,
     /// Changes to tools the server lists. Requires `discover`.
@@ -180,8 +205,9 @@ pub(super) struct McpServerConfig {
 /// Current-profile discovery runs inside the caller's backend sessions, so
 /// its credential, transport, and response ceiling come from
 /// `backend_sessions`. The stateless-only fields configure the transport for
-/// the stateless profile, which forwards no client header: discovery there
-/// carries only what the server's cluster and `outbound_filters` add.
+/// the stateless profile. Shared discovery carries only what the server's
+/// cluster and `outbound_filters` add; caller-bearer discovery does not run
+/// those filters.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DiscoveryConfig {
@@ -236,6 +262,8 @@ pub(crate) struct StatelessDiscovery {
 /// Discovery settings for one server.
 #[derive(Debug, Clone)]
 pub(crate) struct ServerDiscovery {
+    /// Credential source for this server's discovery.
+    pub auth: DiscoveryAuth,
     /// Behavior for a discovered tool with an invalid input schema.
     pub invalid_tool_policy: InvalidToolPolicy,
     /// Overrides by backend tool name.
@@ -642,6 +670,7 @@ fn validate_discovery(
     cfg: &McpBrokerConfig,
 ) -> Result<Option<ValidatedDiscovery>, FilterError> {
     validate_server_discovery_fields(&cfg.servers)?;
+    validate_discovery_auth(profile, &cfg.servers)?;
     let any_discovers = cfg.servers.iter().any(|server| server.discover);
     if !any_discovers {
         if cfg.discovery.is_some() {
@@ -677,6 +706,7 @@ fn validate_discovery(
         .iter()
         .map(|server| {
             server.discover.then(|| ServerDiscovery {
+                auth: server.discovery_auth,
                 invalid_tool_policy: cfg.invalid_tool_policy,
                 overrides: server
                     .tool_overrides
@@ -749,6 +779,33 @@ fn validate_discovery_limits(settings: &DiscoveryConfig) -> Result<(), FilterErr
     }
     if settings.max_tools == 0 || settings.max_tools > MAX_DISCOVERY_MAX_TOOLS_LIMIT {
         return Err(format!("mcp: discovery.max_tools must be between 1 and {MAX_DISCOVERY_MAX_TOOLS_LIMIT}").into());
+    }
+    Ok(())
+}
+
+/// `discovery_auth: caller_bearer` forwards the caller's own credential, so
+/// it only makes sense for a server that discovers under the stateless
+/// profile; current-profile discovery already runs inside the caller's own
+/// backend session.
+fn validate_discovery_auth(profile: ProtocolProfile, servers: &[McpServerConfig]) -> Result<(), FilterError> {
+    for server in servers {
+        if server.discovery_auth != DiscoveryAuth::CallerBearer {
+            continue;
+        }
+        if !server.discover {
+            return Err(format!(
+                "mcp: server '{}' discovery_auth: caller_bearer requires discover: true",
+                server.name
+            )
+            .into());
+        }
+        if profile != ProtocolProfile::Stateless {
+            return Err(format!(
+                "mcp: server '{}' discovery_auth: caller_bearer requires protocol_profile 'stateless'",
+                server.name
+            )
+            .into());
+        }
     }
     Ok(())
 }
@@ -1244,6 +1301,7 @@ schema:
             cluster: "c".into(),
             path: "/backend".into(),
             discover: false,
+            discovery_auth: DiscoveryAuth::Shared,
             tool_prefix: None,
             tool_overrides: vec![],
             tools: vec![],
@@ -1272,6 +1330,7 @@ schema:
             cluster: "c".into(),
             path: "/mcp".into(),
             discover: false,
+            discovery_auth: DiscoveryAuth::Shared,
             tool_prefix: Some("ns_".into()),
             tool_overrides: vec![],
             tools: vec![],
@@ -1354,6 +1413,7 @@ schema:
                 cluster: "c".into(),
                 path: "/mcp".into(),
                 discover: false,
+                discovery_auth: DiscoveryAuth::Shared,
                 tool_prefix: None,
                 tool_overrides: vec![],
                 tools: vec![],
@@ -1363,6 +1423,7 @@ schema:
                 cluster: "c".into(),
                 path: "/mcp".into(),
                 discover: false,
+                discovery_auth: DiscoveryAuth::Shared,
                 tool_prefix: None,
                 tool_overrides: vec![],
                 tools: vec![],
@@ -1379,6 +1440,7 @@ schema:
                 cluster: "c".into(),
                 path: "/mcp".into(),
                 discover: false,
+                discovery_auth: DiscoveryAuth::Shared,
                 tool_prefix: None,
                 tool_overrides: vec![],
                 tools: vec![],
@@ -1388,6 +1450,7 @@ schema:
                 cluster: "c2".into(),
                 path: "/mcp".into(),
                 discover: false,
+                discovery_auth: DiscoveryAuth::Shared,
                 tool_prefix: None,
                 tool_overrides: vec![],
                 tools: vec![],
@@ -1404,6 +1467,7 @@ schema:
             cluster: "c".into(),
             path: "/mcp".into(),
             discover: false,
+            discovery_auth: DiscoveryAuth::Shared,
             tool_prefix: None,
             tool_overrides: vec![],
             tools: vec![],
@@ -1424,6 +1488,7 @@ schema:
             cluster: String::new(),
             path: "/mcp".into(),
             discover: false,
+            discovery_auth: DiscoveryAuth::Shared,
             tool_prefix: None,
             tool_overrides: vec![],
             tools: vec![],
@@ -1439,6 +1504,7 @@ schema:
             cluster: "c".into(),
             path: "/mcp".into(),
             discover: false,
+            discovery_auth: DiscoveryAuth::Shared,
             tool_prefix: None,
             tool_overrides: vec![],
             tools: vec![ToolConfig {
@@ -1459,6 +1525,7 @@ schema:
             cluster: "c".into(),
             path: "/mcp".into(),
             discover: false,
+            discovery_auth: DiscoveryAuth::Shared,
             tool_prefix: None,
             tool_overrides: vec![],
             tools: vec![
@@ -1695,5 +1762,58 @@ servers:
         let cfg: McpBrokerConfig = serde_yaml::from_str(yaml).unwrap();
         let err = build_config(cfg).unwrap_err();
         assert!(err.to_string().contains("type must be 'object'"));
+    }
+
+    #[test]
+    fn build_config_rejects_caller_bearer_under_current_profile() {
+        let yaml = r#"
+backend_sessions:
+  max_sessions: 16
+servers:
+  - name: private
+    cluster: private-mcp
+    discover: true
+    discovery_auth: caller_bearer
+"#;
+        let cfg: McpBrokerConfig = serde_yaml::from_str(yaml).unwrap();
+        let err = build_config(cfg).unwrap_err();
+        assert!(err.to_string().contains("requires protocol_profile 'stateless'"));
+    }
+
+    #[test]
+    fn build_config_rejects_caller_bearer_without_discover() {
+        let yaml = r#"
+protocol_profile: stateless
+servers:
+  - name: private
+    cluster: private-mcp
+    discovery_auth: caller_bearer
+    tools:
+      - name: t
+"#;
+        let cfg: McpBrokerConfig = serde_yaml::from_str(yaml).unwrap();
+        let err = build_config(cfg).unwrap_err();
+        assert!(err.to_string().contains("requires discover: true"));
+    }
+
+    #[test]
+    fn build_config_mixed_shared_and_caller_bearer_servers() {
+        let yaml = r#"
+protocol_profile: stateless
+cache_scope: private
+servers:
+  - name: shared
+    cluster: shared-mcp
+    discover: true
+  - name: private
+    cluster: private-mcp
+    discover: true
+    discovery_auth: caller_bearer
+"#;
+        let cfg: McpBrokerConfig = serde_yaml::from_str(yaml).unwrap();
+        let (validated, _) = build_config(cfg).unwrap();
+        let discovery = validated.discovery.unwrap();
+        assert_eq!(discovery.servers[0].as_ref().unwrap().auth, DiscoveryAuth::Shared);
+        assert_eq!(discovery.servers[1].as_ref().unwrap().auth, DiscoveryAuth::CallerBearer);
     }
 }

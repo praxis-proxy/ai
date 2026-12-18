@@ -1,0 +1,93 @@
+# MCP Caller-Scoped Stateless Discovery (#2327)
+#
+# An OAuth-protected backend can require the caller's own bearer for
+# `tools/list` even though every caller sees the same tools, so a long-lived
+# discovery credential never needs provisioning: OpenShift MCP, for example,
+# can validate the same bearer its ingress policy already verifies.
+#
+# `policy` is the dedicated bearer-only route in front of the broker: it
+# authenticates only the caller's `Authorization` header against the shared
+# resource audience and never rewrites or strips it, so the mcp broker still
+# has the caller's own bearer to forward. `on_error: fail` denies a missing,
+# invalid, or wrong-audience token with 401 before the broker runs any
+# discovery or cache lookup — no shared credential ever stands in for a
+# private listing. See mcp-caller-bearer-discovery.ppe.yaml.
+#
+# `cluster-status` opts in with `discovery_auth: caller_bearer`: its
+# `tools/list` is discovered per caller, using the caller's own forwarded
+# bearer, with no service credential configured for it at all. `docs` keeps
+# the default `discovery_auth: shared`: its discovery leg runs
+# `discovery.outbound_filters`, where `credential_injection` strips any
+# caller credential and injects a static service bearer, the same for
+# every caller. `discovery.outbound_filters` applies only to `shared`
+# servers; `cluster-status` forwards the caller's bearer on an internal
+# chain of its own that bypasses it entirely.
+#
+# Discovery settings do not change tool-call credentials. The main chain
+# replaces the caller bearer with the service credential on calls to `docs`.
+#
+#   cargo run -p praxis-ai-proxy -- -c examples/configs/mcp-caller-bearer-discovery.yaml
+
+listeners:
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+
+clusters:
+  - name: cluster-status-mcp
+    endpoints:
+      - "127.0.0.1:3001"
+  - name: docs-mcp
+    endpoints:
+      - "127.0.0.1:3002"
+
+filter_chains:
+  - name: main
+    filters:
+      - filter: policy
+        config_path: examples/configs/mcp-caller-bearer-discovery.ppe.yaml
+
+      - filter: mcp
+        path: /mcp
+        max_body_bytes: 65536
+        protocol_profile: stateless
+        cache_scope: private
+        discovery:
+          max_age_ms: 300000
+          max_tools: 128
+          outbound_filters:
+            - filter: credential_injection
+              clusters:
+                - name: docs-mcp
+                  header: Authorization
+                  value: "docs-service-credential"
+                  header_prefix: "Bearer "
+                  strip_client_credential: true
+        servers:
+          - name: cluster-status
+            cluster: cluster-status-mcp
+            path: /mcp
+            tool_prefix: "cluster_"
+            discover: true
+            discovery_auth: caller_bearer
+          - name: docs
+            cluster: docs-mcp
+            path: /mcp
+            tool_prefix: "docs_"
+            discover: true
+
+      - filter: credential_injection
+        clusters:
+          - name: docs-mcp
+            header: Authorization
+            value: "docs-service-credential"
+            header_prefix: "Bearer "
+            strip_client_credential: true
+
+      - filter: load_balancer
+        clusters:
+          - name: cluster-status-mcp
+          - name: docs-mcp
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends
