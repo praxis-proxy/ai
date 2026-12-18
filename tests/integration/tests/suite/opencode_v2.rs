@@ -69,8 +69,8 @@ use super::{
     opencode::{
         CHILD_TIMEOUT, EXAMPLE_CONFIG, GUIDE_PI_HEADING, GUIDE_V2_HEADING, MODEL_ID, OpenCodeTrace, PROMPT,
         PROVIDER_ID, REPLY, assert_not_timed_out, assert_requests_carry_injected_credential, fenced_blocks,
-        fixture_path, gateway_config, gateway_credential, gateway_password, guide_section, pin_value_in, repo_root,
-        scripted_backend, workflow_job,
+        fixture_path, gateway_config, gateway_credential, gateway_password, guide_section, pin_array_in, pin_value_in,
+        repo_root, scripted_backend, workflow_job,
     },
 };
 
@@ -685,6 +685,20 @@ fn documented_v2_config_matches_fixtures() {
             "fixtures/{relative} must match its block in the guide byte for byte"
         );
     }
+}
+
+#[test]
+fn schema_allowlists_match_the_manifest() {
+    assert_eq!(
+        pin_array_in(PIN_MANIFEST, "provider_keys"),
+        PROVIDER_KEYS,
+        "PROVIDER_KEYS must mirror [opencode.config] provider_keys"
+    );
+    assert_eq!(
+        pin_array_in(PIN_MANIFEST, "model_keys"),
+        MODEL_KEYS,
+        "MODEL_KEYS must mirror [opencode.config] model_keys"
+    );
 }
 
 #[test]

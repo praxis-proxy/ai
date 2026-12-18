@@ -817,6 +817,37 @@ pub(super) fn pin_value_in(manifest: &str, key: &str) -> String {
         .to_owned()
 }
 
+/// Read one string array from the pin manifest at `manifest`, relative to this
+/// crate's `fixtures/` directory. The array may span several lines; returns the
+/// first declaration of `key` at the start of a line.
+pub(super) fn pin_array_in(manifest: &str, key: &str) -> Vec<String> {
+    let manifest = std::fs::read_to_string(fixture_path(manifest)).expect("pin manifest should be readable");
+    let needle = format!("{key} = [");
+    let mut lines = manifest.lines().skip_while(|line| !line.starts_with(&needle));
+    let first = lines
+        .next()
+        .and_then(|line| line.strip_prefix(&needle))
+        .unwrap_or_else(|| panic!("pin manifest should declare {key}"));
+    let mut items = String::new();
+    let mut closed = false;
+    for line in std::iter::once(first).chain(lines) {
+        if let Some((last, _)) = line.split_once(']') {
+            items.push_str(last);
+            closed = true;
+            break;
+        }
+        items.push_str(line);
+        items.push(',');
+    }
+    assert!(closed, "pin array {key} should close with ]");
+    items
+        .split(',')
+        .map(|item| item.trim().trim_matches('"'))
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The client guide every OpenCode lane validates, relative to the repo root.
 pub(super) const GUIDE: &str = "docs/developing/cli-vllm-through-praxis.md";
 /// Heading that opens the guide's OpenCode 1.x setup.
@@ -929,6 +960,15 @@ fn options_headers_lane_matches_the_documented_recipe() {
         "the options-headers lane must rely on the provider option alone, with no per-model header"
     );
     assert!(config["plugin"].is_null(), "the documented recipe declares no plugin");
+}
+
+#[test]
+fn schema_allowlist_matches_the_manifest() {
+    assert_eq!(
+        pin_array_in(PIN_MANIFEST, "model_keys"),
+        MODEL_OBJECT_KEYS,
+        "MODEL_OBJECT_KEYS must mirror [opencode.auth.headers] model_keys"
+    );
 }
 
 #[test]

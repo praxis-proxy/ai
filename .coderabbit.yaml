@@ -408,8 +408,9 @@ reviews:
         re-derivation. Preserve the precedence that MCP tool-name metadata
         (mcp.method/mcp.name) is matched before the client model header — flag a
         change that lets a client-supplied model name override or hijack MCP
-        tool routing. A credential reference selected here must be consumed only
-        by credential_inject, never injected directly.
+        tool routing. A router publishes its credential reference in a
+        RouteDecision and never reads or injects the credential. Only the
+        policy filter and the deprecated credential_inject may consume it.
 
     - path: "filters/src/routing/credential_inject.rs"
       instructions: |
