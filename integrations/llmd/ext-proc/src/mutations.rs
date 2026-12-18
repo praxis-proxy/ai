@@ -49,7 +49,7 @@ const EPP_REQUEST_HEADERS: &[&str] = &[
 /// Contract headers that only trusted policy edits may contribute to deferred EPP.
 /// Only a surviving `Set` is projectable; append-only and worker-only values
 /// remain on the worker request.
-const POLICY_OWNED_EPP_REQUEST_HEADERS: &[&str] = &[
+const POLICY_PROJECTED_EPP_REQUEST_HEADERS: &[&str] = &[
     "x-llm-d-inference-fairness-id",
     "x-gateway-inference-fairness-id",
     "x-llm-d-inference-priority-class",
@@ -145,7 +145,7 @@ fn serialize_request_headers(
         headers.push(proto_header_value(name.as_str(), value));
     }
     if epp_only {
-        append_policy_owned_request_headers(ctx, &mut headers);
+        append_policy_projected_request_headers(ctx, &mut headers);
     }
     if epp_only {
         append_epp_content_length(ctx, request_headers, &mut headers);
@@ -171,10 +171,10 @@ fn append_epp_content_length(
 }
 
 /// Append the contract headers whose final policy Set survives to EPP.
-fn append_policy_owned_request_headers(ctx: &HttpFilterContext<'_>, headers: &mut Vec<HeaderValue>) {
-    for name in POLICY_OWNED_EPP_REQUEST_HEADERS {
+fn append_policy_projected_request_headers(ctx: &HttpFilterContext<'_>, headers: &mut Vec<HeaderValue>) {
+    for name in POLICY_PROJECTED_EPP_REQUEST_HEADERS {
         if let Ok(name) = http::HeaderName::from_bytes(name.as_bytes())
-            && let Some(value) = policy_owned_request_header(ctx, &name)
+            && let Some(value) = policy_projected_request_header(ctx, &name)
         {
             headers.push(proto_header_value(name.as_str(), value));
         }
@@ -186,7 +186,7 @@ fn epp_request_header_allowed(name: &http::HeaderName) -> bool {
     EPP_REQUEST_HEADERS.contains(&name.as_str())
 }
 
-/// The surviving value of a policy-owned header in deferred EPP.
+/// The surviving value of a policy-projected header in deferred EPP.
 #[derive(Default)]
 struct PolicyHeaderProjection<'a> {
     /// The surviving policy Set, if later edits have not removed or extended it.
@@ -222,7 +222,7 @@ impl<'a> PolicyHeaderProjection<'a> {
 }
 
 /// Resolve the final policy Set for `name`, or omit it after a later remove/add.
-fn policy_owned_request_header<'a>(
+fn policy_projected_request_header<'a>(
     ctx: &'a HttpFilterContext<'_>,
     name: &http::HeaderName,
 ) -> Option<&'a http::HeaderValue> {
