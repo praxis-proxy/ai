@@ -1579,6 +1579,12 @@ request_set:
     value: legacy-batch-471
   - name: x-llm-d-inference-objective
     value: batch-471
+  - name: x-llm-d-inference-fairness-id
+    value: tenant-a
+  - name: x-gateway-inference-fairness-id
+    value: legacy-tenant-a
+  - name: x-llm-d-inference-priority-class
+    value: sheddable
   - name: x-gateway-base-model-name
     value: llmd-demo-base
   - name: x-llm-d-model-name-rewrite
@@ -1588,7 +1594,7 @@ request_set:
 ",
     )
     .expect("header policy should parse");
-    config.filter_chains[0].filters.insert(2, header_policy);
+    config.filter_chains[0].filters.insert(3, header_policy);
     let rewrite = serde_yaml::from_str(
         "
 filter: json_body
@@ -1598,7 +1604,7 @@ request_add:
 ",
     )
     .expect("body rewrite should parse");
-    config.filter_chains[0].filters.insert(3, rewrite);
+    config.filter_chains[0].filters.insert(4, rewrite);
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"llmd-demo","messages":[{"role":"user","content":"hello"}]}"#;
@@ -1610,6 +1616,9 @@ request_add:
             "X-Gateway-Base-Model-Name: client-base\r\n",
             "X-Gateway-Inference-Objective: client-objective\r\n",
             "X-LLM-D-Inference-Objective: alternate-name-fixture\r\n",
+            "X-LLM-D-Inference-Fairness-Id: client-fairness\r\n",
+            "X-Gateway-Inference-Fairness-Id: client-legacy-fairness\r\n",
+            "X-LLM-D-Inference-Priority-Class: client-priority\r\n",
             "X-LLM-D-Model-Name-Rewrite: client-rewrite\r\n",
             "X-Gateway-Model-Name-Rewrite: alternate-rewrite-fixture\r\n",
             "X-Gateway-Destination-Endpoint: reserved-header-fixture"
@@ -1675,6 +1684,9 @@ request_add:
     );
     assert_eq!(value("x-gateway-base-model-name"), vec!["llmd-demo-base"]);
     assert_eq!(value("x-llm-d-inference-objective"), vec!["batch-471"]);
+    assert_eq!(value("x-llm-d-inference-fairness-id"), vec!["tenant-a"]);
+    assert_eq!(value("x-gateway-inference-fairness-id"), vec!["legacy-tenant-a"]);
+    assert_eq!(value("x-llm-d-inference-priority-class"), vec!["sheddable"]);
     assert_eq!(value("x-llm-d-model-name-rewrite"), vec!["worker-model-name"]);
     assert_eq!(value("x-gateway-model-name-rewrite"), vec!["legacy-worker-model-name"]);
     assert_eq!(
@@ -1686,6 +1698,71 @@ request_add:
         value("x-gateway-destination-endpoint").is_empty(),
         "the picker should supply the destination"
     );
+}
+
+#[test]
+fn llmd_ext_proc_omits_unset_fairness_alias() {
+    let backend = start_capturing_backend("llmd-selected-backend");
+    let processor = start_mock_routing_processor(&format!("127.0.0.1:{}", backend.port()));
+    let mut config = super::load_example_config(
+        "llmd-ext-proc-routing.yaml",
+        free_port(),
+        HashMap::from([("127.0.0.1:3001", processor.port())]),
+    );
+    let header_policy = serde_yaml::from_str(
+        "
+filter: headers
+request_set:
+  - name: x-llm-d-inference-fairness-id
+    value: tenant-a
+  - name: x-llm-d-inference-priority-class
+    value: critical
+",
+    )
+    .expect("header policy should parse");
+    config.filter_chains[0].filters.insert(3, header_policy);
+    let proxy = start_proxy(&config);
+
+    let request = json_post_with_header(
+        "/v1/chat/completions",
+        CHAT_REQUEST,
+        concat!(
+            "X-LLM-D-Inference-Fairness-Id: client-fairness\r\n",
+            "X-Gateway-Inference-Fairness-Id: client-legacy-fairness\r\n",
+            "X-LLM-D-Inference-Priority-Class: client-priority"
+        ),
+    );
+    let response = http_send(proxy.addr(), &request);
+    assert_eq!(parse_status(&response), 200, "the request should route through EPP");
+
+    let messages = processor.take_request_headers();
+    let [message] = messages.as_slice() else {
+        panic!("the picker should receive one request-header message");
+    };
+    let headers = &message
+        .headers
+        .as_ref()
+        .expect("RequestHeaders should contain a header map")
+        .headers;
+    let value = |key: &str| {
+        headers
+            .iter()
+            .filter(|header| header.key.eq_ignore_ascii_case(key))
+            .map(|header| {
+                if header.raw_value.is_empty() {
+                    header.value.as_str()
+                } else {
+                    std::str::from_utf8(&header.raw_value).expect("test header should be UTF-8")
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(value("x-llm-d-inference-fairness-id"), vec!["tenant-a"]);
+    assert!(
+        value("x-gateway-inference-fairness-id").is_empty(),
+        "an unset legacy fairness alias must not reach EPP"
+    );
+    assert_eq!(value("x-llm-d-inference-priority-class"), vec!["critical"]);
 }
 
 #[test]

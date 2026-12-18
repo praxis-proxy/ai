@@ -10,6 +10,10 @@
 # reverse filter order, so a filter that rewrites the response body, such as
 # anthropic_messages_to_chat_completions, goes before ext_proc. Praxis AI
 # rejects a pipeline that lists one after it.
+#
+# The first headers filter removes client-supplied inference headers. The
+# second sets trusted contract values; replace it with an authorization or
+# quota policy in a real deployment.
 listeners:
   - name: llmd-ext-proc
     address: "127.0.0.1:8080"
@@ -23,10 +27,19 @@ filter_chains:
       - filter: headers
         request_remove:
           - x-gateway-base-model-name
+          - x-llm-d-inference-fairness-id
+          - x-gateway-inference-fairness-id
           - x-gateway-inference-objective
           - x-llm-d-inference-objective
+          - x-llm-d-inference-priority-class
           - x-gateway-model-name-rewrite
           - x-llm-d-model-name-rewrite
+      - filter: headers
+        request_set:
+          - name: x-llm-d-inference-fairness-id
+            value: tenant-a
+          - name: x-llm-d-inference-priority-class
+            value: critical
       - filter: ext_proc
         target: "http://127.0.0.1:3001"
         defer_request_processing: true

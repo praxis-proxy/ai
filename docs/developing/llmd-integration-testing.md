@@ -46,9 +46,12 @@ includes `model_selection`, configure each deferred EPP's `required_pool` to
 match its routed cluster. The picker checks Core's route result before opening
 the gRPC stream. Standalone EPP configurations can omit this field.
 The [llm-d routing example](../../examples/configs/llmd-ext-proc-routing.yaml)
-strips client-supplied base-model, objective, and model-rewrite headers.
-Configure a trusted request-header policy after that cleanup to supply the
-values permitted for the authorized route.
+strips client-supplied base-model, objective, fairness, priority-class, and
+model-rewrite headers, then sets trusted contract values with a request-header
+policy. Replace that policy with the authorization or quota policy that owns
+the values in a real deployment.
+The deferred projection independently omits untouched fairness and
+priority-class client values.
 
 Praxis reads the request body under its configured body limits. The normal
 request phase sends the effective headers and the buffered body to EPP
@@ -68,6 +71,8 @@ bodies can still stream.
 | `X-Gateway-Model-Name` | Gateway-owned. Configure `model_to_header` to derive it from the request body and replace any incoming value before policy checks. |
 | `X-Gateway-Base-Model-Name` | Optional for adapters. The model or adapter policy supplies the trusted base model when that capability is enabled. EPP receives the effective value when set. |
 | `x-llm-d-inference-objective` (`x-gateway-inference-objective` on older routers) | Gateway policy can name an `InferenceObjective` for the request. |
+| `x-llm-d-inference-fairness-id` (`x-gateway-inference-fairness-id` on older routers) | Trusted policy explicitly sets the fairness identity used by flow control. |
+| `x-llm-d-inference-priority-class` | Trusted policy explicitly sets the request admission class; Praxis forwards the value unchanged. |
 | `x-llm-d-model-name-rewrite` (`x-gateway-model-name-rewrite` on older routers) | Gateway policy can supply the model name the authorized route uses on the worker. |
 | `x-gateway-destination-endpoint` | Reserved for the gateway and EPP. The outbound picker request omits it. Praxis uses the endpoint returned by EPP. |
 
@@ -75,14 +80,23 @@ Use the `x-llm-d-*` spellings with llm-d Router v0.9.0 or later. Praxis
 forwards both spellings when set, and the router prefers the canonical spelling
 if both are present. See the [llm-d header reference](https://llm-d.ai/docs/0.10/api-reference/epp-http-headers#deprecated-aliases).
 
+The deferred request projects the fairness spellings and priority class only when
+trusted policy explicitly sets that exact header during body pre-read or the
+request phase. An untouched client value is omitted, including either fairness
+spelling when policy sets only the other spelling. A later remove or add also
+omits the value unless it resolves to one surviving Set. A filter that sets a
+contract header only in `on_request_head` must repeat that `Set` in
+`on_request`, after cleanup and before `ext_proc`; deferred mode does not
+project head-only values.
+Append-only policy edits and worker-only extra headers are not projected; use an
+explicit `Set` when EPP must receive the value.
+
 The option defaults to `false`, which keeps the incremental request-body
 exchange for existing configurations. Use deferred mode when the first EPP
-message needs the inference headers listed above.
-
-In deferred mode, the EPP allowlist omits the optional fairness header
-(`x-llm-d-inference-fairness-id`), the per-request latency SLO headers
-(`x-llm-d-slo-ttft-ms` and `x-llm-d-slo-tpot-ms`), and their legacy aliases.
-For ordinary request headers, deferred mode applies an EPP reply action of
+message needs the inference headers listed above. Deferred mode still omits
+credentials, arbitrary request headers, the reserved destination header, and
+the per-request latency SLO headers and their legacy aliases. For ordinary
+request headers, deferred mode applies an EPP reply action of
 `AppendIfExistsOrAdd` as a header set in the request phase. The reserved
 destination header follows the selector handoff described above.
 
