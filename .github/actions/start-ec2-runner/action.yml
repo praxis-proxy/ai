@@ -26,6 +26,9 @@ inputs:
       Fine-grained PAT with Administration:read+write used to register the
       self-hosted runner. NOT the default GITHUB_TOKEN.
     required: true
+  run-tag:
+    description: Unique GitHub run-attempt and runner-lane tag for cleanup.
+    required: true
   role-session-name:
     description: STS session name for the assumed role.
     required: false
@@ -77,3 +80,5 @@ runs:
         github-token: ${{ inputs.github-token }}
         ec2-instance-type: ${{ inputs.instance-type }}
         availability-zones-config: ${{ steps.dry-run.outputs.config }}
+        aws-resource-tags: >-
+          [{"Key":"praxis-gpu-run","Value":"${{ inputs.run-tag }}"}]

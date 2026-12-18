@@ -105,6 +105,13 @@ jobs:
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           instance-type: ${{ inputs.instance_type }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
+          run-tag: >-
+            ${{ format(
+              '{0}-{1}-{2}-gpu',
+              github.repository_id,
+              github.run_id,
+              github.run_attempt
+            ) }}
 
   serve:
     name: Serve vLLM and open tunnel
@@ -328,14 +335,11 @@ jobs:
   stop-runner:
     name: Stop ephemeral EC2 GPU runner
     needs: [start-runner, serve]
-    # Always tear down the instance -- on success, failure, or cancellation.
-    # A failed launch with no runner identifiers has nothing to stop; keep
-    # partial outputs visible as cleanup errors.
+    # Start is skipped for untrusted or unrelated runs; otherwise always scan
+    # this lane's tag, even when launch returned no instance outputs.
     if: >-
       always() &&
-      (needs.start-runner.result == 'success' ||
-       needs.start-runner.outputs.ec2-instance-id != '' ||
-       needs.start-runner.outputs.label != '')
+      needs.start-runner.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -347,7 +351,17 @@ jobs:
       - name: Stop EC2 GPU runner
         uses: ./.github/actions/stop-ec2-runner
         with:
-          aws-region: ${{ needs.start-runner.outputs.ec2-instance-region }}
+          aws-region: >-
+            ${{ needs.start-runner.outputs.ec2-instance-region
+              || fromJSON(vars.AWS_GPU_LAUNCH_CONFIG)[0].region }}
+          launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
+          run-tag: >-
+            ${{ format(
+              '{0}-{1}-{2}-gpu',
+              github.repository_id,
+              github.run_id,
+              github.run_attempt
+            ) }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
           label: ${{ needs.start-runner.outputs.label }}

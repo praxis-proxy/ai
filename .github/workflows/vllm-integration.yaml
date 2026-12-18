@@ -3397,10 +3397,40 @@ jobs:
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           instance-type: ${{ steps.runner-config.outputs.instance-type }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
+          run-tag: >-
+            ${{ format(
+              '{0}-{1}-{2}-acceptance',
+              github.repository_id,
+              github.run_id,
+              github.run_attempt
+            ) }}
 
       # The pinned action publishes the ID before waiting for registration.
       # Keep a published ID for cleanup and skip the retry. A missing ID
       # doesn't identify the failure or prove that EC2 created no instance.
+      - name: Clean up failed primary GPU runner
+        if: >-
+          ${{ steps.start.outcome == 'failure' &&
+          steps.start.outputs.ec2-instance-id == '' &&
+          inputs.gpu_fallback_instance_type != '' &&
+          (inputs.codex_fallback_tensor_parallel_size != '' ||
+           (github.event_name == 'workflow_dispatch' &&
+            !inputs.run_live_vllm && !inputs.run_codex_acceptance &&
+            !inputs.run_compaction_only)) }}
+        uses: ./.github/actions/cleanup-ec2-runner
+        with:
+          launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
+          aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: >-
+            ${{ fromJSON(vars.AWS_GPU_LAUNCH_CONFIG)[0].region }}
+          run-tag: >-
+            ${{ format(
+              '{0}-{1}-{2}-acceptance',
+              github.repository_id,
+              github.run_id,
+              github.run_attempt
+            ) }}
+
       - name: Start EC2 GPU runner (fallback)
         id: start-fallback
         if: >-
@@ -3417,6 +3447,13 @@ jobs:
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           instance-type: ${{ inputs.gpu_fallback_instance_type }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
+          run-tag: >-
+            ${{ format(
+              '{0}-{1}-{2}-acceptance',
+              github.repository_id,
+              github.run_id,
+              github.run_attempt
+            ) }}
 
       # continue-on-error above would leave this job green when no runner
       # started; force the failure so downstream jobs never run against a
@@ -3476,6 +3513,13 @@ jobs:
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           instance-type: ${{ inputs.gpu_instance_type || env.GPU_INSTANCE_TYPE }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
+          run-tag: >-
+            ${{ format(
+              '{0}-{1}-{2}-suite',
+              github.repository_id,
+              github.run_id,
+              github.run_attempt
+            ) }}
 
   vllm-gpu-full-suite:
     name: Run complete live vLLM Responses suite (GPU)
@@ -3890,13 +3934,11 @@ jobs:
       - vllm-gpu-codex-acceptance
       - vllm-gpu-opencode-acceptance
       - vllm-gpu-pi-acceptance
-    # A failed launch with no runner identifiers has nothing to stop.
-    # Keep partial outputs visible as cleanup errors.
+    # Start is skipped for untrusted or unrelated runs; otherwise always scan
+    # this lane's tag, even when launch returned no instance outputs.
     if: >-
       always() &&
-      (needs.gpu-start-runner.result == 'success' ||
-       needs.gpu-start-runner.outputs.ec2-instance-id != '' ||
-       needs.gpu-start-runner.outputs.label != '')
+      needs.gpu-start-runner.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -3908,7 +3950,17 @@ jobs:
       - name: Stop EC2 GPU runner
         uses: ./.github/actions/stop-ec2-runner
         with:
-          aws-region: ${{ needs.gpu-start-runner.outputs.ec2-instance-region }}
+          aws-region: >-
+            ${{ needs.gpu-start-runner.outputs.ec2-instance-region
+              || fromJSON(vars.AWS_GPU_LAUNCH_CONFIG)[0].region }}
+          launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
+          run-tag: >-
+            ${{ format(
+              '{0}-{1}-{2}-acceptance',
+              github.repository_id,
+              github.run_id,
+              github.run_attempt
+            ) }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
           label: ${{ needs.gpu-start-runner.outputs.label }}
@@ -3917,13 +3969,11 @@ jobs:
   gpu-stop-suite-runner:
     name: Stop ephemeral EC2 GPU Responses suite runner
     needs: [gpu-start-suite-runner, vllm-gpu-full-suite]
-    # A failed launch with no runner identifiers has nothing to stop.
-    # Keep partial outputs visible as cleanup errors.
+    # Start is skipped for untrusted or unrelated runs; otherwise always scan
+    # this lane's tag, even when launch returned no instance outputs.
     if: >-
       always() &&
-      (needs.gpu-start-suite-runner.result == 'success' ||
-       needs.gpu-start-suite-runner.outputs.ec2-instance-id != '' ||
-       needs.gpu-start-suite-runner.outputs.label != '')
+      needs.gpu-start-suite-runner.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -3935,7 +3985,17 @@ jobs:
       - name: Stop EC2 GPU runner
         uses: ./.github/actions/stop-ec2-runner
         with:
-          aws-region: ${{ needs.gpu-start-suite-runner.outputs.ec2-instance-region }}
+          aws-region: >-
+            ${{ needs.gpu-start-suite-runner.outputs.ec2-instance-region
+              || fromJSON(vars.AWS_GPU_LAUNCH_CONFIG)[0].region }}
+          launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
+          run-tag: >-
+            ${{ format(
+              '{0}-{1}-{2}-suite',
+              github.repository_id,
+              github.run_id,
+              github.run_attempt
+            ) }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
           label: ${{ needs.gpu-start-suite-runner.outputs.label }}

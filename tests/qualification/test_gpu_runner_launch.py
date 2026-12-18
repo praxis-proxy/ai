@@ -190,7 +190,12 @@ class WorkflowWiringTest(unittest.TestCase):
         # waitForRunnerRegistered. Recheck dist/index.js and src/aws.js on
         # pin bumps.
 
-    def test_every_gpu_workflow_uses_launch_config_and_launch_region(self):
+    def test_start_action_applies_a_run_scoped_tag_to_launched_instances(self):
+        self.assertIn("run-tag:", START_ACTION)
+        self.assertIn("aws-resource-tags:", START_ACTION)
+        self.assertIn('"Key":"praxis-gpu-run"', START_ACTION)
+
+    def test_all_gpu_workflows_use_lane_scoped_cleanup(self):
         for name, workflow in self.gpu_workflows().items():
             with self.subTest(workflow=name):
                 for legacy in ("AWS_GPU_AMI_ID", "AWS_SUBNET_ID", "US_EAST_2A_SUBNET_ID",
@@ -206,25 +211,55 @@ class WorkflowWiringTest(unittest.TestCase):
                 self.assertEqual(len(starts), 2 if name == "vllm-integration.yaml" else 1)
                 self.assertEqual(len(stops), len(starts))
                 for start_job, start in starts.items():
-                    self.assertIn("launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}", start)
-                    # gpu-start-runner in vllm-integration.yaml chains a
-                    # fallback step onto its outputs; other start jobs keep
-                    # the single-step expressions.
+                    normalized_start = " ".join(start.split())
+                    self.assertIn(
+                        "launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}",
+                        normalized_start)
                     if name == "vllm-integration.yaml" and start_job == "gpu-start-runner":
                         region_output = (
                             "ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region"
                             " || steps.start-fallback.outputs.ec2-instance-region }}"
                         )
+                        lane = "acceptance"
                     else:
                         region_output = (
                             "ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}"
                         )
+                        lane = (
+                        "suite" if start_job == "gpu-start-suite-runner"
+                        else "gpu"
+                    )
                     self.assertIn(region_output, start)
-                    region = f"aws-region: ${{{{ needs.{start_job}.outputs.ec2-instance-region }}}}"
-                    matching_stops = [stop for stop in stops if region in stop]
+                    expected_tag = (
+                        "run-tag: >- ${{ format( '{0}-{1}-{2}-"
+                        f"{lane}', github.repository_id, "
+                        "github.run_id, github.run_attempt ) }}"
+                    )
+                    self.assertIn(expected_tag, normalized_start)
+                    region = (
+                        "aws-region: >- ${{ "
+                        f"needs.{start_job}.outputs.ec2-instance-region "
+                        "|| fromJSON(vars.AWS_GPU_LAUNCH_CONFIG)[0].region }}"
+                    )
+                    matching_stops = [
+                        " ".join(stop.split()) for stop in stops
+                        if region in " ".join(stop.split())
+                    ]
                     self.assertEqual(len(matching_stops), 1)
-                    condition = " ".join(matching_stops[0].split("    steps:", 1)[0].split())
-                    self.assertIn(f"needs.{start_job}.outputs.ec2-instance-id != ''", condition)
+                    stop = matching_stops[0]
+                    self.assertIn(
+                        "launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}",
+                        stop,
+                    )
+                    self.assertIn(expected_tag, stop)
+                    condition = " ".join(
+                        stop.split("    steps:", 1)[0].split()
+                    )
+                    self.assertIn("always()", condition)
+                    self.assertIn(
+                        f"needs.{start_job}.result != 'skipped'",
+                        condition,
+                    )
 
 
 if __name__ == "__main__":
