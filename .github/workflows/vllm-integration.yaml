@@ -78,7 +78,8 @@ on:
       codex_fallback_tensor_parallel_size:
         description: >-
           vLLM --tensor-parallel-size paired with gpu_fallback_instance_type
-          when the fallback instance launches.
+          when the fallback instance launches. Required when the fallback
+          type is set.
         required: false
         default: ""
         type: string
@@ -3350,16 +3351,20 @@ jobs:
           instance-type: ${{ steps.runner-config.outputs.instance-type }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
 
-      # Capacity fallback. The pinned machulav/ec2-github-runner publishes
-      # its outputs as soon as the instance is created, so a failed start
-      # with an empty ec2-instance-id never created an instance and nothing
-      # is left behind. Failures after creation, such as a runner
-      # registration timeout, keep the instance id and skip this retry; the
-      # guard step below still fails the job so the stop job can terminate
-      # that instance.
+      # Capacity fallback. At the pinned revision the runner action publishes
+      # its outputs immediately after RunInstances returns an instance id and
+      # does nothing else in between, so a failed start with an empty
+      # ec2-instance-id never created an instance and nothing is left behind.
+      # Failures after creation, such as a runner registration timeout, keep
+      # the instance id and skip this retry; the guard step below still fails
+      # the job so the stop job can terminate that instance.
       - name: Start EC2 GPU runner (fallback)
         id: start-fallback
-        if: ${{ steps.start.outcome == 'failure' && steps.start.outputs.ec2-instance-id == '' && inputs.gpu_fallback_instance_type != '' }}
+        if: >-
+          ${{ steps.start.outcome == 'failure' &&
+          steps.start.outputs.ec2-instance-id == '' &&
+          inputs.gpu_fallback_instance_type != '' &&
+          inputs.codex_fallback_tensor_parallel_size != '' }}
         uses: ./.github/actions/start-ec2-runner
         with:
           launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}

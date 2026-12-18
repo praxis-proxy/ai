@@ -184,6 +184,11 @@ class WorkflowWiringTest(unittest.TestCase):
         pin = "machulav/ec2-github-runner@343a1b2ae682e681c3cec9a235d882da17ff04ef # v2.6.1"
         self.assertIn(pin, START_ACTION)
         self.assertIn(pin, STOP_ACTION)
+        # The capacity-fallback gate in vllm-integration.yaml treats an empty
+        # ec2-instance-id as "no instance exists", which holds at this pin
+        # because the action publishes its outputs immediately after
+        # RunInstances returns and does nothing else in between. Re-verify
+        # src/index.js and src/aws.js ordering when bumping the pin.
 
     def test_every_gpu_workflow_uses_launch_config_and_launch_region(self):
         for name, workflow in self.gpu_workflows().items():

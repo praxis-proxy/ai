@@ -28,6 +28,11 @@ def step_script(job, step):
     return "\n".join(line.removeprefix("          ") for line in body.split("        run: |\n", 1)[1].splitlines())
 
 
+def step_block(job, step):
+    body = job_body(job)
+    return body.split(f"      - name: {step}\n", 1)[1].split("\n      - ", 1)[0]
+
+
 class CodexGpuScheduleTest(unittest.TestCase):
     def test_opt_in_schedule_only_runs_candidate_lane(self):
         self.assertNotIn(f'- cron: "{CANDIDATE_CRON}"', WORKFLOW)
@@ -245,6 +250,23 @@ class CodexGpuDispatchTest(unittest.TestCase):
             " && steps.start-fallback.outcome != 'success'",
             start)
         self.assertIn("Fail the job unless a runner started", start)
+        # Bind each orchestration property to the step that must own it;
+        # whole-job substring checks cannot detect a mis-bound condition
+        # or a neutered guard.
+        primary = step_block("gpu-start-runner", "Start EC2 GPU runner")
+        self.assertIn(
+            "continue-on-error: ${{ inputs.gpu_fallback_instance_type != '' }}",
+            primary)
+        fallback = step_block("gpu-start-runner", "Start EC2 GPU runner (fallback)")
+        self.assertNotIn("continue-on-error:", fallback)
+        self.assertIn("steps.start.outputs.ec2-instance-id == ''", fallback)
+        self.assertIn("inputs.gpu_fallback_instance_type != ''", fallback)
+        self.assertIn("inputs.codex_fallback_tensor_parallel_size != ''", fallback)
+        guard = step_block("gpu-start-runner", "Fail the job unless a runner started")
+        self.assertNotIn("continue-on-error:", guard)
+        self.assertIn("steps.start.outcome == 'failure'", guard)
+        self.assertIn("steps.start-fallback.outcome != 'success'", guard)
+        self.assertIn("exit 1", guard)
         codex = " ".join(job_body(CODEX_JOB).split())
         self.assertIn(
             "CODEX_TENSOR_PARALLEL_SIZE: >- ${{"
