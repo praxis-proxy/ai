@@ -9441,6 +9441,8 @@ def test_mcp_connector_carries_caller_identity_into_round_two(
     finally:
         config.unlink()
         model.shutdown()
+
+
 @pytest.fixture(scope="session")
 def structured_mcp_client(
     tmp_path_factory, request, nemo_guardrails_server, weather_server, clock_server

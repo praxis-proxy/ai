@@ -1279,7 +1279,13 @@ impl HttpFilter for McpConnectorFilter {
                     .and_then(|state| state.simple_budget.as_mut())
                     .is_some_and(|budget| budget.reserve_additional_input(charge))
             }) {
-                return Ok(FilterAction::Reject(mcp_budget_rejection()));
+                // The capture re-charges the forwarded selection on re-entry
+                // rounds, so a nearly spent budget can fail here mid-loop.
+                // Route the failure through the agentic owner like every other
+                // budget check in this hook: a bare Reject would bypass the
+                // DispatchFailure -> terminal SSE conversion on a committed
+                // stream.
+                return Ok(Self::budget_limit_action(ctx));
             }
         }
 
