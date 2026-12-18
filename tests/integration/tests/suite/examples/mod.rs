@@ -70,6 +70,7 @@ mod full_flow_agentic;
 #[cfg(feature = "gcp-adc-filter")]
 mod gcp_adc;
 mod guardrails;
+mod guardrails_nemo_live;
 mod guardrails_response;
 mod guardrails_service_account;
 mod identity_header_guard;

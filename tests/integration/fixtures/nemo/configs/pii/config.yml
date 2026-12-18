@@ -1,0 +1,17 @@
+# Default configuration for the live NeMo lane: Presidio masks email
+# addresses as <EMAIL_ADDRESS> on both rails. No LLM is configured, so the
+# server needs no API key or GPU.
+models: []
+rails:
+  config:
+    sensitive_data_detection:
+      input:
+        entities: [EMAIL_ADDRESS]
+      output:
+        entities: [EMAIL_ADDRESS]
+  input:
+    flows:
+      - mask sensitive data on input
+  output:
+    flows:
+      - mask sensitive data on output
