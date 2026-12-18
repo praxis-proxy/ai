@@ -482,9 +482,17 @@ class TestAgenticGuardrailVerdicts:
         assert SCREENED_RESULT not in rendered, "the blocked tool result must not reach the client"
 
         if raised is not None:
-            assert "content_blocked" in str(raised), f"raised error must carry the block code: {raised!r}"
+            body = getattr(raised, "body", None)
+            body = body if isinstance(body, dict) else {}
+            code = getattr(raised, "code", None) or body.get("code")
+            assert code == "content_blocked", f"raised error code must be content_blocked, got {code!r}"
+            message = getattr(raised, "message", None) or str(raised)
+            assert BLOCKED_MESSAGE in message, f"raised error must carry the guardrail message: {message!r}"
+            if body:
+                assert body.get("message") == BLOCKED_MESSAGE
+                assert body.get("param") is None
             assert SCREENED_RESULT not in str(raised), "the blocked result must not reach the client"
-            assert SCREENED_RESULT not in json.dumps(getattr(raised, "body", None), default=str)
+            assert SCREENED_RESULT not in json.dumps(body, default=str)
         else:
             error_events = [event for event in seen if getattr(event, "type", None) == "error"]
             assert len(error_events) == 1, f"exactly one error event, saw {rendered}"
