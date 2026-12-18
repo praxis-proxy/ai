@@ -31,6 +31,7 @@ Responses, stores or the agentic loop by default:
 | SQLite store, context compaction, MCP tools | experimental opt-in | no: their additional dependency boundaries have not been cleared for this profile |
 | `openai_file_resolve` | experimental opt-in | experimental opt-in: uses the shared subrequest transport |
 | `azure_ad`, `gcp_adc`, MCP tool dispatch | experimental opt-in | no: their dependency boundaries have not been cleared for this profile |
+| OpenTelemetry tracing | yes, part of `full` (inert until an OTLP endpoint is configured) | no: the exporter dependency boundary has not been cleared for this profile |
 | Base image | Alpine, praxis-ai built with upstream Rust | `ubi9/ubi-minimal`, praxis-ai built with Red Hat's `rust-toolset` on `ubi9/ubi`, both pinned by digest and signature-verified |
 | OpenSSL | Alpine's, dynamically linked | UBI's, dynamically linked (`openssl-libs` and `openssl-fips-provider-so`), the validated module on a FIPS host |
 | Published tags | `<version>`, `<major>.<minor>`, `sha-<hash>` (see [image tags](../developing/release.md#image-tags)) | the same with a `-fips` suffix (`0.3.0-fips`) |

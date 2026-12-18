@@ -1,15 +1,37 @@
 # OpenTelemetry routing semantics
 
 Praxis AI can add AI routing decisions to the request trace that Praxis core
-creates and exports. Build the proxy with:
+creates and exports. The `opentelemetry` feature is part of the default
+`full` feature set, so the standard binary and release image ship with it
+compiled in:
 
 ```sh
-cargo build --release -p praxis-ai-proxy --features opentelemetry
+cargo build --release -p praxis-ai-proxy
 ```
 
-The feature is off by default. It installs no exporter and parses no
-OpenTelemetry environment variables. Configure exporting, propagation,
-sampling, and request lifecycle tracing through Praxis core.
+Builds that drop `full` can add the feature back explicitly:
+
+```sh
+cargo build --release -p praxis-ai-proxy --no-default-features \
+  --features standard,opentelemetry
+```
+
+The feature installs no exporter until a Collector endpoint is configured. Set
+`telemetry.otlp_endpoint` in the proxy configuration, or export
+`OTEL_EXPORTER_OTLP_ENDPOINT` (used as a fallback when the config field is
+not set). With no endpoint configured, the proxy starts normally and creates
+no exporter runtime. Exporting, propagation, sampling, and request lifecycle
+tracing are configured through Praxis core.
+
+**Upgrade note:** before the exporter shipped in `full`, `OTEL_*` settings
+were ignored with a warning when the feature was compiled out. With the
+feature compiled in, a startup that configures an endpoint but cannot build
+the exporter now exits with an error instead. Two settings that used to start
+fine now fail: `OTEL_EXPORTER_OTLP_PROTOCOL=http/json` (unsupported
+protocol) and a malformed `OTEL_EXPORTER_OTLP_HEADERS` value. Deployments
+that inject `OTEL_*` variables from a shared environment (for example the
+OTel Operator) should verify them against the supported values before
+upgrading.
 
 No span from this feature records request or response bodies, prompts,
 credentials, authorization headers, cookies, or session keys. `provider.route`

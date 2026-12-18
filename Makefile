@@ -64,6 +64,7 @@ endif
 	test-inference-fixtures test-inference-fixtures-core test-inference-xtask \
 	bench-model-to-provider bench-model-to-header \
 	test-anthropic-sdk test-anthropic-sdk-v1 test-anthropic-sdk-v2 \
+	test-telemetry-sdk \
 	test-store-features test-store-features-check test-store-features-clippy \
 	test-store-features-clippy-group test-store-features-test print-store-clippy-groups \
 	test-responses-features \
@@ -322,6 +323,14 @@ test-anthropic-sdk-v2:
 	uv run --with "anthropic==2.3.0" --with "pytest>=8.0" \
 		tests/integration/sdk/anthropic/test_anthropic_sdk_compat.py -s --anthropic-sdk-version=2.x
 
+# Runs the default binary against a real OpenTelemetry Collector (needs
+# podman or docker). Verifies traces are exported when an OTLP endpoint is
+# configured, and that the proxy starts and serves with no endpoint
+# configured.
+test-telemetry-sdk:
+	cargo build -p praxis-ai-proxy
+	uv run tests/integration/sdk/telemetry/test_telemetry_otlp.py -s
+
 # Every ignored test in praxis-ai-apis's library is a PostgreSQL store
 # contract, so --ignored alone selects them all: no name filter can drop one
 # silently. --lib keeps out the ignored RustFS E2E tests in
@@ -577,6 +586,10 @@ coverage-check:
 #   make release-fips FIPS_FEATURES=aws-sigv4-filter,openai-responses,openai-file-resolve-filter,openai-conversations,store-postgres-cert-auth
 # General SQLx password authentication, SQLite, compaction, and
 # MCP dependencies have not been cleared for the FIPS profile.
+# opentelemetry is part of `full` (core's OTLP exporter plus the AI routing
+# spans), but the exporter dependency boundary (opentelemetry-otlp, tonic,
+# reqwest) has not been cleared for the FIPS profile, so it stays opt-in
+# there like any other FIPS feature.
 # The default profile mirrors Containerfile.fips, fips-check.toml and the runtime probe.
 #
 # The FIPS build goes to its own target directory so it never overwrites,
@@ -1082,6 +1095,7 @@ help:
 	@echo "  test-anthropic-sdk       Anthropic SDK v1+v2 Messages compatibility lanes"
 	@echo "  test-anthropic-sdk-v1    Anthropic SDK 1.17.0 Messages compatibility lane"
 	@echo "  test-anthropic-sdk-v2    Anthropic SDK 2.3.0 Messages compatibility lane"
+	@echo "  test-telemetry-sdk       OTLP trace export against a real Collector"
 	@echo "  bench-model-to-provider  optimized mapped and fallback request-body timings"
 	@echo "  bench-model-to-header    optimized duplicate-model scan and promotion timings"
 	@echo "  test-postgres-unit       postgres store unit tests (needs DATABASE_URL)"

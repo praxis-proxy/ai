@@ -55,7 +55,8 @@ cargo test -p praxis-ai-filters --features full,openai-all,store-all -- test_nam
 cargo test -p praxis-ai-proxy --features full,openai-all,store-all -- test_name
 ```
 
-The `praxis-ai-proxy` production binary defaults to `full` (currently `standard`).
+The `praxis-ai-proxy` production binary defaults to `full` (currently
+`standard` + `opentelemetry`).
 Responses and its stores are experimental and off by default. The independent
 `openai-agentic-loop` feature enables the ephemeral agent and requires Responses;
 both select the passive `experimental` marker. Use `openai-all` to explicitly

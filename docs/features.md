@@ -111,7 +111,7 @@ tracked in [#1717](https://github.com/praxis-proxy/ai/issues/1717).
 | `openai-compact` | `openai_responses_compact` | `tiktoken-rs`, a store backend |
 | `openai-mcp-tools` | `openai_mcp_connector` | `rmcp`, a store backend |
 | `openai-all` | every OpenAI group above, without choosing a store backend | |
-| `full` | every non-experimental filter (currently `standard`) | |
+| `full` | every non-experimental filter (currently `standard`) plus `opentelemetry` | |
 
 All the OpenAI groups above are experimental. The
 store-backed groups need a backend at runtime, so pair them with
@@ -121,8 +121,12 @@ store-backed groups need a backend at runtime, so pair them with
 These features are also experimental and opt-in: `http-callout-filter`,
 `azure-ad-filter`, `gcp-adc-filter`, `token-rate-limit-filter`,
 `token-ceiling-filter`, `inflight-tracker-filter`, `vertex-anthropic-filter`,
-and `basic-auth-filter`. `llmd-ext-proc` and `opentelemetry` are opt-in as
-well. A configuration that names a filter the binary was built without fails
+and `basic-auth-filter`. `llmd-ext-proc` is opt-in as well. The
+`opentelemetry` feature is included in `full`: it compiles in core's OTLP
+exporter and the AI routing-decision spans but stays inert until a Collector
+endpoint is configured (see
+[OpenTelemetry routing semantics](architecture/opentelemetry.md)). A
+configuration that names a filter the binary was built without fails
 at startup with an unknown filter type error.
 
 The S3 byte store (`openai-files-s3`) requires an unversioned bucket. Use a
