@@ -16,11 +16,13 @@
 //! exposes is left out of that caller's catalog.
 //!
 //! A listing older than `max_age` is rediscovered before it is used again,
-//! by `tools/list` and by a `tools/call` naming one of its tools. A transient
-//! failure keeps serving the caller's previous listing for at most
-//! [`STALE_GRACE`] more; a backend `401` or `403` drops it at once. Failures
-//! are logged and counted. Cached listings are replaced whole, so `tools/list`
-//! and `tools/call` routing always read one consistent listing per server.
+//! by `tools/list` and by a `tools/call` naming one of its tools. Concurrent
+//! requests for the same caller and server share a background discovery.
+//! Each request waits only until its own deadline. A transient failure keeps
+//! serving the caller's previous listing for at most [`STALE_GRACE`] more;
+//! a backend `401` or `403` drops it at once. Each failed discovery is logged
+//! and counted once. The cache bounds both entry count and serialized bytes
+//! and replaces whole listings so each request sees one listing per server.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -30,6 +32,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use futures::future::{BoxFuture, FutureExt as _, Shared};
 use http::HeaderMap;
 use metrics::counter;
 use praxis_ai_apis::mcp_session::{
@@ -40,7 +43,7 @@ use praxis_filter::{
     FilterPipeline,
     json_size::{JsonSizeError, serialized_len},
 };
-use tracing::{debug, warn};
+use tracing::{Instrument as _, debug, warn};
 
 use super::{
     BackendSessions, BrokerServer,
@@ -253,6 +256,28 @@ impl CallerCatalog {
 /// A caller and the index of the server whose listing they requested.
 type CacheKey = (CatalogCaller, usize);
 
+/// The listing or failure produced by one discovery job.
+type DiscoveryResult = Result<ServerTools, DiscoveryError>;
+/// Every waiter receives the same result from the background job.
+type SharedDiscovery = Shared<BoxFuture<'static, DiscoveryResult>>;
+
+/// A running discovery and the generation it started with.
+#[derive(Debug)]
+struct InFlight {
+    /// Identifies this job if the cache key is reused.
+    generation: u64,
+    /// Result of the background job.
+    outcome: SharedDiscovery,
+}
+
+/// A discovery to wait for, or a cache entry that became fresh in the meantime.
+enum DiscoveryLookup {
+    /// Wait for the running job.
+    InFlight(SharedDiscovery),
+    /// Use a fresh entry that was applied while the request prepared to wait.
+    Cached(Cached),
+}
+
 /// One cached listing.
 #[derive(Debug)]
 struct CacheEntry {
@@ -278,6 +303,8 @@ struct CacheEntry {
 struct CacheInner {
     /// Listings by caller and server index.
     entries: HashMap<CacheKey, CacheEntry>,
+    /// Running discoveries by caller and server index.
+    in_flight: HashMap<CacheKey, InFlight>,
     /// Generation to hand out when the next discovery starts.
     next_generation: u64,
     /// Last sweep of unusable entries.
@@ -287,6 +314,20 @@ struct CacheInner {
 }
 
 impl CacheInner {
+    /// Assign a generation before a server's discovery starts.
+    fn begin(&mut self) -> u64 {
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        generation
+    }
+
+    /// Remove a running discovery only if it still has this generation.
+    fn remove_in_flight(&mut self, key: CacheKey, generation: u64) {
+        if self.in_flight.get(&key).is_some_and(|job| job.generation == generation) {
+            self.in_flight.remove(&key);
+        }
+    }
+
     /// Remove an entry and release its bytes.
     fn remove(&mut self, key: CacheKey) {
         if let Some(entry) = self.entries.remove(&key) {
@@ -319,11 +360,16 @@ pub(crate) struct Cached {
 /// served or retried are swept. Inserting evicts the least recently read
 /// entries as needed to meet both the entry and byte caps. An entry ignores
 /// outcomes from discoveries started before its newest success or refusal.
+/// Concurrent requests share the same running discovery for each caller and
+/// server. Completion saves the outcome and removes the job under one lock.
 /// The cache is per filter instance, so a reload starts empty.
 #[derive(Debug)]
 pub(crate) struct DiscoveryCache {
-    /// Entries and sweep bookkeeping.
+    /// Entries, running discoveries, and sweep bookkeeping.
     inner: Mutex<CacheInner>,
+    /// Per-instance cache time for tests; backend deadlines keep their real clock.
+    #[cfg(test)]
+    cache_clock: Mutex<Option<Instant>>,
     /// Rediscovery age.
     max_age: Duration,
     /// Maximum number of entries.
@@ -338,10 +384,13 @@ impl DiscoveryCache {
         Self {
             inner: Mutex::new(CacheInner {
                 entries: HashMap::new(),
+                in_flight: HashMap::new(),
                 next_generation: 1,
                 last_sweep: Instant::now(),
                 total_bytes: 0,
             }),
+            #[cfg(test)]
+            cache_clock: Mutex::new(None),
             max_age,
             max_entries,
             max_cache_bytes,
@@ -350,21 +399,22 @@ impl DiscoveryCache {
 
     /// Assign a generation before a server's discovery starts.
     fn begin(&self) -> u64 {
-        let mut inner = self.lock();
-        let generation = inner.next_generation;
-        inner.next_generation += 1;
-        generation
+        self.lock().begin()
     }
 
     /// The caller's listing for `server`, marking it used.
     pub(crate) fn get(&self, caller: CatalogCaller, server: usize, now: Instant) -> Option<Cached> {
-        let mut inner = self.lock();
-        self.sweep(&mut inner, now);
-        let entry = inner.entries.get_mut(&(caller, server))?;
+        self.read(&mut self.lock(), (caller, server), now)
+    }
+
+    /// Read and mark a listing used while the cache is locked.
+    fn read(&self, inner: &mut CacheInner, key: CacheKey, now: Instant) -> Option<Cached> {
+        self.sweep(inner, now);
+        let entry = inner.entries.get_mut(&key)?;
         entry.last_used = entry.last_used.max(now);
         let age = now.saturating_duration_since(entry.discovered_at);
         let usable = entry.tools.is_some() && age < self.max_age.saturating_add(STALE_GRACE);
-        let cached = Cached {
+        Some(Cached {
             tools: entry.tools.as_ref().filter(|_| usable).map(Arc::clone),
             fresh: entry.retry_at.is_some_and(|retry_at| now < retry_at)
                 || (entry.tools.is_some() && age < self.max_age),
@@ -377,17 +427,111 @@ impl DiscoveryCache {
                         .checked_add(self.max_age.saturating_add(STALE_GRACE))
                 })
                 .flatten(),
-        };
+        })
+    }
+
+    /// Reuse a running discovery or start one while holding the cache lock.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the cache decision and job registration share one lock"
+    )]
+    fn join_or_start(self: &Arc<Self>, key: CacheKey, job: impl FnOnce() -> DiscoveryJob) -> DiscoveryLookup {
+        let mut inner = self.lock();
+        if let Some(job) = inner.in_flight.get(&key) {
+            return DiscoveryLookup::InFlight(job.outcome.clone());
+        }
+        // Another discovery may have finished since the request read the cache.
+        if let Some(cached) = self.read(&mut inner, key, self.cache_time()).filter(|cached| cached.fresh) {
+            return DiscoveryLookup::Cached(cached);
+        }
+
+        let generation = inner.begin();
+        let job = job();
+        let cache = Arc::clone(self);
+        let task = tokio::spawn(
+            async move {
+                let result = job.run().await;
+                cache.finish(key, generation, result.as_ref().map(Arc::clone), cache.cache_time());
+                if let Err(error) = &result {
+                    record_server_failure(&job.servers, job.index, error);
+                }
+                if let JobScope::Session { backend, .. } = &job.run.scope {
+                    backend.retire(&job.servers, &job.run.callout);
+                }
+                result
+            }
+            .in_current_span(),
+        );
+        let cache = Arc::downgrade(self);
+        let outcome = async move {
+            task.await.unwrap_or_else(|error| {
+                if let Some(cache) = cache.upgrade() {
+                    cache.lock().remove_in_flight(key, generation);
+                }
+                debug!(
+                    server_index = key.1,
+                    cancelled = error.is_cancelled(),
+                    "mcp discovery task ended without an outcome"
+                );
+                Err(DiscoveryError::Backend(McpBackendError::Transport))
+            })
+        }
+        .boxed()
+        .shared();
+        inner.in_flight.insert(
+            key,
+            InFlight {
+                generation,
+                outcome: outcome.clone(),
+            },
+        );
         drop(inner);
-        Some(cached)
+        DiscoveryLookup::InFlight(outcome)
+    }
+
+    /// Apply an outcome and remove its job in the same locked step.
+    fn finish(&self, key: CacheKey, generation: u64, result: Result<ServerTools, &DiscoveryError>, now: Instant) {
+        let listing = result.map(|tools| {
+            let bytes = listing_bytes(&tools);
+            (tools, bytes)
+        });
+        let mut inner = self.lock();
+        if self.accepts_outcome(&mut inner, key, generation, now) {
+            match listing {
+                Ok(listing) => self.store_listing(&mut inner, key, generation, listing, now),
+                Err(error) => self.defer_listing(&mut inner, key, generation, error, now),
+            }
+        }
+        inner.remove_in_flight(key, generation);
+        drop(inner);
+    }
+
+    /// Read the production clock unless this test instance supplies cache time.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "only test builds override cache time per instance")
+    )]
+    fn cache_time(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = *self.cache_clock.lock().unwrap() {
+            return now;
+        }
+        Instant::now()
     }
 
     /// Replace the listing for `key` if it fits the byte cap.
-    pub(crate) fn store(&self, key: CacheKey, generation: u64, tools: ServerTools, now: Instant) {
-        let size = listing_bytes(&tools);
-        let Some(mut inner) = self.lock_for_outcome(key, generation, now) else {
-            return;
-        };
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the caller supplies the cache lock and outcome metadata"
+    )]
+    fn store_listing(
+        &self,
+        inner: &mut CacheInner,
+        key: CacheKey,
+        generation: u64,
+        (tools, size): (ServerTools, Result<usize, JsonSizeError>),
+        now: Instant,
+    ) {
         inner.remove(key);
         let max_cache_bytes = self.max_cache_bytes;
         let bytes = match size {
@@ -401,7 +545,7 @@ impl DiscoveryCache {
                 return;
             },
         };
-        self.make_room(&mut inner, bytes);
+        self.make_room(inner, bytes);
         let entry = CacheEntry {
             generation,
             discovered_at: now,
@@ -417,13 +561,21 @@ impl DiscoveryCache {
 
     /// Record a failed discovery for `key` and defer the next attempt.
     /// A refusal drops the listing. Other failures keep the last good listing.
-    pub(crate) fn defer(&self, key: CacheKey, generation: u64, error: &DiscoveryError, now: Instant) {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the caller supplies the cache lock and outcome metadata"
+    )]
+    fn defer_listing(
+        &self,
+        inner: &mut CacheInner,
+        key: CacheKey,
+        generation: u64,
+        error: &DiscoveryError,
+        now: Instant,
+    ) {
         let retry_at = now.checked_add(FAILURE_RETRY_INTERVAL.min(self.max_age));
-        let Some(mut inner) = self.lock_for_outcome(key, generation, now) else {
-            return;
-        };
         if !inner.entries.contains_key(&key) {
-            self.make_room(&mut inner, 0);
+            self.make_room(inner, 0);
         }
         let entry = inner.entries.entry(key).or_insert(CacheEntry {
             generation: 0,
@@ -442,7 +594,6 @@ impl DiscoveryCache {
             let bytes = std::mem::take(&mut entry.bytes);
             inner.total_bytes -= bytes;
         }
-        drop(inner);
     }
 
     /// Evict the least recently read entries until one more entry fits.
@@ -487,6 +638,18 @@ impl DiscoveryCache {
         self.lock().total_bytes
     }
 
+    /// Apply a successful outcome in a cache test.
+    #[cfg(test)]
+    fn store(&self, key: CacheKey, generation: u64, tools: ServerTools, now: Instant) {
+        self.finish(key, generation, Ok(tools), now);
+    }
+
+    /// Apply a failed outcome in a cache test.
+    #[cfg(test)]
+    fn defer(&self, key: CacheKey, generation: u64, error: &DiscoveryError, now: Instant) {
+        self.finish(key, generation, Err(error), now);
+    }
+
     /// Drop entries that can no longer be served and defer no retry, at
     /// most once per `max_age`.
     fn sweep(&self, inner: &mut CacheInner, now: Instant) {
@@ -512,9 +675,8 @@ impl DiscoveryCache {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Lock and sweep the cache if the outcome is current enough to apply.
-    fn lock_for_outcome(&self, key: CacheKey, generation: u64, now: Instant) -> Option<MutexGuard<'_, CacheInner>> {
-        let mut inner = self.lock();
+    /// Sweep the cache if the outcome is current enough to apply.
+    fn accepts_outcome(&self, inner: &mut CacheInner, key: CacheKey, generation: u64, now: Instant) -> bool {
         if let Some(entry) = inner.entries.get(&key)
             && entry.generation > generation
         {
@@ -524,10 +686,10 @@ impl DiscoveryCache {
                 cached_generation = entry.generation,
                 "ignoring older mcp discovery outcome"
             );
-            return None;
+            return false;
         }
-        self.sweep(&mut inner, now);
-        Some(inner)
+        self.sweep(inner, now);
+        true
     }
 }
 
@@ -659,18 +821,14 @@ pub(crate) async fn list_server_tools(
         .map_err(DiscoveryError::from)
 }
 
-/// Run `discover` for every server index at once, so each one has the whole
+/// Wait for every server's discovery at once, so each one has the whole
 /// deadline. Fan-out is bounded by the configured server count.
-pub(crate) async fn discover_concurrently<F, Fut, T>(servers: Vec<usize>, discover: F) -> Vec<(usize, T)>
-where
-    F: Fn(usize) -> Fut + Send + Sync,
-    Fut: Future<Output = T> + Send,
-    T: Send,
-{
-    futures::future::join_all(servers.into_iter().map(|server| {
-        let run = discover(server);
-        async move { (server, run.await) }
-    }))
+async fn discover_concurrently<T: Send>(servers: Vec<(usize, impl Future<Output = T> + Send)>) -> Vec<(usize, T)> {
+    futures::future::join_all(
+        servers
+            .into_iter()
+            .map(|(server, run)| async move { (server, run.await) }),
+    )
     .await
 }
 
@@ -814,9 +972,6 @@ fn vet_tool(
 pub(crate) struct Discovery {
     /// Cached listings.
     cache: Arc<DiscoveryCache>,
-    /// Per-instance cache time for tests; backend deadlines keep their real clock.
-    #[cfg(test)]
-    cache_clock: Option<Instant>,
     /// Bounds on one server's listing.
     limits: McpListingLimits,
     /// Per-server settings in configuration order; `None` without discovery.
@@ -949,8 +1104,6 @@ impl Discovery {
                 settings.max_cache_bytes,
                 settings.max_age,
             )),
-            #[cfg(test)]
-            cache_clock: None,
             limits: McpListingLimits {
                 max_tools: settings.max_tools,
                 max_bytes: MAX_LISTING_RESPONSE_BYTES,
@@ -1008,7 +1161,7 @@ impl Discovery {
     /// The caller's cached listings, marking them used.
     pub(crate) fn cached(&self, forwarded: &HeaderMap) -> CallerListings {
         let caller = CatalogCaller::from_forwarded(forwarded);
-        let now = self.cache_time();
+        let now = self.cache.cache_time();
         let mut listings = Vec::with_capacity(self.servers.len());
         let mut failures = Vec::with_capacity(self.servers.len());
         let mut served_until = Vec::with_capacity(self.servers.len());
@@ -1036,19 +1189,17 @@ impl Discovery {
         }
     }
 
-    /// Discover every needed server at once and cache each listing that
-    /// passes vetting. A failure is logged and counted; the server keeps its
-    /// previous listing within [`STALE_GRACE`], unless the backend refused
-    /// the caller.
+    /// Join or start discovery for every needed server and wait until this
+    /// request's deadline. A timeout while waiting only affects this request.
     #[expect(
         clippy::too_many_lines,
-        reason = "runs discovery, updates the cache and retires sessions in order"
+        reason = "builds the profile-specific jobs and applies their outcomes to the request"
     )]
     pub(crate) async fn discover(
         &self,
         view: BrokerView<'_>,
         scope: RunScope<'_>,
-        callout: BackendCallout,
+        mut callout: BackendCallout,
         listings: &mut CallerListings,
     ) {
         let scope = match scope {
@@ -1072,88 +1223,65 @@ impl Discovery {
                 }
             },
         };
+        let wait_deadline = callout.deadline;
+        let now = Instant::now();
+        callout.deadline = now.checked_add(self.timeout).unwrap_or(now);
+        // Move the credential headers already copied from the request. The
+        // background jobs share this owned callout and can outlive the request.
         let run = Arc::new(DiscoveryRun { callout, scope });
-        let needed = std::mem::take(&mut listings.needed);
-        let results = discover_concurrently(needed, |index| {
-            let generation = self.cache.begin();
-            let job = self
-                .servers
-                .get(index)
-                .and_then(Option::as_ref)
-                .map(|settings| DiscoveryJob {
-                    servers: Arc::clone(view.servers),
-                    index,
-                    settings: Arc::clone(settings),
-                    limits: self.limits,
-                    run: Arc::clone(&run),
-                });
-            async move {
-                let result = match job {
-                    Some(job) => job.run().await,
-                    None => Err(DiscoveryError::Backend(McpBackendError::Transport)),
-                };
-                (generation, result)
+        let mut waiting = Vec::new();
+        for index in std::mem::take(&mut listings.needed) {
+            let Some(settings) = self.servers.get(index).and_then(Option::as_ref) else {
+                let error = DiscoveryError::Backend(McpBackendError::Transport);
+                listings.apply_failure(index, &error, self.cache.cache_time());
+                record_server_failure(view.servers, index, &error);
+                continue;
+            };
+            let lookup = self.cache.join_or_start((listings.caller, index), || DiscoveryJob {
+                servers: Arc::clone(view.servers),
+                index,
+                settings: Arc::clone(settings),
+                limits: self.limits,
+                run: Arc::clone(&run),
+            });
+            match lookup {
+                DiscoveryLookup::InFlight(outcome) => {
+                    waiting.push((index, tokio::time::timeout_at(wait_deadline.into(), outcome)));
+                },
+                DiscoveryLookup::Cached(cached) => listings.apply_cached(index, cached),
             }
-        })
-        .await;
-        let now = self.cache_time();
-        for (index, (generation, result)) in results {
-            let key = (listings.caller, index);
-            match result {
+        }
+        let results = discover_concurrently(waiting).await;
+        let now = self.cache.cache_time();
+        for (index, result) in results {
+            match result.unwrap_or(Err(DiscoveryError::Backend(McpBackendError::Timeout))) {
                 Ok(tools) => {
-                    self.cache.store(key, generation, Arc::clone(&tools), now);
                     listings.stale.retain(|stale| *stale != index);
                     if let Some(slot) = listings.listings.get_mut(index) {
                         *slot = Some(tools);
                     }
                     listings.set_failure(index, None);
                 },
-                Err(error) => {
-                    self.cache.defer(key, generation, &error, now);
-                    if error.revokes() || listings.expired(index, now) {
-                        listings.drop_listing(index);
-                    }
-                    listings.set_failure(index, Some(error.reason()));
-                    record_server_failure(view, index, &error);
-                },
+                Err(error) => listings.apply_failure(index, &error, now),
             }
-        }
-        if let JobScope::Session { backend, .. } = &run.scope {
-            backend.retire(view.servers, &run.callout);
         }
     }
 
     /// Log, count, and defer every needed server as failed with `error`.
     pub(crate) fn fail_needed(&self, view: BrokerView<'_>, listings: &mut CallerListings, error: &DiscoveryError) {
-        let now = self.cache_time();
+        let now = self.cache.cache_time();
         for index in std::mem::take(&mut listings.needed) {
             let generation = self.cache.begin();
-            self.cache.defer((listings.caller, index), generation, error, now);
-            if error.revokes() || listings.expired(index, now) {
-                listings.drop_listing(index);
-            }
-            listings.set_failure(index, Some(error.reason()));
-            record_server_failure(view, index, error);
+            self.cache.finish((listings.caller, index), generation, Err(error), now);
+            listings.apply_failure(index, error, now);
+            record_server_failure(view.servers, index, error);
         }
-    }
-
-    /// Read the production clock unless this test instance supplies cache time.
-    #[cfg_attr(
-        not(test),
-        expect(clippy::unused_self, reason = "only test builds override cache time per instance")
-    )]
-    fn cache_time(&self) -> Instant {
-        #[cfg(test)]
-        if let Some(now) = self.cache_clock {
-            return now;
-        }
-        Instant::now()
     }
 
     /// Advance cache age and retry windows without depending on test scheduling.
     #[cfg(test)]
     pub(super) fn set_cache_time(&mut self, now: Instant) {
-        self.cache_clock = Some(now);
+        *self.cache.cache_clock.lock().unwrap() = Some(now);
     }
 
     /// The caller's catalog. A `tools/list` response also reports discovery failures.
@@ -1177,7 +1305,7 @@ impl Discovery {
 impl DiscoveryJob {
     /// Fetch and vet the listing for this server.
     #[expect(clippy::too_many_lines, reason = "lists tools in either profile before vetting")]
-    async fn run(self) -> Result<ServerTools, DiscoveryError> {
+    async fn run(&self) -> DiscoveryResult {
         let server = self
             .servers
             .get(self.index)
@@ -1222,6 +1350,26 @@ impl DiscoveryJob {
 }
 
 impl CallerListings {
+    /// Use a cache entry completed while this request was starting discovery.
+    fn apply_cached(&mut self, index: usize, cached: Cached) {
+        if let Some(slot) = self.listings.get_mut(index) {
+            *slot = cached.tools;
+        }
+        self.stale.retain(|stale| *stale != index);
+        if cached.stale {
+            self.stale.push(index);
+        }
+        self.set_failure(index, cached.failure);
+    }
+
+    /// Keep the request's previous listing within its grace unless refused.
+    fn apply_failure(&mut self, index: usize, error: &DiscoveryError, now: Instant) {
+        if error.revokes() || self.expired(index, now) {
+            self.drop_listing(index);
+        }
+        self.set_failure(index, Some(error.reason()));
+    }
+
     /// The first server, in configuration order, whose listing or static
     /// tools expose `name`. Unlike [`Self::catalog`], it does not resolve
     /// collisions, so it neither logs nor counts them.
@@ -1306,8 +1454,8 @@ impl CallerListings {
 }
 
 /// Log and count a failed discovery of server `index`.
-fn record_server_failure(view: BrokerView<'_>, index: usize, error: &DiscoveryError) {
-    let name = view.servers.get(index).map_or("", |server| server.name.as_str());
+fn record_server_failure(servers: &[BrokerServer], index: usize, error: &DiscoveryError) {
+    let name = servers.get(index).map_or("", |server| server.name.as_str());
     record_failure(name, error);
 }
 
@@ -1952,7 +2100,7 @@ mod tests {
     #[test]
     fn discovery_job_future_is_send_and_static() {
         fn assert_send_and_static<F: Future + Send + 'static>(_: fn(DiscoveryJob) -> F) {}
-        assert_send_and_static(DiscoveryJob::run);
+        assert_send_and_static(|job| async move { job.run().await });
     }
 
     /// Pages served in order; records each requested cursor.
@@ -2046,18 +2194,19 @@ mod tests {
     async fn every_server_is_discovered_at_once() {
         let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let results = discover_concurrently((0..6).collect(), |server| {
+        let servers = (0..6).map(|server| {
             let running = Arc::clone(&running);
             let peak = Arc::clone(&peak);
-            async move {
+            let run = async move {
                 let now = running.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 peak.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
                 tokio::task::yield_now().await;
                 running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 server * 10
-            }
-        })
-        .await;
+            };
+            (server, run)
+        });
+        let results = discover_concurrently(servers.collect()).await;
         let mut results = results;
         results.sort_unstable();
         assert_eq!(results, [(0, 0), (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)]);

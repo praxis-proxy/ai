@@ -664,14 +664,12 @@ impl McpBrokerFilter {
 
     /// The catalog the caller sees.
     ///
-    /// Servers whose listing for this caller is missing or older than
-    /// `max_age` are discovered first, all at once within
-    /// `discovery.timeout_ms`. In the current profile each listing runs in
-    /// the caller's backend session for that server. With `wanted`, only the
-    /// server owning that name is refreshed when the cached catalog exposes
-    /// it, so a `tools/call` neither waits on other servers nor routes on an
-    /// aged listing. A server that fails keeps the caller's previous listing
-    /// for a short grace, unless the backend refused the caller.
+    /// For each missing or aged listing, the request joins or starts a
+    /// discovery and waits until its own deadline. In the current profile
+    /// discovery runs in the starting request's backend session. With
+    /// `wanted`, if the cached catalog exposes the name, the request waits
+    /// only for discovery of the server that owns it. A failure keeps the
+    /// previous listing for a short grace, unless the backend refused the caller.
     ///
     /// # Errors
     ///
