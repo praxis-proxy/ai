@@ -2072,32 +2072,41 @@ fn assert_verdict_screening_body(
         "{}: every attempt should screen the newly produced result once",
         verdict.label()
     );
-    assert_eq!(requests[0].uri, "/v1/checks", "the screening endpoint is configured");
-    let check: serde_json::Value =
-        serde_json::from_str(&requests[0].body).expect("the screening request should be JSON");
-    assert_eq!(
-        check["guardrails"]["rail_types"],
-        serde_json::json!(["input"]),
-        "{}: the tool result must be screened as an input",
-        verdict.label()
-    );
-    assert_eq!(
-        check["messages"].as_array().map(Vec::len),
-        Some(1),
-        "{}: only the newly produced result is screened",
-        verdict.label()
-    );
-    assert_eq!(
-        check["messages"][0]["role"], "user",
-        "screened results use the chat shape"
-    );
-    assert!(
-        check["messages"][0]["content"]
-            .as_str()
-            .is_some_and(|content| content.contains(expected_content)),
-        "{}: the screening call must carry the hosted tool result ({expected_content:?}): {check:#}",
-        verdict.label()
-    );
+    for (index, request) in requests.iter().enumerate() {
+        assert_eq!(
+            request.uri,
+            "/v1/checks",
+            "{}: screening request {index} uses the configured endpoint",
+            verdict.label()
+        );
+        let check: serde_json::Value = serde_json::from_str(&request.body)
+            .unwrap_or_else(|error| panic!("{}: screening request {index} is not JSON: {error}", verdict.label()));
+        assert_eq!(
+            check["guardrails"]["rail_types"],
+            serde_json::json!(["input"]),
+            "{}: screening request {index} treats the tool result as an input",
+            verdict.label()
+        );
+        assert_eq!(
+            check["messages"].as_array().map(Vec::len),
+            Some(1),
+            "{}: screening request {index} carries only the newly produced result",
+            verdict.label()
+        );
+        assert_eq!(
+            check["messages"][0]["role"],
+            "user",
+            "{}: screening request {index} uses the chat shape",
+            verdict.label()
+        );
+        assert!(
+            check["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|content| content.contains(expected_content)),
+            "{}: screening request {index} must carry the hosted tool result ({expected_content:?}): {check:#}",
+            verdict.label()
+        );
+    }
 }
 
 /// Pin the OpenAI JSON error envelope for a pre-commitment rejection.
