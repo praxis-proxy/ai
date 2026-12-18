@@ -2436,6 +2436,18 @@ fn assert_streamed_verdict(verdict: GuardrailVerdict) {
         "{}: the committed stream stays SSE: {raw}",
         verdict.label()
     );
+    // Assert the request count before joining the fixture. If the regression
+    // stops the second inference from starting, the fixture is still blocked in
+    // `accept()`; failing here reports it instead of hanging on the join.
+    assert_eq!(
+        model_requests
+            .lock()
+            .expect("model requests lock should not be poisoned")
+            .len(),
+        if verdict == GuardrailVerdict::Allowed { 2 } else { 1 },
+        "{}: unchecked or failed results must not reach another streamed inference",
+        verdict.label()
+    );
     model_thread.join().expect("the streaming model thread should finish");
     assert_eq!(
         mcp.method_count("tools/call"),
@@ -2456,15 +2468,6 @@ fn assert_streamed_verdict(verdict: GuardrailVerdict) {
         assert_no_tool_result_leak(&body, verdict);
     }
 
-    assert_eq!(
-        model_requests
-            .lock()
-            .expect("model requests lock should not be poisoned")
-            .len(),
-        if verdict == GuardrailVerdict::Allowed { 2 } else { 1 },
-        "{}: unchecked or failed results must not reach another streamed inference",
-        verdict.label()
-    );
     if let Some(nemo) = &nemo {
         assert_verdict_screening_body(nemo, verdict, 1, "mock result for get_weather");
     }

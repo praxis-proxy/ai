@@ -153,6 +153,42 @@ fn borrowed_terminal_wire_avoids_full_response_clone() {
 }
 
 #[test]
+fn suppressed_local_synthesis_reserves_nothing() {
+    let req = make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = make_filter_context(&req);
+    let mut state = ResponsesState {
+        // Small enough that reserving the rejected item would exhaust it.
+        simple_budget: Some(SimpleBudget::new(1_024, 0).unwrap()),
+        suppress_local_tool_output: true,
+        ..ResponsesState::default()
+    };
+    state.locally_executed_output_items.insert("call_blocked".to_owned());
+    state.accumulated_output.push(json!({
+        "type": "mcp_call",
+        "id": "call_blocked",
+        "status": "completed",
+        "output": "rejected tool result".repeat(256)
+    }));
+    let before = state.simple_budget.unwrap().remaining_bytes();
+    ctx.extensions.insert(state);
+
+    assert!(
+        super::reserve_local_synthesis(&mut ctx),
+        "a rejected round must not fail the synthesis reservation"
+    );
+    assert_eq!(
+        ctx.extensions
+            .get::<ResponsesState>()
+            .unwrap()
+            .simple_budget
+            .unwrap()
+            .remaining_bytes(),
+        before,
+        "a rejected round must not reserve budget for output it never emits"
+    );
+}
+
+#[test]
 fn budgeted_local_synthesis_reserves_file_mcp_and_web_events() {
     let req = make_request(http::Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);

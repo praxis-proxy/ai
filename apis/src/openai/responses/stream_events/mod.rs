@@ -798,7 +798,9 @@ fn reserve_local_synthesis(ctx: &mut HttpFilterContext<'_>) -> bool {
     let Some(state) = ctx.extensions.get::<ResponsesState>() else {
         return true;
     };
-    if state.simple_budget.is_none() {
+    if state.suppress_local_tool_output || state.simple_budget.is_none() {
+        // A guardrail-rejected round emits only the error frame, so it must
+        // neither reserve nor fail on synthesis budget it will never spend.
         return true;
     }
     let mut item_bytes = 0_usize;

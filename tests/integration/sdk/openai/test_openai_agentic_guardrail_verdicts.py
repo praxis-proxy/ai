@@ -448,3 +448,7 @@ class TestAgenticGuardrailVerdicts:
             assert error.param is None
             assert isinstance(error.sequence_number, int)
         _set_passing(gateway)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v", "-s"] + sys.argv[1:]))
