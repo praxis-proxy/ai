@@ -69,9 +69,10 @@ on:
         type: boolean
       gpu_fallback_instance_type:
         description: >-
-          Optional fallback EC2 instance type for the GPU acceptance runner,
-          used only when the primary type cannot launch anywhere without
-          creating an instance (capacity exhaustion).
+          Optional EC2 instance type for one retry if the primary acceptance
+          runner fails to start without publishing an instance ID. Must differ
+          from the primary and requires codex_fallback_tensor_parallel_size.
+          The live-suite runner never uses it.
         required: false
         default: ""
         type: string
@@ -166,12 +167,10 @@ on:
         type: string
       gpu_fallback_instance_type:
         description: >-
-          Optional fallback EC2 instance type for the GPU acceptance runner.
-          When the primary type cannot launch in any availability zone
-          without creating an instance (capacity exhaustion), the runner job
-          retries with this type. Must differ from the primary type and
-          requires codex_fallback_tensor_parallel_size. The live-suite
-          runner never uses it.
+          Optional EC2 instance type for one retry if the primary acceptance
+          runner fails to start without publishing an instance ID. Must differ
+          from the primary and requires codex_fallback_tensor_parallel_size.
+          The live-suite runner never uses it.
         required: false
         default: ""
         type: string
@@ -3235,9 +3234,6 @@ jobs:
           CODEX_VLLM_MODEL: ${{ inputs.codex_served_model_name }}
           CODEX_TENSOR_PARALLEL_SIZE: ${{ inputs.codex_tensor_parallel_size || '1' }}
           CODEX_MAX_MODEL_LEN: ${{ inputs.codex_max_model_len || '16384' }}
-          GPU_PRIMARY_INSTANCE_TYPE: ${{ inputs.gpu_instance_type || env.GPU_INSTANCE_TYPE }}
-          GPU_FALLBACK_INSTANCE_TYPE: ${{ inputs.gpu_fallback_instance_type }}
-          CODEX_FALLBACK_TENSOR_PARALLEL_SIZE: ${{ inputs.codex_fallback_tensor_parallel_size }}
         run: |
           set -euo pipefail
           alias_pattern='^[a-zA-Z0-9][a-zA-Z0-9._-]*$'
@@ -3260,23 +3256,6 @@ jobs:
           fi
           if ! [[ "$CODEX_MAX_MODEL_LEN" =~ ^[1-9][0-9]{0,8}$ ]] || [ "$CODEX_MAX_MODEL_LEN" -le 16000 ]; then
             echo '::error::codex_max_model_len must be an integer greater than the 16000-token Codex window' >&2
-            exit 1
-          fi
-          if [ -n "$GPU_FALLBACK_INSTANCE_TYPE" ]; then
-            if ! [[ "$GPU_FALLBACK_INSTANCE_TYPE" =~ ^[a-z0-9]+\.[a-z0-9.-]+$ ]]; then
-              echo '::error::gpu_fallback_instance_type must look like an EC2 instance type (for example, g6e.12xlarge)' >&2
-              exit 1
-            fi
-            if [ "$GPU_FALLBACK_INSTANCE_TYPE" = "$GPU_PRIMARY_INSTANCE_TYPE" ]; then
-              echo '::error::gpu_fallback_instance_type must differ from the primary instance type' >&2
-              exit 1
-            fi
-            if ! [[ "$CODEX_FALLBACK_TENSOR_PARALLEL_SIZE" =~ ^[1-9][0-9]{0,8}$ ]]; then
-              echo '::error::codex_fallback_tensor_parallel_size must be a positive integer when gpu_fallback_instance_type is set' >&2
-              exit 1
-            fi
-          elif [ -n "$CODEX_FALLBACK_TENSOR_PARALLEL_SIZE" ]; then
-            echo '::error::codex_fallback_tensor_parallel_size requires gpu_fallback_instance_type' >&2
             exit 1
           fi
 
@@ -3338,6 +3317,31 @@ jobs:
           printf 'tensor-parallel-size=%s\n' "$RUNNER_TENSOR_PARALLEL_SIZE" \
             >> "$GITHUB_OUTPUT"
 
+      - name: Validate GPU fallback profile
+        env:
+          GPU_PRIMARY_INSTANCE_TYPE: ${{ steps.runner-config.outputs.instance-type }}
+          GPU_FALLBACK_INSTANCE_TYPE: ${{ inputs.gpu_fallback_instance_type }}
+          CODEX_FALLBACK_TENSOR_PARALLEL_SIZE: ${{ inputs.codex_fallback_tensor_parallel_size }}
+        run: |
+          set -euo pipefail
+          if [ -n "$GPU_FALLBACK_INSTANCE_TYPE" ]; then
+            if ! [[ "$GPU_FALLBACK_INSTANCE_TYPE" =~ ^[a-z0-9]+\.[a-z0-9.-]+$ ]]; then
+              echo '::error::gpu_fallback_instance_type must look like an EC2 instance type (for example, g6e.12xlarge)' >&2
+              exit 1
+            fi
+            if [ "$GPU_FALLBACK_INSTANCE_TYPE" = "$GPU_PRIMARY_INSTANCE_TYPE" ]; then
+              echo '::error::gpu_fallback_instance_type must differ from the primary instance type' >&2
+              exit 1
+            fi
+            if ! [[ "$CODEX_FALLBACK_TENSOR_PARALLEL_SIZE" =~ ^[1-9][0-9]{0,8}$ ]]; then
+              echo '::error::codex_fallback_tensor_parallel_size must be a positive integer when gpu_fallback_instance_type is set' >&2
+              exit 1
+            fi
+          elif [ -n "$CODEX_FALLBACK_TENSOR_PARALLEL_SIZE" ]; then
+            echo '::error::codex_fallback_tensor_parallel_size requires gpu_fallback_instance_type' >&2
+            exit 1
+          fi
+
       - name: Start EC2 GPU runner
         id: start
         uses: ./.github/actions/start-ec2-runner
@@ -3351,13 +3355,9 @@ jobs:
           instance-type: ${{ steps.runner-config.outputs.instance-type }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
 
-      # Capacity fallback. At the pinned revision the runner action publishes
-      # its outputs immediately after RunInstances returns an instance id and
-      # does nothing else in between, so a failed start with an empty
-      # ec2-instance-id never created an instance and nothing is left behind.
-      # Failures after creation, such as a runner registration timeout, keep
-      # the instance id and skip this retry; the guard step below still fails
-      # the job so the stop job can terminate that instance.
+      # The pinned action publishes the ID before waiting for registration.
+      # Keep a published ID for cleanup and skip the retry. A missing ID
+      # doesn't identify the failure or prove that EC2 created no instance.
       - name: Start EC2 GPU runner (fallback)
         id: start-fallback
         if: >-

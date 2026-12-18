@@ -163,9 +163,6 @@ class CodexGpuDispatchTest(unittest.TestCase):
             "RUN_PI": "false",
             "RUN_DEGRADATION": "false",
             "RUN_COMPACTION_ONLY": "false",
-            "GPU_PRIMARY_INSTANCE_TYPE": "p5.4xlarge",
-            "GPU_FALLBACK_INSTANCE_TYPE": "",
-            "CODEX_FALLBACK_TENSOR_PARALLEL_SIZE": "",
             **overrides,
         }
         return subprocess.run(
@@ -197,26 +194,41 @@ class CodexGpuDispatchTest(unittest.TestCase):
             with self.subTest(overrides=overrides):
                 self.assertNotEqual(self.validate(**overrides).returncode, 0)
 
-    def test_candidate_accepts_instance_profile_fallback(self):
-        result = self.validate(
-            GPU_FALLBACK_INSTANCE_TYPE="g6e.12xlarge",
-            CODEX_FALLBACK_TENSOR_PARALLEL_SIZE="4",
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
+    def test_fallback_validation_precedes_launch_for_all_callers(self):
+        job = job_body("gpu-start-runner")
+        step = "Validate GPU fallback profile"
+        self.assertIn(f"- name: {step}", job)
+        self.assertLess(job.index("id: runner-config"), job.index(step))
+        self.assertLess(job.index(step), job.index("uses: ./.github/actions/start-ec2-runner"))
+        block = step_block("gpu-start-runner", step)
+        self.assertNotIn("if:", block)
+        self.assertIn("GPU_PRIMARY_INSTANCE_TYPE: ${{ steps.runner-config.outputs.instance-type }}", block)
+        self.assertIn("GPU_FALLBACK_INSTANCE_TYPE: ${{ inputs.gpu_fallback_instance_type }}", block)
+        self.assertIn("CODEX_FALLBACK_TENSOR_PARALLEL_SIZE: ${{ inputs.codex_fallback_tensor_parallel_size }}", block)
 
     def test_instance_profile_fallback_inputs_are_validated(self):
-        for overrides in (
-            {"GPU_FALLBACK_INSTANCE_TYPE": "not-a-type"},
-            {"GPU_FALLBACK_INSTANCE_TYPE": "p5.4xlarge",
-             "GPU_PRIMARY_INSTANCE_TYPE": "p5.4xlarge"},
-            {"GPU_FALLBACK_INSTANCE_TYPE": "g6e.12xlarge",
-             "CODEX_FALLBACK_TENSOR_PARALLEL_SIZE": ""},
-            {"GPU_FALLBACK_INSTANCE_TYPE": "g6e.12xlarge",
-             "CODEX_FALLBACK_TENSOR_PARALLEL_SIZE": "0"},
-            {"CODEX_FALLBACK_TENSOR_PARALLEL_SIZE": "4"},
+        script = step_script("gpu-start-runner", "Validate GPU fallback profile")
+        for primary, fallback, tp, expected in (
+            ("g5.xlarge", "", "", 0),
+            ("p5.4xlarge", "g6e.12xlarge", "4", 0),
+            ("g6e.12xlarge", "p5.4xlarge", "1", 0),
+            ("g6e.12xlarge", "g6e.12xlarge", "4", 1),
+            ("p5.4xlarge", "p5.4xlarge", "1", 1),
+            ("p5.4xlarge", "not-a-type", "4", 1),
+            ("p5.4xlarge", "g6e.12xlarge", "", 1),
+            ("p5.4xlarge", "g6e.12xlarge", "0", 1),
+            ("p5.4xlarge", "g6e.12xlarge", "abc", 1),
+            ("p5.4xlarge", "", "4", 1),
         ):
-            with self.subTest(overrides=overrides):
-                self.assertNotEqual(self.validate(**overrides).returncode, 0)
+            with self.subTest(primary=primary, fallback=fallback, tp=tp):
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    env={**os.environ, "GPU_PRIMARY_INSTANCE_TYPE": primary,
+                         "GPU_FALLBACK_INSTANCE_TYPE": fallback,
+                         "CODEX_FALLBACK_TENSOR_PARALLEL_SIZE": tp},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_gpu_runner_falls_back_across_instance_profiles(self):
         start = " ".join(job_body("gpu-start-runner").split())
