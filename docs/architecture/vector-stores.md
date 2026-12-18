@@ -2,10 +2,14 @@
 
 This proposal covers the twelve store, search, and attached-file operations. One
 `VectorStoreService` serves the HTTP handlers and delegates search to a `Searcher`.
-A SQL catalog owns membership, job claims, and publication. `IngestionWorker`
-streams each source file from the Files API over HTTP and writes chunks and
-their embeddings to the vector index. One catalog commit publishes the generation
-for both parsed content reads and search. File batch endpoints are outside this design.
+The Vector Stores SQL catalog owns membership, job claims, and publication.
+One catalog commit publishes a generation for both parsed content reads and
+search. File batch endpoints are outside this design.
+
+The Files and Vector Stores catalogs are independent. Neither uses the other's
+interfaces or tables. The services communicate over HTTP: `VectorStoreService`
+retrieves file metadata to verify access before attaching a file, and
+`IngestionWorker` streams the contents from the Files API to build the index.
 [API reference](https://developers.openai.com/api/reference/resources/vector_stores/index.md), [Route registry](../../apis/src/openai/vector_stores/routes/mod.rs#L118)
 
 See the [endpoint flows](#vector-stores-endpoint-flows) for requests, responses,
@@ -18,7 +22,7 @@ The sketches use Rust-like pseudocode. I/O methods are async and shared traits a
 `Send + Sync`. `Stream<T, E>` means an owned, backpressured `BoxStream<'static, Result<T, E>>`.
 Timestamps are Unix seconds. Every service call takes a trusted `&StateOwner`. The
 catalog scopes access by tenant and records the creating owner for audit. Files already
-exposes its public IDs as strings. [Files types](../../apis/src/openai/files/model.rs#L11), [Tenant scoping](../../store/src/files/catalog.rs#L15)
+exposes its public IDs as strings. [Files types](../../apis/src/openai/files/model.rs#L11)
 
 ```text
 opaque VectorStoreId
@@ -149,6 +153,36 @@ SearchPage  -> { object: "vector_store.search_results.page", search_query: queri
                  has_more: false, next_page: null }
 ```
 
+### Files HTTP client
+
+```text
+struct SourceFile { id: FileId, filename: String }
+enum FileLookupError { NotFound, Backend(DependencyError) }
+type SourceStream = Stream<Bytes, DownloadError>
+object FilesHttpClient {
+    get_file(owner: &StateOwner, file_id: &FileId) -> Result<SourceFile, FileLookupError>
+    get_content(owner: &StateOwner, file_id: &FileId) -> Result<SourceStream, DownloadError>
+}
+```
+
+`FilesHttpClient` uses `FilteredSubrequestExecutor` for both requests. It stages
+the configured [Files cluster](outbound-callouts.md#adding-a-callout), encodes the
+file ID as [one path segment](../../apis/src/openai/api_client/url.rs#L58) and
+never follows redirects.
+
+- `get_file` sends `GET /v1/files/{file_id}` for [admission](#admission-and-source-deletion).
+  Only a `200` [file object](../../apis/src/openai/files/contracts.rs#L288) with the
+  requested ID and a filename confirms access. [Files](../filters/apis/openai_files.md)
+  returns `404` for missing, inaccessible, unready, deleted or expired files.
+- `get_content` sends `GET /v1/files/{file_id}/content` in streaming mode for the
+  [ingestion download](#files-http-download).
+
+Each call starts with the request's or ingestion claim's trusted `StateOwner` in
+a fresh request context. The outbound chain [projects the owner](../filters/core/project_state_owner_headers.md)
+into headers for Files. The Files endpoint authenticates the calling service before
+[`state_owner`](../filters/core/state_owner.md) accepts those headers and restores
+the tenant context. Jobs retain no client headers or credentials.
+
 ## SQL catalog and visibility
 
 The `store` crate owns the catalog trait, its records, and shared value types. The SQL
@@ -165,7 +199,7 @@ opaque LeaseToken
 opaque SearchScope          // shared by the catalog and its compatible index backend
 
 struct EmbeddingProfile { id: ProfileId, model: ModelId, dimensions: UInt, tokenizer: TokenizerId }
-struct NewAttachment { file_id: FileId, attributes: Option<Attributes>, chunking: ChunkSizes }
+struct NewAttachment { file_id: FileId, filename: String, attributes: Option<Attributes>, chunking: ChunkSizes }
 struct IngestionInput { owner: StateOwner, key: AttachmentKey, chunking: ChunkSizes, profile: EmbeddingProfile }
 struct IngestionClaim { generation: GenerationKey, lease: LeaseToken, input: IngestionInput }
 struct CleanupClaim { generation: GenerationKey, lease: LeaseToken }
@@ -203,6 +237,7 @@ trait VectorStoreCatalog {
         -> CatalogResult<Map<GenerationKey, SearchFileInfo>>
 
     expire_due_stores(limit: UInt) -> CatalogResult<UInt>
+    sweep_due_attachments(limit: UInt) -> CatalogResult<UInt>
     claim_cleanup(lease_for: Duration) -> CatalogResult<Option<CleanupClaim>>
     finish_cleanup(claim: &CleanupClaim) -> CatalogResult<()>
 }
@@ -211,50 +246,116 @@ trait VectorStoreCatalog {
 **Aggregates.** Counts describe visible attachments in each state. Their sum is
 `total`. Store usage is the sum of their published bytes. A live store with pending
 files is `in_progress`. All other live stores are `completed`, including empty stores.
-Failed files remain visible in `file_counts.failed`.
+Failed files count toward `file_counts.failed` and store capacity until detached.
 
 ### Admission and source deletion
 
-Create accepts up to [500 initial file IDs](../conformance/specs/openai-openapi.yaml#L50776).
-`create_with_files` and `attach_pending` each run one transaction. On PostgreSQL
-they use the [Files catalog's `READ COMMITTED` isolation](../../store-backends/src/postgres_files/mod.rs#L185)
-and hold [row locks](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS)
-until commit or rollback.
+To attach a file, `VectorStoreService` first calls
+[`FilesHttpClient::get_file`](#files-http-client) with the caller's trusted
+`StateOwner` and `file_id`. Store creation accepts up to
+[500 initial file IDs](../conformance/specs/openai-openapi.yaml#L50776) and
+requires the same check for each ID. An empty list skips both the lookups and
+their timeout.
 
-1. Lock the tenant's source rows `FOR SHARE` in ascending file ID order,
-   regardless of request order. Then insert the new store or lock the existing
-   store `FOR UPDATE`.
-2. After acquiring the locks, use a new statement to count memberships and
-   check capacity for the whole request. Verify that every source is
-   [ready and unexpired](../../store/src/files/catalog.rs#L93) and the store is
-   live at [`statement_timestamp()`](https://www.postgresql.org/docs/current/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT).
-3. Insert each membership and pending job with the effective chunk sizes and
-   store embedding profile. Enforce one live membership per `(tenant, store, file)`.
-   A rejected initial file rolls back the whole create.
+**Lookup timeout.** For create and attach, the service starts one five-second
+timeout when it begins checking files. All metadata lookups share it, including
+time spent in the queue. It does not cover request validation or the catalog
+transaction, which uses its normal database timeout. The caller's deadline
+applies throughout the request.
 
-On the shared SQL backend, [Files deletion](../../store-backends/src/postgres_files/request.rs#L424)
-and [source expiry](../../store-backends/src/postgres_files/cleanup.rs#L65) update
-the same source rows. The update conflicts with `FOR SHARE`. If it commits first,
-admission rejects the source. The expiry sweep revisits rows skipped by
-`SKIP LOCKED` on a later pass.
+On the first observed [lookup error](#errors), timeout or client cancellation,
+the service stops dispatching, cancels outstanding lookups and skips the catalog
+write. A lookup timeout is a backend error.
 
-After marking sources for deletion, scan their memberships in a
-[new statement](https://www.postgresql.org/docs/current/transaction-iso.html#XACT-READ-COMMITTED)
-so the cascade sees admissions that committed during a lock wait. Lock affected
-stores in ascending `(tenant, store)` order. In the same transaction, invalidate
-all matching memberships, cancel pending jobs, revoke ingestion leases and
-retire generations.
+**Bulk creation.** The service pairs each ID with its original zero-based index
+`i` and keeps at most 16 lookups in flight per create request. As each lookup
+succeeds, the service saves the result at index `i` and starts the next queued
+lookup. It reports the first error without waiting for earlier IDs. A Files 404
+sets `error.param` to `file_ids[i]` using the original index, never the
+completion order.
 
-Publication and reads require ready, unexpired sources even before the sweep runs.
-Detach affects one membership. Deleting a store hides it and all its memberships.
-[Delete source file](https://developers.openai.com/api/reference/resources/files/methods/delete.md)
+The service builds each `NewAttachment` from the returned ID and filename, the
+requested attributes and the effective chunk sizes. Only after all lookups
+succeed does it call `create_with_files` or `attach_pending`. Each runs one
+Vector Stores transaction (on PostgreSQL, [READ COMMITTED](https://www.postgresql.org/docs/current/transaction-iso.html#XACT-READ-COMMITTED)):
 
-**Concurrency tests.** In separate PostgreSQL transactions, race attachment
-against source deletion and expiry in both orders. After the cascade, verify
-directly in SQL that no live membership, pending job or ingestion lease remains
-for that source. Concurrent creates with reversed file lists must complete
-without deadlock. Two files competing for the last slot must yield exactly
-one membership and one job.
+1. Insert the new store or lock the tenant's existing store `FOR UPDATE`.
+2. In a new statement after locking the store, verify that the store is live at
+   [`statement_timestamp()`](https://www.postgresql.org/docs/current/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT)
+   and count memberships. Enforce capacity for the whole request and one live
+   membership per `(tenant, store, file)`.
+3. Insert each membership, including the filename for search, and its pending
+   job with the effective chunk sizes and store embedding profile. A rejected
+   initial attachment rolls back the whole create.
+
+The lookup verifies access only at that moment. On source deletion or expiry,
+we assume Files uses the Vector Stores HTTP API to [detach](#detach-a-file)
+existing memberships. Until detach commits, source deletion or expiry alone
+does not hide an attachment or its indexed content.
+
+If Files finishes cleanup between lookup and admission, it misses the new
+membership. A subsequent download 404 fails ingestion without retry. The
+[attachment sweep](#ingestion-deadlines-and-failure-retention) eventually
+frees the slot without another call from Files, even if ingestion never starts.
+
+Detach hides one membership, cancels pending ingestion, revokes its lease and
+retires its generations. Deleting a store hides it and all its memberships.
+Neither operation deletes the source file.
+
+**Tests.** Use a stub Files API to verify the caller's tenant on each lookup and
+that a failed lookup leaves no partial create or attachment. After download,
+verify that publication, parsed content reads and search make no further Files
+requests and that search returns the saved filename.
+
+With 500 IDs, block the first 16 lookups and verify no more start. Return a
+404 for index 3 first. Expect `error.param: "file_ids[3]"`, cancellation of
+the other 15 requests and no further lookups or catalog call. Repeat with
+successes out of order, then stall the remaining requests. Five seconds after
+checks began, expect cancellation, a backend error and no catalog call. Verify
+the same behavior for a stalled single-file attach. With an earlier caller
+deadline, verify that cancellation happens at that deadline.
+
+With a longer caller deadline, finish the lookups just before the timeout and
+let the catalog commit after the five-second mark. Verify the write succeeds.
+Create an empty store and verify no Files request or lookup timer starts.
+
+Two files competing for the last slot must yield exactly one membership and one
+job. Race detach against publication: a revoked lease cannot publish, and a
+generation published first must be hidden when detach commits.
+
+### Ingestion deadlines and failure retention
+
+The catalog uses its own clock and two configurable, finite, positive durations:
+
+- **Pending.** At admission, `create_with_files` and `attach_pending` set each
+  attachment's `ingestion_deadline = created_at + max_ingestion_lifetime`.
+  Queue time, retries and backoff all count. The catalog caps leases and renewals
+  at this deadline. At or after it, no new claim, retry or publication is allowed,
+  even before the next sweep. The sweep fails overdue jobs with `server_error`
+  and the message `Ingestion timed out.`
+- **Failed.** On any terminal failure, including a timeout, the catalog marks the
+  attachment `failed`, records `last_error` and sets `detach_at` to the time of
+  failure plus `failed_attachment_retention`. In the same transaction it ends the
+  job, revokes its lease, retires any in-flight generation and updates file counts.
+  Clients can inspect `last_error` via `get_file` or `list_files` until detach.
+  At or after `detach_at`, the sweep applies the [normal detach transaction](#detach-a-file),
+  releasing the slot.
+
+`sweep_due_attachments(limit)` processes due attachments in earliest-deadline
+order and returns the number of transitions, up to `limit`. After locking the
+store, the catalog rechecks that the store is live and the same attachment
+instance is still in the expected state and due. Repeated sweeps cannot reset
+retention, fail a completed job or detach a replacement membership.
+
+**Tests.** Delete the source and finish Files cleanup between lookup and commit.
+After the download 404, verify that `last_error` is readable and the slot stays
+occupied through a sweep just before `detach_at`. Sweep at `detach_at` and verify
+that `get_file` returns 404, failed and total counts drop, and the slot is reusable.
+
+Leave one job unclaimed and keep renewing another's lease. At the ingestion
+deadline, verify that publication is rejected even before the sweep. Run the
+sweep late and verify both attachments become `failed` and receive the full
+retention period starting at the sweep.
 
 ### Store expiry
 
@@ -296,7 +397,6 @@ in other stores are unaffected.
 It creates one `Chunker` per claim so chunks can span text part boundaries.
 
 ```text
-type SourceStream = Stream<Bytes, DownloadError>
 struct Chunk { ordinal: UInt, start_byte: UInt64, text: String }
 struct EmbeddedChunk { chunk: Chunk, vector: EmbeddingVector }
 
@@ -306,9 +406,6 @@ struct IngestionWorker {
     parser: Shared<FileParser>
     embedder: Shared<Embedder>
     index: Shared<VectorIndex>
-}
-object FilesHttpClient {
-    get_content(owner: &StateOwner, file_id: &FileId) -> Result<SourceStream, DownloadError>
 }
 trait FileParser { parse(source: SourceStream) -> ParseResult<Stream<TextPart, ParseError>> }
 object Chunker {
@@ -367,7 +464,9 @@ the entire text without gaps. Overlapping ranges contain identical bytes.
    [Vector store storage](https://developers.openai.com/api/docs/guides/retrieval#pricing)
 5. **Publish once.** After sealing, the worker submits both counts in a
    `ContentManifest` alongside the indexed usage. `finish_ingestion(Publish)` checks
-   the current lease, live attachment instance, visible source, and store deadline.
+   the current lease, live attachment instance, store deadline and
+   [ingestion deadline](#ingestion-deadlines-and-failure-retention). It does
+   not recheck source visibility.
    One catalog transaction records the outcome, publishes the generation and its
    manifest, updates file counts and indexed usage, and advances the search revision.
    An exact replay of an accepted outcome returns success, even after the lease
@@ -375,7 +474,6 @@ the entire text without gaps. Overlapping ranges contain identical bytes.
    reply is lost, retry the same claim and outcome. A stale claim with no accepted
    outcome returns `LeaseLost`.
    This also fences an old worker after a detach and reattach of the same file.
-   [Files completion precedent](../../store/src/files/catalog.rs#L65)
 6. **Retire and clean up.** Retry retires the attempt and schedules a new claim. Terminal
    failure stores `last_error` and retires the attempt. Cleanup acts only on catalog-issued
    claims for retired generations. `VectorIndex::discard` removes the generation and
@@ -386,17 +484,9 @@ the entire text without gaps. Overlapping ranges contain identical bytes.
 
 ### Files HTTP download
 
-`FilesHttpClient` sends `GET /v1/files/{file_id}/content` through
-`FilteredSubrequestExecutor` in streaming mode. It stages the configured
-[Files cluster](outbound-callouts.md#adding-a-callout), encodes the file ID as
-[one path segment](../../apis/src/openai/api_client/url.rs#L58) and never follows
-redirects. The cluster must serve the same files the catalog admitted.
-
-Each call starts with the claim's trusted `StateOwner` in a fresh request context.
-The outbound chain [projects the owner](../filters/core/project_state_owner_headers.md)
-into headers for Files. The Files endpoint authenticates the worker before
-[`state_owner`](../filters/core/state_owner.md) accepts those headers and restores
-the tenant context. Jobs retain no client headers or credentials.
+The worker calls [`get_content`](#files-http-client) directly, without repeating
+the metadata lookup. If the source disappears before download, the worker handles
+the [download failure](#errors) for any still-live attachment.
 
 [Files](../filters/apis/openai_files.md#configuration) enforces the configured
 file size limit at upload. Vector Stores applies no separate byte limit to a
@@ -417,9 +507,10 @@ generation and its manifest together from the catalog. It calls
 chunk of that sealed generation once in ascending ordinal order. It reads only
 `ordinal`, `start_byte`, and `text` without loading embeddings.
 
-If cleanup wins before open, the service resolves visibility again. It returns
-the current missing, expired, or unready error, or opens the replacement generation
-and uses its manifest. A missing generation that is still published is a backend error.
+If cleanup wins before open, the service checks the attachment again in the
+Vector Stores catalog without calling Files. It returns the current missing,
+expired, or unready error, or opens the replacement generation and uses its
+manifest. A missing generation that is still published is a backend error.
 
 Once the reader opens, the index must preserve the reader's view of that generation
 across concurrent `discard` or report a read error. Cleanup must never cause a
@@ -539,15 +630,17 @@ A deployment that rejects a documented option provides partial search compatibil
    scores and order by descending score with a stable tie-breaker.
 4. **Finalize the search.** `DefaultSearcher` passes the scope and bounded set of
    hit generations to `VectorStoreCatalog::finish_search`. The catalog checks the
-   store deadline and returns current filenames and attributes for eligible hits.
+   store deadline, live membership, publication and filter for each hit. It returns
+   the filename saved at attachment and the current attributes. Neither search
+   preparation nor finalization calls Files to recheck source visibility.
    Changes to membership, publication, or filterable attributes advance the revision.
    Updating activity does not advance it. On the first revision change, `DefaultSearcher`
    retries once with a fresh scope. If the revision changes again, `ReturnCurrentlyEligible`
    returns only hits still published and matching the filter. A busy store can therefore
    return fewer hits. The catalog records activity only in the successful finish
    transaction. An attribute replacement takes effect without re-embedding a file.
-5. **Build the page.** `DefaultSearcher` joins the surviving candidates to current
-   file metadata, applies `max_results`, and returns the matches and `queries_used`
+5. **Build the page.** `DefaultSearcher` joins the surviving candidates to the
+   attachment metadata, applies `max_results`, and returns the matches and `queries_used`
    in `SearchPage`. Each match retains its full chunk text, including any overlap
    with other hits. The handler maps `queries_used` to `search_query`.
 
@@ -569,7 +662,7 @@ enum ServiceError {
     Backend { operation: Operation, cause: DependencyError }
 }
 enum CatalogError {
-    StoreMissing, AttachmentMissing, SourceMissing(FileId), InvalidCursor(Before | After)
+    StoreMissing, AttachmentMissing, InvalidCursor(Before | After)
     StoreExpired, ContentNotReady(FileStatus), LimitExceeded(LimitKind)
     Conflict { retry_after: Option<PositiveSeconds> }
     SearchRevisionChanged, LeaseLost, Backend(DependencyError)
@@ -585,7 +678,8 @@ has its own code and message. [Files error rendering](../../apis/src/openai/file
 
 | Outcome | Public behavior |
 | --- | --- |
-| Missing store, attachment, or source | Missing and inaccessible resources have the same outcome per operation. A missing initial source on create returns 404. For attach, map an invalid source to 400 on `file_id` and a missing store to 404. A missing store or attachment on content returns 404. [Create-store errors](../conformance/specs/openai-openapi.yaml#L26598), [Attach errors](../conformance/specs/openai-openapi.yaml#L27614) |
+| Missing store or attachment | Return 404 for a missing or inaccessible store or attachment. |
+| Files metadata lookup | Map a Files 404 to `SourceFileNotFound` (404 on `file_ids[i]`) for create or `InvalidField` (400 on `file_id`) for attach. Treat deadline expiry during lookup, transport errors, unexpected statuses and malformed or mismatched responses as backend failures. Discard HTTP error bodies. [Create-store errors](../conformance/specs/openai-openapi.yaml#L26598), [Attach errors](../conformance/specs/openai-openapi.yaml#L27614) |
 | Invalid request | Return 400 for invalid fields, attach capacity limits, or an unready attachment on content retrieval. The proposed cursor policy returns 400 naming `before` or `after`. |
 | `StoreExpired` | Return 400 for [store updates](../conformance/specs/openai-openapi.yaml#L26765), [attach](../conformance/specs/openai-openapi.yaml#L27614), [detach](../conformance/specs/openai-openapi.yaml#L27816), [attribute updates](../conformance/specs/openai-openapi.yaml#L27926), [content retrieval](../conformance/specs/openai-openapi.yaml#L28017), and [search](../conformance/specs/openai-openapi.yaml#L28083). |
 | Access, rate, conflict, or availability | The authorization layer owns the store-update 403. The rate limiter owns 429 and its computed retry delay. For operations with a documented 409, propagate `Retry-After` in positive seconds when a migration supplies a delay. A temporarily unavailable store list returns 503. Backend causes stay internal. [Update authorization](../conformance/specs/openai-openapi.yaml#L26772), [Conflict header](../conformance/specs/openai-openapi.yaml#L27627), [Rate-limit response](../conformance/specs/openai-openapi.yaml#L124652) |
@@ -599,10 +693,9 @@ Each diagram shows the operations its caller uses. See the
 
 ## VectorStoreService
 
-HTTP handlers pass a trusted `StateOwner`. The catalog coordinates
-`create_with_files` and `attach_pending` with `FileCatalog::mark_for_deletion`
-and `FileCatalog::mark_expired_for_deletion` through
-[locks on the same source rows](#admission-and-source-deletion).
+HTTP handlers pass a trusted `StateOwner`. For [admission](#admission-and-source-deletion),
+the service uses `FilesHttpClient` to verify file access before passing the
+file ID and filename to `create_with_files` or `attach_pending`.
 
 For [parsed content](#streaming-parsed-content),
 the catalog returns the published generation and its `ContentManifest`.
@@ -634,6 +727,12 @@ classDiagram
         +search()
     }
 
+    class FilesHttpClient {
+        +get_file(owner, file_id) SourceFile
+    }
+
+    class FilesApi["Files API"]
+
     class VectorStoreCatalog {
         <<interface>>
         +create_with_files()
@@ -664,6 +763,8 @@ classDiagram
     }
 
     HttpHandlers ..> VectorStoreService
+    VectorStoreService ..> FilesHttpClient : verify access on create and attach
+    FilesHttpClient ..> FilesApi : GET /v1/files/{file_id}
     VectorStoreService ..> VectorStoreCatalog
     VectorStoreService ..> VectorIndex : ordered chunks
     VectorStoreService ..> ContentAssembler : stream text parts
@@ -785,9 +886,10 @@ classDiagram
 
 ## Reaper
 
-On each scheduled tick, `Reaper` calls `expire_due_stores(limit)` even when no
-cleanup claims are pending. The catalog applies the same [store expiry](#store-expiry)
-transition as `update_store`.
+On each scheduled tick, `Reaper` calls `expire_due_stores(limit)` and
+`sweep_due_attachments(limit)` even when no cleanup claims are pending. The
+catalog applies [store expiry](#store-expiry), then enforces [ingestion deadlines
+and failure retention](#ingestion-deadlines-and-failure-retention).
 
 `Reaper` claims retired generations separately. Each claim carries the generation
 key and a cleanup lease token. The worker acknowledges the claim after the
@@ -805,6 +907,7 @@ classDiagram
     class VectorStoreCatalog {
         <<interface>>
         +expire_due_stores(limit)
+        +sweep_due_attachments(limit)
         +claim_cleanup(lease_for)
         +finish_cleanup(claim)
     }
@@ -832,24 +935,46 @@ for HTTP status codes and OpenAI error envelopes.
 
 `POST /v1/vector_stores`
 
+The service [checks access](#admission-and-source-deletion) to all initial files
+before opening the catalog transaction.
+
 ```mermaid
 sequenceDiagram
     actor C as Client
     participant H as HTTP handler
     participant S as VectorStoreService
+    participant A as FilesHttpClient
+    participant F as Files API
     participant D as SQL catalog
 
     C->>H: Create settings, optional file IDs<br/>and initial chunking strategy
     H->>S: create with validated settings and file IDs
-    S->>D: create_with_files with resolved chunking<br/>and embedding profile
-    D->>D: Begin transaction and lock initial source rows<br/>FOR SHARE in ascending file ID order
-    D->>D: Insert store with last_active_at null<br/>and derive any deadline from creation time
-    D->>D: Check source readiness, expiry and capacity<br/>for all initial files
-    alt An initial file is rejected
+    opt Initial file IDs supplied
+        S->>S: Start one five-second timeout for all lookups<br/>subject to the caller's earlier deadline
+    end
+    loop While initial files remain unverified
+        S-)A: Fill free slots (up to 16 in flight)<br/>get_file(owner, file_ids[i])
+        A-)F: GET /v1/files/{file_id}
+        opt A lookup finishes before the deadline
+            F-->>A: File metadata or error
+            A-->>S: Next result for original index i
+        end
+        break First lookup error or timeout
+            S->>S: Stop dispatching lookups
+            S->>A: Cancel outstanding HTTP lookups for this create
+            S-->>H: SourceFileNotFound on file_ids[i] or backend error
+            H-->>C: OpenAI error, 404 for a missing initial file
+        end
+        S->>S: Save verified file at index i
+    end
+    S->>D: create_with_files with verified IDs and filenames,<br/>resolved chunking and embedding profile
+    D->>D: Begin transaction and insert store with last_active_at null<br/>Derive any deadline from creation time
+    D->>D: Check capacity and uniqueness for all initial files
+    alt An initial attachment is rejected
         D->>D: Roll back the whole create
         D-->>S: Admission error
         S-->>H: Service error
-        H-->>C: OpenAI error, 404 for a missing source
+        H-->>C: OpenAI error
     else Admission succeeds
         D->>D: Insert memberships and pending jobs<br/>with effective inputs, then commit
         D-->>S: Store record with counts and status
@@ -1006,9 +1131,9 @@ sequenceDiagram
         alt Revision changed on the first attempt
             D-->>Q: SearchRevisionChanged<br/>retry with a fresh scope
         else Revision matches or this is the retry
-            D->>D: Recheck publication, source visibility and filter<br/>for the candidate generations
+            D->>D: Recheck membership, publication and filter<br/>for the candidate generations
             D->>D: Commit last_active_at and recompute deadline<br/>even when zero matches survive
-            D-->>Q: Eligible generations with current filenames and attributes
+            D-->>Q: Eligible generations with saved filenames and current attributes
         end
     end
     Q->>Q: Join surviving chunks and scores to file metadata<br/>and apply final result limit
@@ -1062,14 +1187,29 @@ sequenceDiagram
     actor C as Client
     participant H as HTTP handler
     participant S as VectorStoreService
+    participant A as FilesHttpClient
+    participant F as Files API
     participant D as SQL catalog
 
     C->>H: Store ID, file_id, optional attributes and chunking
     H->>S: attach with validated input
-    S->>D: attach_pending with resolved chunking
-    D->>D: Begin transaction and lock the source FOR SHARE<br/>then lock the store FOR UPDATE
-    D->>D: Recheck source readiness and both deadlines<br/>then count memberships and enforce capacity and uniqueness
-    D->>D: Commit membership and pending job<br/>with effective chunking and embedding profile
+    S->>S: Start a five-second lookup timeout<br/>subject to the caller's earlier deadline
+    S->>A: get_file(owner, file_id)
+    A->>F: GET /v1/files/{file_id}
+    alt Lookup deadline reached
+        S->>A: Cancel the lookup
+    else Files responds
+        F-->>A: File metadata or error
+        A-->>S: SourceFile or lookup error
+    end
+    break Lookup failed or timed out
+        S-->>H: InvalidField or backend error
+        H-->>C: OpenAI error, 400 on file_id for a missing file
+    end
+    S->>D: attach_pending with verified ID and filename,<br/>attributes and resolved chunking
+    D->>D: Begin transaction and lock the store FOR UPDATE
+    D->>D: Check store deadline, capacity and uniqueness
+    D->>D: Commit membership with filename and pending job<br/>with effective chunking and embedding profile
     D-->>S: Pending attachment record
     S-->>H: AttachmentInfo
     H-->>C: 200 vector_store.file with status in_progress
@@ -1138,10 +1278,10 @@ sequenceDiagram
     end
     W->>D: finish_ingestion with outcome
     alt Index sealed and publish accepted
-        D->>D: Verify current lease, live membership,<br/>source readiness and store deadline
+        D->>D: Verify current lease, live membership,<br/>store deadline and ingestion deadline
         D->>D: Atomically publish generation and manifest,<br/>mark completed and update file counts, usage and search revision
     else Retry or terminal failure accepted
-        D->>D: Retire generation and schedule retry<br/>or mark failed with last_error
+        D->>D: Retire generation and schedule retry<br/>or mark failed with last_error and detach_at
     else Lease lost
         D-->>W: LeaseLost
     end
@@ -1228,7 +1368,8 @@ sequenceDiagram
     C->>H: Store ID and file ID
     H->>S: detach with attachment key
     S->>D: hide_attachment
-    D->>D: Hide membership and retire its generations,<br/>update visible counts, usage and revision, then commit
+    D->>D: Hide membership, cancel pending job and revoke lease
+    D->>D: Retire generations, update counts, usage and revision, then commit
     D-->>S: Visibility committed
     S-->>H: Success
     H-->>C: 200 vector_store.file.deleted<br/>with file ID and deleted true
@@ -1251,7 +1392,7 @@ sequenceDiagram
     C->>H: Store ID and file ID
     H->>S: content with attachment key
     S->>D: published_content(owner, key)
-    D->>D: Check store deadline before attachment lookup,<br/>then check source visibility and publication
+    D->>D: Check store deadline before attachment lookup,<br/>then check live membership and publication
     D-->>S: PublishedContent with generation and manifest<br/>or current error
     opt Published generation found
         loop Open the generation and retry if a replacement is found
