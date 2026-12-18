@@ -7,7 +7,10 @@
 //! status, headers, and whether an SSE response stays open.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -241,6 +244,7 @@ fn callout(timeout: Duration) -> McpSessionCallout {
         downstream: SubrequestRuntime::new(None, false, None, Instant::now()),
         forwarded_headers,
         trace_context: None,
+        on_list_changed: None,
     }
 }
 
@@ -497,6 +501,54 @@ fn sse_with_extras(body: &str, marker: &str) -> Reply {
         &[("Content-Type", "text/event-stream")],
         &events,
     ))
+}
+
+#[tokio::test]
+async fn list_changed_notification_fires_the_exchange_hook() {
+    // A `notifications/tools_list_changed` on the reply stream neither blocks
+    // nor fails the exchange, and reaches the caller's hook (#2382).
+    let client = session_client(1 << 20);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Some(request) = read_request(&mut stream).await else {
+            return;
+        };
+        let notification = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+        let events = format!(
+            "event: message\ndata: {notification}\n\ndata: {}\n\n",
+            init_result(&request.body, "2025-06-18")
+        );
+        let reply = Reply::closed(http_response(
+            "200 OK",
+            &[("Content-Type", "text/event-stream")],
+            &events,
+        ));
+        let _written = stream.write_all(&reply.bytes).await;
+        let _flushed = stream.flush().await;
+        tokio::time::sleep(reply.hold).await;
+    });
+    let url = format!("http://{addr}/mcp");
+    let fired = Arc::new(AtomicBool::new(false));
+    let mut exchange = callout(Duration::from_secs(5));
+    let signal = Arc::clone(&fired);
+    exchange.on_list_changed = Some(Arc::new(move || signal.store(true, Ordering::SeqCst)));
+    let result = client
+        .initialize("/mcp", staged(&url).await, &exchange, "2025-06-18")
+        .await
+        .map_err(|failure| failure.error);
+
+    assert!(
+        result.is_ok(),
+        "the notification must not fail the exchange: {result:?}"
+    );
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "the list_changed notification must reach the hook"
+    );
 }
 
 #[tokio::test]

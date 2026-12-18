@@ -21,6 +21,11 @@
 
 ### Added
 
+- Refresh the MCP broker catalog when a backend announces
+  `notifications/tools/list_changed` during an exchange: every caller's cached
+  listing for that server is marked for rediscovery, the next request sees the
+  new tools without waiting for the cache's max age, and a failed refresh keeps
+  serving the previous catalog (#2382).
 - `intelligent_route` and `provider_route` publish a typed route decision: the
   cluster, the candidate, the credential it needs and the overlay revision. A
   `policy` filter after them can bind that provider's key. The

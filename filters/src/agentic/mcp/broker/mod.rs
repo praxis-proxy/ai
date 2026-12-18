@@ -1499,6 +1499,7 @@ impl BackendSessions {
             downstream: callout.downstream.clone(),
             forwarded_headers,
             trace_context: callout.trace_context.clone(),
+            on_list_changed: None,
         }
     }
 
@@ -1617,6 +1618,7 @@ fn request_callout(
         downstream: SubrequestRuntime::from_context(ctx),
         forwarded_headers: copy_forwarded_headers(forward_headers, &ctx.request.headers),
         trace_context: ctx.extensions.get::<TraceContext>().cloned(),
+        on_list_changed: None,
     })
 }
 
