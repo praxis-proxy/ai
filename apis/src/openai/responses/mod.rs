@@ -382,7 +382,12 @@ pub fn record_local_tool_guardrail_failure(
     let Some(state) = extensions.get_mut::<state::ResponsesState>() else {
         return false;
     };
-    state.dispatch_failure = Some(state::DispatchFailure { status, code, message });
+    // Keep the first failure of the round: an earlier dispatcher's budget or
+    // callout failure already decided the terminal outcome, and the guardrail
+    // must not rewrite it.
+    if state.dispatch_failure.is_none() {
+        state.dispatch_failure = Some(state::DispatchFailure { status, code, message });
+    }
     // The rejected result was already appended to the round's output. Keep the
     // terminal error path from flushing it to a committed stream.
     state.suppress_local_tool_output = true;

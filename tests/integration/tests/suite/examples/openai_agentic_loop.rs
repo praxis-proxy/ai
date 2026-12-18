@@ -2828,12 +2828,19 @@ mod codex_termination {
             verdict.label(),
             describe(&output)
         );
-        assert!(
-            !message.contains("mock result for get_weather"),
-            "{}: tool-result content must not reach the client\n{}",
-            verdict.label(),
-            describe(&output)
-        );
+        for leaked in [
+            "Rust 2025 Edition",
+            "blog.rust-lang.org",
+            "The Rust 2025 edition is here.",
+            "mock result for get_weather",
+        ] {
+            assert!(
+                !output.stdout.contains(leaked) && !output.stderr.contains(leaked),
+                "{}: tool-result content {leaked:?} must not reach the client\n{}",
+                verdict.label(),
+                describe(&output)
+            );
+        }
         assert!(
             (1..=MAX_CODEX_ATTEMPTS).contains(&attempts),
             "{}: the client should make a bounded, non-zero number of attempts, saw {attempts}",

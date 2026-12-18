@@ -2199,6 +2199,7 @@ fn collect_pending_local_items(state: &ResponsesState) -> Vec<PendingItem> {
 
 /// Decide whether a locally generated item still owes the client any events and,
 /// if so, exactly which lifecycle milestones this synthesis pass must emit.
+///
 /// Returns `None` when the item is fully delivered and unchanged — the client
 /// already saw `output_item.added`, every phase the lifecycle owes, the finalizing
 /// `output_item.done`, and this exact content. Otherwise the plan emits

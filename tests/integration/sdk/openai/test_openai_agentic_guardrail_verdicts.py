@@ -51,7 +51,7 @@ REPO = Path(__file__).resolve().parents[4]
 CONFIG_PATH = REPO / "examples/configs/openai/responses/agentic-loop-guardrails.yaml"
 TOOL_NAME = "get_weather"
 MODEL_TOOL_NAME = f"weather__{TOOL_NAME}"
-SCREENED_RESULT = f"72F and sunny in SF"
+SCREENED_RESULT = "72F and sunny in SF"
 
 BLOCKED_MESSAGE = "Tool result blocked by guardrails: indirect_prompt_injection"
 MODIFIED_MESSAGE = (
@@ -235,22 +235,45 @@ def _start_http(handler) -> ThreadingHTTPServer:
     return server
 
 
-def _start_proxy(config_text: str, port: int) -> subprocess.Popen:
-    fd, path = tempfile.mkstemp(suffix=".yaml")
+class StartedProxy:
+    """A proxy child plus the temporary config and log file it owns."""
+
+    def __init__(self, proc: subprocess.Popen, config_path: str, log_path: str):
+        self.proc = proc
+        self._config_path = config_path
+        self._log_path = log_path
+
+    def close(self) -> None:
+        self.proc.kill()
+        self.proc.wait(timeout=10)
+        for path in (self._config_path, self._log_path):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+
+def _start_proxy(config_text: str, port: int) -> StartedProxy:
+    fd, config_path = tempfile.mkstemp(suffix=".yaml")
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(config_text)
-    proc = subprocess.Popen(
-        [_find_binary(), "-c", path],
-        cwd=str(REPO),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    # Send the child's output to a file. A pipe nobody reads blocks the proxy
+    # once its log fills the pipe buffer, which times requests out.
+    log_path = f"{config_path}.log"
+    with open(log_path, "wb") as log:
+        proc = subprocess.Popen(
+            [_find_binary(), "-c", config_path],
+            cwd=str(REPO),
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    proxy = StartedProxy(proc, config_path, log_path)
     try:
         _wait_for_proxy(port)
     except BaseException:
-        proc.kill()
+        proxy.close()
         raise
-    return proc
+    return proxy
 
 
 def _config_text(proxy_port: int, model_port: int, nemo_port: int) -> str:
@@ -268,11 +291,21 @@ class Gateway:
     def __init__(self):
         self.state = VerdictState()
         NemoHandler.state = self.state
-        self.mcp = McpSdkServer("weather")
-        self.model = _start_http(ModelHandler)
-        self.nemo = _start_http(NemoHandler)
-        self.port = _free_port()
-        self.proc = _start_proxy(_config_text(self.port, self.model.server_port, self.nemo.server_port), self.port)
+        self.mcp = None
+        self.model = None
+        self.nemo = None
+        self.proxy = None
+        try:
+            self.mcp = McpSdkServer("weather")
+            self.model = _start_http(ModelHandler)
+            self.nemo = _start_http(NemoHandler)
+            self.port = _free_port()
+            self.proxy = _start_proxy(
+                _config_text(self.port, self.model.server_port, self.nemo.server_port), self.port
+            )
+        except BaseException:
+            self.close()
+            raise
         self.client = OpenAI(
             api_key="not-needed",
             base_url=f"http://127.0.0.1:{self.port}/v1",
@@ -281,12 +314,18 @@ class Gateway:
         )
 
     def close(self) -> None:
-        self.proc.kill()
-        self.proc.wait(timeout=10)
+        if self.proxy is not None:
+            self.proxy.close()
+            self.proxy = None
         for server in (self.model, self.nemo):
-            server.shutdown()
-            server.server_close()
-        self.mcp.stop()
+            if server is not None:
+                server.shutdown()
+                server.server_close()
+        self.model = None
+        self.nemo = None
+        if self.mcp is not None:
+            self.mcp.stop()
+            self.mcp = None
 
     def ask(self, **kwargs):
         return self.client.responses.create(
@@ -317,20 +356,25 @@ def gateway():
 @pytest.fixture(scope="module")
 def unreachable_gateway():
     """A gateway whose screening endpoint refuses connections."""
-    mcp = McpSdkServer("weather")
-    model = _start_http(ModelHandler)
-    port = _free_port()
-    dead_nemo_port = _free_port()
-    proc = _start_proxy(_config_text(port, model.server_port, dead_nemo_port), port)
-    client = OpenAI(api_key="not-needed", base_url=f"http://127.0.0.1:{port}/v1", max_retries=0, timeout=30.0)
+    mcp = None
+    model = None
+    proxy = None
     try:
+        mcp = McpSdkServer("weather")
+        model = _start_http(ModelHandler)
+        port = _free_port()
+        dead_nemo_port = _free_port()
+        proxy = _start_proxy(_config_text(port, model.server_port, dead_nemo_port), port)
+        client = OpenAI(api_key="not-needed", base_url=f"http://127.0.0.1:{port}/v1", max_retries=0, timeout=30.0)
         yield client, mcp
     finally:
-        proc.kill()
-        proc.wait(timeout=10)
-        model.shutdown()
-        model.server_close()
-        mcp.stop()
+        if proxy is not None:
+            proxy.close()
+        if model is not None:
+            model.shutdown()
+            model.server_close()
+        if mcp is not None:
+            mcp.stop()
 
 
 def _set_passing(gateway: Gateway) -> None:
@@ -438,7 +482,9 @@ class TestAgenticGuardrailVerdicts:
         assert SCREENED_RESULT not in rendered, "the blocked tool result must not reach the client"
 
         if raised is not None:
-            assert "content_blocked" in str(raised) or "guardrail" in str(raised)
+            assert "content_blocked" in str(raised), f"raised error must carry the block code: {raised!r}"
+            assert SCREENED_RESULT not in str(raised), "the blocked result must not reach the client"
+            assert SCREENED_RESULT not in json.dumps(getattr(raised, "body", None), default=str)
         else:
             error_events = [event for event in seen if getattr(event, "type", None) == "error"]
             assert len(error_events) == 1, f"exactly one error event, saw {rendered}"
