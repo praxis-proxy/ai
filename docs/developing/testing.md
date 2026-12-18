@@ -36,6 +36,7 @@ its `paths:` filter or its `changes` job.
 | Inference fixtures | Recorded provider traffic replayed through the translation filters | `make test-inference-fixtures` (CI: `test-inference-fixtures-core`, `test-inference-xtask`) | `integration.yaml` | PR (scoped), push, merge queue |
 | Responses features | Experimental Responses and agentic loop gates stay off by default | `make test-responses-features` | `integration.yaml` | PR (scoped), push, merge queue |
 | SDK clients | OpenAI, Anthropic, Agents SDK, and provider SDKs through the proxy | `make test-anthropic-sdk`; other SDK jobs call `uv run` directly | `integration.yaml` | PR (scoped), push, merge queue |
+| Telemetry export | The default binary's OTLP trace export against a pinned OpenTelemetry Collector container | `make test-telemetry-sdk` | `integration.yaml` | PR (scoped), push, merge queue |
 | CLI harnesses on CPU | Codex, OpenCode, and Pi through the proxy | none | `integration.yaml` | PR (scoped), push, merge queue |
 | llm-d environment | ext-proc and environment crates, and the llmd-ext-proc suite | `make test-environment`, `make test-environment-suite` | `integration.yaml` | PR (scoped), push, merge queue |
 | Real EPP | Proxy against a real llm-d endpoint picker | `make test-environment-real-epp` | `real-epp.yaml` | PR (scoped) |

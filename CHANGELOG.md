@@ -4,6 +4,15 @@
 
 ### Breaking Changes
 
+- **Breaking:** The OpenTelemetry tracer ships in the default `full` build
+  and the release image, and starts exporting once `telemetry.otlp_endpoint`
+  or `OTEL_EXPORTER_OTLP_ENDPOINT` is configured (#2513). With the exporter
+  compiled in, exporter construction failures now exit at startup instead of
+  being ignored with a warning: `OTEL_EXPORTER_OTLP_PROTOCOL=http/json`
+  (unsupported protocol) and malformed `OTEL_EXPORTER_OTLP_HEADERS` values.
+  Deployments that inject `OTEL_*` variables from a shared environment (for
+  example the OTel Operator) should verify them against the supported
+  values before upgrading.
 - `intelligent_route` and `provider_route` refuse a credential reference that
   Kubernetes could not resolve, such as a Secret named `OpenAI_Provider`. A bad
   reference stops the configuration from loading, whether it is inline or in

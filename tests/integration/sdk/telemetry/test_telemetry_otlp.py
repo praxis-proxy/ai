@@ -312,7 +312,13 @@ def test_default_build_exports_traces_to_collector(collector, proxy_env):
 
 
 def test_default_build_starts_without_endpoint_and_exports_nothing(collector, proxy_env):
-    """With no endpoint configured, the proxy serves and exports nothing."""
+    """With no endpoint configured, the proxy starts and serves normally.
+
+    A smoke check: nothing should reach the collector past the exporter's
+    batch interval. The default exporter would target localhost:4317, not
+    the collector's random port, so this cannot observe exporter-runtime
+    creation directly.
+    """
     backend = Backend()
     proxy_port = free_port()
 

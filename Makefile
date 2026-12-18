@@ -325,7 +325,8 @@ test-anthropic-sdk-v2:
 
 # Runs the default binary against a real OpenTelemetry Collector (needs
 # podman or docker). Verifies traces are exported when an OTLP endpoint is
-# configured and that no exporter runtime exists without one.
+# configured, and that the proxy starts and serves with no endpoint
+# configured.
 test-telemetry-sdk:
 	cargo build -p praxis-ai-proxy
 	uv run tests/integration/sdk/telemetry/test_telemetry_otlp.py -s

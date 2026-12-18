@@ -675,7 +675,6 @@ jobs:
       - name: Run telemetry export tests
         run: make test-telemetry-sdk
 
-
   # ----------------------------------------------------------------------------
   # Pinned Codex CLI HTTP acceptance
   # ----------------------------------------------------------------------------
