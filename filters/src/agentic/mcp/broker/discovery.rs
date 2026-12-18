@@ -250,9 +250,14 @@ impl CallerCatalog {
 // DiscoveryCache
 // -----------------------------------------------------------------------------
 
+/// A caller and the index of the server whose listing they requested.
+type CacheKey = (CatalogCaller, usize);
+
 /// One cached listing.
 #[derive(Debug)]
 struct CacheEntry {
+    /// Generation of the newest success or refusal, or zero before either.
+    generation: u64,
     /// When the listing was discovered.
     discovered_at: Instant,
     /// Last time a request read it, for eviction when the cache is full.
@@ -272,7 +277,9 @@ struct CacheEntry {
 #[derive(Debug)]
 struct CacheInner {
     /// Listings by caller and server index.
-    entries: HashMap<(CatalogCaller, usize), CacheEntry>,
+    entries: HashMap<CacheKey, CacheEntry>,
+    /// Generation to hand out when the next discovery starts.
+    next_generation: u64,
     /// Last sweep of unusable entries.
     last_sweep: Instant,
     /// Total serialized bytes held by the entries.
@@ -281,7 +288,7 @@ struct CacheInner {
 
 impl CacheInner {
     /// Remove an entry and release its bytes.
-    fn remove(&mut self, key: (CatalogCaller, usize)) {
+    fn remove(&mut self, key: CacheKey) {
         if let Some(entry) = self.entries.remove(&key) {
             self.total_bytes -= entry.bytes;
         }
@@ -310,8 +317,9 @@ pub(crate) struct Cached {
 /// [`FAILURE_RETRY_INTERVAL`], at most `max_age`, and keeps serving the
 /// listing until [`STALE_GRACE`] past `max_age`. Entries that can no longer be
 /// served or retried are swept. Inserting evicts the least recently read
-/// entries as needed to meet both the entry and byte caps. The cache is per
-/// filter instance, so a reload starts empty.
+/// entries as needed to meet both the entry and byte caps. An entry ignores
+/// outcomes from discoveries started before its newest success or refusal.
+/// The cache is per filter instance, so a reload starts empty.
 #[derive(Debug)]
 pub(crate) struct DiscoveryCache {
     /// Entries and sweep bookkeeping.
@@ -330,6 +338,7 @@ impl DiscoveryCache {
         Self {
             inner: Mutex::new(CacheInner {
                 entries: HashMap::new(),
+                next_generation: 1,
                 last_sweep: Instant::now(),
                 total_bytes: 0,
             }),
@@ -337,6 +346,14 @@ impl DiscoveryCache {
             max_entries,
             max_cache_bytes,
         }
+    }
+
+    /// Assign a generation before a server's discovery starts.
+    fn begin(&self) -> u64 {
+        let mut inner = self.lock();
+        let generation = inner.next_generation;
+        inner.next_generation += 1;
+        generation
     }
 
     /// The caller's listing for `server`, marking it used.
@@ -365,27 +382,28 @@ impl DiscoveryCache {
         Some(cached)
     }
 
-    /// Replace the caller's listing for `server` if it fits the byte cap.
-    pub(crate) fn store(&self, caller: CatalogCaller, server: usize, tools: ServerTools, now: Instant) {
+    /// Replace the listing for `key` if it fits the byte cap.
+    pub(crate) fn store(&self, key: CacheKey, generation: u64, tools: ServerTools, now: Instant) {
+        let size = listing_bytes(&tools);
+        let Some(mut inner) = self.lock_for_outcome(key, generation, now) else {
+            return;
+        };
+        inner.remove(key);
         let max_cache_bytes = self.max_cache_bytes;
-        let bytes = match listing_bytes(&tools) {
-            Ok(bytes) if bytes <= max_cache_bytes => Some(bytes),
+        let bytes = match size {
+            Ok(bytes) if bytes <= max_cache_bytes => bytes,
             Ok(bytes) => {
                 warn!(bytes, max_cache_bytes, "mcp discovery listing exceeds byte cap");
-                None
+                return;
             },
             Err(error) => {
                 warn!(%error, "could not measure mcp tool listing for the discovery cache");
-                None
+                return;
             },
         };
-        let key = (caller, server);
-        let mut inner = self.lock();
-        self.sweep(&mut inner, now);
-        inner.remove(key);
-        let Some(bytes) = bytes else { return };
         self.make_room(&mut inner, bytes);
         let entry = CacheEntry {
+            generation,
             discovered_at: now,
             last_used: now,
             retry_at: None,
@@ -397,19 +415,18 @@ impl DiscoveryCache {
         inner.total_bytes += bytes;
     }
 
-    /// Record a failed discovery and defer the caller's next attempt for
-    /// `server`. With `revoked`, the backend refused the caller, so its
-    /// listing is dropped; otherwise the last good listing is kept.
-    pub(crate) fn defer(&self, caller: CatalogCaller, server: usize, error: &DiscoveryError, now: Instant) {
-        let revoked = error.revokes();
+    /// Record a failed discovery for `key` and defer the next attempt.
+    /// A refusal drops the listing. Other failures keep the last good listing.
+    pub(crate) fn defer(&self, key: CacheKey, generation: u64, error: &DiscoveryError, now: Instant) {
         let retry_at = now.checked_add(FAILURE_RETRY_INTERVAL.min(self.max_age));
-        let mut inner = self.lock();
-        let key = (caller, server);
-        self.sweep(&mut inner, now);
+        let Some(mut inner) = self.lock_for_outcome(key, generation, now) else {
+            return;
+        };
         if !inner.entries.contains_key(&key) {
             self.make_room(&mut inner, 0);
         }
         let entry = inner.entries.entry(key).or_insert(CacheEntry {
+            generation: 0,
             discovered_at: now,
             last_used: now,
             retry_at: None,
@@ -419,7 +436,8 @@ impl DiscoveryCache {
         });
         entry.retry_at = retry_at;
         entry.failure = Some(error.reason());
-        if revoked {
+        if error.revokes() {
+            entry.generation = generation;
             entry.tools = None;
             let bytes = std::mem::take(&mut entry.bytes);
             inner.total_bytes -= bytes;
@@ -492,6 +510,24 @@ impl DiscoveryCache {
     /// completes before any fallible step.
     fn lock(&self) -> MutexGuard<'_, CacheInner> {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Lock and sweep the cache if the outcome is current enough to apply.
+    fn lock_for_outcome(&self, key: CacheKey, generation: u64, now: Instant) -> Option<MutexGuard<'_, CacheInner>> {
+        let mut inner = self.lock();
+        if let Some(entry) = inner.entries.get(&key)
+            && entry.generation > generation
+        {
+            debug!(
+                server_index = key.1,
+                generation,
+                cached_generation = entry.generation,
+                "ignoring older mcp discovery outcome"
+            );
+            return None;
+        }
+        self.sweep(&mut inner, now);
+        Some(inner)
     }
 }
 
@@ -1039,6 +1075,7 @@ impl Discovery {
         let run = Arc::new(DiscoveryRun { callout, scope });
         let needed = std::mem::take(&mut listings.needed);
         let results = discover_concurrently(needed, |index| {
+            let generation = self.cache.begin();
             let job = self
                 .servers
                 .get(index)
@@ -1051,16 +1088,20 @@ impl Discovery {
                     run: Arc::clone(&run),
                 });
             async move {
-                let job = job.ok_or(DiscoveryError::Backend(McpBackendError::Transport))?;
-                job.run().await
+                let result = match job {
+                    Some(job) => job.run().await,
+                    None => Err(DiscoveryError::Backend(McpBackendError::Transport)),
+                };
+                (generation, result)
             }
         })
         .await;
         let now = self.cache_time();
-        for (index, result) in results {
+        for (index, (generation, result)) in results {
+            let key = (listings.caller, index);
             match result {
                 Ok(tools) => {
-                    self.cache.store(listings.caller, index, Arc::clone(&tools), now);
+                    self.cache.store(key, generation, Arc::clone(&tools), now);
                     listings.stale.retain(|stale| *stale != index);
                     if let Some(slot) = listings.listings.get_mut(index) {
                         *slot = Some(tools);
@@ -1068,7 +1109,7 @@ impl Discovery {
                     listings.set_failure(index, None);
                 },
                 Err(error) => {
-                    self.cache.defer(listings.caller, index, &error, now);
+                    self.cache.defer(key, generation, &error, now);
                     if error.revokes() || listings.expired(index, now) {
                         listings.drop_listing(index);
                     }
@@ -1086,7 +1127,8 @@ impl Discovery {
     pub(crate) fn fail_needed(&self, view: BrokerView<'_>, listings: &mut CallerListings, error: &DiscoveryError) {
         let now = self.cache_time();
         for index in std::mem::take(&mut listings.needed) {
-            self.cache.defer(listings.caller, index, error, now);
+            let generation = self.cache.begin();
+            self.cache.defer((listings.caller, index), generation, error, now);
             if error.revokes() || listings.expired(index, now) {
                 listings.drop_listing(index);
             }
@@ -1554,13 +1596,23 @@ mod tests {
         let b = caller("Bearer b");
         let c = caller("Bearer c");
         let d = caller("Bearer d");
-        cache.store(a, 0, small, start);
-        cache.store(b, 0, listing(0, "s", &["b"]), start + Duration::from_secs(1));
-        cache.store(c, 0, listing(0, "s", &["c"]), start + Duration::from_secs(2));
+        cache.store((a, 0), cache.begin(), small, start);
+        cache.store(
+            (b, 0),
+            cache.begin(),
+            listing(0, "s", &["b"]),
+            start + Duration::from_secs(1),
+        );
+        cache.store(
+            (c, 0),
+            cache.begin(),
+            listing(0, "s", &["c"]),
+            start + Duration::from_secs(2),
+        );
         cache.get(a, 0, start + Duration::from_secs(3)).unwrap();
 
         let at = start + Duration::from_secs(4);
-        cache.store(d, 0, listing(0, "s", &["d", "e", "f"]), at);
+        cache.store((d, 0), cache.begin(), listing(0, "s", &["d", "e", "f"]), at);
         assert!(cache.get(a, 0, at).is_some(), "the entry just read survives");
         assert!(cache.get(b, 0, at).is_none(), "the oldest entry is evicted");
         assert!(cache.get(c, 0, at).is_none(), "the next oldest entry is evicted");
@@ -1577,11 +1629,11 @@ mod tests {
         let start = Instant::now();
         let a = caller("Bearer a");
         let b = caller("Bearer b");
-        cache.store(a, 0, small, start);
-        cache.store(b, 0, listing(0, "s", &["b"]), start);
+        cache.store((a, 0), cache.begin(), small, start);
+        cache.store((b, 0), cache.begin(), listing(0, "s", &["b"]), start);
 
         let at = start + Duration::from_secs(1);
-        cache.store(a, 0, listing(0, "s", &[&"x".repeat(cap)]), at);
+        cache.store((a, 0), cache.begin(), listing(0, "s", &[&"x".repeat(cap)]), at);
         assert!(cache.get(a, 0, at).is_none(), "neither version stays in the cache");
         assert!(cache.get(b, 0, at).is_some(), "no other entry is evicted");
         assert_eq!(cache.bytes(), small_bytes);
@@ -1596,23 +1648,28 @@ mod tests {
         let small = listing(0, "s", &["a"]);
         let small_bytes = listing_bytes(&small).unwrap();
 
-        cache.store(a, 0, listing(0, "s", &["a", "b"]), start);
+        cache.store((a, 0), cache.begin(), listing(0, "s", &["a", "b"]), start);
         assert_eq!(cache.bytes(), 2 * small_bytes);
-        cache.store(a, 0, Arc::clone(&small), start);
+        cache.store((a, 0), cache.begin(), Arc::clone(&small), start);
         assert_eq!(cache.bytes(), small_bytes, "replacing releases the previous listing");
 
-        cache.defer(a, 0, &DiscoveryError::Backend(McpBackendError::Timeout), start);
+        cache.defer(
+            (a, 0),
+            cache.begin(),
+            &DiscoveryError::Backend(McpBackendError::Timeout),
+            start,
+        );
         assert_eq!(cache.bytes(), small_bytes, "a transient failure retains the listing");
         cache.defer(
-            a,
-            0,
+            (a, 0),
+            cache.begin(),
             &DiscoveryError::Backend(McpBackendError::Rejected { status: 401 }),
             start,
         );
         assert_eq!(cache.bytes(), 0, "a refusal releases the listing");
         assert_eq!(cache.len(), 1, "the retry record stays");
 
-        cache.store(a, 0, small, start);
+        cache.store((a, 0), cache.begin(), small, start);
         assert!(
             cache.get(a, 0, start + max_age + STALE_GRACE).is_none(),
             "the expired entry is swept"
@@ -1626,7 +1683,7 @@ mod tests {
         let max_age = Duration::from_secs(1);
         let cache = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, max_age);
         let start = Instant::now();
-        cache.store(caller("Bearer a"), 0, listing(0, "s", &[]), start);
+        cache.store((caller("Bearer a"), 0), cache.begin(), listing(0, "s", &[]), start);
         let read_at = start + max_age + STALE_GRACE - Duration::from_millis(100);
         let cached = cache.get(caller("Bearer a"), 0, read_at).unwrap();
         assert!(cached.tools.is_some(), "the empty listing is still served when read");
@@ -1651,7 +1708,7 @@ mod tests {
     fn cache_is_per_caller_and_serves_an_aged_listing_only_within_the_grace() {
         let cache = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, Duration::from_secs(60));
         let start = Instant::now();
-        cache.store(caller("Bearer a"), 0, listing(0, "s", &["a"]), start);
+        cache.store((caller("Bearer a"), 0), cache.begin(), listing(0, "s", &["a"]), start);
         assert!(
             cache.get(caller("Bearer b"), 0, start).is_none(),
             "another caller sees nothing"
@@ -1688,8 +1745,8 @@ mod tests {
         let cache = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, Duration::from_secs(60));
         let start = Instant::now();
         cache.defer(
-            caller("Bearer a"),
-            0,
+            (caller("Bearer a"), 0),
+            cache.begin(),
             &DiscoveryError::Backend(McpBackendError::Timeout),
             start,
         );
@@ -1703,11 +1760,11 @@ mod tests {
             .unwrap();
         assert!(!retry.fresh, "the attempt is retried after the interval");
 
-        cache.store(caller("Bearer b"), 0, listing(0, "s", &["b"]), start);
+        cache.store((caller("Bearer b"), 0), cache.begin(), listing(0, "s", &["b"]), start);
         let later = start + Duration::from_secs(61);
         cache.defer(
-            caller("Bearer b"),
-            0,
+            (caller("Bearer b"), 0),
+            cache.begin(),
             &DiscoveryError::Backend(McpBackendError::Timeout),
             later,
         );
@@ -1725,8 +1782,8 @@ mod tests {
 
         let short = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, Duration::from_secs(5));
         short.defer(
-            caller("Bearer a"),
-            0,
+            (caller("Bearer a"), 0),
+            short.begin(),
             &DiscoveryError::Backend(McpBackendError::Timeout),
             start,
         );
@@ -1742,10 +1799,10 @@ mod tests {
     fn a_refusal_drops_the_listing_at_once() {
         let cache = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, Duration::from_secs(60));
         let start = Instant::now();
-        cache.store(caller("Bearer a"), 0, listing(0, "s", &["a"]), start);
+        cache.store((caller("Bearer a"), 0), cache.begin(), listing(0, "s", &["a"]), start);
         cache.defer(
-            caller("Bearer a"),
-            0,
+            (caller("Bearer a"), 0),
+            cache.begin(),
             &DiscoveryError::Backend(McpBackendError::Rejected { status: 403 }),
             start + Duration::from_secs(1),
         );
@@ -1766,13 +1823,104 @@ mod tests {
     }
 
     #[test]
+    fn an_older_success_never_replaces_a_newer_one() {
+        let cache = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, Duration::from_secs(60));
+        let caller = caller("Bearer a");
+        let older = cache.begin();
+        let newer = cache.begin();
+        let start = Instant::now();
+        cache.store((caller, 0), newer, listing(0, "s", &["new"]), start);
+
+        let later = start + Duration::from_secs(1);
+        cache.store((caller, 0), older, listing(0, "s", &["old", "extra"]), later);
+
+        let cached = cache.get(caller, 0, later).unwrap();
+        assert_eq!(names(cached.tools.as_ref().unwrap()), ["new"]);
+        assert_eq!(cache.bytes(), listing_bytes(cached.tools.as_ref().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn an_older_success_never_revives_a_refused_caller() {
+        let cache = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, Duration::from_secs(60));
+        let caller = caller("Bearer a");
+        let older = cache.begin();
+        let newer = cache.begin();
+        let start = Instant::now();
+        let refusal = DiscoveryError::Backend(McpBackendError::Rejected { status: 403 });
+        cache.defer((caller, 0), newer, &refusal, start);
+
+        let later = start + Duration::from_secs(1);
+        cache.store((caller, 0), older, listing(0, "s", &["old"]), later);
+
+        let cached = cache.get(caller, 0, later).unwrap();
+        assert!(cached.tools.is_none());
+        assert_eq!(cached.failure, Some(refusal.reason()));
+        assert_eq!(cache.bytes(), 0);
+    }
+
+    #[test]
+    fn an_older_refusal_never_drops_a_newer_listing() {
+        let cache = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, Duration::from_secs(60));
+        let caller = caller("Bearer a");
+        let older = cache.begin();
+        let newer = cache.begin();
+        let start = Instant::now();
+        cache.store((caller, 0), newer, listing(0, "s", &["new"]), start);
+        let bytes = cache.bytes();
+
+        let later = start + Duration::from_secs(1);
+        let refusal = DiscoveryError::Backend(McpBackendError::Rejected { status: 401 });
+        cache.defer((caller, 0), older, &refusal, later);
+
+        let cached = cache.get(caller, 0, later).unwrap();
+        assert_eq!(names(cached.tools.as_ref().unwrap()), ["new"]);
+        assert_eq!(cache.bytes(), bytes);
+    }
+
+    #[test]
+    fn an_older_success_after_a_newer_timeout_is_saved() {
+        let cache = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, Duration::from_secs(60));
+        let caller = caller("Bearer a");
+        let older = cache.begin();
+        let newer = cache.begin();
+        let start = Instant::now();
+        let timeout = DiscoveryError::Backend(McpBackendError::Timeout);
+        cache.defer((caller, 0), newer, &timeout, start);
+
+        let later = start + Duration::from_secs(1);
+        cache.store((caller, 0), older, listing(0, "s", &["old"]), later);
+
+        let cached = cache.get(caller, 0, later).unwrap();
+        assert_eq!(names(cached.tools.as_ref().unwrap()), ["old"]);
+    }
+
+    #[test]
+    fn an_older_timeout_after_a_newer_success_changes_nothing() {
+        let max_age = Duration::from_secs(60);
+        let cache = DiscoveryCache::new(8, MAX_LISTING_RESPONSE_BYTES, max_age);
+        let caller = caller("Bearer a");
+        let older = cache.begin();
+        let newer = cache.begin();
+        let start = Instant::now();
+        cache.store((caller, 0), newer, listing(0, "s", &["new"]), start);
+
+        let later = start + max_age;
+        let timeout = DiscoveryError::Backend(McpBackendError::Timeout);
+        cache.defer((caller, 0), older, &timeout, later);
+
+        let cached = cache.get(caller, 0, later).unwrap();
+        assert!(!cached.fresh, "an older timeout cannot defer the next discovery");
+        assert_eq!(names(cached.tools.as_ref().unwrap()), ["new"]);
+    }
+
+    #[test]
     fn unusable_entries_are_swept_and_the_least_recently_read_is_evicted() {
         let cache = DiscoveryCache::new(2, MAX_LISTING_RESPONSE_BYTES, Duration::from_secs(10));
         let start = Instant::now();
-        cache.store(caller("Bearer a"), 0, listing(0, "s", &["a"]), start);
+        cache.store((caller("Bearer a"), 0), cache.begin(), listing(0, "s", &["a"]), start);
         cache.store(
-            caller("Bearer b"),
-            0,
+            (caller("Bearer b"), 0),
+            cache.begin(),
             listing(0, "s", &["b"]),
             start + Duration::from_secs(1),
         );
@@ -1780,8 +1928,8 @@ mod tests {
             .get(caller("Bearer a"), 0, start + Duration::from_secs(2))
             .unwrap();
         cache.store(
-            caller("Bearer c"),
-            0,
+            (caller("Bearer c"), 0),
+            cache.begin(),
             listing(0, "s", &["c"]),
             start + Duration::from_secs(3),
         );
