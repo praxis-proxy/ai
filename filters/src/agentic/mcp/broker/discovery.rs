@@ -42,7 +42,9 @@ use tracing::{debug, warn};
 use super::{
     BackendSessions, BrokerServer,
     backend::{BackendCallout, BackendInit, BackendTarget, McpBackendError},
-    config::{CatalogTool, InvalidToolPolicy, ServerDiscovery, ValidatedDiscovery, validate_schema_object},
+    config::{
+        CatalogTool, DiscoveryAuth, InvalidToolPolicy, ServerDiscovery, ValidatedDiscovery, validate_schema_object,
+    },
     sessions::{BackendSessionKey, CredentialFingerprint, credential_fingerprint},
 };
 
@@ -62,16 +64,18 @@ const FAILURE_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// fails. Reads and retries do not extend it.
 pub(crate) const STALE_GRACE: Duration = Duration::from_secs(30);
 
+/// The single header a `caller_bearer` discovery exchange forwards: the
+/// caller's own `Authorization`, never an operator-configured credential.
+const CALLER_BEARER_FORWARD_HEADERS: [http::HeaderName; 1] = [http::header::AUTHORIZATION];
+
 // -----------------------------------------------------------------------------
 // CatalogCaller
 // -----------------------------------------------------------------------------
 
 /// Whose catalog a discovered listing belongs to.
 ///
-/// Today this is the fingerprint of the forwarded credential headers, the
-/// same value backend sessions are bound to. Once the policy filter publishes
-/// a verified identity (#2191 Phase 4), build it from that identity instead,
-/// so a refreshed or re-minted token keeps the caller's catalog.
+/// This fingerprints the forwarded credential headers. Two bearers for the
+/// same subject can have different permissions and must not share a listing.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct CatalogCaller(CredentialFingerprint);
 
@@ -80,6 +84,30 @@ impl CatalogCaller {
     pub(crate) fn from_forwarded(forwarded: &HeaderMap) -> Self {
         Self(credential_fingerprint(forwarded))
     }
+}
+
+// -----------------------------------------------------------------------------
+// Caller Bearer
+// -----------------------------------------------------------------------------
+
+/// Require one non-empty Bearer header. The preceding policy verifies its
+/// signature and audience; the broker does not infer those from its syntax.
+pub(super) fn has_single_bearer(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(http::header::AUTHORIZATION).iter();
+    let Some((scheme, token)) = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|s| s.split_once(' '))
+    else {
+        return false;
+    };
+    let token = token.trim_start_matches(' ').trim_end_matches('=');
+    values.next().is_none()
+        && scheme.eq_ignore_ascii_case("Bearer")
+        && !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
 }
 
 // -----------------------------------------------------------------------------
@@ -676,18 +704,25 @@ fn vet_tool(
 pub(crate) struct Discovery {
     /// Cached listings.
     cache: DiscoveryCache,
+    /// `discovery_auth: caller_bearer` discovery transport: a chain with no
+    /// configured `outbound_filters`, so nothing can replace the caller's
+    /// bearer. `None` when no server uses it.
+    caller_bearer: Option<StatelessTransport>,
     /// Bounds on one server's listing.
     limits: McpListingLimits,
     /// Per-server settings in configuration order; `None` without discovery.
     servers: Vec<Option<ServerDiscovery>>,
-    /// Stateless-profile transport settings.
+    /// Stateless-profile transport settings for `discovery_auth: shared`
+    /// servers.
     stateless: Option<StatelessTransport>,
     /// Deadline for one request's discovery of every server it needs.
     timeout: Duration,
 }
 
-/// Stateless-profile discovery transport. Current-profile discovery lists
-/// through the backend session runtime's client instead.
+/// Stateless-profile discovery transport: an operator-bound chain and the
+/// transport used when the request context exposes no shared client.
+/// Current-profile discovery lists through the backend session runtime's
+/// client instead.
 struct StatelessTransport {
     /// Transport used when the request context exposes no shared client.
     fallback_client: Option<SubRequestClient>,
@@ -717,8 +752,10 @@ pub(crate) struct BrokerView<'a> {
 
 /// Request-scoped facts discovery runs with.
 pub(crate) struct DiscoveryRun<'a> {
-    /// Callout carrying the caller's forwarded credential and the deadline.
-    pub callout: BackendCallout,
+    /// Callout for shared discovery or discovery inside a caller's session.
+    pub callout: Option<&'a BackendCallout>,
+    /// Callout carrying the original bearer, used only for opted-in servers.
+    pub bearer_callout: Option<&'a BackendCallout>,
     /// Profile-specific scope.
     pub scope: RunScope<'a>,
 }
@@ -744,8 +781,10 @@ pub(crate) enum RunScope<'a> {
 
 /// The caller's current listings and the servers that need discovery.
 pub(crate) struct CallerListings {
-    /// Whose listings these are.
+    /// Cache scope for shared discovery or discovery inside a caller's session.
     caller: CatalogCaller,
+    /// Cache scope for caller-bearer servers.
+    bearer: Option<CatalogCaller>,
     /// Each server's cached listing, in configuration order.
     listings: Vec<Option<ServerTools>>,
     /// Discovering servers with no listing younger than `max_age`.
@@ -766,10 +805,19 @@ impl Discovery {
     pub(crate) fn new(
         settings: &ValidatedDiscovery,
         stateless_pages: Option<Arc<dyn McpToolPages>>,
+        caller_bearer_pages: Option<Arc<dyn McpToolPages>>,
         fallback_client: Option<SubRequestClient>,
     ) -> Self {
         Self {
             cache: DiscoveryCache::new(settings.max_entries, settings.max_age),
+            caller_bearer: settings
+                .stateless
+                .as_ref()
+                .and(caller_bearer_pages)
+                .map(|pages| StatelessTransport {
+                    fallback_client: fallback_client.clone(),
+                    pages,
+                }),
             limits: McpListingLimits {
                 max_tools: settings.max_tools,
                 max_bytes: MAX_LISTING_RESPONSE_BYTES,
@@ -784,16 +832,19 @@ impl Discovery {
         }
     }
 
-    /// Visit the stateless discovery chain. Current-profile discovery runs
-    /// through the backend session chain, which the backend runtime visits.
+    /// Visit the stateless and caller-bearer discovery chains.
+    /// Current-profile discovery runs through the backend session chain,
+    /// which the backend runtime visits.
     pub(crate) fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
-        let Some(stateless) = self.stateless.as_mut() else {
-            return;
-        };
-        if let Some(pages) = Arc::get_mut(&mut stateless.pages) {
-            pages.visit_nested_pipelines(visitor);
-        } else {
-            debug_assert!(false, "mcp discovery chain must be uniquely owned during configuration");
+        for transport in [self.stateless.as_mut(), self.caller_bearer.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(pages) = Arc::get_mut(&mut transport.pages) {
+                pages.visit_nested_pipelines(visitor);
+            } else {
+                debug_assert!(false, "mcp discovery chain must be uniquely owned during configuration");
+            }
         }
     }
 
@@ -802,9 +853,25 @@ impl Discovery {
         self.stateless.as_ref()?.pages.chain()
     }
 
+    /// The caller-bearer discovery chain, when this broker binds one.
+    pub(crate) fn caller_bearer_chain(&self) -> Option<&FilterPipeline> {
+        self.caller_bearer.as_ref()?.pages.chain()
+    }
+
     /// Deadline for one request's discovery of every server it needs.
     pub(crate) fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    /// Whether server `index` uses `discovery_auth: caller_bearer`.
+    pub(crate) fn is_caller_bearer(&self, index: usize) -> bool {
+        matches!(
+            self.servers
+                .get(index)
+                .and_then(Option::as_ref)
+                .map(|settings| settings.auth),
+            Some(DiscoveryAuth::CallerBearer)
+        )
     }
 
     /// The stateless-profile callout settings: no forwarded client header,
@@ -819,9 +886,20 @@ impl Discovery {
         })
     }
 
+    /// The caller-bearer callout settings: the caller's own `Authorization`
+    /// header, the discovery deadline, and the transport used when the
+    /// request exposes none. `None` when no server uses
+    /// `discovery_auth: caller_bearer`.
+    pub(crate) fn caller_bearer_transport(&self) -> Option<CalloutSettings<'_>> {
+        self.caller_bearer.as_ref().map(|transport| CalloutSettings {
+            fallback_client: transport.fallback_client.as_ref(),
+            forward_headers: &CALLER_BEARER_FORWARD_HEADERS,
+            budget: self.timeout,
+        })
+    }
+
     /// The caller's cached listings, marking them used.
-    pub(crate) fn cached(&self, forwarded: &HeaderMap) -> CallerListings {
-        let caller = CatalogCaller::from_forwarded(forwarded);
+    pub(crate) fn cached(&self, caller: CatalogCaller, bearer: Option<CatalogCaller>) -> CallerListings {
         let now = Instant::now();
         let mut listings = Vec::with_capacity(self.servers.len());
         let mut failures = Vec::with_capacity(self.servers.len());
@@ -829,8 +907,12 @@ impl Discovery {
         let mut needed = Vec::new();
         let mut stale = Vec::new();
         for (index, settings) in self.servers.iter().enumerate() {
-            let cached = settings.as_ref().and_then(|_| self.cache.get(caller, index, now));
-            if settings.is_some() && !cached.as_ref().is_some_and(|cached| cached.fresh) {
+            let key = settings.as_ref().and_then(|settings| match settings.auth {
+                DiscoveryAuth::Shared => Some(caller),
+                DiscoveryAuth::CallerBearer => bearer,
+            });
+            let cached = key.and_then(|key| self.cache.get(key, index, now));
+            if key.is_some() && !cached.as_ref().is_some_and(|cached| cached.fresh) {
                 needed.push(index);
             }
             if cached.as_ref().is_some_and(|cached| cached.stale) {
@@ -842,6 +924,7 @@ impl Discovery {
         }
         CallerListings {
             caller,
+            bearer,
             listings,
             needed,
             stale,
@@ -859,9 +942,18 @@ impl Discovery {
         let results = discover_concurrently(needed, |index| self.discover_server(view, run, index)).await;
         let now = Instant::now();
         for (index, result) in results {
+            let caller = if self.is_caller_bearer(index) {
+                let Some(bearer) = listings.bearer else {
+                    debug_assert!(false, "a caller-bearer server in `needed` has a bearer key");
+                    continue;
+                };
+                bearer
+            } else {
+                listings.caller
+            };
             match result.and_then(|listing| self.vet_listing(view, index, listing)) {
                 Ok(tools) => {
-                    self.cache.store(listings.caller, index, Arc::clone(&tools), now);
+                    self.cache.store(caller, index, Arc::clone(&tools), now);
                     listings.stale.retain(|stale| *stale != index);
                     if let Some(slot) = listings.listings.get_mut(index) {
                         *slot = Some(tools);
@@ -869,7 +961,7 @@ impl Discovery {
                     listings.set_failure(index, None);
                 },
                 Err(error) => {
-                    self.cache.defer(listings.caller, index, &error, now);
+                    self.cache.defer(caller, index, &error, now);
                     if error.revokes() || listings.expired(index, now) {
                         listings.drop_listing(index);
                     }
@@ -877,19 +969,6 @@ impl Discovery {
                     record_server_failure(view, index, &error);
                 },
             }
-        }
-    }
-
-    /// Log, count, and defer every needed server as failed with `error`.
-    pub(crate) fn fail_needed(&self, view: BrokerView<'_>, listings: &mut CallerListings, error: &DiscoveryError) {
-        let now = Instant::now();
-        for index in std::mem::take(&mut listings.needed) {
-            self.cache.defer(listings.caller, index, error, now);
-            if error.revokes() || listings.expired(index, now) {
-                listings.drop_listing(index);
-            }
-            listings.set_failure(index, Some(error.reason()));
-            record_server_failure(view, index, error);
         }
     }
 
@@ -926,6 +1005,9 @@ impl Discovery {
             cluster: &server.cluster,
             path: &server.path,
         };
+        let caller_bearer = self.is_caller_bearer(index);
+        let callout = if caller_bearer { run.bearer_callout } else { run.callout }
+            .ok_or(DiscoveryError::Backend(McpBackendError::Transport))?;
         match run.scope {
             RunScope::Session {
                 backend,
@@ -941,17 +1023,19 @@ impl Discovery {
                     key: &key,
                     version,
                 };
-                Box::pin(session.list(backend.pages(), target, &run.callout, self.limits)).await
+                Box::pin(session.list(backend.pages(), target, callout, self.limits)).await
             },
             RunScope::Stateless { version } => {
                 let scope = ListingScope::Stateless {
                     protocol_version: version,
                 };
-                let stateless = self
-                    .stateless
-                    .as_ref()
-                    .ok_or(DiscoveryError::Backend(McpBackendError::Transport))?;
-                list_server_tools(&*stateless.pages, target, scope, &run.callout, self.limits).await
+                let transport = if caller_bearer {
+                    self.caller_bearer.as_ref()
+                } else {
+                    self.stateless.as_ref()
+                };
+                let transport = transport.ok_or(DiscoveryError::Backend(McpBackendError::Transport))?;
+                list_server_tools(&*transport.pages, target, scope, callout, self.limits).await
             },
         }
     }
@@ -1145,6 +1229,7 @@ mod tests {
 
     fn settings() -> ServerDiscovery {
         ServerDiscovery {
+            auth: DiscoveryAuth::Shared,
             invalid_tool_policy: InvalidToolPolicy::FilterOut,
             overrides: HashMap::new(),
         }
@@ -1323,6 +1408,7 @@ mod tests {
         assert!(cached.tools.is_some(), "the empty listing is still served when read");
         let listings = CallerListings {
             caller: caller("Bearer a"),
+            bearer: None,
             listings: vec![cached.tools],
             needed: Vec::new(),
             stale: vec![0],

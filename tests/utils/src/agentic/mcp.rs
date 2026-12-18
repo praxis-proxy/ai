@@ -12,7 +12,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::Write as _,
     net::TcpStream,
     sync::{
@@ -126,6 +126,18 @@ pub struct McpMockConfig {
 
     /// Wait this long before answering each `tools/call`.
     pub tool_call_delay: Option<Duration>,
+
+    /// Reject `tools/list` with `401` if `Authorization` is missing or empty.
+    pub require_authorization: bool,
+
+    /// Tools served to `tools/list`, keyed by the exact `Authorization`
+    /// value. Missing entries fall back to the default listing.
+    pub tools_by_bearer: HashMap<String, Vec<McpToolFixture>>,
+
+    /// When set, `tools/list` pages at this many tools per response,
+    /// honoring a stringified-offset `params.cursor` and returning
+    /// `nextCursor` while tools remain.
+    pub page_size: Option<usize>,
 }
 
 impl Default for McpMockConfig {
@@ -149,6 +161,9 @@ impl Default for McpMockConfig {
             expire_sessions_once_initialized: false,
             tools_call_not_found: false,
             tool_call_delay: None,
+            require_authorization: false,
+            tools_by_bearer: HashMap::new(),
+            page_size: None,
         }
     }
 }
@@ -575,7 +590,21 @@ fn dispatch_json_rpc(
         Some("initialize") => handle_initialize(stream, config, &id, sessions, state),
         None if json.get("result").is_some() || json.get("error").is_some() => handle_notification(stream),
         Some("notifications/initialized") => handle_initialized(stream, config, sessions, req),
-        Some("tools/list") => handle_tools_list(stream, tools, &id),
+        Some("tools/list") => {
+            let auth = request_header(&req.headers, "authorization");
+            if config.require_authorization && !auth.is_some_and(|v| !v.is_empty()) {
+                write_response(stream, 401, "Unauthorized", &[], "");
+                return;
+            }
+            let tools = auth
+                .and_then(|bearer| config.tools_by_bearer.get(bearer))
+                .map_or(tools, Vec::as_slice);
+            let cursor = json
+                .get("params")
+                .and_then(|params| params.get("cursor"))
+                .and_then(Value::as_str);
+            handle_tools_list(stream, tools, &id, config.page_size, cursor);
+        },
         Some("tools/call") if config.tools_call_not_found => write_response(stream, 404, "Not Found", &[], ""),
         Some("tools/call") => handle_tools_call(stream, config, tools, &id, tool_name),
         Some("ping") => handle_ping(stream, &id),
@@ -824,8 +853,24 @@ fn handle_notification(stream: &mut TcpStream) {
 
 /// Every emitted tool includes `inputSchema` to
 /// satisfy the MCP spec shape requirement.
-fn handle_tools_list(stream: &mut TcpStream, tools: &[McpToolFixture], id: &Option<Value>) {
-    let tools: Vec<Value> = tools
+fn handle_tools_list(
+    stream: &mut TcpStream,
+    tools: &[McpToolFixture],
+    id: &Option<Value>,
+    page_size: Option<usize>,
+    cursor: Option<&str>,
+) {
+    let offset: usize = cursor.and_then(|c| c.parse().ok()).unwrap_or(0);
+    let (page, next_cursor) = match page_size {
+        Some(size) if size > 0 => {
+            let end = (offset + size).min(tools.len());
+            let next = (end < tools.len()).then(|| end.to_string());
+            (tools.get(offset..end).unwrap_or(&[]), next)
+        },
+        _ => (tools, None),
+    };
+
+    let tools: Vec<Value> = page
         .iter()
         .map(|t| {
             let mut tool = json!({
@@ -842,11 +887,14 @@ fn handle_tools_list(stream: &mut TcpStream, tools: &[McpToolFixture], id: &Opti
         })
         .collect();
 
-    let result = json!({
+    let mut result = json!({
         "jsonrpc": "2.0",
         "id": id,
         "result": { "tools": tools }
     });
+    if let Some(next) = next_cursor {
+        result["result"]["nextCursor"] = json!(next);
+    }
 
     let body = result.to_string();
     write_response(

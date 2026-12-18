@@ -22,7 +22,7 @@ use super::{
     backend::{
         BackendCallout, BackendInit, BackendTarget, InitializeFailure, IssuedSession, McpBackendClient, McpBackendError,
     },
-    config::{McpBrokerConfig, build_config},
+    config::{DiscoveryAuth, McpBrokerConfig, build_config},
     discovery::{Discovery, ListingScope, METRIC_DISCOVERY_FAILURES_TOTAL, McpToolPages},
 };
 
@@ -240,7 +240,7 @@ fn current_broker(backend: &Arc<ScriptedBackend>, yaml: &str) -> McpBrokerFilter
     let discovery = validated
         .discovery
         .as_ref()
-        .map(|settings| Discovery::new(settings, None, Some(crate::isolated_subrequest_client(1))));
+        .map(|settings| Discovery::new(settings, None, None, Some(crate::isolated_subrequest_client(1))));
     *McpBrokerFilter::build(&validated, catalog, &servers, Some(sessions), discovery)
 }
 
@@ -256,11 +256,19 @@ servers:
 fn stateless_broker(backend: &Arc<ScriptedBackend>, yaml: &str) -> McpBrokerFilter {
     let cfg: McpBrokerConfig = serde_yaml::from_str(yaml).unwrap();
     let servers = cfg.servers.clone();
+    let has_caller_bearer = servers
+        .iter()
+        .any(|server| server.discovery_auth == DiscoveryAuth::CallerBearer);
     let (validated, catalog) = build_config(cfg).unwrap();
     let pages: Arc<dyn McpToolPages> = Arc::<ScriptedBackend>::clone(backend);
+    let caller_bearer_pages = has_caller_bearer.then(|| {
+        let pages: Arc<dyn McpToolPages> = Arc::<ScriptedBackend>::clone(backend);
+        pages
+    });
     let discovery = Discovery::new(
         validated.discovery.as_ref().unwrap(),
         Some(pages),
+        caller_bearer_pages,
         Some(crate::isolated_subrequest_client(1)),
     );
     *McpBrokerFilter::build(&validated, catalog, &servers, None, Some(discovery))
@@ -704,6 +712,22 @@ fn stateless_body(method: &str, params: &str) -> String {
     format!(
         r#"{{"jsonrpc":"2.0","id":4,"method":"{method}","params":{{{params}"_meta":{{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{{"name":"t","version":"1"}},"io.modelcontextprotocol/clientCapabilities":{{}}}}}}}}"#
     )
+}
+
+#[tokio::test]
+async fn caller_bearer_discovery_requires_identity_before_contacting_either_server() {
+    let backend = Arc::new(ScriptedBackend::default());
+    let yaml = format!(
+        "{STATELESS_YAML}    discovery_auth: caller_bearer\n  - name: docs\n    cluster: docs-mcp\n    discover: true\n"
+    );
+    let filter = stateless_broker(&backend, &yaml);
+    let mut req = stateless_request("tools/list", None);
+    req.headers
+        .insert(http::header::AUTHORIZATION, "Bearer unverified".parse().unwrap());
+    let (action, ..) = send(&filter, &req, &stateless_body("tools/list", "")).await;
+    assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 401));
+    assert!(backend.page_requests("weather-mcp").is_empty());
+    assert!(backend.page_requests("docs-mcp").is_empty());
 }
 
 #[tokio::test]
