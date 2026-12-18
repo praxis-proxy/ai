@@ -254,21 +254,7 @@ impl StreamReview {
             return Ok(());
         };
         self.charge_record(id.len(), limit)?;
-        let input = block.get("input");
-        let size = input.map_or(0, |raw| raw.get().len());
-        // The event is forwarded unchanged, so the review keeps its own copy.
-        // Over the bound the call is still recorded, so it gets an
-        // `input_too_long` verdict; only its id is kept.
-        let initial = if self.charge(id.len().saturating_add(size), limit) {
-            input.map(ToOwned::to_owned)
-        } else {
-            None
-        };
-        let name = if self.too_long {
-            String::new()
-        } else {
-            block.str("name").unwrap_or_default().into_owned()
-        };
+        let (initial, name) = self.retain(&block, id.len(), limit);
         self.open.insert(
             index,
             OpenCall {
@@ -279,6 +265,27 @@ impl StreamReview {
             },
         );
         Ok(())
+    }
+
+    /// The initial input and name the review keeps for a `tool_use` block.
+    ///
+    /// The event is forwarded unchanged, so the review keeps its own copy.
+    /// Over the bound the call is still recorded, so it gets an
+    /// `input_too_long` verdict; only its id is kept.
+    fn retain(&mut self, block: &RawObject<'_>, id_len: usize, limit: usize) -> (Option<Box<RawValue>>, String) {
+        let input = block.get("input");
+        let size = input.map_or(0, |raw| raw.get().len());
+        let initial = if self.charge(id_len.saturating_add(size), limit) {
+            input.map(ToOwned::to_owned)
+        } else {
+            None
+        };
+        let name = if self.too_long {
+            String::new()
+        } else {
+            block.str("name").unwrap_or_default().into_owned()
+        };
+        (initial, name)
     }
 
     /// Account one call record. Every call keeps its id for a verdict, even

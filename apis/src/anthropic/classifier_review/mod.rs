@@ -8,9 +8,9 @@
 //! `anthropic-beta` value, and the response must carry `safeguard_results`.
 //! Only Anthropic's API performs that review, and Claude Code 2.1.337 refuses
 //! every reviewed call when a backend cannot return a verdict. This filter
-//! takes the review off the request, forwards the rest to the backend, judges
-//! the response's tool calls with an operator-configured classifier model, and
-//! returns the verdicts in `safeguard_results`.
+//! takes the review off the request, forwards the rest to the backend, has the
+//! response's tool calls checked by the `tool_call` rails of an operator's
+//! `NeMo` Guardrails service, and returns the verdicts in `safeguard_results`.
 
 mod classify;
 mod config;
@@ -44,7 +44,7 @@ use tracing::{debug, warn};
 
 use self::{
     classify::{Review, ReviewRequest, ToolCall, Verdict},
-    config::{ClassifierReviewConfig, FILTER_NAME, ValidatedConfig, build_config},
+    config::{Backend, ClassifierReviewConfig, FILTER_NAME, ValidatedConfig, build_config},
     message::{Message, RawObject},
     stream::StreamReview,
 };
@@ -97,12 +97,12 @@ enum ResponseMode {
 /// When a request's `safeguards` list holds a single `dangerous_tool_use`
 /// entry, the filter removes the field and the `dangerous-tool-use-*`
 /// `anthropic-beta` value before the request is forwarded. Any other
-/// `safeguards` value stays on the request, where the refusals apply. When the response
-/// completes, it sends the response's `tool_use` calls, the client's
-/// `classifier_context`, and recent user-authored text to the classifier model
-/// on `cluster`, and adds `safeguard_results` with one verdict per call: in the
-/// final `message_delta` of a stream, or at the top level of a JSON message.
-/// A response without tool calls gets an empty verdict set and no callout.
+/// `safeguards` value stays on the request, where the refusals apply. When
+/// the response completes, it sends the response's `tool_use` calls to the
+/// classifier `backend` on `cluster` and adds `safeguard_results` with one
+/// verdict per call: in the final `message_delta` of a stream, or at the top
+/// level of a JSON message. A response without tool calls gets an empty
+/// verdict set and no callout.
 ///
 /// Place it before `anthropic_messages_protocol` and any translation filter, so
 /// it sees the request before translation and the response after translation
@@ -110,22 +110,28 @@ enum ResponseMode {
 /// `anthropic_messages_to_chat_completions` stop refusing the review once this
 /// filter serves it.
 ///
-/// Praxis ships no classifier policy: `system_prompt` decides which calls run
-/// without approval. Evaluate it and the classifier model against your
-/// developers' workloads before enabling auto mode. The classifier sees the
-/// calls, the `classifier_context`, and the most recent user-authored text
-/// that fits in `max_classifier_input_bytes`; tool results and assistant text
-/// are never sent.
+/// The `nemo` backend calls `NeMo` Guardrails `IORails` `POST /v1/checks` with
+/// `rail_types: ["tool_call"]`. The calls are the last assistant message's
+/// `tool_calls`, the called tools' definitions are `tools`, the most recent
+/// user-authored text that fits in `max_classifier_input_bytes` precedes
+/// them, and the client's `classifier_context` is the `classifier_context`
+/// variable in `guardrails.context`. Tool results and assistant text are
+/// never sent. A violation naming a call flags it; `rail_failed` makes it
+/// `unavailable`; a block that names no call applies to every call. Praxis
+/// ships no policy: the `tool_call` rails of the selected `NeMo`
+/// configuration decide which calls run without approval. `per_tool` rails
+/// check only the tools they list, so configure `tool call validation` or a
+/// rail for every tool your developers use, and evaluate the configuration
+/// against their workloads before enabling auto mode.
 ///
-/// When the classifier gives no usable answer, `on_failure: unsupported` tells
+/// When the backend gives no usable answer, including a `modified` status or
+/// a configuration without `tool_call` rails, `on_failure: unsupported` tells
 /// the client the review does not run for this session, and
-/// `on_failure: unavailable` refuses only the calls of that response. Calls the
-/// classifier leaves out are refused as `unavailable`, and calls whose
-/// `classifier_context` and inputs alone exceed `max_classifier_input_bytes`
-/// as `input_too_long`. A call the classifier judges more than once is flagged
-/// if any verdict flags it. A streaming response ends with an Anthropic
-/// `error` event when it is malformed, or an event or its tool-call ids
-/// exceed `max_body_bytes`.
+/// `on_failure: unavailable` refuses only the calls of that response. Calls
+/// whose `classifier_context`, tool definitions, and inputs alone exceed
+/// `max_classifier_input_bytes` are refused as `input_too_long`. A streaming
+/// response ends with an Anthropic `error` event when it is malformed, or an
+/// event or its tool-call ids exceed `max_body_bytes`.
 ///
 /// The request is buffered within the top-level
 /// `body_limits.max_request_bytes`; Praxis rejects a larger request with HTTP
@@ -137,23 +143,22 @@ enum ResponseMode {
 ///
 /// ```yaml
 /// filter: anthropic_classifier_review
-/// cluster: classifier
-/// model: guard-model
-/// system_prompt: |
-///   Judge each tool call against this policy ...
-///   Answer with {"verdicts": [{"tool_use_id": "<id>", "flagged": true or false, "explanation": "<reason>"}]}
+/// cluster: guardrails
+/// backend:
+///   type: nemo
+///   config_ids: [claude-code-tool-calls]
 /// ```
 ///
 /// # Full YAML
 ///
 /// ```yaml
 /// filter: anthropic_classifier_review
-/// cluster: classifier
-/// path: /v1/chat/completions
-/// model: guard-model
-/// system_prompt: |
-///   Judge each tool call against this policy ...
-///   Answer with {"verdicts": [{"tool_use_id": "<id>", "flagged": true or false, "explanation": "<reason>"}]}
+/// cluster: guardrails
+/// backend:
+///   type: nemo
+///   path: /v1/checks
+///   model: ""
+///   config_ids: [claude-code-tool-calls]
 /// timeout_ms: 60000
 /// on_failure: unsupported
 /// max_body_bytes: 16777216
@@ -193,14 +198,15 @@ impl AnthropicClassifierReviewFilter {
         client: SubRequestClient,
     ) -> Result<Self, FilterError> {
         let raw: ClassifierReviewConfig = parse_filter_config(FILTER_NAME, config)?;
-        let validated = build_config(&raw)?;
+        let cluster = binding
+            .cluster(&raw.cluster)
+            .map_err(|err| format!("{FILTER_NAME}: cluster '{}': {err}", raw.cluster))?;
+        let outbound = Arc::new(binding.bind_chain(&raw.outbound_chain)?);
         Ok(Self {
-            cluster: binding
-                .cluster(&raw.cluster)
-                .map_err(|err| format!("{FILTER_NAME}: cluster '{}': {err}", raw.cluster))?,
-            outbound: Arc::new(binding.bind_chain(&raw.outbound_chain)?),
+            cluster,
+            outbound,
             client,
-            config: validated,
+            config: build_config(raw)?,
         })
     }
 
@@ -239,15 +245,16 @@ impl AnthropicClassifierReviewFilter {
         } else if too_long {
             Review::InputTooLong
         } else {
-            match classify::classifier_request_body(
-                &self.config.model,
-                &self.config.system_prompt,
+            let Backend::Nemo { model, config_ids } = &self.config.backend;
+            match classify::check_request_body(
+                model,
+                config_ids.as_deref(),
                 request,
                 calls,
                 self.config.max_classifier_input_bytes,
             ) {
                 None => Review::InputTooLong,
-                Some(body) => self.call_classifier(runtime.clone(), body).await,
+                Some(body) => self.call_classifier(runtime.clone(), body, calls).await,
             }
         };
         log_review(calls.len(), &review);
@@ -256,7 +263,7 @@ impl AnthropicClassifierReviewFilter {
 
     /// Send one classifier request and parse its verdicts.
     #[expect(clippy::large_stack_frames, reason = "the executor future is boxed before polling")]
-    async fn call_classifier(&self, runtime: SubrequestRuntime, body: Vec<u8>) -> Review {
+    async fn call_classifier(&self, runtime: SubrequestRuntime, body: Vec<u8>, calls: &[ToolCall<'_>]) -> Review {
         let mut headers = http::HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -279,14 +286,14 @@ impl AnthropicClassifierReviewFilter {
             self.config.timeout,
         );
         let outcome = Box::pin(executor.run_classified_detailed(&self.outbound, &request, extensions, deadline)).await;
-        self.interpret(outcome)
+        self.interpret(outcome, calls)
     }
 
     /// Map a classifier callout outcome to a review.
     ///
     /// A transport failure is checked before the status: Core answers it with
     /// a gateway response, which an outbound filter could rewrite to 2xx.
-    fn interpret<E>(&self, outcome: Result<ClassifiedCallout, E>) -> Review {
+    fn interpret<E>(&self, outcome: Result<ClassifiedCallout, E>, calls: &[ToolCall<'_>]) -> Review {
         let cluster = self.cluster.name();
         let Ok(callout) = outcome else {
             warn!(cluster, failure = "outbound_chain", "classifier callout failed");
@@ -300,11 +307,11 @@ impl AnthropicClassifierReviewFilter {
             );
             return Review::Failed;
         }
-        self.interpret_response(callout.outcome)
+        self.interpret_response(callout.outcome, calls)
     }
 
     /// Map the classifier's response to a review.
-    fn interpret_response(&self, outcome: CalloutOutcome) -> Review {
+    fn interpret_response(&self, outcome: CalloutOutcome, calls: &[ToolCall<'_>]) -> Review {
         let cluster = self.cluster.name();
         let CalloutOutcome::Response(CalloutResponse::Buffered(response)) = outcome else {
             warn!(
@@ -318,7 +325,7 @@ impl AnthropicClassifierReviewFilter {
             warn!(cluster, status = response.status, "classifier returned non-2xx");
             return Review::Failed;
         }
-        classify::parse_verdicts(&response.body).map_or_else(
+        classify::parse_check(&response.body, calls).map_or_else(
             |reason| {
                 warn!(cluster, reason, "classifier answer is unusable");
                 Review::Failed

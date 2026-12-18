@@ -151,12 +151,12 @@ A route has two ways to keep auto mode working:
 - **Serve the review in Praxis.** The experimental
   [`anthropic_classifier_review`](filters/agents/anthropic_classifier_review.md)
   filter (feature `anthropic-classifier-review-filter`) removes the pair
-  before the request is forwarded, asks a classifier model on a cluster you
-  configure to judge the response's tool calls against a policy prompt you
-  write, and returns the verdicts in `safeguard_results`. The refusals above
-  then step aside. Claude Code runs a call the classifier does not flag
-  without a prompt and refuses a flagged one, so use a classifier model and
-  policy you trust to decide which commands run unattended. See
+  before the request is forwarded, sends the response's tool calls to the
+  `tool_call` rails of a NeMo Guardrails IORails service on a cluster you
+  configure, and returns the verdicts in `safeguard_results`. The refusals
+  above then step aside. Claude Code runs a call no rail blocks without a
+  prompt and refuses a blocked one, so author and test rails you trust to
+  decide which commands run unattended. See
   [`examples/configs/anthropic/classifier-review.yaml`](../examples/configs/anthropic/classifier-review.yaml).
 - **Have clients classify.** Set `CLAUDE_CODE_AUTO_MODE_SERVER=0` for every
   Claude Code client that uses auto mode. Claude Code then classifies actions

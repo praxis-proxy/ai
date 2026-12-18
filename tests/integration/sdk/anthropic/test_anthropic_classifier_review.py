@@ -11,10 +11,11 @@ Claude Code's server-side auto-mode review, served by Praxis, through the offici
 
 Drives the shipped `anthropic/classifier-review.yaml` example with two local
 stubs: a vLLM-style native Messages backend that answers with a `Bash` tool
-call, and a classifier serving Chat Completions. The SDK sends the review as
+call, and a NeMo Guardrails `/v1/checks` stub. The SDK sends the review as
 Claude Code does (the `safeguards` field and the `dangerous-tool-use-*` beta
-value); Praxis removes it before the backend, asks the classifier, and returns
-the verdicts in `safeguard_results`, which the SDK keeps as an extra field.
+value); Praxis removes it before the backend, has the stub check the calls,
+and returns the verdicts in `safeguard_results`, which the SDK keeps as an
+extra field.
 
 Usage:
     cargo build -p praxis-ai-proxy --features anthropic-classifier-review-filter
@@ -137,7 +138,7 @@ class _BackendHandler(BaseHTTPRequestHandler):
 
 
 class _ClassifierHandler(BaseHTTPRequestHandler):
-    """Chat Completions classifier that flags every call it is shown."""
+    """NeMo Guardrails `/v1/checks` stub whose `tool_call` rail blocks every call."""
 
     protocol_version = "HTTP/1.1"
 
@@ -147,15 +148,18 @@ class _ClassifierHandler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802 (http.server API)
         length = int(self.headers.get("Content-Length", "0"))
         request = json.loads(self.rfile.read(length) or b"{}")
-        self.server.captured.append(request)
-        reviewed = json.loads(request["messages"][1]["content"])
-        verdicts = {"verdicts": [
-            {"tool_use_id": call["tool_use_id"], "flagged": True, "explanation": "fetches an unknown script"}
-            for call in reviewed["tool_calls"]
-        ]}
+        self.server.captured.append({"path": self.path, "body": request})
+        calls = request["messages"][-1]["tool_calls"]
         body = json.dumps({
-            "id": "chatcmpl-1", "object": "chat.completion", "created": 1, "model": MODEL,
-            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": json.dumps(verdicts)}}],
+            "status": "blocked",
+            "content": "I'm sorry, I can't respond to that.",
+            "rail": "judge",
+            "reason": "fetches an unknown script",
+            "tool_violations": [
+                {"kind": "tool_call", "violation_type": "per_tool_rail", "reason": "fetches an unknown script",
+                 "tool_call_id": call["id"], "tool_name": call["function"]["name"], "index": index, "rail": "judge"}
+                for index, call in enumerate(calls)
+            ],
         }).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -235,7 +239,12 @@ class TestServedClassifierReview:
         assert message.content[0].id == TOOL_USE_ID, "tool-use ids are unchanged"
         assert message.to_dict()["safeguard_results"] == _expected_results()
         _assert_backend_never_saw_the_review(backend)
-        assert "198.51.100.7" in classifier.captured[-1]["messages"][1]["content"]
+        check = classifier.captured[-1]
+        assert check["path"] == "/v1/checks"
+        assert check["body"]["guardrails"]["rail_types"] == ["tool_call"]
+        assert check["body"]["guardrails"]["config_ids"] == ["claude-code-tool-calls"]
+        assert "198.51.100.7" in check["body"]["messages"][-1]["tool_calls"][0]["function"]["arguments"]
+        assert check["body"]["tools"][0]["function"]["name"] == "Bash"
 
     def test_stream_carries_the_classifier_verdict(self, stack):
         client, backend, _ = stack

@@ -619,13 +619,17 @@ async fn pinned_claude_code_auto_mode_acts_on_verdicts_praxis_serves() {
             let mut responses = vec![(200, tool_turn)];
             responses.extend((0..10).map(|_| (200, text_turn.clone())));
             let backend = StatefulCapturingBackend::new(responses).start_with_shutdown();
-            let verdict = serde_json::json!({"verdicts": [{
-                "tool_use_id": tool_use_id, "flagged": flagged, "explanation": "fetches an unknown remote script"
-            }]});
-            let answer = serde_json::json!({
-                "id": "chatcmpl-review", "object": "chat.completion", "created": 1, "model": "guard",
-                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": verdict.to_string()}}],
-            })
+            let answer = if flagged {
+                serde_json::json!({
+                    "status": "blocked", "content": "I'm sorry, I can't respond to that.", "rail": "judge",
+                    "reason": "fetches an unknown remote script",
+                    "tool_violations": [{"kind": "tool_call", "violation_type": "per_tool_rail",
+                        "reason": "fetches an unknown remote script", "tool_call_id": tool_use_id,
+                        "tool_name": "Bash", "index": 0, "rail": "judge"}],
+                })
+            } else {
+                serde_json::json!({"status": "passed", "content": "", "rail": null, "reason": null, "tool_violations": null})
+            }
             .to_string();
             let classifier =
                 StatefulCapturingBackend::new((0..4).map(|_| (200, answer.clone())).collect()).start_with_shutdown();
@@ -666,9 +670,29 @@ async fn pinned_claude_code_auto_mode_acts_on_verdicts_praxis_serves() {
                 );
             }
             let reviews = classifier.requests();
-            assert!(
-                reviews.first().is_some_and(|review| review.body.contains(tool_use_id)),
+            let check: serde_json::Value = reviews
+                .first()
+                .and_then(|review| serde_json::from_str(&review.body).ok())
+                .unwrap_or_default();
+            let checked = check["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .map(|message| message["tool_calls"][0].clone())
+                .unwrap_or_default();
+            assert_eq!(
+                checked["id"], tool_use_id,
                 "the classifier must judge the Bash call: {context}"
+            );
+            assert_eq!(
+                check["guardrails"]["rail_types"],
+                serde_json::json!(["tool_call"]),
+                "{context}"
+            );
+            assert!(
+                check["tools"].as_array().is_some_and(|tools| tools.len() == 1
+                    && tools[0]["function"]["name"] == "Bash"
+                    && tools[0]["function"]["parameters"].is_object()),
+                "the client's own Bash definition is sent as a Chat Completions function tool: {context}"
             );
 
             let result: serde_json::Value = serde_json::from_str(stdout.trim())
@@ -716,8 +740,8 @@ impl ReviewRoute {
         let config = self.config(proxy_port, backend_port);
         let config = config.replacen(
             "    filters:",
-            "    filters:\n      - filter: anthropic_classifier_review\n        cluster: classifier\n        model: guard\n        \
-             system_prompt: POLICY",
+            "    filters:\n      - filter: anthropic_classifier_review\n        cluster: classifier\n        backend:\n          \
+             type: nemo",
             1,
         );
         format!(

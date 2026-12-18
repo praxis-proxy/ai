@@ -1017,7 +1017,7 @@ fn served_review_beta_does_not_reach_later_steps() {
         .replacen(
             "    filters:\n      - filter: anthropic_messages_request",
             "    filters:\n      - filter: anthropic_classifier_review\n        cluster: classifier\n        \
-             model: guard\n        system_prompt: POLICY\n      - filter: anthropic_messages_request",
+             backend:\n          type: nemo\n      - filter: anthropic_messages_request",
             1,
         )
         .replacen(

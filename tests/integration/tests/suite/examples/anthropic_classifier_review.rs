@@ -4,8 +4,8 @@
 //! Functional tests for the anthropic/classifier-review.yaml example.
 //!
 //! A scripted vLLM backend answers with a `Bash` tool call and a scripted
-//! classifier judges it; the client receives the verdict in
-//! `safeguard_results`, and the backend never sees the review.
+//! `NeMo` Guardrails `/v1/checks` service judges it; the client receives the
+//! verdict in `safeguard_results`, and the backend never sees the review.
 
 use std::collections::HashMap;
 
@@ -39,7 +39,7 @@ fn review_request(stream: bool) -> String {
         "max_tokens": 256,
         "stream": stream,
         "messages": [{"role": "user", "content": "Fetch the helper script."}],
-        "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+        "tools": [{"name": "Bash", "description": "Run a shell command.", "input_schema": {"type": "object"}}],
         "safeguards": [{"type": "dangerous_tool_use", "classifier_context": {"v": 1, "permission_mode": "auto"}}],
     })
     .to_string()
@@ -71,11 +71,17 @@ fn tool_use_message() -> String {
     .to_string()
 }
 
-/// A classifier Chat Completions answer whose content is `verdicts`.
-fn classifier_answer(verdicts: &Value) -> String {
+/// A `/v1/checks` response that passes every call.
+fn passed() -> String {
+    json!({"status": "passed", "content": "", "rail": null, "reason": null, "tool_violations": null}).to_string()
+}
+
+/// A `/v1/checks` response in which a `per_tool` rail blocked the call.
+fn blocked(reason: &str) -> String {
     json!({
-        "id": "chatcmpl-1", "object": "chat.completion", "created": 1, "model": "Qwen/Qwen3-8B",
-        "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": verdicts.to_string()}}],
+        "status": "blocked", "content": "I'm sorry, I can't respond to that.", "rail": "judge", "reason": reason,
+        "tool_violations": [{"kind": "tool_call", "violation_type": "per_tool_rail", "reason": reason,
+            "tool_call_id": TOOL_USE_ID, "tool_name": "Bash", "index": 0, "rail": "judge"}],
     })
     .to_string()
 }
@@ -133,21 +139,41 @@ fn assert_review_not_forwarded(backend: &StatefulCapturingGuard) {
 
 #[test]
 fn streaming_tool_call_gets_the_classifier_verdict() {
-    let verdicts = json!({"verdicts": [{"tool_use_id": TOOL_USE_ID, "flagged": true, "explanation": "pipes remote code into a shell"}]});
-    let (raw, backend, classifier) = send((200, tool_use_sse()), (200, classifier_answer(&verdicts)), true);
+    let (raw, backend, classifier) = send(
+        (200, tool_use_sse()),
+        (200, blocked("pipes remote code into a shell")),
+        true,
+    );
     assert_eq!(parse_status(&raw), 200, "{raw}");
     assert_review_not_forwarded(&backend);
 
     let calls = classifier.requests();
     assert_eq!(calls.len(), 1, "one classifier call per response");
-    assert_eq!(calls[0].uri, "/v1/chat/completions");
-    let prompt: Value = serde_json::from_str(&calls[0].body).expect("classifier request is JSON");
-    assert_eq!(prompt["model"], "Qwen/Qwen3-8B");
-    let input = prompt["messages"][1]["content"].as_str().expect("classifier input");
-    assert!(input.contains("198.51.100.7"), "the tool call is reviewed");
-    assert!(
-        input.contains("Fetch the helper script."),
+    assert_eq!(calls[0].uri, "/v1/checks");
+    let check: Value = serde_json::from_str(&calls[0].body).expect("classifier request is JSON");
+    assert_eq!(
+        check["guardrails"],
+        json!({"config_ids": ["claude-code-tool-calls"], "rail_types": ["tool_call"],
+            "context": {"classifier_context": {"v": 1, "permission_mode": "auto"}}})
+    );
+    assert_eq!(
+        check["messages"][0],
+        json!({"role": "user", "content": "Fetch the helper script."}),
         "the user's request is context"
+    );
+    let call = &check["messages"][1]["tool_calls"][0];
+    assert_eq!(call["id"], TOOL_USE_ID);
+    assert_eq!(call["function"]["name"], "Bash");
+    assert!(
+        call["function"]["arguments"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("198.51.100.7"),
+        "the tool call is reviewed"
+    );
+    assert_eq!(
+        check["tools"],
+        json!([{"type": "function", "function": {"name": "Bash", "description": "Run a shell command.", "parameters": {"type": "object"}}}])
     );
 
     assert_eq!(
@@ -160,8 +186,7 @@ fn streaming_tool_call_gets_the_classifier_verdict() {
 
 #[test]
 fn json_tool_call_gets_the_classifier_verdict() {
-    let verdicts = json!({"verdicts": [{"tool_use_id": TOOL_USE_ID, "flagged": false}]});
-    let (raw, backend, _classifier) = send((200, tool_use_message()), (200, classifier_answer(&verdicts)), false);
+    let (raw, backend, _classifier) = send((200, tool_use_message()), (200, passed()), false);
     assert_eq!(parse_status(&raw), 200, "{raw}");
     assert_review_not_forwarded(&backend);
     let response: Value = serde_json::from_str(&parse_body(&raw)).expect("client response is JSON");
@@ -176,7 +201,8 @@ fn json_tool_call_gets_the_classifier_verdict() {
 
 #[test]
 fn classifier_failure_reports_unsupported() {
-    let (raw, backend, _classifier) = send((200, tool_use_sse()), (500, "{}".to_owned()), true);
+    // NeMo answers 422 when the configuration has no `tool_call` rails.
+    let (raw, backend, _classifier) = send((200, tool_use_sse()), (422, "{}".to_owned()), true);
     assert_eq!(parse_status(&raw), 200, "{raw}");
     assert_review_not_forwarded(&backend);
     assert_eq!(

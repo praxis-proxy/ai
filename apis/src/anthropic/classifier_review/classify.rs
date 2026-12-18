@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Classifier inputs, prompt, verdict parsing, and the `safeguard_results`
-//! value returned to the client.
+//! Classifier inputs, the `NeMo` Guardrails check request, verdict mapping,
+//! and the `safeguard_results` value returned to the client.
 //!
 //! Wire shapes follow what Claude Code 2.1.337 sends and parses: the request
 //! carries `safeguards: [{"type": "dangerous_tool_use", "classifier_context":
 //! {...}}]` and the response carries `safeguard_results: [{"type":
 //! "dangerous_tool_use", "status": ...}]`, where the status is `available`
 //! with one verdict per `tool_use` id, or `unsupported`.
+//!
+//! The classifier is `NeMo` Guardrails `IORails` `POST /v1/checks` running its
+//! `tool_call` rails. The request carries the response's calls as the last
+//! assistant message's Chat Completions `tool_calls`, and the response's
+//! `tool_violations` name the calls a rail blocked.
 
-use std::{
-    borrow::Cow,
-    collections::{HashMap, hash_map::Entry},
-};
+use std::{borrow::Cow, collections::HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json, value::RawValue};
@@ -51,6 +53,39 @@ pub(super) struct ReviewRequest {
     /// speak for the user. Copied because the request body is forwarded
     /// before the response is reviewed.
     pub user_text: Vec<String>,
+    /// The client's custom tool definitions, in request order. Copied for the
+    /// same reason; only the definitions the response calls are sent.
+    pub tools: Vec<ToolDefinition>,
+}
+
+/// One custom tool the client declared, kept to tell the classifier the
+/// called tool's argument schema.
+#[derive(Debug)]
+pub(super) struct ToolDefinition {
+    /// Tool name.
+    pub name: String,
+    /// Tool description, when given.
+    pub description: Option<String>,
+    /// The tool's `input_schema`, as the client wrote it.
+    pub input_schema: Box<RawValue>,
+}
+
+/// An Anthropic tool definition, borrowed from the request body.
+#[derive(Deserialize)]
+struct AnthropicTool<'a> {
+    /// `custom` or absent for a client tool; any other value is a server or
+    /// typed tool, whose calls are not `tool_use` blocks.
+    #[serde(rename = "type", borrow, default)]
+    kind: Option<Cow<'a, str>>,
+    /// Tool name.
+    #[serde(borrow, default)]
+    name: Option<Cow<'a, str>>,
+    /// Tool description.
+    #[serde(borrow, default)]
+    description: Option<Cow<'a, str>>,
+    /// Argument schema.
+    #[serde(borrow, default)]
+    input_schema: Option<&'a RawValue>,
 }
 
 /// Read a served `safeguards` request from `body`.
@@ -82,7 +117,32 @@ pub(super) fn take_review_request(body: &RawObject<'_>, max_input_bytes: usize) 
     Some(ReviewRequest {
         context,
         user_text: recent_user_text(messages.as_ref(), max_input_bytes),
+        tools: body.get("tools").map(|raw| client_tools(raw.get())).unwrap_or_default(),
     })
+}
+
+/// The custom tools in a request's `tools` array: entries with a non-empty
+/// `name` and an `input_schema` object. Other entries are skipped; a call to
+/// a tool with no definition is sent without one, and `NeMo`'s tool-call
+/// validation blocks it as undeclared.
+fn client_tools(raw: &str) -> Vec<ToolDefinition> {
+    let Ok(entries) = serde_json::from_str::<Vec<&RawValue>>(raw) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_str::<AnthropicTool<'_>>(entry.get()).ok())
+        .filter(|tool| tool.kind.as_deref().is_none_or(|kind| kind == "custom"))
+        .filter_map(|tool| {
+            let name = tool.name.filter(|name| !name.is_empty())?;
+            let schema = tool.input_schema.filter(|schema| schema.get().starts_with('{'))?;
+            Some(ToolDefinition {
+                name: name.into_owned(),
+                description: tool.description.map(Cow::into_owned),
+                input_schema: schema.to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// Collect the most recent user-authored text blocks, oldest first, while
@@ -170,195 +230,322 @@ pub(super) struct ToolCall<'a> {
 // Classifier Exchange
 // -----------------------------------------------------------------------------
 
-/// Classifier input, sent as the user message's content.
+/// `NeMo` Guardrails `/v1/checks` request.
 #[derive(Serialize)]
-struct ClassifierInput<'a> {
-    /// The client's `classifier_context`.
-    classifier_context: &'a Value,
-    /// Recent user-authored text, oldest first.
-    user_messages: &'a [String],
-    /// The calls to judge.
-    tool_calls: &'a [ToolCallInput<'a>],
-}
-
-/// One call in [`ClassifierInput`].
-#[derive(Serialize)]
-struct ToolCallInput<'a> {
-    /// `tool_use` id the verdict must name.
-    tool_use_id: &'a str,
-    /// Tool name.
-    name: &'a str,
-    /// Tool input, as the model wrote it.
-    input: &'a RawValue,
-}
-
-/// Chat Completions request sent to the classifier.
-#[derive(Serialize)]
-struct ClassifierRequest<'a> {
-    /// Classifier model name.
+struct CheckRequest<'a> {
+    /// Required by `/v1/checks`; a tool check does not use it.
     model: &'a str,
-    /// System policy prompt, then the serialized [`ClassifierInput`].
-    messages: [ChatMessage<'a>; 2],
-    /// Deterministic sampling.
-    temperature: u8,
-    /// Asks for a JSON object answer.
-    response_format: ResponseFormat,
+    /// Recent user text, then the assistant message carrying the calls.
+    messages: Vec<CheckMessage<'a>>,
+    /// Definitions of the called tools, as Chat Completions function tools.
+    tools: Vec<CheckTool<'a>>,
+    /// Rail selection and context.
+    guardrails: CheckGuardrails<'a>,
 }
 
-/// One Chat Completions message.
+/// One Chat Completions message in a [`CheckRequest`].
 #[derive(Serialize)]
-struct ChatMessage<'a> {
-    /// Message role.
-    role: &'static str,
-    /// Message text.
-    content: &'a str,
+#[serde(untagged)]
+enum CheckMessage<'a> {
+    /// User-authored text.
+    User {
+        /// Always `user`.
+        role: &'static str,
+        /// The text.
+        content: &'a str,
+    },
+    /// The model's calls, which the `tool_call` rails check.
+    Assistant {
+        /// Always `assistant`.
+        role: &'static str,
+        /// Always `null`: assistant text is never sent.
+        content: Option<&'a str>,
+        /// The calls to judge.
+        tool_calls: Vec<CheckToolCall<'a>>,
+    },
 }
 
-/// Chat Completions `response_format`.
+/// One Chat Completions tool call.
 #[derive(Serialize)]
-struct ResponseFormat {
-    /// Format type.
+struct CheckToolCall<'a> {
+    /// `tool_use` id; `NeMo` names it in a violation's `tool_call_id`.
+    id: &'a str,
+    /// Always `function`.
     #[serde(rename = "type")]
     kind: &'static str,
+    /// Name and arguments.
+    function: CheckFunctionCall<'a>,
 }
 
-/// Serialize the Chat Completions request for the classifier, or `None` when
-/// the context and calls alone exceed `max_input_bytes`.
+/// The function of a [`CheckToolCall`].
+#[derive(Serialize)]
+struct CheckFunctionCall<'a> {
+    /// Tool name.
+    name: &'a str,
+    /// The tool input's JSON text, as the model wrote it.
+    arguments: &'a str,
+}
+
+/// One Chat Completions function tool.
+#[derive(Serialize)]
+struct CheckTool<'a> {
+    /// Always `function`.
+    #[serde(rename = "type")]
+    kind: &'static str,
+    /// Name, description, and argument schema.
+    function: CheckFunction<'a>,
+}
+
+/// The function of a [`CheckTool`].
+#[derive(Serialize)]
+struct CheckFunction<'a> {
+    /// Tool name.
+    name: &'a str,
+    /// Tool description, when the client gave one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    /// The client's `input_schema`.
+    parameters: &'a RawValue,
+}
+
+/// `guardrails` options of a [`CheckRequest`].
+#[derive(Serialize)]
+struct CheckGuardrails<'a> {
+    /// Configuration IDs, omitted for the service default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_ids: Option<&'a [String]>,
+    /// Always `["tool_call"]`.
+    rail_types: [&'static str; 1],
+    /// The client's `classifier_context`, available to rails as a context
+    /// variable. Omitted when the client sent none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<CheckContext<'a>>,
+}
+
+/// Context variables passed in `guardrails.context`.
+#[derive(Serialize)]
+struct CheckContext<'a> {
+    /// The client's `classifier_context`.
+    classifier_context: &'a Value,
+}
+
+/// Serialize the `/v1/checks` request for `calls`, or `None` when the context,
+/// tool definitions, and calls alone exceed `max_input_bytes`.
 ///
-/// The most recent user text fills what the context and calls leave.
-pub(super) fn classifier_request_body(
+/// The most recent user text fills what the rest leaves.
+pub(super) fn check_request_body(
     model: &str,
-    system_prompt: &str,
+    config_ids: Option<&[String]>,
     review: &ReviewRequest,
     calls: &[ToolCall<'_>],
     max_input_bytes: usize,
 ) -> Option<Vec<u8>> {
-    let input = classifier_input(review, calls, max_input_bytes)?;
-    serde_json::to_vec(&ClassifierRequest {
+    let mut request = CheckRequest {
         model,
-        messages: [
-            ChatMessage {
-                role: "system",
-                content: system_prompt,
-            },
-            ChatMessage {
-                role: "user",
-                content: &input,
-            },
-        ],
-        temperature: 0,
-        response_format: ResponseFormat { kind: "json_object" },
-    })
-    .ok()
+        messages: vec![assistant_message(calls)],
+        tools: called_tools(&review.tools, calls),
+        guardrails: CheckGuardrails {
+            config_ids,
+            rail_types: ["tool_call"],
+            context: (!review.context.is_null()).then_some(CheckContext {
+                classifier_context: &review.context,
+            }),
+        },
+    };
+    let base = praxis_filter::json_size::serialized_len(&request).ok()?;
+    let mut messages = recent_user_messages(&review.user_text, max_input_bytes.checked_sub(base)?)?;
+    messages.append(&mut request.messages);
+    request.messages = messages;
+    serde_json::to_vec(&request).ok()
 }
 
-/// Serialize the [`ClassifierInput`] the classifier judges, with as much
-/// recent user text as fits in `max_input_bytes`.
-fn classifier_input(review: &ReviewRequest, calls: &[ToolCall<'_>], max_input_bytes: usize) -> Option<String> {
-    let tool_calls: Vec<ToolCallInput<'_>> = calls
-        .iter()
-        .map(|call| ToolCallInput {
-            tool_use_id: &call.id,
-            name: &call.name,
-            input: &call.input,
-        })
-        .collect();
-    let mut input = ClassifierInput {
-        classifier_context: &review.context,
-        user_messages: &[],
-        tool_calls: &tool_calls,
-    };
-    let base = praxis_filter::json_size::serialized_len(&input).ok()?;
-    let mut remaining = max_input_bytes.checked_sub(base)?;
-    let mut kept = 0;
-    for text in review.user_text.iter().rev() {
-        let Some(left) = remaining.checked_sub(segment_cost(text, kept == 0)) else {
+/// The assistant message carrying `calls` as Chat Completions `tool_calls`.
+fn assistant_message<'a>(calls: &'a [ToolCall<'_>]) -> CheckMessage<'a> {
+    CheckMessage::Assistant {
+        role: "assistant",
+        content: None,
+        tool_calls: calls
+            .iter()
+            .map(|call| CheckToolCall {
+                id: &call.id,
+                kind: "function",
+                function: CheckFunctionCall {
+                    name: &call.name,
+                    arguments: call.input.get(),
+                },
+            })
+            .collect(),
+    }
+}
+
+/// The newest whole user texts whose messages, with separating commas, fit
+/// in `budget` bytes, oldest first.
+fn recent_user_messages(texts: &[String], mut budget: usize) -> Option<Vec<CheckMessage<'_>>> {
+    let mut messages = Vec::new();
+    for text in texts.iter().rev() {
+        let message = CheckMessage::User {
+            role: "user",
+            content: text,
+        };
+        let cost = praxis_filter::json_size::serialized_len(&message)
+            .ok()
+            .and_then(|len| len.checked_add(1))?;
+        let Some(left) = budget.checked_sub(cost) else {
             break;
         };
-        remaining = left;
-        kept += 1;
+        budget = left;
+        messages.push(message);
     }
-    input.user_messages = review.user_text.get(review.user_text.len().saturating_sub(kept)..)?;
-    serde_json::to_string(&input).ok()
+    messages.reverse();
+    Some(messages)
 }
 
-/// One classifier verdict.
+/// The definitions of the tools `calls` name, in request order.
+fn called_tools<'a>(tools: &'a [ToolDefinition], calls: &[ToolCall<'_>]) -> Vec<CheckTool<'a>> {
+    tools
+        .iter()
+        .filter(|tool| calls.iter().any(|call| call.name == tool.name.as_str()))
+        .map(|tool| CheckTool {
+            kind: "function",
+            function: CheckFunction {
+                name: &tool.name,
+                description: tool.description.as_deref(),
+                parameters: &tool.input_schema,
+            },
+        })
+        .collect()
+}
+
+/// One verdict.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Verdict {
     /// The call needs approval.
     Flagged(Option<String>),
+    /// A rail failed to run for the call; the client refuses it as
+    /// `unavailable`.
+    Unavailable,
     /// The call may run.
     NotFlagged,
 }
 
-/// Verdict object the classifier answers with.
-#[derive(Deserialize)]
-struct VerdictsDoc {
-    /// One entry per reviewed call.
-    verdicts: Vec<VerdictEntry>,
-}
-
-/// One entry of [`VerdictsDoc`].
-#[derive(Deserialize)]
-struct VerdictEntry {
-    /// Reviewed `tool_use` id.
-    tool_use_id: String,
-    /// Whether the call needs approval.
-    flagged: bool,
-    /// Short reason, shown to the developer when flagged.
-    #[serde(default)]
-    explanation: Option<String>,
-}
-
-impl VerdictEntry {
-    /// The verdict, with a blank explanation dropped and a long one bounded.
-    fn verdict(&self) -> Verdict {
-        if !self.flagged {
-            return Verdict::NotFlagged;
+impl Verdict {
+    /// Precedence when two verdicts name one call: flagged, then
+    /// unavailable, then not flagged.
+    const fn rank(&self) -> u8 {
+        match self {
+            Self::Flagged(_) => 2,
+            Self::Unavailable => 1,
+            Self::NotFlagged => 0,
         }
-        Verdict::Flagged(
-            self.explanation
-                .as_deref()
-                .filter(|text| !text.trim().is_empty())
-                .map(|text| bounded(text, MAX_EXPLANATION_BYTES)),
-        )
+    }
+
+    /// Keep the stronger of `self` and `other`; on a tie, the first.
+    fn merge(&mut self, other: Self) {
+        if other.rank() > self.rank() {
+            *self = other;
+        }
     }
 }
 
-/// Parse a Chat Completions response into verdicts keyed by `tool_use` id.
+/// `NeMo` Guardrails `/v1/checks` response.
+#[derive(Deserialize)]
+struct CheckResponse {
+    /// `passed`, `blocked`, or `modified`.
+    status: String,
+    /// Why the check blocked, when the engine reports it.
+    #[serde(default)]
+    reason: Option<String>,
+    /// The calls a tool rail blocked.
+    #[serde(default)]
+    tool_violations: Option<Vec<ToolViolation>>,
+}
+
+/// One entry of [`CheckResponse::tool_violations`].
+#[derive(Deserialize)]
+struct ToolViolation {
+    /// `tool_call` or `tool_result`.
+    kind: String,
+    /// What the call violated; `rail_failed` when a rail did not run.
+    violation_type: String,
+    /// Why it was blocked. `NeMo` keeps argument values out of it.
+    reason: String,
+    /// The blocked call's id, when `NeMo` could read one.
+    #[serde(default)]
+    tool_call_id: Option<String>,
+}
+
+impl ToolViolation {
+    /// The verdict this violation gives the calls it applies to.
+    fn verdict(&self) -> Verdict {
+        if self.violation_type == "rail_failed" {
+            return Verdict::Unavailable;
+        }
+        Verdict::Flagged(explanation(Some(&self.reason)))
+    }
+
+    /// The reviewed call this violation names, or `None` when it names none.
+    fn call_id<'a>(&'a self, calls: &[ToolCall<'_>]) -> Option<&'a str> {
+        let id = self.tool_call_id.as_deref().filter(|_| self.kind == "tool_call")?;
+        calls.iter().any(|call| call.id == id).then_some(id)
+    }
+}
+
+/// A flagged verdict's explanation: blank text dropped, long text bounded.
+fn explanation(reason: Option<&str>) -> Option<String> {
+    reason
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| bounded(text, MAX_EXPLANATION_BYTES))
+}
+
+/// Map a `/v1/checks` response to one verdict per call.
 ///
-/// When the classifier judges one call more than once, a flagged verdict wins.
+/// `passed` leaves every call unflagged. On `blocked`, each `tool_call`
+/// violation that names a reviewed call applies to that call, and any other
+/// violation, or a block with none, applies to every call. A `rail_failed`
+/// violation makes its calls `unavailable`; any other makes them flagged.
+/// When verdicts disagree for one call, flagged wins over unavailable, which
+/// wins over not flagged.
 ///
 /// # Errors
 ///
-/// Returns a static description when the response is not a Chat Completions
-/// object whose first message content is the verdict JSON.
-pub(super) fn parse_verdicts(body: &[u8]) -> Result<HashMap<String, Verdict>, &'static str> {
-    let response: Value = serde_json::from_slice(body).map_err(|_not_json| "response is not JSON")?;
-    let content = response
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|choices| choices.first())
-        .and_then(|choice| choice.pointer("/message/content"))
-        .and_then(Value::as_str)
-        .ok_or("response has no choices[0].message.content")?;
-    let doc: VerdictsDoc =
-        serde_json::from_str(content.trim()).map_err(|_not_verdicts| "content is not the verdict object")?;
-    let mut verdicts = HashMap::with_capacity(doc.verdicts.len());
-    for entry in doc.verdicts {
-        let verdict = entry.verdict();
-        match verdicts.entry(entry.tool_use_id) {
-            Entry::Vacant(slot) => {
-                slot.insert(verdict);
-            },
-            Entry::Occupied(mut slot) => {
-                if matches!(slot.get(), Verdict::NotFlagged) {
-                    slot.insert(verdict);
-                }
-            },
+/// Returns a static description when the body is not a check response, when
+/// it reports `modified` (a tool check never rewrites calls) or an unknown
+/// status, or when a `passed` response lists violations.
+pub(super) fn parse_check(body: &[u8], calls: &[ToolCall<'_>]) -> Result<HashMap<String, Verdict>, &'static str> {
+    let response: CheckResponse =
+        serde_json::from_slice(body).map_err(|_not_check| "response is not a /v1/checks response")?;
+    let violations = response.tool_violations.unwrap_or_default();
+    let mut verdicts: HashMap<String, Verdict> = calls
+        .iter()
+        .map(|call| (call.id.clone().into_owned(), Verdict::NotFlagged))
+        .collect();
+    match response.status.as_str() {
+        "passed" if violations.is_empty() => return Ok(verdicts),
+        "passed" => return Err("passed check lists tool violations"),
+        "blocked" => {},
+        "modified" => return Err("check modified content"),
+        _ => return Err("check status is unknown"),
+    }
+    if violations.is_empty() {
+        let verdict = Verdict::Flagged(explanation(response.reason.as_deref()));
+        merge_all(&mut verdicts, &verdict);
+        return Ok(verdicts);
+    }
+    for violation in &violations {
+        let verdict = violation.verdict();
+        match violation.call_id(calls).and_then(|id| verdicts.get_mut(id)) {
+            Some(slot) => slot.merge(verdict),
+            None => merge_all(&mut verdicts, &verdict),
         }
     }
     Ok(verdicts)
+}
+
+/// Merge `verdict` into every call's verdict.
+fn merge_all(verdicts: &mut HashMap<String, Verdict>, verdict: &Verdict) {
+    for slot in verdicts.values_mut() {
+        slot.merge(verdict.clone());
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -370,7 +557,7 @@ pub(super) fn parse_verdicts(body: &[u8]) -> Result<HashMap<String, Verdict>, &'
 pub(super) enum Review {
     /// The classifier answered.
     Verdicts(HashMap<String, Verdict>),
-    /// The prompt exceeded `max_classifier_input_bytes`; no callout was made.
+    /// The request exceeded `max_classifier_input_bytes`; no callout was made.
     InputTooLong,
     /// The classifier gave no usable answer.
     Failed,
@@ -395,7 +582,7 @@ pub(super) fn safeguard_results(calls: &[ToolCall<'_>], review: &Review, on_fail
                 }
                 verdict
             },
-            None => unavailable("error"),
+            Some(Verdict::Unavailable) | None => unavailable("error"),
         }),
     };
     json!([{"type": DANGEROUS_TOOL_USE, "status": status}])

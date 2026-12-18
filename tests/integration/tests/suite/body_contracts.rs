@@ -655,8 +655,8 @@ filter_chains:
     filters:
       - filter: anthropic_classifier_review
         cluster: classifier
-        model: guard
-        system_prompt: POLICY
+        backend:
+          type: nemo
       - filter: router
         routes:
           - path_prefix: /
