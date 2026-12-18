@@ -20,6 +20,7 @@ on:
       - "examples/configs/nemo-guardrails*.yaml"
       - "tests/integration/fixtures/nemo/**"
       - "tests/integration/tests/suite/examples/guardrails_nemo_live.rs"
+      - "tests/integration/tests/suite/examples/mod.rs"
       - "Cargo.toml"
       - "Cargo.lock"
       - "Makefile"
@@ -33,6 +34,7 @@ on:
       - "examples/configs/nemo-guardrails*.yaml"
       - "tests/integration/fixtures/nemo/**"
       - "tests/integration/tests/suite/examples/guardrails_nemo_live.rs"
+      - "tests/integration/tests/suite/examples/mod.rs"
       - "Cargo.toml"
       - "Cargo.lock"
       - "Makefile"
@@ -91,6 +93,7 @@ jobs:
             'examples/configs/nemo-guardrails*.yaml' \
             'tests/integration/fixtures/nemo/' \
             'tests/integration/tests/suite/examples/guardrails_nemo_live.rs' \
+            'tests/integration/tests/suite/examples/mod.rs' \
             'Cargo.toml' \
             'Cargo.lock' \
             'Makefile' \

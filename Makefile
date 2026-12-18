@@ -362,9 +362,11 @@ test-s3-file-store-e2e: | require-container-engine
 
 # Live ai_guardrails /v1/checks contract against a real NeMo Guardrails server
 # launched through uv. Standalone: the first run downloads ~800 MB of Python
-# dependencies. NEMO_VERSION=latest tests the newest release.
+# dependencies. NEMO_VERSION=latest tests the newest release. NEMO_VERSION and V
+# reach the script through the environment (make exports environment and
+# command-line variables), so the shell never parses their values.
 test-nemo:
-	NEMO_VERSION="$(NEMO_VERSION)" V="$(V)" bash tests/integration/fixtures/nemo/run-nemo-guardrails.sh
+	bash tests/integration/fixtures/nemo/run-nemo-guardrails.sh
 
 test-token-rate-limit-sentinel-integration:
 	@test -n "$(SENTINEL_IMAGE)" || { echo "SENTINEL_IMAGE must be an immutable @sha256 image reference" >&2; exit 2; }

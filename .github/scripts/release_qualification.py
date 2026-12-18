@@ -24,6 +24,7 @@ WORKFLOWS = (
     ("real-epp.yaml", "Real EPP integration", "Worker selection, prefix-cache reuse, failure recovery, queue rejection, and P/D header ownership with llm-d EPP"),
     ("postgres.yaml", "PostgreSQL store", "PostgreSQL unit and integration tests"),
     ("valkey.yaml", "Valkey rate limits", "Valkey backend unit and integration tests"),
+    ("nemo-guardrails.yaml", "NeMo Guardrails live", "ai_guardrails checks against a real NeMo Guardrails server at the pinned release, plus a weekly latest-release run"),
     ("vllm-integration.yaml", "vLLM integration", "Simulator, live CPU including Decisions and System One, and optional GPU/client jobs"),
     ("vllm-embeddings.yaml", "vLLM embeddings", "Live CPU embeddings passthrough with the OpenAI SDK"),
     ("hosted-passthrough-nightly.yaml", "Hosted passthrough", "Official OpenAI Chat Completions, Embeddings, and Responses, Anthropic Messages, plus Bedrock Runtime Chat Completions SDK checks and Responses translation smoke"),

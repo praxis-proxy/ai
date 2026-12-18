@@ -83,6 +83,12 @@ fi
 status=0
 cargo test -p praxis-tests-integration --test suite -- \
   examples::guardrails_nemo_live:: "${test_args[@]}" 2>&1 | tee "$log.cargo" || status=$?
+# Tie the result to this run's server: if it exited (for example, it lost the
+# port to another listener), the tests may have reached a different server.
+if ! kill -0 "$server_pid" 2>/dev/null; then
+  echo "NeMo Guardrails (pid $server_pid) exited during the run; results do not reflect NEMO_VERSION=$NEMO_VERSION" >&2
+  status=1
+fi
 # A renamed module matches nothing and reports success; require real runs.
 if (( status == 0 )) && ! grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log.cargo"; then
   echo "no live NeMo tests ran; update the module filter in $0" >&2
