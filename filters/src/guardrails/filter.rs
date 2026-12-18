@@ -118,7 +118,9 @@ pub(super) enum ResponseScreening {
 /// responses containing reasoning, including opaque state.
 ///
 /// Reasoning checks require a `NeMo` service that honors output-only rail
-/// selection for mixed-role payloads (verified with released `NeMo` 0.24.0).
+/// selection for mixed-role payloads. CI verifies this against released `NeMo`
+/// 0.24.0 on each relevant change and against the latest release weekly
+/// (`make test-nemo`).
 /// The call prepends an empty user entry and labels the original assistant text
 /// with the protocol and content kind in `guardrails.context.praxis_guardrails`.
 /// The kinds are `reasoning_summary`, `reasoning_text`, and `anthropic_thinking`.

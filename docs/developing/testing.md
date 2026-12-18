@@ -43,6 +43,7 @@ its `paths:` filter or its `changes` job.
 | OpenResponses conformance | Responses translation and acceptance | `make test-responses-conformance` | `openresponses-conformance.yaml` | PR (scoped), push, merge queue |
 | PostgreSQL store | Response and Conversations stores against PostgreSQL containers, including mTLS | `make test-postgres-unit`, `make test-postgres-integration` | `postgres.yaml` | PR (scoped), push, merge queue |
 | RustFS S3 | Files API store against a RustFS S3 container | `make test-s3-file-store` | `rustfs.yaml` | PR (scoped), push, merge queue |
+| NeMo Guardrails | `ai_guardrails` screening through a real NeMo Guardrails server at the pinned release | `make test-nemo` | `nemo-guardrails.yaml` | PR (scoped), push, merge queue |
 | Valkey | Token rate limit budgets shared across gateway replicas through Valkey | `make test-token-rate-limit-valkey-unit`, `make test-token-rate-limit-valkey-integration` | `valkey.yaml` | PR (scoped), push, merge queue |
 | Sentinel | Token rate limit failover through a Valkey or Redis Sentinel topology | `make test-token-rate-limit-sentinel-integration` | `token-rate-limit-sentinel.yaml` | PR (scoped), push |
 | Kuadrant | Per-user MCP authorization through the Kuadrant MCP Gateway | `make test-kuadrant-acceptance` | `kuadrant.yaml` | PR (scoped), push, merge queue |
@@ -58,6 +59,7 @@ its `paths:` filter or its `changes` job.
 | Hosted passthrough | Native forwarding to hosted OpenAI, Bedrock Runtime, and Anthropic | `hosted-passthrough-nightly.yaml` | Daily and weekly | [Hosted passthrough nightly](hosted-passthrough-nightly.md) |
 | Hosted translation | Translation to hosted providers | `hosted-translation-nightly.yaml` | Daily and weekly | [Hosted translation nightly](hosted-translation-nightly.md) |
 | Claude Code latest | The latest stable Claude Code release, outside the pinned lanes | `claude-code-latest.yaml` | Weekly | none |
+| NeMo Guardrails latest | `make test-nemo` against the latest NeMo Guardrails release, outside the pinned lane | `nemo-guardrails.yaml` | Weekly | none |
 | Codex candidate | A Codex candidate checkpoint on GPU | `codex-candidate-qualification.yaml` | Weekly | [GPU testing](gpu-nightly-suite.md#qualifying-a-codex-candidate-checkpoint) |
 
 On a pull request, `vllm-integration.yaml` runs its GPU jobs only when the

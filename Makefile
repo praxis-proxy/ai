@@ -67,7 +67,7 @@ endif
 	test-store-features test-store-features-check test-store-features-clippy \
 	test-store-features-clippy-group test-store-features-test print-store-clippy-groups \
 	test-responses-features \
-	test-s3-file-store test-s3-file-store-unit test-s3-file-store-e2e \
+	test-s3-file-store test-s3-file-store-unit test-s3-file-store-e2e test-nemo \
 	test-postgres-unit test-postgres-integration test-environment test-environment-suite \
 	test-environment-real-epp \
 	test-token-rate-limit-valkey-unit test-token-rate-limit-valkey-integration \
@@ -359,6 +359,14 @@ test-s3-file-store-unit:
 test-s3-file-store-e2e: | require-container-engine
 	CONTAINER_ENGINE="$(CONTAINER_ENGINE)" V="$(V)" \
 		bash tests/integration/fixtures/s3/run-rustfs-file-store.sh
+
+# Live ai_guardrails /v1/checks contract against a real NeMo Guardrails server
+# launched through uv. Standalone: the first run downloads ~800 MB of Python
+# dependencies. NEMO_VERSION=latest tests the newest release. NEMO_VERSION and V
+# reach the script through the environment (make exports environment and
+# command-line variables), so the shell never parses their values.
+test-nemo:
+	bash tests/integration/fixtures/nemo/run-nemo-guardrails.sh
 
 test-token-rate-limit-sentinel-integration:
 	@test -n "$(SENTINEL_IMAGE)" || { echo "SENTINEL_IMAGE must be an immutable @sha256 image reference" >&2; exit 2; }
@@ -1089,6 +1097,7 @@ help:
 	@echo "  test-s3-file-store       S3 unit tests and live RustFS FileStore E2E (needs Docker/Podman and AWS CLI)"
 	@echo "  test-s3-file-store-unit  S3 adapter unit tests with production aws-core feature"
 	@echo "  test-s3-file-store-e2e   live RustFS FileStore E2E (needs Docker/Podman and AWS CLI; port 9000)"
+	@echo "  test-nemo                live ai_guardrails tests against a real NeMo Guardrails server (needs uv)"
 	@echo "  test-token-rate-limit-valkey-unit        token_rate_limit Valkey unit tests (needs TOKEN_RATE_LIMIT_VALKEY_URL)"
 	@echo "  test-token-rate-limit-valkey-integration token_rate_limit Valkey integration test (needs TOKEN_RATE_LIMIT_VALKEY_URL)"
 	@echo "  test-token-rate-limit-sentinel-integration Sentinel fixture smoke (needs SENTINEL_IMAGE; failover with SENTINEL_FAILOVER_BEFORE_COMMAND=1)"
