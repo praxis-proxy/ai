@@ -84,8 +84,8 @@ use self::{
     },
     config::{CacheScope, CatalogTool, McpBrokerConfig, McpServerConfig, ValidatedBackendSessions, build_config},
     discovery::{
-        BrokerView, CallerCatalog, CalloutSettings, Discovery, DiscoveryError, McpToolPages, RunScope, ServerFailure,
-        ServerTools,
+        BrokerView, CallerCatalog, CalloutSettings, CatalogCaller, Discovery, DiscoveryError, McpToolPages, RunScope,
+        ServerFailure, ServerTools,
     },
     gateway::GatewaySessions,
     sessions::{
@@ -158,6 +158,23 @@ struct BrokerServer {
 /// Most retired backend sessions terminated concurrently; beyond that the
 /// backend's own idle expiry applies.
 const MAX_CONCURRENT_CLEANUPS: usize = 16;
+
+/// When a failed handshake's backend session is terminated.
+#[derive(Clone, Copy)]
+enum HandshakeCleanup {
+    /// Finish termination before returning a direct call's error.
+    Inline,
+    /// Let discovery publish its error while termination runs separately.
+    Background,
+}
+
+/// Backend session to end after eviction or an unsuccessful handshake.
+enum SessionToTerminate {
+    /// Initialize returned a negotiated protocol version.
+    Initialized(BackendInit),
+    /// Initialize issued a session ID before it failed.
+    Issued(IssuedSession),
+}
 
 /// Current-profile backend session runtime.
 struct BackendSessions {
@@ -246,8 +263,10 @@ struct ForwardedCall {
 /// backend sessions expire.
 ///
 /// A server with `discover: true` contributes the tools its own `tools/list`
-/// returns instead of `tools:`, cached per caller. In the current profile
-/// the listing runs inside the caller's backend session (which needs
+/// returns instead of `tools:`. An empty outbound filter chain lets discovery
+/// share results and cache listings per caller. With outbound filters each
+/// request runs discovery through its own chain. In the current profile the
+/// listing runs inside the caller's backend session (which needs
 /// `backend_sessions`); the stateless profile forwards no client header. A
 /// `tool_overrides` entry replaces a listed tool's description or hides it
 /// (`hidden: true`), and never adds a tool. A listing older than
@@ -650,7 +669,8 @@ impl McpBrokerFilter {
             cluster: &server.cluster,
             path: &server.path,
         };
-        let session = backend.ensure_session(&key, target, version, &callout).await;
+        let cleanup = HandshakeCleanup::Inline;
+        let session = backend.ensure_session(&key, target, version, &callout, cleanup).await;
         backend.retire(&self.servers, &callout);
         let (slot, init) = match session {
             Ok(session) => session,
@@ -704,10 +724,13 @@ impl McpBrokerFilter {
         };
         let scope = self.discovery_scope(ctx, envelope)?;
         let callout = request_callout(ctx, settings.fallback_client, settings.forward_headers, settings.budget);
-        let mut listings = match callout.as_ref() {
-            Some(callout) => discovery.cached(&callout.forwarded_headers),
-            None => discovery.cached(&copy_forwarded_headers(settings.forward_headers, &ctx.request.headers)),
-        };
+        let caller = self.reuses_discovery().then(|| match callout.as_ref() {
+            Some(callout) => CatalogCaller::from_forwarded(&callout.forwarded_headers),
+            None => {
+                CatalogCaller::from_forwarded(&copy_forwarded_headers(settings.forward_headers, &ctx.request.headers))
+            },
+        });
+        let mut listings = discovery.cached(caller);
         if let Some(owner) = wanted.and_then(|name| listings.owner_of(view, name)) {
             listings.only(owner);
         }
@@ -724,6 +747,12 @@ impl McpBrokerFilter {
         };
         Box::pin(discovery.discover(view, scope, callout, &mut listings)).await;
         Ok(discovery.catalog(view, &listings, wanted.is_none()))
+    }
+
+    /// An outbound filter can make a request-specific decision, so each
+    /// request must run that chain before using its discovery result.
+    fn reuses_discovery(&self) -> bool {
+        self.backend_chains().all(FilterPipeline::is_empty)
     }
 
     /// Where this request's discoveries run, or the action rejecting it.
@@ -1118,11 +1147,12 @@ impl McpBrokerFilter {
         let mut result = tools_list_result(&catalog);
         result.insert("cacheScope".to_owned(), serde_json::json!(self.cache_scope.as_str()));
         result.insert("resultType".to_owned(), serde_json::json!("complete"));
-        // A catalog served from an aged listing must not be reused.
-        result.insert(
-            "ttlMs".to_owned(),
-            serde_json::json!(if catalog.is_stale() { 0 } else { self.cache_ttl_ms }),
-        );
+        let ttl_ms = if self.reuses_discovery() && catalog.is_cacheable() {
+            self.cache_ttl_ms
+        } else {
+            0
+        };
+        result.insert("ttlMs".to_owned(), serde_json::json!(ttl_ms));
         let response = serde_json::Value::Object(serde_json::Map::from_iter([
             ("jsonrpc".to_owned(), serde_json::json!("2.0")),
             ("id".to_owned(), id_value(envelope)),
@@ -1402,12 +1432,14 @@ impl BackendSessions {
     /// Return the backend session for `key`, running the handshake when the
     /// key has none or when the caller's credentials differ from the ones
     /// that created it. Concurrent callers for one key share one handshake.
+    #[expect(clippy::too_many_arguments, reason = "the caller sets the handshake cleanup mode")]
     async fn ensure_session(
         &self,
         key: &BackendSessionKey,
         target: BackendTarget<'_>,
         protocol_version: &str,
         callout: &BackendCallout,
+        cleanup: HandshakeCleanup,
     ) -> Result<(Arc<SessionSlot>, BackendInit), McpBackendError> {
         let credential = credential_fingerprint(&callout.forwarded_headers);
         let slot = self.store.slot(key, || self.gateway.is_live(&key.gateway_session))?;
@@ -1415,7 +1447,7 @@ impl BackendSessions {
             return Ok((slot, init));
         }
         let (outcome, init) = self
-            .serialized_handshake(key, &slot, target, protocol_version, callout)
+            .serialized_handshake(key, &slot, target, protocol_version, callout, cleanup)
             .await?;
         match outcome {
             None => Ok((slot, init)),
@@ -1429,7 +1461,8 @@ impl BackendSessions {
                 Ok((slot, init))
             },
             Some(Publish::Cancelled(session)) => {
-                self.abandon(target, &session.init, callout).await;
+                self.abandon(target, SessionToTerminate::Initialized(session.init), callout, cleanup)
+                    .await;
                 Err(McpBackendError::SessionClosed)
             },
         }
@@ -1448,6 +1481,7 @@ impl BackendSessions {
         target: BackendTarget<'_>,
         protocol_version: &str,
         callout: &BackendCallout,
+        cleanup: HandshakeCleanup,
     ) -> Result<(Option<Publish>, BackendInit), McpBackendError> {
         let live = || self.gateway.is_live(&key.gateway_session);
         // A call that waited for the permit while a DELETE ended the gateway
@@ -1474,7 +1508,7 @@ impl BackendSessions {
         let Some(_pending) = self.store.begin(slot, credential, live) else {
             return Err(McpBackendError::GatewayEnded);
         };
-        let init = self.handshake(target, protocol_version, callout).await?;
+        let init = self.handshake(target, protocol_version, callout, cleanup).await?;
         let outcome = slot.publish(BoundSession::new(&callout.forwarded_headers, init.clone()));
         Ok((Some(outcome), init))
     }
@@ -1484,7 +1518,15 @@ impl BackendSessions {
     /// credentials that created it.
     fn retire(&self, servers: &[BrokerServer], callout: &BackendCallout) {
         for retired in self.store.take_retired() {
-            self.spawn_terminate(servers, callout, retired);
+            if let Some(server) = servers.get(retired.server) {
+                let target = BackendTarget {
+                    cluster: &server.cluster,
+                    path: &server.path,
+                };
+                let session = SessionToTerminate::Initialized(retired.session.init);
+                let cleanup = self.detached_callout(callout, retired.session.credentials);
+                self.spawn_cleanup(target, session, cleanup);
+            }
         }
     }
 
@@ -1503,33 +1545,23 @@ impl BackendSessions {
     }
 
     /// Spawn one bounded best-effort termination.
-    fn spawn_terminate(&self, servers: &[BrokerServer], callout: &BackendCallout, retired: RetiredSession) {
-        let Some(server) = servers.get(retired.server) else {
-            return;
-        };
+    fn spawn_cleanup(&self, target: BackendTarget<'_>, session: SessionToTerminate, callout: BackendCallout) {
         let Ok(permit) = Arc::clone(&self.cleanup).try_acquire_owned() else {
             debug!(
-                server = retired.server,
+                cluster = %target.cluster,
                 "mcp backend session cleanup saturated; backend expiry applies"
             );
             return;
         };
-        let cleanup = self.detached_callout(callout, retired.session.credentials);
         let client = Arc::clone(&self.client);
-        let cluster = Arc::clone(&server.cluster);
-        let path = server.path.clone();
-        let init = retired.session.init;
+        let cluster = Arc::clone(target.cluster);
+        let path = target.path.to_owned();
         drop(tokio::spawn(async move {
             let target = BackendTarget {
                 cluster: &cluster,
                 path: &path,
             };
-            if let Err(error) = client.terminate(target, &init, &cleanup).await {
-                debug!(
-                    reason = error.reason(),
-                    "mcp backend retired session termination failed"
-                );
-            }
+            session.terminate(&*client, target, &callout).await;
             drop(permit);
         }));
     }
@@ -1545,12 +1577,14 @@ impl BackendSessions {
         target: BackendTarget<'_>,
         protocol_version: &str,
         callout: &BackendCallout,
+        cleanup: HandshakeCleanup,
     ) -> Result<BackendInit, McpBackendError> {
         let init = match self.client.initialize(target, protocol_version, callout).await {
             Ok(init) => init,
             Err(failure) => {
-                if let Some(issued) = failure.issued.as_ref() {
-                    self.abandon_issued(target, issued, callout).await;
+                if let Some(issued) = failure.issued {
+                    self.abandon(target, SessionToTerminate::Issued(issued), callout, cleanup)
+                        .await;
                 }
                 return Err(failure.error);
             },
@@ -1560,11 +1594,13 @@ impl BackendSessions {
             .iter()
             .any(|v| v.as_str() == &*init.protocol_version)
         {
-            self.abandon(target, &init, callout).await;
+            self.abandon(target, SessionToTerminate::Initialized(init), callout, cleanup)
+                .await;
             return Err(McpBackendError::UnsupportedVersion);
         }
         if let Err(error) = self.client.send_initialized(target, &init, callout).await {
-            self.abandon(target, &init, callout).await;
+            self.abandon(target, SessionToTerminate::Initialized(init), callout, cleanup)
+                .await;
             return Err(error);
         }
         Ok(init)
@@ -1574,19 +1610,30 @@ impl BackendSessions {
     ///
     /// Runs with a fresh deadline: the handshake that failed may have used up
     /// the request's.
-    async fn abandon(&self, target: BackendTarget<'_>, init: &BackendInit, callout: &BackendCallout) {
+    async fn abandon(
+        &self,
+        target: BackendTarget<'_>,
+        session: SessionToTerminate,
+        callout: &BackendCallout,
+        mode: HandshakeCleanup,
+    ) {
         let cleanup = self.detached_callout(callout, callout.forwarded_headers.clone());
-        if let Err(cleanup) = self.client.terminate(target, init, &cleanup).await {
-            debug!(reason = cleanup.reason(), "mcp backend session cleanup failed");
+        match mode {
+            HandshakeCleanup::Inline => session.terminate(&*self.client, target, &cleanup).await,
+            HandshakeCleanup::Background => self.spawn_cleanup(target, session, cleanup),
         }
     }
+}
 
-    /// Best-effort termination of a session a failed `initialize` left on the
-    /// backend, with a fresh deadline as in [`Self::abandon`].
-    async fn abandon_issued(&self, target: BackendTarget<'_>, issued: &IssuedSession, callout: &BackendCallout) {
-        let cleanup = self.detached_callout(callout, callout.forwarded_headers.clone());
-        if let Err(cleanup) = self.client.terminate_issued(target, issued, &cleanup).await {
-            debug!(reason = cleanup.reason(), "mcp backend session cleanup failed");
+impl SessionToTerminate {
+    /// End the backend session with the protocol information available.
+    async fn terminate(self, client: &dyn McpBackendClient, target: BackendTarget<'_>, callout: &BackendCallout) {
+        let result = match self {
+            Self::Initialized(init) => client.terminate(target, &init, callout).await,
+            Self::Issued(issued) => client.terminate_issued(target, &issued, callout).await,
+        };
+        if let Err(error) = result {
+            debug!(reason = error.reason(), "mcp backend session cleanup failed");
         }
     }
 }
