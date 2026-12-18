@@ -23,12 +23,14 @@
 #   5. openai_chat_completions_to_anthropic rewrites the request path and
 #      body to Anthropic Messages, and converts non-streaming responses back
 #      to OpenAI Chat Completions
-#   6. credential_inject injects the selected Anthropic API key
+#   6. policy sets the Anthropic API key the overlay names. Later steps start
+#      without the caller's headers, so authenticate callers in a policy ahead
+#      of the iterative_request_router, never here
 #   7. load_balancer selects the fallback endpoint
 #
-# Each IRR step starts from the original client request, so the fallback
-# step re-translates from the canonical Chat Completions body rather than
-# from anything the primary step sent upstream.
+# Each IRR step starts from the original client body, so the fallback step
+# translates the canonical Chat Completions request rather than anything the
+# primary step sent upstream.
 #
 # The routing overlay is a checked-in synthetic fixture. Replace it with a
 # production Grid overlay and real credential references for deployments.
@@ -92,15 +94,8 @@ filter_chains:
                 max_tool_blocks: 256
               - filter: openai_chat_completions_to_anthropic
                 max_body_bytes: 1048576
-              - filter: credential_inject
-                credentials:
-                  - name: anthropic-fixture-secret
-                    namespace: grid-fixture
-                    key: api-key
-                    strategy: apikey
-                    header: x-api-key
-                    # Synthetic fixture token only; use env_var or file in deployments.
-                    value: anthropic-fixture-key
+              - filter: policy
+                config_path: examples/configs/openai-selected-provider-fixture.ppe.yaml
               - filter: load_balancer
                 clusters:
                   - name: anthropic-backend

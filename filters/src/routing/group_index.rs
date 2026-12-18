@@ -143,7 +143,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        super::descriptor::{AdmissionState, CapabilityKind, RouteCandidate},
+        super::descriptor::{self, AdmissionState, CapabilityKind, RouteCandidate},
         build,
     };
 
@@ -152,6 +152,7 @@ mod tests {
             admission_state,
             cluster: Arc::from("cluster"),
             credential: None,
+            decision: descriptor::uncredentialed_decision("cluster", "stable"),
             fresh: true,
             kind: CapabilityKind::InferenceModel,
             name: Arc::from("model"),

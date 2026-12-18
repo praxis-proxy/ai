@@ -36,7 +36,7 @@ requests contain only text, image, and tool blocks, so they never include
 assistant `document` blocks or user text blocks with citations.
 
 For a selected Anthropic provider, the translator removes the caller's
-`authorization` and `x-api-key` headers, and `credential_inject` installs the
+`authorization` and `x-api-key` headers, and a later `policy` filter sets the
 provider's key. A Chat Completions client's bearer token never reaches
 Anthropic.
 
