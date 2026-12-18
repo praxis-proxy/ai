@@ -194,7 +194,8 @@ pub(super) struct DiscoveryConfig {
     /// 30 seconds more.
     #[serde(default = "default_discovery_max_age_ms")]
     pub max_age_ms: u64,
-    /// Maximum cached `(caller, server)` tool listings.
+    /// Maximum number of cached `(caller, server)` entries per filter
+    /// instance, including entries for failures with no listing.
     #[serde(default = "default_max_discovery_entries")]
     pub max_entries: usize,
     /// Total serialized size of cached tool listings per filter instance, in
@@ -211,8 +212,8 @@ pub(super) struct DiscoveryConfig {
     /// Filters run on each discovery subrequest to the server's cluster. Must
     /// not contain `load_balancer`. Stateless profile only.
     pub outbound_filters: Option<Vec<FilterEntry>>,
-    /// Deadline for one request's discovery of every server it needs, in
-    /// milliseconds. Servers are discovered at once.
+    /// Time limit in milliseconds for each background discovery and for a
+    /// request waiting for all the servers it needs.
     #[serde(default = "default_discovery_timeout_ms")]
     pub timeout_ms: u64,
 }
