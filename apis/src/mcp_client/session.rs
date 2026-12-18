@@ -33,7 +33,8 @@ use rmcp::{
     model::{
         ClientCapabilities, ClientJsonRpcMessage, ClientNotification, ClientRequest, ClientResult, ErrorCode,
         ErrorData, Implementation, InitializeRequest, InitializeRequestParams, InitializedNotification, JsonRpcMessage,
-        JsonRpcRequest, ListToolsResult, ProtocolVersion, RequestId, ServerJsonRpcMessage, ServerRequest, ServerResult,
+        JsonRpcRequest, ListToolsResult, ProtocolVersion, RequestId, ServerJsonRpcMessage, ServerNotification,
+        ServerRequest, ServerResult,
     },
     transport::streamable_http_client::StreamableHttpError,
 };
@@ -107,6 +108,11 @@ pub struct McpSessionCallout {
     pub forwarded_headers: HeaderMap,
     /// Request correlation propagated into the exchange.
     pub trace_context: Option<TraceContext>,
+    /// Invoked when the exchange's response stream carries a
+    /// `notifications/tools/list_changed` from the server. `None` (the
+    /// default) drops the notification, as before. The hook only observes:
+    /// it cannot unblock, mutate, or fail the exchange.
+    pub on_list_changed: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// How a `tools/list` request is sent.
@@ -602,7 +608,16 @@ impl<'a> ServerRequestResponder<'a> {
                 Box::pin(self.answer(&request)).await?;
                 Ok(None)
             },
-            JsonRpcMessage::Notification(_) => Ok(None),
+            JsonRpcMessage::Notification(notification) => {
+                if matches!(
+                    notification.notification,
+                    ServerNotification::ToolListChangedNotification(_)
+                ) && let Some(on_list_changed) = self.callout.on_list_changed.as_ref()
+                {
+                    on_list_changed();
+                }
+                Ok(None)
+            },
             reply => Ok(Some(reply)),
         }
     }

@@ -349,6 +349,27 @@ impl DiscoveryCache {
         drop(inner);
     }
 
+    /// Mark every caller's listing for one server as needing rediscovery. A
+    /// backend `notifications/tools_list_changed` observed during an exchange
+    /// calls this, so the next request rediscovers that server instead of
+    /// waiting for the listing's `max_age`. The previous listing keeps
+    /// serving within the stale grace, so a refresh that fails never empties
+    /// the catalog. The listing fetched by the exchange in whose stream the
+    /// notification arrived is stored after the invalidation and therefore
+    /// stays fresh: it was fetched at or after the change the notification
+    /// announces.
+    pub(crate) fn invalidate_server(&self, server: usize) {
+        let now = Instant::now();
+        let mut inner = self.lock();
+        for ((_, cached_server), entry) in &mut inner.entries {
+            if *cached_server == server
+                && let Some(backdated) = now.checked_sub(self.max_age)
+            {
+                entry.discovered_at = entry.discovered_at.min(backdated);
+            }
+        }
+    }
+
     /// Sweep unusable entries, then free one entry when `key` is new and the
     /// cache is full, dropping the least recently read listing.
     fn make_room(&self, inner: &mut CacheInner, key: (CatalogCaller, usize), now: Instant) {
@@ -674,8 +695,10 @@ fn vet_tool(
 
 /// Per-caller discovery runtime of one broker instance.
 pub(crate) struct Discovery {
-    /// Cached listings.
-    cache: DiscoveryCache,
+    /// Cached listings, shared with the exchange runtime so a backend
+    /// `notifications/tools_list_changed` observed mid-exchange can mark
+    /// every caller's entry for that server as needing rediscovery.
+    cache: Arc<DiscoveryCache>,
     /// Bounds on one server's listing.
     limits: McpListingLimits,
     /// Per-server settings in configuration order; `None` without discovery.
@@ -769,7 +792,7 @@ impl Discovery {
         fallback_client: Option<SubRequestClient>,
     ) -> Self {
         Self {
-            cache: DiscoveryCache::new(settings.max_entries, settings.max_age),
+            cache: Arc::new(DiscoveryCache::new(settings.max_entries, settings.max_age)),
             limits: McpListingLimits {
                 max_tools: settings.max_tools,
                 max_bytes: MAX_LISTING_RESPONSE_BYTES,
@@ -926,6 +949,17 @@ impl Discovery {
             cluster: &server.cluster,
             path: &server.path,
         };
+        // A `notifications/tools/list_changed` arriving on this exchange's
+        // response stream marks every caller's cached listing for this
+        // server as needing rediscovery, so the next request rediscovers it
+        // instead of waiting for the listing's `max_age`, while the previous
+        // listing keeps serving until the fresh one arrives. The listing
+        // this exchange fetches is stored afterwards and stays fresh.
+        let mut callout = run.callout.clone();
+        callout.on_list_changed = Some(Arc::new({
+            let cache = Arc::clone(&self.cache);
+            move || cache.invalidate_server(index)
+        }));
         match run.scope {
             RunScope::Session {
                 backend,
@@ -941,7 +975,7 @@ impl Discovery {
                     key: &key,
                     version,
                 };
-                Box::pin(session.list(backend.pages(), target, &run.callout, self.limits)).await
+                Box::pin(session.list(backend.pages(), target, &callout, self.limits)).await
             },
             RunScope::Stateless { version } => {
                 let scope = ListingScope::Stateless {
@@ -951,7 +985,7 @@ impl Discovery {
                     .stateless
                     .as_ref()
                     .ok_or(DiscoveryError::Backend(McpBackendError::Transport))?;
-                list_server_tools(&*stateless.pages, target, scope, &run.callout, self.limits).await
+                list_server_tools(&*stateless.pages, target, scope, &callout, self.limits).await
             },
         }
     }
@@ -1156,6 +1190,48 @@ mod tests {
 
     fn names(tools: &ServerTools) -> Vec<&str> {
         tools.iter().map(|tool| tool.exposed_name.as_str()).collect()
+    }
+
+    #[test]
+    fn invalidate_server_stales_only_that_servers_listings() {
+        // A backend `notifications/tools_list_changed` invalidates every
+        // caller's entry for that one server; other servers keep serving
+        // their cached listings (#2382).
+        let cache = DiscoveryCache::new(16, Duration::from_secs(60));
+        let weather = build_server_tools(WEATHER, &settings(), vec![tool("get")]).unwrap();
+        let clock = ListedServer {
+            index: 1,
+            name: "clock",
+            cluster: "clock-mcp",
+            path: "/mcp",
+            tool_prefix: Some("clock_"),
+        };
+        let time = build_server_tools(clock, &settings(), vec![tool("now")]).unwrap();
+        let mut forwarded = HeaderMap::new();
+        forwarded.insert("authorization", http::HeaderValue::from_static("Bearer a"));
+        let caller_a = CatalogCaller::from_forwarded(&forwarded);
+        forwarded.insert("authorization", http::HeaderValue::from_static("Bearer b"));
+        let caller_b = CatalogCaller::from_forwarded(&forwarded);
+        let now = Instant::now();
+        for caller in [caller_a, caller_b] {
+            cache.store(caller, 0, Arc::clone(&weather), now);
+            cache.store(caller, 1, Arc::clone(&time), now);
+        }
+
+        cache.invalidate_server(0);
+        // A read after the invalidation, as the next request performs it.
+        let after = Instant::now();
+
+        assert_eq!(cache.len(), 4, "no entry is dropped");
+        for caller in [caller_a, caller_b] {
+            let invalidated = cache.get(caller, 0, after).expect("the listing keeps serving");
+            assert!(!invalidated.fresh, "server 0's listing needs rediscovery");
+            assert!(invalidated.tools.is_some(), "the previous listing keeps serving");
+        }
+        for caller in [caller_a, caller_b] {
+            let untouched = cache.get(caller, 1, after).expect("server 1's listing stays cached");
+            assert!(untouched.fresh, "server 1's listing stays fresh");
+        }
     }
 
     #[test]
@@ -1521,6 +1597,7 @@ mod tests {
             downstream: praxis_filter::SubrequestRuntime::new(None, false, None, Instant::now()),
             forwarded_headers: HeaderMap::new(),
             trace_context: None,
+            on_list_changed: None,
         }
     }
 
