@@ -627,7 +627,7 @@ FIPS_BIN                ?= $(FIPS_TARGET_DIR)/release/praxis-ai
 FIPS_CARGO_EXTRA        ?=
 FIPS_CARGO_ARGS         := -p praxis-ai-proxy --no-default-features --features $(FIPS_FEATURES) --target-dir $(FIPS_TARGET_DIR)
 FIPS_CHECK_REPO         := https://github.com/praxis-proxy/cargo-fips-check
-FIPS_CHECK_REV          := a8dae23f90eb77e6890cc86df5ec6cf6da4e2e79
+FIPS_CHECK_REV          := b55bdc15318b77f1c3f82a1675192852154b9daa
 FIPS_TOOLS_DIR          := $(FIPS_TARGET_DIR)/tools/$(FIPS_CHECK_REV)
 FIPS_CHECK_INSTALLED    := $(FIPS_TOOLS_DIR)/bin/cargo-fips-check
 FIPS_CHECK              ?= $(FIPS_CHECK_INSTALLED)
@@ -915,9 +915,9 @@ fips-host-facts:
 # the module the host's OpenSSL loads, then the same questions of the FIPS
 # image (the crypto policy podman propagates into it, and the build of
 # fips.so it carries, looked up in the shared tool).
-# Exit 1 on any unmet requirement; a module build still in validation is a
-# warning unless FIPS_HOST_CHECK_ARGS adds --require-certified. Writes the
-# attestation to target/fips/ for CI to keep.
+# Builds without an active certificate warn by default. Add
+# --require-certified to FIPS_HOST_CHECK_ARGS to require an active certificate.
+# The attestation is written to target/fips/ for CI to keep.
 FIPS_HOST_CHECK_ARGS    ?=
 fips-host-check: $(_FIPS_CHECK_DEP) | require-podman
 	@mkdir -p $(FIPS_TARGET_DIR)

@@ -28,8 +28,8 @@ inputs:
   require-certified:
     description: >-
       Fail the attestation unless the module build the host and the image
-      carry is on an active CMVP certificate; otherwise a build in
-      validation is a warning.
+      carry is on an active CMVP certificate. Builds without an active
+      certificate warn by default.
     default: "false"
 
 runs:
