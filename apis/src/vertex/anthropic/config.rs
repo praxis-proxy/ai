@@ -28,10 +28,10 @@ pub(crate) struct VertexAnthropicConfig {
     #[serde(default = "default_location")]
     pub location: String,
 
-    /// Deprecated: ignored. The former `anthropic-beta` flag allowlist is
-    /// no longer applied; the header is forwarded verbatim either way. A
-    /// non-empty value logs a deprecation warning at config load and will
-    /// be rejected in a future release.
+    /// Deprecated, ignored. The `anthropic-beta` header is forwarded
+    /// verbatim. Kept so existing configs load; a non-empty value logs a
+    /// deprecation warning at config load. Will be rejected in a future
+    /// release.
     #[serde(default)]
     pub beta_allowlist: Vec<String>,
 
@@ -128,8 +128,7 @@ mod tests {
 
     #[test]
     fn accepts_valid_components() {
-        let cfg =
-            config("project: gcp-jboyer-san-gemini\nlocation: us-east5").unwrap();
+        let cfg = config("project: gcp-jboyer-san-gemini\nlocation: us-east5").unwrap();
         assert_eq!(cfg.location, "us-east5");
     }
 
@@ -138,9 +137,30 @@ mod tests {
         // The deprecated key must keep loading during the deprecation
         // window so existing pipelines start; the filter forwards the
         // header verbatim either way.
-        let cfg =
-            config("project: p\nbeta_allowlist: [context-1m-2025-08-07]").unwrap();
+        let cfg = config("project: p\nbeta_allowlist: [context-1m-2025-08-07]").unwrap();
         assert_eq!(cfg.beta_allowlist, ["context-1m-2025-08-07".to_owned()]);
+    }
+
+    #[test]
+    fn beta_allowlist_set_logs_deprecation_warning() {
+        let logs = crate::test_utils::capture_log_output(|| {
+            config("project: p\nbeta_allowlist: [context-1m-2025-08-07]").unwrap();
+        });
+        assert!(
+            logs.contains("beta_allowlist is deprecated"),
+            "expected a deprecation warning for a non-empty beta_allowlist, got: {logs}"
+        );
+    }
+
+    #[test]
+    fn beta_allowlist_unset_logs_no_deprecation_warning() {
+        let logs = crate::test_utils::capture_log_output(|| {
+            config("project: p").unwrap();
+        });
+        assert!(
+            !logs.contains("beta_allowlist"),
+            "no deprecation warning expected for an unset beta_allowlist, got: {logs}"
+        );
     }
 
     #[test]

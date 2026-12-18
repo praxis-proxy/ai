@@ -125,6 +125,9 @@ impl ResponseTranslation {
 /// incomplete frames emit an Anthropic error event after complete events and
 /// suppress the remaining stream.
 ///
+/// The `anthropic-beta` request header is forwarded verbatim; the deprecated
+/// `beta_allowlist` key is ignored.
+///
 /// Experimental: requires the `vertex-anthropic-filter` cargo feature,
 /// which is off by default and activates the `experimental` marker. This
 /// filter is a work in progress and its configuration surface may change
@@ -175,11 +178,7 @@ impl AnthropicMessagesToVertexaiAnthropicFilter {
 
     /// Install a translated request: header hygiene, the
     /// state the response side keys on, and the rewritten body.
-    fn apply_transformed(
-        ctx: &mut HttpFilterContext<'_>,
-        body: &mut Option<Bytes>,
-        transformed: TransformedRequest,
-    ) {
+    fn apply_transformed(ctx: &mut HttpFilterContext<'_>, body: &mut Option<Bytes>, transformed: TransformedRequest) {
         // Responses are patched in place, so Vertex must answer uncompressed.
         queue_header_removal(ctx, http::header::ACCEPT_ENCODING);
         queue_header_removal(ctx, X_API_KEY);

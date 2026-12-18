@@ -263,7 +263,7 @@ fn beta_header_reaches_upstream_untouched() {
     let proxy = praxis_test_utils::start_proxy(&config);
     let request = anthropic_request(r#"{"model":"public-claude","max_tokens":8,"messages":[]}"#).replace(
         "x-api-key: client-key\r\n",
-        "anthropic-beta: context-1m-2025-08-07\r\nanthropic-beta: interleaved-thinking-2025-05-14\r\n",
+        "x-api-key: client-key\r\nanthropic-beta: context-1m-2025-08-07\r\nanthropic-beta: interleaved-thinking-2025-05-14\r\n",
     );
     let raw = http_send(proxy.addr(), &request);
     assert_eq!(
