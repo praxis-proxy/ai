@@ -19,7 +19,7 @@ use serde_json::json;
 
 use super::{
     ArmDecision, CompletionState, StreamEventsFilter, StreamEventsState, accumulate_response_object, arm_decision,
-    canonicalize_logical_response, encode_local_completion, encode_local_error,
+    canonicalize_logical_response, collect_pending_local_items, encode_local_completion, encode_local_error,
 };
 use crate::{
     RecordAiMetadata as _,
@@ -33,6 +33,29 @@ use crate::{
     },
     test_utils::{make_filter_context, make_request},
 };
+
+#[test]
+fn guardrail_rejected_results_are_not_flushed_to_a_committed_stream() {
+    let mut state = ResponsesState::default();
+    state.accumulated_output.push(json!({
+        "type": "mcp_call",
+        "id": "call_rejected_1",
+        "status": "completed",
+        "output": "rejected tool result"
+    }));
+    state.locally_executed_output_items.insert("call_rejected_1".to_owned());
+    assert_eq!(
+        collect_pending_local_items(&state).len(),
+        1,
+        "an executed local item normally owes the client its lifecycle"
+    );
+
+    state.suppress_local_tool_output = true;
+    assert!(
+        collect_pending_local_items(&state).is_empty(),
+        "a guardrail-rejected result must not be flushed to a committed stream"
+    );
+}
 
 #[test]
 fn interrupted_search_without_an_action_does_not_wait_for_execution_phases() {
@@ -126,6 +149,42 @@ fn borrowed_terminal_wire_avoids_full_response_clone() {
     assert!(
         borrowed.bytes_max < cloned.bytes_max,
         "borrowed={borrowed:?}, cloned={cloned:?}"
+    );
+}
+
+#[test]
+fn suppressed_local_synthesis_reserves_nothing() {
+    let req = make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = make_filter_context(&req);
+    let mut state = ResponsesState {
+        // Small enough that reserving the rejected item would exhaust it.
+        simple_budget: Some(SimpleBudget::new(1_024, 0).unwrap()),
+        suppress_local_tool_output: true,
+        ..ResponsesState::default()
+    };
+    state.locally_executed_output_items.insert("call_blocked".to_owned());
+    state.accumulated_output.push(json!({
+        "type": "mcp_call",
+        "id": "call_blocked",
+        "status": "completed",
+        "output": "rejected tool result".repeat(256)
+    }));
+    let before = state.simple_budget.unwrap().remaining_bytes();
+    ctx.extensions.insert(state);
+
+    assert!(
+        super::reserve_local_synthesis(&mut ctx),
+        "a rejected round must not fail the synthesis reservation"
+    );
+    assert_eq!(
+        ctx.extensions
+            .get::<ResponsesState>()
+            .unwrap()
+            .simple_budget
+            .unwrap()
+            .remaining_bytes(),
+        before,
+        "a rejected round must not reserve budget for output it never emits"
     );
 }
 
