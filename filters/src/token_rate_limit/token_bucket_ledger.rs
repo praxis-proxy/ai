@@ -326,7 +326,7 @@ impl TokenBucketLedger {
                 dashmap::mapref::entry::Entry::Vacant(entry) => {
                     if self
                         .key_count
-                        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |count| {
+                        .try_update(Ordering::AcqRel, Ordering::Relaxed, |count| {
                             (count < self.config.max_keys).then_some(count + 1)
                         })
                         .is_err()
@@ -381,7 +381,7 @@ impl TokenBucketLedger {
         }
         if self
             .active_reservations
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |active| {
                 (active < self.config.max_active_reservations).then_some(active + 1)
             })
             .is_err()

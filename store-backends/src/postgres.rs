@@ -743,7 +743,6 @@ pub(crate) async fn check_schema_version(
 
 #[expect(
     clippy::too_many_lines,
-    clippy::large_stack_frames,
     reason = "async_trait counts the store method group as one expansion"
 )]
 #[async_trait]
@@ -2120,13 +2119,6 @@ impl PostgresResponseStore {
     #[expect(
         clippy::too_many_lines,
         reason = "one read transaction keeps the size preflight and reconstruction on the same snapshot"
-    )]
-    #[cfg_attr(
-        feature = "postgres",
-        expect(
-            clippy::large_stack_frames,
-            reason = "the async_trait boundary boxes this single-snapshot reconstruction future"
-        )
     )]
     async fn conversation_record_within(
         &self,

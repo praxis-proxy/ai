@@ -739,10 +739,6 @@ pub(crate) async fn call_tool_with_forwarded_headers_budgeted(
     clippy::too_many_lines,
     reason = "session reuse and fresh session cleanup share one boundary"
 )]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "rmcp service setup and cleanup remain in one async owner"
-)]
 async fn call_tool_with_limits(
     pool: Option<(&McpSessionPool, &McpPoolKey)>,
     server_url: &str,

@@ -552,7 +552,6 @@ impl OpenShellHarness {
 
     /// Import the repository's Praxis gateway profile and create an ephemeral
     /// provider bound to `gateway_password` (passed via env, never argv).
-    #[expect(clippy::large_stack_frames, reason = "a bounded CLI command spec is a test fixture")]
     async fn create_ephemeral_provider(&self, gateway_password: &str) -> OpenShellProviderGuard {
         let profile_path = openshell_profile_path();
         let profile_str = profile_path.to_str().expect("profile path should be UTF-8");
@@ -610,7 +609,6 @@ impl OpenShellHarness {
     }
 
     /// Create and run one ephemeral sandbox with `--no-keep` and bounded output/timeout.
-    #[expect(clippy::large_stack_frames, reason = "a bounded CLI command spec is a test fixture")]
     async fn run_sandbox(&self, req: OpenShellSandboxRequest<'_>) -> OpenShellSandboxOutput {
         let _cleanup = OpenShellSandboxGuard {
             openshell_bin: self.config.openshell_bin.clone(),
@@ -931,10 +929,6 @@ fn openshell_sse_turn(
 ///   that creates `result.txt` inside the OpenShell sandbox.
 /// - Turn 2: emit `exec_command` function call running `./verify.sh` inside the sandbox.
 /// - Turn 3+: emit the final `TASK_COMPLETE` assistant message.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "SSE JSON items for one scripted sandbox edit are bounded fixtures"
-)]
 fn codex_openshell_edit_script() -> Vec<HttpServerAction> {
     let patch_input = format!("*** Begin Patch\n*** Add File: result.txt\n+{OPENSHELL_EDIT_MARKER}\n*** End Patch\n");
     let patch_args = serde_json::json!({ "input": patch_input }).to_string();

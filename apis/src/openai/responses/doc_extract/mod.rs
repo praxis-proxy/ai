@@ -333,11 +333,10 @@ fn projected_document_growth(ctx: &HttpFilterContext<'_>, parsed: &serde_json::V
 }
 
 /// Sum charges for every independently rewritten part in one message vector.
-#[expect(
-    single_use_lifetimes,
-    reason = "borrows message parts from a slice or MessageHistory iterator"
-)]
-fn parts_growth<'a>(items: impl IntoIterator<Item = &'a serde_json::Value>) -> Option<usize> {
+fn parts_growth<'a, Items>(items: Items) -> Option<usize>
+where
+    Items: IntoIterator<Item = &'a serde_json::Value>,
+{
     let mut charge = 0_usize;
     for item in items {
         let Some(parts) = content_parts(item) else { continue };

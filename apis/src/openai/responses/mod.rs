@@ -143,11 +143,10 @@ pub(crate) fn plain_agentic_budget(
 /// since #1618 `input` no longer lives in `request_body`. A string shorthand
 /// normalizes to a single text message, so it is covered by the message check.
 #[cfg(feature = "openai-file-resolve-filter")]
-#[expect(
-    single_use_lifetimes,
-    reason = "anonymous lifetimes in impl Trait arguments are unstable"
-)]
-fn text_only_messages<'a>(mut items: impl Iterator<Item = &'a serde_json::Value>) -> bool {
+fn text_only_messages<'a, Items>(mut items: Items) -> bool
+where
+    Items: Iterator<Item = &'a serde_json::Value>,
+{
     items.all(|item| {
         let Some(message) = item.as_object() else {
             return false;

@@ -503,10 +503,6 @@ impl Upstream {
     }
 
     /// Run one model list request through the outbound chain.
-    #[expect(
-        clippy::large_stack_frames,
-        reason = "the filtered subrequest executor future is boxed; the frame holds the staged request"
-    )]
     async fn fetch_page(
         &self,
         discovery: &Discovery,
