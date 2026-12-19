@@ -80,7 +80,7 @@ pub(super) enum ResponseScreening {
 /// The optional `outbound_chain` adds destination-bound authentication,
 /// authorization, audit, and static service credentials; when omitted it
 /// defaults to an empty pass-through chain. Parent and child contexts stay
-/// isolated; user-scoped credential projection is handled separately in #880.
+/// isolated; the provider callout carries no per-user request credentials.
 ///
 /// By default this filter screens the request body before the header-phase
 /// security filters on the main chain run. Treat the
@@ -152,8 +152,8 @@ pub(super) enum ResponseScreening {
 /// the original response status. Response framing uses the new body length.
 ///
 /// When `phase.response` is enabled, Chat Completions requests with
-/// `"stream": true` are rejected with HTTP 422 until incremental SSE
-/// response evaluation is supported (see #1108).
+/// `"stream": true` are rejected with HTTP 422 because streaming output
+/// cannot be evaluated incrementally.
 ///
 /// The response phase screens only 2xx responses to requests that carried a
 /// body. Responses to bodyless requests (for example `GET /v1/models`) and

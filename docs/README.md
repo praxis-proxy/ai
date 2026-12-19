@@ -77,6 +77,7 @@ apply to all of them.
 ## Developing
 
 - [Development setup](developing/getting-started.md),
+  [testing lanes](developing/testing.md),
   [adding filters](developing/adding-filters.md), and
   [embedding filters](developing/filter-hosts.md).
 - [Flow visualizers](developing/flow-visualizers.md) and

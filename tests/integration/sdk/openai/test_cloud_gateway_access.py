@@ -115,7 +115,12 @@ def tenant_config(provider, tenant, port, backend_port, tmp_path):
         key = mount / "grid-fixture/anthropic-fixture-secret/api-key"
         key.parent.mkdir(parents=True)
         key.write_text(f"upstream-{tenant}")
-        by_name["credential_inject"]["projected_credential_mount_base"] = str(mount)
+        fixtures = Path(__file__).resolve().parents[2] / "fixtures"
+        policy = yaml.safe_load((fixtures / "anthropic/chat-to-anthropic-live.ppe.yaml").read_text())
+        policy["secrets"]["providers"]["mounts"]["base_dir"] = str(mount)
+        policy_file = mount / "policy.yaml"
+        policy_file.write_text(json.dumps(policy))
+        by_name["policy"]["config_path"] = str(policy_file)
         return config
 
     if provider == "bedrock":

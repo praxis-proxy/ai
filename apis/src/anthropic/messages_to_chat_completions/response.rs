@@ -7,7 +7,7 @@ use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::anthropic::wire::{self, ContentBlock, MessageResponse, MessageUsage, non_cached_input_tokens};
+use crate::anthropic::wire::{self, CacheTokens, ContentBlock, MessageResponse, MessageUsage, non_cached_input_tokens};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -308,11 +308,11 @@ fn map_finish_reason<'a>(obj: &'a Map<String, Value>, stop_sequences: &[String])
 
 /// Build Anthropic usage object from Chat Completions usage.
 ///
-/// Anthropic's `input_tokens` excludes cached tokens (they are reported
-/// separately via `cache_read_input_tokens`), whereas OpenAI's
-/// `prompt_tokens` includes them. The cached count must be subtracted
-/// here so downstream Anthropic-format consumers that sum
-/// `input_tokens + cache_read_input_tokens` don't double-count.
+/// Anthropic's `input_tokens` excludes cache reads and writes (they are
+/// reported separately via `cache_read_input_tokens` and
+/// `cache_creation_input_tokens`), whereas Chat Completions' `prompt_tokens`
+/// includes them. Both cache counts are subtracted here so downstream
+/// Anthropic-format consumers that sum the three counters don't double-count.
 fn build_usage(obj: &Map<String, Value>) -> MessageUsage {
     let usage = obj.get("usage");
 
@@ -326,14 +326,10 @@ fn build_usage(obj: &Map<String, Value>) -> MessageUsage {
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
-    let cache_read = usage
-        .and_then(|u| u.get("prompt_tokens_details"))
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(Value::as_u64);
+    let cache = usage.map(CacheTokens::from_usage).unwrap_or_default();
+    let input_tokens = non_cached_input_tokens(Some(prompt_tokens), cache).unwrap_or(0);
 
-    let input_tokens = non_cached_input_tokens(Some(prompt_tokens), cache_read).unwrap_or(0);
-
-    MessageUsage::new(input_tokens, output_tokens, cache_read)
+    MessageUsage::new(input_tokens, output_tokens, cache)
 }
 
 // -----------------------------------------------------------------------------
@@ -647,6 +643,38 @@ mod tests {
             100,
             "input_tokens + cache_read_input_tokens should equal original prompt_tokens"
         );
+    }
+
+    #[test]
+    fn cache_write_tokens_map_to_cache_creation_input_tokens() {
+        // Bedrock-style usage folds both cache counters into prompt_tokens.
+        let body = br#"{"id":"chatcmpl-7","model":"gpt-4","choices":[{"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":60,"cache_write_tokens":30}}}"#;
+        let tr = transform_response(body, "gpt-4", &[]).unwrap();
+        let parsed: Value = serde_json::from_slice(&tr.body).unwrap();
+
+        assert_eq!(
+            parsed["usage"]["cache_creation_input_tokens"], 30,
+            "cache writes mapped"
+        );
+        assert_eq!(parsed["usage"]["cache_read_input_tokens"], 60, "cache reads mapped");
+        assert_eq!(
+            parsed["usage"]["input_tokens"], 10,
+            "input_tokens excludes cache reads and writes (100 - 60 - 30)"
+        );
+    }
+
+    #[test]
+    fn cache_write_without_cache_read_is_mapped_and_subtracted() {
+        let body = br#"{"id":"chatcmpl-8","model":"gpt-4","choices":[{"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":5,"prompt_tokens_details":{"cache_write_tokens":0}}}"#;
+        let tr = transform_response(body, "gpt-4", &[]).unwrap();
+        let parsed: Value = serde_json::from_slice(&tr.body).unwrap();
+
+        assert_eq!(
+            parsed["usage"]["cache_creation_input_tokens"], 0,
+            "explicit zero is kept"
+        );
+        assert_eq!(parsed["usage"]["input_tokens"], 50);
+        assert_null_fields(&parsed["usage"], &["cache_read_input_tokens"]);
     }
 
     #[test]

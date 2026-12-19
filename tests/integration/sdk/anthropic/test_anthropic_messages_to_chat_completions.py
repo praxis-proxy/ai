@@ -101,6 +101,15 @@ def stub_usage_chunk(usage):
     }
 
 
+# Bedrock-style usage: `prompt_tokens` includes both cache reads and writes.
+CACHE_WRITE_USAGE = {
+    "prompt_tokens": 100,
+    "completion_tokens": 2,
+    "total_tokens": 102,
+    "prompt_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 30},
+}
+
+
 class RecordingBackend(BaseHTTPRequestHandler):
     """Chat Completions stub that keeps the last request body it received."""
 
@@ -122,6 +131,8 @@ class RecordingBackend(BaseHTTPRequestHandler):
     usage_first_chunk_stream_once = False
     late_usage_stream_once = False
     cleared_cache_stream_once = False
+    cache_write_stream_once = False
+    cache_write_reply_once = False
     plain_stream_once = False
     error_response_once = False
     named_tool_finish_gate = threading.Event()
@@ -198,6 +209,9 @@ class RecordingBackend(BaseHTTPRequestHandler):
             elif RecordingBackend.cleared_cache_stream_once:
                 RecordingBackend.cleared_cache_stream_once = False
                 self._send_cleared_cache_stream()
+            elif RecordingBackend.cache_write_stream_once:
+                RecordingBackend.cache_write_stream_once = False
+                self._send_cache_write_stream()
             elif RecordingBackend.plain_stream_once:
                 RecordingBackend.plain_stream_once = False
                 self._send_plain_stream()
@@ -237,6 +251,10 @@ class RecordingBackend(BaseHTTPRequestHandler):
         if RecordingBackend.reasoning_reply_once:
             RecordingBackend.reasoning_reply_once = False
             choice["message"]["reasoning_content"] = "thinking it through"
+        usage = {"prompt_tokens": 12, "completion_tokens": 1, "total_tokens": 13}
+        if RecordingBackend.cache_write_reply_once:
+            RecordingBackend.cache_write_reply_once = False
+            usage = CACHE_WRITE_USAGE
         if body.get("stop"):
             # vLLM reports the matched stop string in a choice-level
             # `stop_reason`; pretend the first sequence was generated.
@@ -248,7 +266,7 @@ class RecordingBackend(BaseHTTPRequestHandler):
                 "created": 1_700_000_000,
                 "model": MODEL,
                 "choices": [choice],
-                "usage": {"prompt_tokens": 12, "completion_tokens": 1, "total_tokens": 13},
+                "usage": usage,
             }
         ).encode()
         self.send_response(200)
@@ -614,6 +632,14 @@ class RecordingBackend(BaseHTTPRequestHandler):
             ),
             stub_stream_chunk({"role": "assistant", "content": "Hi"}, "stop"),
             stub_usage_chunk({"prompt_tokens": 20, "completion_tokens": 2, "total_tokens": 22}),
+        ])
+
+    def _send_cache_write_stream(self):
+        """Send a stream whose usage carries cache read and write details."""
+        self._send_sse([
+            stub_stream_chunk({"role": "assistant"}, None, CACHE_WRITE_USAGE),
+            stub_stream_chunk({"role": "assistant", "content": "Hi"}, "stop"),
+            stub_usage_chunk(CACHE_WRITE_USAGE),
         ])
 
     def _send_plain_stream(self):
@@ -1595,6 +1621,44 @@ class TestResponseUsage:
         # key to None too, so check the wire payload actually carried it.
         assert "output_tokens_details" in response.usage.model_fields_set
         assert response.usage.output_tokens_details is None
+
+
+    def test_cache_writes_map_to_cache_creation_input_tokens(self, anthropic_client):
+        RecordingBackend.cache_write_reply_once = True
+        try:
+            response = anthropic_client.messages.create(
+                model=MODEL,
+                max_tokens=64,
+                messages=[{"role": "user", "content": "What is 2+2?"}],
+            )
+        finally:
+            RecordingBackend.cache_write_reply_once = False
+
+        assert response.usage.cache_creation_input_tokens == 30
+        assert response.usage.cache_read_input_tokens == 60
+        assert response.usage.input_tokens == 10, "input_tokens excludes cache reads and writes"
+
+    def test_streaming_cache_writes_map_to_cache_creation_input_tokens(self, anthropic_client):
+        RecordingBackend.cache_write_stream_once = True
+        try:
+            with anthropic_client.messages.stream(
+                model=MODEL, max_tokens=64,
+                messages=[{"role": "user", "content": "hello"}],
+            ) as stream:
+                start_usage = None
+                for event in stream:
+                    if event.type == "message_start":
+                        start_usage = event.message.usage
+                final_usage = stream.get_final_message().usage
+        finally:
+            RecordingBackend.cache_write_stream_once = False
+
+        assert start_usage is not None, "stream must open with message_start"
+        assert start_usage.cache_creation_input_tokens == 30
+        assert start_usage.input_tokens == 10
+        assert final_usage.cache_creation_input_tokens == 30
+        assert final_usage.cache_read_input_tokens == 60
+        assert final_usage.input_tokens == 10
 
 
 class TestResponseValidation:

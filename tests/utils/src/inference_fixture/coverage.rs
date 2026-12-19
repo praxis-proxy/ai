@@ -1261,6 +1261,7 @@ mod tests {
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
+                vec!["messages_to_chat_completions"],
                 vec!["messages_native_passthrough"],
                 vec!["messages_native_passthrough"],
                 vec!["messages_native_passthrough"],
@@ -1399,6 +1400,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
@@ -1502,9 +1504,9 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 129, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 98, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 103, "manifest recording inventory count");
+        assert_eq!(report.features_total, 130, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 99, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 104, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1516,6 +1518,7 @@ mod tests {
                 "bedrock/cached-usage",
                 "messages/basic-nonstream",
                 "messages/basic-stream",
+                "messages/cache-write-usage",
                 "messages/degrade-features",
                 "messages/empty-string-tool-arguments",
                 "messages/first-chunk-usage-stream",
@@ -1608,7 +1611,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 129, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 130, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1733,6 +1736,10 @@ mod tests {
                 (
                     &"messages.request.degrade_extended_thinking".to_owned(),
                     &vec!["messages/degrade-features".to_owned()]
+                ),
+                (
+                    &"messages.response.cache_usage".to_owned(),
+                    &vec!["messages/cache-write-usage".to_owned()]
                 ),
                 (
                     &"messages.request.replay_unsigned_thinking".to_owned(),
