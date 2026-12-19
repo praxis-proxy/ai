@@ -25,6 +25,12 @@ pub const DEFAULT_SUMMARY_PREFIX: &str = "[Previous conversation summary]\n\n";
 // Constants
 // -----------------------------------------------------------------------------
 
+/// Chat permits null token bytes, while Responses requires arrays.
+pub(crate) const LOGPROB_BYTES_ERROR: &str = concat!(
+    "upstream token logprobs cannot be translated to Responses: ",
+    "bytes must be integer arrays. Retry without requesting logprobs."
+);
+
 /// Default `Responses` truncation behavior for translated responses.
 const DEFAULT_TRUNCATION: &str = "disabled";
 
@@ -292,6 +298,9 @@ pub(crate) enum TranslationError {
     /// A successful Chat Completions response is missing required translation state.
     #[error("invalid Chat Completions response: {0}")]
     InvalidChatResponse(&'static str),
+    /// Chat token bytes cannot satisfy the Responses logprob contract.
+    #[error("{LOGPROB_BYTES_ERROR}")]
+    UnsupportedLogprobBytes,
     /// A client function would be indistinguishable from synthesized web search.
     #[error("Responses function tool name `web_search` conflicts with the synthesized web_search function")]
     WebSearchFunctionNameCollision,
@@ -1835,6 +1844,9 @@ fn validate_chat_message(
     }
 
     let has_content = validate_chat_content(message)?;
+    if has_content {
+        validate_logprob_bytes(chat_logprobs_content(choice.get("logprobs")))?;
+    }
     let has_refusal = validate_chat_refusal(message)?;
     let has_tool_calls = validate_chat_tool_calls(message, finish_reason)?;
     let has_reasoning = message_has_reasoning(choice.get("message"), reasoning_options)?;
@@ -2058,13 +2070,32 @@ fn first_choice(obj: &Map<String, Value>) -> Option<&Value> {
         .and_then(|choices| choices.first())
 }
 
-/// Extract Chat Completions token logprobs from one choice.
-fn chat_logprobs_content(choice: &Value) -> &[Value] {
-    choice
-        .get("logprobs")
+/// Borrow the Chat token logprobs that become Responses output-text logprobs.
+pub(crate) fn chat_logprobs_content(logprobs: Option<&Value>) -> &[Value] {
+    logprobs
         .and_then(|logprobs| logprobs.get("content"))
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
+}
+
+/// Reject token byte representations that Responses cannot carry faithfully.
+pub(crate) fn validate_logprob_bytes(logprobs: &[Value]) -> Result<(), TranslationError> {
+    for logprob in logprobs {
+        let alternatives = logprob
+            .get("top_logprobs")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        for token in std::iter::once(logprob).chain(alternatives) {
+            if !token
+                .get("bytes")
+                .and_then(Value::as_array)
+                .is_some_and(|bytes| bytes.iter().all(|byte| byte.is_i64() || byte.is_u64()))
+            {
+                return Err(TranslationError::UnsupportedLogprobBytes);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Map a Chat Completions finish reason to a `Responses` status.
@@ -2244,7 +2275,7 @@ fn build_output_items(
     )? {
         output.push(reasoning_item);
     }
-    let logprobs = chat_logprobs_content(choice);
+    let logprobs = chat_logprobs_content(choice.get("logprobs"));
     let content_items = message_content_items(message, logprobs);
     if !content_items.is_empty() {
         output.push(message_output_item(context, status, content_items, chat_completion_id));

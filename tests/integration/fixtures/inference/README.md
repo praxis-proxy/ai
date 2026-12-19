@@ -73,6 +73,7 @@ The manifest declares **130 features** across **13 scopes**, linked to **99 scen
 | `openai_responses_to_chat_completions` | `responses.chat.text_format_defaults` | `synthetic_only` | `responses/chat-basic-nonstream` | `synthetic`: `synthetic_only` |
 | `openai_responses_to_chat_completions` | `responses.chat.response.text` | `synthetic_only` | `responses/chat-basic-nonstream`<br>`responses/chat-basic-stream` | `synthetic`: `synthetic_only` |
 | `openai_responses_to_chat_completions` | `responses.chat.usage.missing_total` | `synthetic_only` | `responses/chat-basic-nonstream`<br>`responses/chat-basic-stream` | `synthetic`: `synthetic_only` |
+| `openai_responses_to_chat_completions` | `responses.chat.logprob_bytes` | `synthetic_only` | `responses/chat-logprob-bytes` | `synthetic`: `synthetic_only` |
 | `openai_responses_to_chat_completions` | `responses.chat.multi_choice_rejected` | `synthetic_only` | `responses/chat-multi-choice-nonstream` | `synthetic`: `synthetic_only` |
 | `openai_responses_to_chat_completions` | `responses.chat.service_tier` | `synthetic_only` | `responses/chat-service-tier-stream` | `synthetic`: `synthetic_only` |
 | `openai_responses_to_chat_completions` | `responses.chat.web_search` | `synthetic_only` | `responses/chat-web-search`<br>`responses/chat-web-search-stream` | `synthetic`: `synthetic_only` |

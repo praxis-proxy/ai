@@ -148,16 +148,18 @@ jobs:
           pull: "false"
           # The official CPU image's worker needs the shm headroom to survive.
           device-args: --shm-size=4g --cap-add=SYS_NICE
-          # Faulthandler keeps a worker fault distinguishable from a kill. No
-          # TRITON_INTERPRET here: the interpreter crashes in vLLM 0.34's
-          # sampling kernels, which this suite's sampled requests hit.
-          env-args: -e PYTHONFAULTHANDLER=1
+          # Avoid Triton emitting AVX-512 on hosted VMs that hide that feature
+          # (triton-lang/triton-cpu#350). Greedy defaults below also avoid the
+          # interpreter's vLLM 0.34 sampling-kernel failure.
+          env-args: -e PYTHONFAULTHANDLER=1 -e TRITON_INTERPRET=1
           gpu-memory-utilization: ${{ steps.vllm_image.outputs.gpu-memory-utilization }}
           max-model-len: ${{ steps.vllm_image.outputs.max-model-len }}
           # Eager boot flags (bounded KV cache, see images-cpu.json): the
           # inductor compile can outlast any readiness window on a contended
           # hosted runner.
-          extra-args: ${{ steps.vllm_image.outputs.extra-serve-args }}
+          # The pinned suite leaves sampling settings unspecified. Use greedy
+          # generation without changing its requests or validators.
+          extra-args: ${{ steps.vllm_image.outputs.extra-serve-args }} --override-generation-config={"temperature":0}
           tool-call-parser: ${{ steps.vllm_image.outputs.tool-call-parser }}
           reasoning-parser: ${{ steps.vllm_image.outputs.reasoning-parser }}
 
