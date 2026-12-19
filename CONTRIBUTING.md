@@ -53,9 +53,6 @@ CI enforces reviewability on every PR:
   the Praxis bot fails its limit check and skips reviewer assignment. Once
   the count is back to three or fewer, edit or update the waiting PR to
   refresh the check and reviewer assignment.
-- Non-empty **Why**, **What**, and **How** sections, plus a related issue.
-  Follow the shared [PR conventions], including the guidance for new filter
-  parameters.
 - Maintainer review starts only after all required CI checks pass. A maintainer
   assignment signals that review has started; contributors should wait for CI
   to be green before requesting or expecting that assignment.
@@ -65,6 +62,7 @@ CI enforces reviewability on every PR:
 - Human authorship: commits authored or signed-off by tools are rejected
 - Conventional commit subjects (`type(scope): summary`, ≤72 chars)
 
-See the [PR conventions] section for details and override labels.
+See the shared [PR conventions] for override labels and guidance on
+explaining new filter parameters.
 
 [PR conventions]: https://github.com/praxis-proxy/conventions/blob/main/docs/conventions.md#pull-request-conventions
