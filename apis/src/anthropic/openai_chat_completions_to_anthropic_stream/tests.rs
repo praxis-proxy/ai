@@ -304,6 +304,43 @@ async fn tool_block_limit_describes_the_upstream_response() {
     assert!(output.contains("data: [DONE]"));
 }
 
+#[tokio::test]
+async fn sse_empty_body_response_rejected_502() {
+    let filter = filter("max_partial_event_bytes: 4096\nmax_tool_blocks: 10");
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+    let mut response = sse_response();
+    response
+        .headers
+        .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    arm(&mut ctx, false);
+    ctx.response_header = Some(&mut response);
+
+    let action = filter.on_response(&mut ctx).await.unwrap();
+    let FilterAction::Reject(rejection) = action else {
+        unreachable!("expected Reject, got Continue");
+    };
+    assert_eq!(rejection.status, 502);
+    assert!(
+        rejection
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("content-type") && value == "application/json")
+    );
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "error": {
+                "message": "Anthropic provider stream ended before delivering any content. Ask your platform administrator to verify that the upstream is configured for Anthropic Messages-format streaming.",
+                "type": "server_error",
+                "code": "internal_error",
+                "param": null,
+            }
+        })
+    );
+}
+
 fn filter(yaml: &str) -> Box<dyn HttpFilter> {
     let config: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
     OpenaiChatCompletionsToAnthropicStreamFilter::from_config(&config).unwrap()

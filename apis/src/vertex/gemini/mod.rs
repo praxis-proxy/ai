@@ -24,7 +24,7 @@ use praxis_filter::{
 use tracing::{debug, warn};
 
 use self::config::{FILTER_NAME, VertexGeminiConfig, build_config};
-use crate::{is_event_stream_content_type, openai::sse::SseFrameParser, vertex::wire};
+use crate::{is_empty_body_response, is_event_stream_content_type, openai::sse::SseFrameParser, vertex::wire};
 
 /// Prefix for a generated response ID when Vertex omits `responseId`.
 ///
@@ -264,6 +264,18 @@ impl HttpFilter for OpenaiChatCompletionsToVertexaiGeminiFilter {
         let translation = ResponseTranslation::for_response(ctx);
 
         if matches!(translation, ResponseTranslation::Sse(_)) {
+            if is_empty_body_response(ctx) {
+                let body = wire::build_openai_error_body(
+                    "upstream stream ended before delivering any content. Ask your platform administrator to verify that the upstream is configured for Vertex Gemini streaming.",
+                    "server_error",
+                    "server_error",
+                );
+                return Ok(FilterAction::Reject(
+                    Rejection::status(502)
+                        .with_header("content-type", "application/json")
+                        .with_body(Bytes::from(body)),
+                ));
+            }
             // SSE: stream chunks, translate each frame inline.
             prepare_response_headers(ctx, "text/event-stream");
         } else {
@@ -948,6 +960,33 @@ mod tests {
             parsed["error"]["message"],
             "upstream response could not be translated. Ask your platform administrator to check the Vertex Gemini response or route requests to a compatible backend."
         );
+    }
+
+    // --- on_response: empty-body SSE rejection ---
+
+    #[tokio::test]
+    async fn sse_empty_body_response_rejected_502() {
+        let filter = make_filter("project: p");
+        let req = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = filter_context(&req);
+        translated(&mut ctx, "gemini-2.0-flash", None);
+
+        let mut resp = make_response();
+        resp.headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/event-stream"),
+        );
+        resp.headers
+            .insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("0"));
+        ctx.response_header = Some(&mut resp);
+
+        let action = filter.on_response(&mut ctx).await.unwrap();
+        match action {
+            FilterAction::Reject(rejection) => {
+                assert_eq!(rejection.status, 502);
+            },
+            other => panic!("expected Reject(502), got {other:?}"),
+        }
     }
 
     // --- on_response + on_response_body: SSE streaming ---
