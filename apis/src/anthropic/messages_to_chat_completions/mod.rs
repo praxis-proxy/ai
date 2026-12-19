@@ -591,7 +591,8 @@ fn apply_degraded_features_header(ctx: &mut HttpFilterContext<'_>) {
 /// token, so only a fixed classification is logged.
 fn backend_capability_rejection(ctx: &HttpFilterContext<'_>, value: &serde_json::Value) -> Option<Rejection> {
     let beta = safeguards::requested_beta(ctx);
-    if beta.is_some() || value.as_object().is_some_and(safeguards::body_requests_review) {
+    let requests_review = beta.is_some() || value.as_object().is_some_and(safeguards::body_requests_review);
+    if requests_review && !safeguards::review_served(ctx) {
         debug!(
             cluster = ctx.cluster.as_deref(),
             "rejecting server-side classifier review for a Chat Completions backend"
@@ -1515,6 +1516,15 @@ mod tests {
 
     /// Run `raw` through the request-body hook with an optional `anthropic-beta` header.
     async fn run_safeguards(raw: &'static str, beta: Option<&'static str>) -> SelectedUpstreamBodyOutcome {
+        run_safeguards_with(raw, beta, false).await
+    }
+
+    /// [`run_safeguards`], optionally with the review marked as served.
+    async fn run_safeguards_with(
+        raw: &'static str,
+        beta: Option<&'static str>,
+        served: bool,
+    ) -> SelectedUpstreamBodyOutcome {
         let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
         let filter = AnthropicMessagesToChatCompletionsFilter::from_config(&yaml).unwrap();
         let mut request = make_request(Method::POST, "/v1/messages");
@@ -1524,6 +1534,9 @@ mod tests {
                 .insert("anthropic-beta", http::HeaderValue::from_static(beta));
         }
         let mut ctx = make_filter_context(&request);
+        if served {
+            ctx.extensions.insert(safeguards::ReviewServed);
+        }
         let mut body = Some(Bytes::from_static(raw.as_bytes()));
         filter
             .on_selected_upstream_request_body(&mut ctx, &mut body)
@@ -1590,6 +1603,17 @@ mod tests {
         assert!(
             !logs.contains("marker-5c1e"),
             "the caller's beta token must not be logged: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn translates_a_served_review_without_rejecting() {
+        assert!(
+            matches!(
+                run_safeguards_with(PLAIN_BODY, Some("dangerous-tool-use-2026-09-03"), true).await,
+                SelectedUpstreamBodyOutcome::Continue
+            ),
+            "anthropic_classifier_review removed the field and returns the verdicts"
         );
     }
 

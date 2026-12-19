@@ -51,6 +51,9 @@ vertex-anthropic-filter = ["praxis-ai-proxy/vertex-anthropic-filter", "praxis-te
 # Experimental: gates the anthropic_mcp_connector example test, which needs the
 # filter registered in the in-process proxy registry.
 anthropic-mcp-connector-filter = ["praxis-ai-proxy/anthropic-mcp-connector-filter", "praxis-test-utils/anthropic-mcp-connector-filter"]
+# Experimental: gates the anthropic_classifier_review tests, which need the
+# filter registered in the in-process proxy registry.
+anthropic-classifier-review-filter = ["praxis-ai-proxy/anthropic-classifier-review-filter", "praxis-test-utils/anthropic-classifier-review-filter"]
 # Experimental: gates authenticated-subject token-rate-limit tests, which need
 # Praxis's released Basic Auth filter registered in the in-process registry.
 basic-auth-filter = ["praxis-ai-proxy/basic-auth-filter"]

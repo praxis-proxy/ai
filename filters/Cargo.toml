@@ -80,6 +80,10 @@ vertex-anthropic-filter = ["experimental", "praxis-ai-apis/vertex-anthropic"]
 # Experimental: anthropic_mcp_connector executes the Anthropic Messages MCP
 # connector in Praxis. Work in progress; the config surface may change.
 anthropic-mcp-connector-filter = ["experimental", "praxis-ai-apis/anthropic-mcp-connector"]
+# Experimental: anthropic_classifier_review serves Claude Code's server-side
+# auto-mode classifier review in Praxis. Work in progress; the config surface
+# may change.
+anthropic-classifier-review-filter = ["experimental", "praxis-ai-apis/anthropic-classifier-review"]
 # Experimental: the token_rate_limit filter. Its parent proposal
 # (00121_token-rate-limiting in praxis-proxy/enhancements) is not yet
 # `accepted`, and open design questions remain (bucket-keying strategy,

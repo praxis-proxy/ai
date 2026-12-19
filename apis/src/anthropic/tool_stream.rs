@@ -109,6 +109,52 @@ impl SseParser {
         end_of_stream: bool,
         max_partial_event_bytes: usize,
     ) -> Result<Vec<SseEvent>, StreamError> {
+        let mut events = Vec::new();
+        self.for_each_block(chunk, end_of_stream, max_partial_event_bytes, |block| {
+            if let Some(event) = parse_event_block(block)? {
+                events.push(event);
+            }
+            Ok(())
+        })?;
+        Ok(events)
+    }
+
+    /// Feed one response chunk, returning the text of every complete,
+    /// non-empty SSE event block, comment-only blocks included.
+    ///
+    /// Each block has its line endings normalized to `\n` and excludes the
+    /// blank line that ends it. Bounds and errors are those of [`Self::push`],
+    /// except that `data` payloads are not parsed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamError::MalformedUtf8`] or
+    /// [`StreamError::OversizedPartialEvent`] as [`Self::push`] does.
+    #[cfg(feature = "anthropic-classifier-review")]
+    pub(super) fn push_raw(
+        &mut self,
+        chunk: &[u8],
+        end_of_stream: bool,
+        max_partial_event_bytes: usize,
+    ) -> Result<Vec<String>, StreamError> {
+        let mut blocks = Vec::new();
+        self.for_each_block(chunk, end_of_stream, max_partial_event_bytes, |block| {
+            if !block.is_empty() {
+                blocks.push(block.to_owned());
+            }
+            Ok(())
+        })?;
+        Ok(blocks)
+    }
+
+    /// Append `chunk` and pass each complete event block to `on_block`.
+    fn for_each_block(
+        &mut self,
+        chunk: &[u8],
+        end_of_stream: bool,
+        max_partial_event_bytes: usize,
+        mut on_block: impl FnMut(&str) -> Result<(), StreamError>,
+    ) -> Result<(), StreamError> {
         let prev_len = self.line_buffer.len();
         self.append_chunk(chunk, end_of_stream)?;
 
@@ -119,7 +165,6 @@ impl SseParser {
         let starts_on_prior_newline = prev_len > 0 && self.line_buffer.as_bytes().get(prev_len - 1) == Some(&b'\n');
         let mut from = prev_len - usize::from(starts_on_prior_newline);
 
-        let mut events = Vec::new();
         let mut consumed = 0;
         while let Some(offset) = self.line_buffer.get(from..).and_then(|tail| tail.find("\n\n")) {
             let end = from + offset;
@@ -132,9 +177,7 @@ impl SseParser {
             if block.len() > max_partial_event_bytes {
                 return Err(StreamError::OversizedPartialEvent);
             }
-            if let Some(event) = parse_event_block(block)? {
-                events.push(event);
-            }
+            on_block(block)?;
             consumed = end + 2;
             from = consumed;
         }
@@ -145,7 +188,7 @@ impl SseParser {
             return Err(StreamError::OversizedPartialEvent);
         }
         self.line_buffer.drain(..consumed);
-        Ok(events)
+        Ok(())
     }
 
     /// Decode and append only the newly completed characters.
@@ -288,7 +331,7 @@ fn parse_event_block(block: &str) -> Result<Option<SseEvent>, StreamError> {
 ///
 /// Joins multiple `data:` lines with a newline per the SSE specification and
 /// accepts the `data`, `data:value`, and `data: value` field forms.
-fn collect_data_field(block: &str) -> Option<Cow<'_, str>> {
+pub(super) fn collect_data_field(block: &str) -> Option<Cow<'_, str>> {
     let mut data: Option<Cow<'_, str>> = None;
     for line in block.lines() {
         let field = if line == "data" {

@@ -198,7 +198,9 @@ native_surfaces:
       a dangerous-tool-use-* beta value); the safeguards field is detected only
       through the fact anthropic_messages_request publishes earlier in the
       chain, so without that filter only the beta value is refused. An
-      untagged cluster forwards both. No conformance gate.
+      untagged cluster forwards both. When anthropic_classifier_review serves
+      the review it removes the pair and returns safeguard_results itself, and
+      the refusal does not apply. No conformance gate.
     evidence: apis/src/anthropic/protocol/mod.rs:141-207; apis/src/anthropic/safeguards.rs:76-84; apis/src/anthropic/routes.rs:195-260; apis/src/anthropic/messages_request/mod.rs:193-219
 
 conformance_claim_caveat: >-
@@ -230,7 +232,8 @@ surfaces:
       classifier review (a safeguards field or a dangerous-tool-use-*
       anthropic-beta value) is rejected 400 with a message naming both and a
       capability_rejected token, because no Chat backend returns
-      safeguard_results. Any other unrecognized top-level
+      safeguard_results, unless anthropic_classifier_review earlier in the
+      chain serves the review with its own classifier. Any other unrecognized top-level
       field is forwarded verbatim to the Chat backend
       (forward_unmapped_fields); a translated key wins over a forwarded one.
     cells:
