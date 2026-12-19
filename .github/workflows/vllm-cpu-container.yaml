@@ -464,7 +464,13 @@ jobs:
           #                     first.
           #   :latest           only the manifest's default image claims it, so
           #                     two models cannot race to clobber it.
-          check_manifest() {
+          # Upload layers under the commit-specific tag first. Only this
+          # tag is serialized across reruns. Retrying a moving tag could
+          # replace a newer commit's publication.
+          image="${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          for attempt in 1 2; do
             # Whether the write-once :<tag>-<sha> already exists, asked of the
             # registry API. `manifest inspect` cannot make this call: a missing
             # tag and a failed lookup (rate limit, network blip) both exit
@@ -484,40 +490,27 @@ jobs:
             STATUS="$(curl -s -o /dev/null -w '%{http_code}' --retry 3 \
               -H "Authorization: Bearer ${TOKEN}" -H "Accept: ${ACCEPT}" \
               "https://${REGISTRY}/v2/${REPO}/manifests/${TAG}-${GITHUB_SHA}")" || STATUS=000
-          }
+            case "$STATUS" in
+              200) echo "Keeping existing $image"; break ;;
+              404) ;;
+              *) echo "::error::Cannot confirm absence of $image (HTTP $STATUS)"; exit 1 ;;
+            esac
 
-          log="$(mktemp)"
-          trap 'rm -f "$log"' EXIT
-          push_image() {
-            local image=$1 attempt
-            for attempt in 1 2; do
-              # A failed push may still have committed its manifest.
-              if [[ "$image" == "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}" ]]; then
-                check_manifest
-                case "$STATUS" in
-                  200) echo "Keeping existing $image"; return 0 ;;
-                  404) ;;
-                  *) echo "::error::Cannot confirm absence of $image (HTTP $STATUS)"; exit 1 ;;
-                esac
-              fi
-              if "$CONTAINER_RUNTIME" push "$image" 2>&1 | tee "$log"; then
-                return 0
-              fi
-              if [[ "$attempt" == 2 ]] || ! grep -qiF 'unknown blob' "$log"; then
-                exit 1
-              fi
-              echo "::warning::Registry reported an unknown blob for $image. Retrying once."
-              sleep 10
-            done
-          }
+            "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "$image"
+            if "$CONTAINER_RUNTIME" push "$image" 2>&1 | tee "$log"; then
+              break
+            fi
+            if [[ "$attempt" == 2 ]] || ! grep -qiF 'unknown blob' "$log"; then
+              exit 1
+            fi
+            echo "::warning::Registry reported an unknown blob for $image. Rechecking before retry."
+            sleep 10
+          done
 
-          push_image "${IMAGE_NAME}:${TAG}"
-          "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
-          push_image "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
-
+          "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:${TAG}"
           if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$PUBLISH_LATEST" = "true" ]; then
             "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:latest"
-            push_image "${IMAGE_NAME}:latest"
+            "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:latest"
           fi
           {
             echo "### Published \`${TAG}\`"
