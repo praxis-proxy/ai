@@ -110,7 +110,7 @@ async fn watch_loop(params: WatcherParams) {
 
     let watch_dir = watch_dir_for_path(&params.config_path);
 
-    let _watcher = match setup_watcher(tx, &watch_dir) {
+    let _watcher = match setup_watcher(tx, &watch_dir, &params.config_path) {
         Ok(w) => w,
         Err(e) => {
             error!(error = %e, "failed to start config file watcher");
@@ -218,12 +218,17 @@ fn handle_reload(
 }
 
 /// Set up a [`RecommendedWatcher`] that sends to the given channel
-/// on relevant filesystem events.
+/// on relevant filesystem events for the config file.
 ///
 /// [`RecommendedWatcher`]: notify::RecommendedWatcher
-fn setup_watcher(tx: mpsc::Sender<()>, watch_dir: &std::path::Path) -> Result<RecommendedWatcher, notify::Error> {
+fn setup_watcher(
+    tx: mpsc::Sender<()>,
+    watch_dir: &std::path::Path,
+    config_path: &std::path::Path,
+) -> Result<RecommendedWatcher, notify::Error> {
+    let config_path = config_path.to_path_buf();
     let mut watcher = notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| match res {
-        Ok(event) if is_relevant_event(event.kind) && tx.try_send(()).is_err() => {
+        Ok(event) if should_trigger(&event, &config_path) && tx.try_send(()).is_err() => {
             tracing::trace!("config watcher channel full, event coalesced by debounce");
         },
         Err(e) => {
@@ -240,6 +245,22 @@ fn setup_watcher(tx: mpsc::Sender<()>, watch_dir: &std::path::Path) -> Result<Re
 async fn drain_and_debounce(rx: &mut mpsc::Receiver<()>) {
     tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS)).await;
     while rx.try_recv().is_ok() {}
+}
+
+/// Whether a notify event should trigger a reload.
+///
+/// The watch covers the config's whole directory, so only events naming the
+/// config file count. A symlinked config (such as a Kubernetes `ConfigMap`
+/// mount) changes by swapping links with unpredictable names, so every event
+/// counts while the config path is a symlink; this is checked per event because
+/// the config can become a symlink after startup. A rescan carries no paths and
+/// may hide a config edit, so it always counts.
+fn should_trigger(event: &notify::Event, config_path: &std::path::Path) -> bool {
+    let config_name = config_path.file_name();
+    event.need_rescan()
+        || (is_relevant_event(event.kind)
+            && (event.paths.iter().any(|path| path.file_name() == config_name)
+                || config_path.symlink_metadata().is_ok_and(|meta| meta.is_symlink())))
 }
 
 /// Whether a notify event kind is relevant for config reload.
@@ -307,6 +328,34 @@ mod tests {
         assert!(
             is_relevant_event(EventKind::Remove(notify::event::RemoveKind::File)),
             "remove events should be relevant"
+        );
+    }
+
+    #[test]
+    fn should_trigger_only_for_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("praxis.yaml");
+        let config = modify_event(config_path.clone());
+        let unrelated = modify_event(dir.path().join("praxis.log"));
+        assert!(should_trigger(&config, &config_path), "config edits should trigger");
+        assert!(
+            !should_trigger(&unrelated, &config_path),
+            "other files in the directory should not trigger"
+        );
+
+        std::os::unix::fs::symlink("praxis.log", &config_path).unwrap();
+        assert!(
+            should_trigger(&unrelated, &config_path),
+            "a config that became a symlink should accept every event"
+        );
+    }
+
+    #[test]
+    fn should_trigger_on_rescan() {
+        let event = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        assert!(
+            should_trigger(&event, std::path::Path::new("praxis.yaml")),
+            "a rescan may hide a config edit"
         );
     }
 
@@ -548,6 +597,73 @@ filter_chains:
     }
 
     #[test]
+    fn watcher_follows_config_replaced_by_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("praxis.yaml");
+        std::fs::write(&config_path, VALID_YAML).unwrap();
+
+        let config = Config::from_yaml(VALID_YAML).unwrap();
+        let registry = Arc::new(FilterRegistry::with_builtins());
+        let health_registry = Arc::new(std::collections::HashMap::new());
+        let kv_stores = praxis_core::kv::KvStoreRegistry::new();
+        let pipelines = Arc::new(
+            crate::pipelines::resolve_pipelines(
+                &config,
+                &registry,
+                &health_registry,
+                &kv_stores,
+                &empty_inflight_registry(),
+                &test_client(),
+            )
+            .unwrap(),
+        );
+        let old_ptr = Arc::as_ptr(&pipelines.get("web").unwrap().load());
+        let shutdown = CancellationToken::new();
+
+        let _handle = spawn_config_watcher(WatcherParams {
+            config_path: config_path.clone(),
+            health_shutdown: Arc::new(Mutex::new(CancellationToken::new())),
+            initial_config: config,
+            kv_stores: praxis_core::kv::KvStoreRegistry::new(),
+            inflight_registry: empty_inflight_registry(),
+            pipelines: Arc::clone(&pipelines),
+            registry: Arc::clone(&registry),
+            shutdown: shutdown.clone(),
+            subrequest_client: test_client(),
+            store_reload: crate::StoreReloadHandle::default(),
+            health_slot: crate::SharedHealthRegistry::default(),
+        });
+
+        std::thread::sleep(Duration::from_millis(WATCHER_STARTUP_MS));
+
+        // An invalid target makes the swap's own reload fail, so only the target edit can reload.
+        let target = dir.path().join("active.yaml");
+        std::fs::write(&target, "invalid: [[[yaml").unwrap();
+        std::fs::remove_file(&config_path).unwrap();
+        std::os::unix::fs::symlink(&target, &config_path).unwrap();
+        std::thread::sleep(Duration::from_millis(DEBOUNCE_MS + 200));
+        assert_eq!(
+            Arc::as_ptr(&pipelines.get("web").unwrap().load()),
+            old_ptr,
+            "an invalid symlink target should not replace the pipeline"
+        );
+
+        std::fs::write(&target, VALID_YAML_CHANGED).unwrap();
+
+        poll_until(Duration::from_secs(5), || {
+            Arc::as_ptr(&pipelines.get("web").unwrap().load()) != old_ptr
+        });
+
+        assert_ne!(
+            Arc::as_ptr(&pipelines.get("web").unwrap().load()),
+            old_ptr,
+            "editing the symlink target should reload"
+        );
+
+        shutdown.cancel();
+    }
+
+    #[test]
     fn watch_dir_for_path_bare_filename() {
         assert_eq!(
             watch_dir_for_path(std::path::Path::new("praxis.yaml")),
@@ -621,6 +737,14 @@ filter_chains:
     // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------
+
+    /// Content-modify event for one path.
+    fn modify_event(path: PathBuf) -> notify::Event {
+        notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Data(
+            notify::event::DataChange::Content,
+        )))
+        .add_path(path)
+    }
 
     /// Poll `predicate` every 20ms until it returns `true` or `timeout` elapses.
     fn poll_until(timeout: Duration, predicate: impl Fn() -> bool) {
