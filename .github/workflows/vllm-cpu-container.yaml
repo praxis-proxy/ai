@@ -464,45 +464,60 @@ jobs:
           #                     first.
           #   :latest           only the manifest's default image claims it, so
           #                     two models cannot race to clobber it.
-          "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:${TAG}"
+          check_manifest() {
+            # Whether the write-once :<tag>-<sha> already exists, asked of the
+            # registry API. `manifest inspect` cannot make this call: a missing
+            # tag and a failed lookup (rate limit, network blip) both exit
+            # nonzero, and mistaking the latter for a miss would overwrite the
+            # build already pinned at that coordinate. 404 is the only answer
+            # that means absent; anything but 200 or 404 fails the step, so an
+            # unconfirmed lookup never publishes.
+            REPO="${IMAGE_NAME#"${REGISTRY}/"}"
+            TOKEN="$(curl -sf --retry 3 \
+              --user "${REGISTRY_USERNAME}:${REGISTRY_TOKEN}" \
+              "https://${REGISTRY}/token?scope=repository:${REPO}:pull&service=${REGISTRY}" \
+              | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')" || {
+                echo "::error::could not obtain a ${REGISTRY} pull token to check ${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
+                exit 1
+              }
+            ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+            STATUS="$(curl -s -o /dev/null -w '%{http_code}' --retry 3 \
+              -H "Authorization: Bearer ${TOKEN}" -H "Accept: ${ACCEPT}" \
+              "https://${REGISTRY}/v2/${REPO}/manifests/${TAG}-${GITHUB_SHA}")" || STATUS=000
+          }
 
-          # Whether the write-once :<tag>-<sha> already exists, asked of the
-          # registry API. `manifest inspect` cannot make this call: a missing
-          # tag and a failed lookup (rate limit, network blip) both exit
-          # nonzero, and mistaking the latter for a miss would overwrite the
-          # build already pinned at that coordinate. 404 is the only answer
-          # that means absent; anything but 200 or 404 fails the step, so an
-          # unconfirmed lookup never publishes.
-          REPO="${IMAGE_NAME#"${REGISTRY}/"}"
-          TOKEN="$(curl -sf --retry 3 \
-            --user "${REGISTRY_USERNAME}:${REGISTRY_TOKEN}" \
-            "https://${REGISTRY}/token?scope=repository:${REPO}:pull&service=${REGISTRY}" \
-            | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')" || {
-              echo "::error::could not obtain a ${REGISTRY} pull token to check ${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
-              exit 1
-            }
-          ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
-          STATUS="$(curl -s -o /dev/null -w '%{http_code}' --retry 3 \
-            -H "Authorization: Bearer ${TOKEN}" -H "Accept: ${ACCEPT}" \
-            "https://${REGISTRY}/v2/${REPO}/manifests/${TAG}-${GITHUB_SHA}")" || STATUS=000
-          case "${STATUS}" in
-            200)
-              echo "### Kept \`${IMAGE_NAME}:${TAG}-${GITHUB_SHA}\` (rerun: keeping the first validated build)"
-              echo
-              ;;
-            404)
-              "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
-              "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
-              ;;
-            *)
-              echo "::error::${REGISTRY} answered ${STATUS} for \`${IMAGE_NAME}:${TAG}-${GITHUB_SHA}\`; without a confirmed miss the write-once tag is not republished"
-              exit 1
-              ;;
-          esac
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          push_image() {
+            local image=$1 attempt
+            for attempt in 1 2; do
+              # A failed push may still have committed its manifest.
+              if [[ "$image" == "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}" ]]; then
+                check_manifest
+                case "$STATUS" in
+                  200) echo "Keeping existing $image"; return 0 ;;
+                  404) ;;
+                  *) echo "::error::Cannot confirm absence of $image (HTTP $STATUS)"; exit 1 ;;
+                esac
+              fi
+              if "$CONTAINER_RUNTIME" push "$image" 2>&1 | tee "$log"; then
+                return 0
+              fi
+              if [[ "$attempt" == 2 ]] || ! grep -qiF 'unknown blob' "$log"; then
+                exit 1
+              fi
+              echo "::warning::Registry reported an unknown blob for $image. Retrying once."
+              sleep 10
+            done
+          }
+
+          push_image "${IMAGE_NAME}:${TAG}"
+          "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
+          push_image "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
 
           if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$PUBLISH_LATEST" = "true" ]; then
             "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:latest"
-            "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:latest"
+            push_image "${IMAGE_NAME}:latest"
           fi
           {
             echo "### Published \`${TAG}\`"
