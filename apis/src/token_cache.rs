@@ -24,6 +24,14 @@ use tokio::sync::RwLock;
 use tracing::warn;
 
 // -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+/// Longest time (24 hours) a fetched value is cached, whatever TTL the
+/// endpoint reports.
+const MAX_TOKEN_TTL: Duration = Duration::from_secs(86_400);
+
+// -----------------------------------------------------------------------------
 // Margin
 // -----------------------------------------------------------------------------
 
@@ -79,7 +87,7 @@ impl<T: Clone + Send + Sync> TokenCache<T> {
 
     /// Return a cached, valid value — fetching a new one first if the
     /// cache is empty or the cached value is within its safety margin
-    /// of expiry.
+    /// of expiry. A fetched value is cached for at most 24 hours.
     ///
     /// At most one concurrent caller ever calls `fetch`: everyone else
     /// who finds the cache stale queues on the exclusive lock behind
@@ -115,6 +123,7 @@ impl<T: Clone + Send + Sync> TokenCache<T> {
         }
 
         let (value, ttl) = fetch().await?;
+        let ttl = ttl.min(MAX_TOKEN_TTL);
         if ttl <= self.margin {
             warn!(
                 ttl_secs = ttl.as_secs(),
@@ -122,7 +131,11 @@ impl<T: Clone + Send + Sync> TokenCache<T> {
                 "token TTL is unusually short; validity margin reduced"
             );
         }
-        let expires_at = Instant::now() + ttl.saturating_sub(effective_margin(ttl, self.margin));
+        // An expiry the clock cannot represent is not cached; the next call fetches again.
+        let lifetime = ttl.saturating_sub(effective_margin(ttl, self.margin));
+        let Some(expires_at) = Instant::now().checked_add(lifetime) else {
+            return Ok(value);
+        };
         *guard = Some(Entry {
             value: value.clone(),
             expires_at,
@@ -141,7 +154,7 @@ impl<T: Clone + Send + Sync> TokenCache<T> {
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use super::{TokenCache, effective_margin};
+    use super::{MAX_TOKEN_TTL, TokenCache, effective_margin};
 
     #[test]
     fn effective_margin_caps_at_half_ttl() {
@@ -175,6 +188,24 @@ mod tests {
 
         assert_eq!(value, 42);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "fetch must be called exactly once");
+    }
+
+    #[tokio::test]
+    async fn huge_ttl_is_capped() {
+        let cache: TokenCache<u32> = TokenCache::new(std::time::Duration::from_secs(30));
+        let before = std::time::Instant::now();
+
+        let value = cache
+            .get_or_refresh(|| async { Ok::<_, &str>((1_u32, std::time::Duration::from_secs(u64::MAX))) })
+            .await
+            .expect("a huge TTL must not fail the fetch");
+
+        assert_eq!(value, 1);
+        let expires_at = cache.cache.read().await.as_ref().map(|entry| entry.expires_at);
+        assert!(
+            expires_at.is_some_and(|at| at <= before + MAX_TOKEN_TTL),
+            "value must be cached with a capped lifetime"
+        );
     }
 
     #[tokio::test]
