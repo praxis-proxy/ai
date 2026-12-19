@@ -85,6 +85,8 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
+    # Experimental native classifier, pinned by full revision in Cargo.toml.
+    "https://github.com/llm-d-incubation/llm-d-semantic-classifier",
     # Temporary: until v0.5.2 is published on crates.io
     "https://github.com/praxis-proxy/praxis",
     # Temporary: until a praxis-policy release carries routed credentials.

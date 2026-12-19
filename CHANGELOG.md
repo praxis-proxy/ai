@@ -38,6 +38,9 @@
   error formatting (#2429).
 - Stream file downloads from the Files API store instead of buffering the full
   content in memory (#2324).
+- Experimental in-process `semantic_classifier` producer with verified ModelCar
+  loading, bounded native inference, typed policy evidence, and reload reuse
+  behind the off-by-default `llmd-semantic-classifier` feature (#2405, #2437).
 
 ### Changed
 

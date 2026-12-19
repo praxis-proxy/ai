@@ -13,6 +13,8 @@ publish = false
 name = "praxis_ai_filters"
 
 [features]
+# Experimental in-process producer; omitted from standard and FIPS profiles.
+llmd-semantic-classifier = ["complexity-policy", "dep:llm-d-sc", "dep:tokenizers"]
 complexity-policy = ["experimental"]
 default = ["standard"]
 # Default-on filters that sit behind a gate so minimal builds can drop them.
@@ -116,6 +118,8 @@ praxis-main = ["praxis-ai-apis/praxis-main"]
 workspace = true
 
 [dependencies]
+llm-d-sc = { workspace = true, optional = true }
+tokenizers = { workspace = true, optional = true }
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
 aws-credential-types = { workspace = true, optional = true }

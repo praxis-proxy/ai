@@ -317,3 +317,37 @@ jobs:
       - name: Store API tests
         run: make test-store-features-test
 
+
+  test-embedded-classifier:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Rust
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        with:
+          cache-suffix: embedded-classifier-cargo
+      - name: Install protobuf build tool
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Install native lint component
+        run: rustup component add clippy
+      - name: Native producer and scheduler contracts
+        run: make test-embedded-classifier
+      - name: Verify pinned real-model fixture
+        run: python3 scripts/fetch-classifier-model.py target/classifier-model
+      - name: Real filter inference and resident reload
+        env:
+          RAYON_NUM_THREADS: "1"
+          EMBEDDED_CLASSIFIER_MODEL_DIR: ${{ github.workspace }}/target/classifier-model
+        run: cargo test --locked -p praxis-ai-filters --no-default-features --features llmd-semantic-classifier --lib real_model_filter_and_reload -- --ignored --nocapture
+      - name: Lint experimental native integration
+        run: cargo clippy --locked -p praxis-ai-filters --no-default-features --features llmd-semantic-classifier --all-targets -- -D warnings
+      - name: Published example with real native evidence and existing policy
+        env:
+          RAYON_NUM_THREADS: "1"
+          EMBEDDED_CLASSIFIER_MODEL_DIR: ${{ github.workspace }}/target/classifier-model
+        run: cargo test --locked -p praxis-tests-integration --no-default-features --features llmd-semantic-classifier embedded_classifier_example -- --ignored --nocapture

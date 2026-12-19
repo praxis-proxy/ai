@@ -16,7 +16,9 @@ This preview does not introduce a generic multi-signal configuration.
 See [the executable example](../../examples/configs/complexity-policy.yaml).
 Its publication overlay and classifier revisions are controlled fixtures.
 With no evidence producer installed, it returns an OpenAI-shaped 503; it does
-not simulate classification in production.
+not simulate classification in production. The optional
+[`llmd-semantic-classifier` producer](../guides/embedded-classifier.md) supplies
+real native evidence; see its separate executable example and release gates.
 
 Configure `model_selection` in `auto_route` mode using the generated
 [configuration reference](../filters/routing/model_selection.md#configuration),
@@ -59,10 +61,10 @@ embedded semantic_classifier (#2405; auto-route pipeline only)
 
 The embedded producer owns input extraction, completeness and correlation. It
 publishes `ComplexityEvidence` into request extensions before `model_selection`'s
-body hook and runs only in the auto-route pipeline. It also passes the caller
-budget resolved by the request runtime as `ClassificationRequestBudget`. Use
-`Unbounded` only after the runtime has
-established that the request has no deadline. The classifier's own timeout
+body hook. Install it only in the auto-route pipeline. The trusted request
+runtime supplies `ClassificationRequestBudget`; the native producer honors an
+earlier deadline without inventing a budget when it is absent. Use `Unbounded`
+only after the runtime has established that the request has no deadline. The classifier's own timeout
 does not establish the caller budget. Both handoffs must come from trusted
 runtime state. A producer or model initialization failure rejects the pipeline
 build.
@@ -169,8 +171,11 @@ Joined acceptance requires the embedded producer and request lifecycle,
 including early identity, zero classifier calls in respect-client mode, budget
 propagation, cancellation, and worker capacity. Deployment acceptance also
 requires the publication adapter and the actual authorization and serving path.
-Run the [classifier conformance cases](../../tests/integration/tests/suite/classifier_conformance.rs)
-against the embedded producer when it is integrated.
+The [native producer guide](../guides/embedded-classifier.md) lists the real-model
+filter, executor and joined HTTP/SSE example checks. The shared
+[classifier conformance vocabulary](../../tests/integration/tests/suite/classifier_conformance.rs)
+also describes failure cases; these do not replace deployment qualification of
+the trusted caller-budget, publication and authorization paths.
 
 Dependencies: [embedded classifier proposal #2405](https://github.com/praxis-proxy/ai/issues/2405),
 [embedding evaluation #2437](https://github.com/praxis-proxy/ai/issues/2437),
