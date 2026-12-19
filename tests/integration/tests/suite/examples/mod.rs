@@ -94,6 +94,8 @@ mod llmisvc_model_provider_resolver;
 mod mcp_broker;
 #[cfg(feature = "policy-engine")]
 mod mcp_broker_human_approval;
+#[cfg(feature = "policy-engine")]
+mod mcp_caller_bearer_discovery;
 #[cfg(all(feature = "openai-agentic-loop", feature = "openai-mcp-tools"))]
 mod mcp_kuadrant_gateway;
 #[cfg(all(feature = "model-catalog-filter", feature = "basic-auth-filter"))]

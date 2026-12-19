@@ -1,0 +1,35 @@
+# PPE policy for mcp-caller-bearer-discovery.yaml.
+#
+# A dedicated bearer-only route in front of the mcp broker: the identity/jwt
+# plugin authenticates only the caller's original `Authorization` bearer
+# against the resource audience every caller-scoped backend shares.
+# `on_error: fail` with `global.authentication` denies a missing, invalid, or
+# wrong-audience token with HTTP 401 before the broker runs any discovery or
+# cache lookup. The plugin verifies the token; it does not rewrite or remove
+# the `Authorization` header, so the mcp broker still has the caller's own
+# bearer to forward to a `discovery_auth: caller_bearer` server.
+#
+# This policy declares no `routes:`: it authenticates every request to the
+# gateway and makes no per-tool decision, so `require_protocol_metadata`
+# (which only applies to policies with MCP entity routes) has no effect here.
+plugins:
+  - name: caller-bearer
+    kind: identity/jwt
+    hooks: [identity.resolve]
+    mode: sequential
+    on_error: fail
+    config:
+      header: Authorization
+      trusted_issuers:
+        - issuer: "https://idp.example.com"
+          audiences: ["mcp-caller-discovery"]
+          algorithms: ["HS256"] # production: RS256 with a jwks_url decoding_key
+          decoding_key:
+            kind: secret
+            secret: "REPLACE-WITH-A-RANDOM-SHARED-SECRET"
+          leeway_seconds: 60
+      claim_mapper: standard
+
+global:
+  authentication:
+    - caller-bearer

@@ -60,6 +60,7 @@ for how these are authored and regenerated.
 | [llmd-ext-proc-routing.yaml](configs/llmd-ext-proc-routing.yaml) | A real llm-d EPP or test processor returns the selected endpoint in the trusted x-gateway-destination-endpoint header and envoy.lb metadata |
 | [llmisvc-model-provider-resolver.yaml](configs/llmisvc-model-provider-resolver.yaml) | Rewrites publisher-ID body `model` values to the short model name for LLMISvc / KServe routing; the routing header (default `X-Model`) is left unchanged so routing can still use the publisher ID |
 | [mcp-broker-human-approval.yaml](configs/mcp-broker-human-approval.yaml) | Holds a sensitive MCP tool behind the session broker until a person approves it out of band |
+| [mcp-caller-bearer-discovery.yaml](configs/mcp-caller-bearer-discovery.yaml) | An OAuth-protected backend can require the caller's own bearer for `tools/list` even though every caller sees the same tools, so a long-lived discovery credential never needs provisioning: OpenShift MCP, for example, can validate the same bearer its ingress policy already verifies |
 | [mcp-classifier-routing.yaml](configs/mcp-classifier-routing.yaml) | Routes MCP requests by body-derived method and tool name |
 | [mcp-session-broker.yaml](configs/mcp-session-broker.yaml) | MCP broker for stateful backends with runtime tool discovery |
 | [mcp-stateless-broker.yaml](configs/mcp-stateless-broker.yaml) | Configurable stateless MCP broker using the final MCP 2026-07-28 stateless profile |
