@@ -74,6 +74,12 @@
 
 ### Fixed
 
+- Carry the caller identity into every agent-loop round: `openai_mcp_connector`
+  and `anthropic_mcp_connector` now capture the trusted `forward_headers`
+  selection on the initial request and re-send it on every iterative-request-
+  router re-entry round, so a `policy` filter in the connector's `outbound_chain`
+  resolves the same caller on a round-two `tools/call` as on the initial
+  dispatch (#2393).
 - Preserve the opening Chat Completions text fragment when an upstream SSE
   stream starts with a UTF-8 byte order mark on Messages routes (#2480).
 - Allow multiple deferred request guardrails to screen a request in order (#2562).
