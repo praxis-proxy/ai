@@ -9168,13 +9168,24 @@ async fn response_body_session_releases_when_epp_closes_cleanly_during_response_
     assert!(matches!(outcome, ResponseBodyOutcome::Released));
 }
 
+/// Response frames reported to the Endpoint Picker.
+type ResponseBodyChunks = tokio::sync::Mutex<Vec<(Vec<u8>, bool)>>;
+
 #[tokio::test]
 async fn full_duplex_endpoint_picker_reuses_exchange_when_epp_replies_after_response_eos() {
-    type ResponseBodyChunks = std::sync::Arc<tokio::sync::Mutex<Vec<(Vec<u8>, bool)>>>;
+    exercise_full_duplex_endpoint_picker(StatusCode::OK).await;
+}
 
+#[tokio::test]
+async fn full_duplex_endpoint_picker_reports_bodyless_response_at_headers() {
+    exercise_full_duplex_endpoint_picker(StatusCode::NO_CONTENT).await;
+}
+
+/// Drive one request and its response through the same full-duplex processor.
+async fn exercise_full_duplex_endpoint_picker(status: StatusCode) {
     struct FullDuplexResponseHeaderProcessor {
         streams: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        response_body_chunks: ResponseBodyChunks,
+        response_body_chunks: std::sync::Arc<ResponseBodyChunks>,
         served_endpoint: std::sync::Arc<tokio::sync::Mutex<Option<String>>>,
     }
 
@@ -9353,33 +9364,13 @@ processing_mode:
         connection: std::sync::Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
     });
 
-    let action = filter.on_request(&mut ctx).await.unwrap();
-    assert!(
-        matches!(action, FilterAction::Continue),
-        "on_request should bootstrap full-duplex exchange"
-    );
-
-    let mut body = Some(Bytes::from_static(b"request chunk"));
-    let action = filter.on_request_body(&mut ctx, &mut body, false).await.unwrap();
-    assert!(
-        matches!(action, FilterAction::Continue),
-        "non-terminal request body chunk should be sent"
-    );
-
-    let mut eos_body = None;
-    let action = filter.on_request_body(&mut ctx, &mut eos_body, true).await.unwrap();
-    assert!(
-        matches!(action, FilterAction::Continue),
-        "request body EOS should drain request responses and keep exchange open"
-    );
-    assert!(
-        ctx.get_filter_state::<ExtProcState>()
-            .is_some_and(|state| state.request_phase_complete),
-        "request drain should leave exchange state ready for response headers"
-    );
+    drive_full_duplex_endpoint_picker_request(filter.as_ref(), &mut ctx).await;
 
     let mut resp = make_response();
-    resp.headers.insert(CONTENT_LENGTH, "24".parse().unwrap());
+    resp.status = status;
+    if status == StatusCode::OK {
+        resp.headers.insert(CONTENT_LENGTH, "24".parse().unwrap());
+    }
     ctx.response_header = Some(&mut resp);
     let action = filter.on_response(&mut ctx).await.unwrap();
     assert!(
@@ -9391,6 +9382,57 @@ processing_mode:
         1,
         "full-duplex request and response headers should use one Process stream"
     );
+    if status == StatusCode::NO_CONTENT {
+        assert_eq!(
+            *response_body_chunks.lock().await,
+            vec![(Vec::new(), true)],
+            "bodyless response headers must report exactly one terminal event"
+        );
+        assert!(
+            ctx.get_filter_state::<ExtProcState>()
+                .is_some_and(ExtProcState::is_released),
+            "response headers must finish the processor exchange"
+        );
+        return;
+    }
+    assert_streamed_endpoint_picker_response(filter.as_ref(), &mut ctx, &response_body_chunks, &served_endpoint).await;
+}
+
+/// Send request frames and check that the same exchange is ready for the response.
+async fn drive_full_duplex_endpoint_picker_request(filter: &dyn HttpFilter, ctx: &mut HttpFilterContext<'_>) {
+    let action = filter.on_request(ctx).await.unwrap();
+    assert!(
+        matches!(action, FilterAction::Continue),
+        "on_request should bootstrap full-duplex exchange"
+    );
+
+    let mut body = Some(Bytes::from_static(b"request chunk"));
+    let action = filter.on_request_body(ctx, &mut body, false).await.unwrap();
+    assert!(
+        matches!(action, FilterAction::Continue),
+        "non-terminal request body chunk should be sent"
+    );
+
+    let mut eos_body = None;
+    let action = filter.on_request_body(ctx, &mut eos_body, true).await.unwrap();
+    assert!(
+        matches!(action, FilterAction::Continue),
+        "request body EOS should drain request responses and keep exchange open"
+    );
+    assert!(
+        ctx.get_filter_state::<ExtProcState>()
+            .is_some_and(|state| state.request_phase_complete),
+        "request drain should leave exchange state ready for response headers"
+    );
+}
+
+/// Check streaming delivery, unchanged downstream bytes and reported endpoint metadata.
+async fn assert_streamed_endpoint_picker_response(
+    filter: &dyn HttpFilter,
+    ctx: &mut HttpFilterContext<'_>,
+    response_body_chunks: &ResponseBodyChunks,
+    served_endpoint: &tokio::sync::Mutex<Option<String>>,
+) {
     assert_eq!(
         ctx.response_header.as_ref().unwrap().headers.get(CONTENT_LENGTH),
         Some(&"24".parse().unwrap()),
@@ -9399,7 +9441,7 @@ processing_mode:
 
     let mut first_response_chunk = Some(Bytes::from_static(b"first token"));
     let action = filter
-        .on_response_body(&mut ctx, &mut first_response_chunk, false)
+        .on_response_body(ctx, &mut first_response_chunk, false)
         .await
         .unwrap();
     assert!(matches!(action, FilterAction::Continue));
@@ -9421,10 +9463,7 @@ processing_mode:
         "the first chunk must be reported on its own, not held until EOS"
     );
     let mut response_eos = Some(Bytes::from_static(b"second token"));
-    let action = filter
-        .on_response_body(&mut ctx, &mut response_eos, true)
-        .await
-        .unwrap();
+    let action = filter.on_response_body(ctx, &mut response_eos, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
         response_eos,
