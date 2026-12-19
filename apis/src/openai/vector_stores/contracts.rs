@@ -1193,6 +1193,10 @@ pub(crate) struct VectorStoreObject {
     created_at: i64,
     /// The name of the vector store.
     name: String,
+    /// Description supplied when the store was created.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    description: Option<String>,
     /// The total number of bytes used by the files in the vector store.
     #[schema(schema_with = integer_schema)]
     usage_bytes: u64,
@@ -1234,6 +1238,7 @@ impl VectorStoreObject {
             object: "vector_store",
             created_at,
             name: name.into(),
+            description: None,
             usage_bytes,
             file_counts,
             status,
@@ -1242,6 +1247,13 @@ impl VectorStoreObject {
             last_active_at: None,
             metadata: Metadata::null(),
         }
+    }
+
+    /// Include the description supplied at creation.
+    #[must_use]
+    pub(crate) fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
     }
 
     /// Set the expiration policy.
@@ -1942,11 +1954,13 @@ mod tests {
     fn store_full_golden() {
         let metadata = Metadata::new(BTreeMap::from([("k".to_owned(), "v".to_owned())]));
         let full = store("vs_1")
+            .with_description("Support articles")
             .with_expires_after(VectorStoreExpirationAfter::new(7))
             .with_expires_at(1_700_600_000)
             .with_last_active_at(1_700_000_100)
             .with_metadata(metadata);
         let value = serde_json::to_value(full).unwrap();
+        assert_eq!(value["description"], "Support articles");
         assert_eq!(value["expires_after"], json!({"anchor": "last_active_at", "days": 7}));
         assert_eq!(value["expires_at"], 1_700_600_000);
         assert_eq!(value["last_active_at"], 1_700_000_100);

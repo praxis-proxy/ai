@@ -321,6 +321,26 @@ const VECTOR_STORES_RUNTIME_CHECKS: &[RuntimeVerificationCheck] = &[
 
 /// Evidence-backed discrepancies for Vector Stores operations.
 const VECTOR_STORES_CONTRACT_EXCEPTIONS: &[ContractException] = &[
+    vector_store_description_exception(
+        "GET",
+        "/vector_stores",
+        "responses.200.content.application/json.schema.properties.data.items.properties.added",
+    ),
+    vector_store_description_exception(
+        "POST",
+        "/vector_stores",
+        "responses.200.content.application/json.schema.properties.added",
+    ),
+    vector_store_description_exception(
+        "GET",
+        "/vector_stores/{vector_store_id}",
+        "responses.200.content.application/json.schema.properties.added",
+    ),
+    vector_store_description_exception(
+        "POST",
+        "/vector_stores/{vector_store_id}",
+        "responses.200.content.application/json.schema.properties.added",
+    ),
     ContractException {
         kind: super::model::ContractDriftKind::Request,
         method: Some("POST"),
@@ -354,6 +374,22 @@ const VECTOR_STORES_CONTRACT_EXCEPTIONS: &[ContractException] = &[
         evidence: "docs/conformance/specs/openai-openapi.yaml: VectorStoreSearchResultsPage.search_query items declare `type: string, minItems: 1`",
     },
 ];
+
+/// The store response conformance test checks that `description` is the only added property.
+const fn vector_store_description_exception(
+    method: &'static str,
+    path: &'static str,
+    detail: &'static str,
+) -> ContractException {
+    ContractException {
+        kind: super::model::ContractDriftKind::Response,
+        method: Some(method),
+        path: Some(path),
+        detail,
+        rationale: "The pinned VectorStoreObject schema omits description. Praxis declares it as an optional string on the shared response object to match the upstream examples.",
+        evidence: "docs/conformance/specs/openai-openapi.yaml includes description in CreateVectorStoreRequest and in the listVectorStores, createVectorStore and modifyVectorStore response examples.",
+    }
+}
 
 /// Evidence-backed discrepancies for Responses operations.
 const RESPONSES_CONTRACT_EXCEPTIONS: &[ContractException] = &[
