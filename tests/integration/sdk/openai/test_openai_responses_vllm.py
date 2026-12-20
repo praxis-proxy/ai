@@ -12142,15 +12142,13 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
     config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
     for endpoint in ("127.0.0.1:3001", "127.0.0.1:8001"):
         config = config.replace(endpoint, f"127.0.0.1:{backend.server_port}")
-    config_dir = tmp_path / "config"
-    config_dir.mkdir()
-    config_path = config_dir / "proxy.yaml"
-    config_path.write_text(config)
+    config_path = _persist_config(config)
+    request.addfinalizer(lambda: os.unlink(config_path))
     log_path = tmp_path / "proxy.log"
     binary = str(Path(_find_binary()).resolve())
     with log_path.open("w") as log:
         proc = subprocess.Popen(
-            [binary, "-c", str(config_path)],
+            [binary, "-c", config_path],
             cwd=tmp_path, stdout=log, stderr=subprocess.STDOUT,
         )
         try:
