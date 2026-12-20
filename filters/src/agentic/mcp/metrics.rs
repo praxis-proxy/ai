@@ -57,7 +57,8 @@ pub const METRIC_MCP_REQUESTS_TOTAL: &str = "praxis_mcp_requests_total";
 /// metric.
 pub const METRIC_MCP_TOOL_CALLS_TOTAL: &str = "praxis_mcp_tool_calls_total";
 
-/// Time from request processing to response headers for tool calls (seconds), histogram.
+/// Time from request processing to response headers for tool calls (seconds).
+/// The default Praxis recorder exports these observations as a Prometheus summary.
 pub const METRIC_MCP_TOOL_CALL_DURATION: &str = "praxis_mcp_tool_call_duration_seconds";
 
 /// Requests rejected by the MCP filter (invalid params, header mismatch, etc.).
@@ -78,7 +79,7 @@ pub(crate) struct McpMetricsState {
     ///
     /// Uses [`std::time::Instant`] instead of wall-clock time so that
     /// system-clock adjustments never produce negative or inflated
-    /// histogram values.
+    /// duration values.
     pub start: std::time::Instant,
     /// Tool name extracted from the JSON-RPC `params.name` field.
     pub tool_name: String,

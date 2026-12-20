@@ -230,10 +230,23 @@ impl HttpFilter for McpFilter {
     }
 
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        // Skip informational responses (1xx except 101 Switching Protocols)
+        // so metrics record only the final HTTP outcome. Without this guard,
+        // an upstream that sends 103 Early Hints before its final response
+        // would increment both "ok" and "error" and record two latency samples.
+        if ctx.response_header.as_ref().is_some_and(|header| {
+            header.status.is_informational()
+                && header.status != http::StatusCode::SWITCHING_PROTOCOLS
+        }) {
+            return Ok(FilterAction::Continue);
+        }
+
         // Only record duration for tool calls that stored metrics state.
         // Uses filter_state (per-instance) so two MCP filters in the same
         // pipeline each track their own tool call independently.
-        if let Some(state) = ctx.get_filter_state::<McpMetricsState>() {
+        // remove_filter_state consumes the state so a second on_response
+        // invocation (after the 1xx guard above) cannot double-count.
+        if let Some(state) = ctx.remove_filter_state::<McpMetricsState>() {
             let duration_seconds = state.start.elapsed().as_secs_f64();
 
             let tool = &state.tool_name;
