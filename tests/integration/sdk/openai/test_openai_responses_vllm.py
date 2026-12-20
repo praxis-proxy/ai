@@ -12142,10 +12142,8 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
     config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
     for endpoint in ("127.0.0.1:3001", "127.0.0.1:8001"):
         config = config.replace(endpoint, f"127.0.0.1:{backend.server_port}")
-    config_dir = tmp_path / "config"
-    config_dir.mkdir()
-    config_path = config_dir / "proxy.yaml"
-    config_path.write_text(config)
+    config_path = _persist_config(config)
+    request.addfinalizer(lambda: os.unlink(config_path))
     log_path = tmp_path / "proxy.log"
     binary = str(Path(_find_binary()).resolve())
     with log_path.open("w") as log:
@@ -12209,6 +12207,34 @@ def test_file_search_nullable_filters(file_search_filters_env, filter_fields, st
             f"{search['path']}: each search must preserve the query and rewrite policy; "
             "null or omitted filters must be absent, and structured filters must remain unchanged"
         )
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize("uid", [0, 1000], ids=["root", "non-root"])
+def test_file_search_filters_fixture_inherits_root_override(tmp_path, monkeypatch, request, uid):
+    """Check the actual fixture's launch config without needing a root process."""
+    monkeypatch.setattr(os, "geteuid", lambda: uid)
+    monkeypatch.setattr(sys.modules[__name__], "_find_binary", lambda: "praxis-ai")
+    monkeypatch.setattr(sys.modules[__name__], "_wait_for_proxy", lambda *args: None)
+    configs = []
+
+    def launch_proxy(argv, **kwargs):
+        config_path = Path(argv[2])
+        configs.append(config_path)
+        config = config_path.read_text()
+        if uid == 0:
+            assert config.count("allow_root: true") == 1, config
+        else:
+            assert "allow_root:" not in config, config
+        return Mock()
+
+    monkeypatch.setattr(subprocess, "Popen", launch_proxy)
+    fixture = file_search_filters_env.__wrapped__(tmp_path, request, False, False)
+    try:
+        next(fixture)
+    finally:
+        fixture.close()
+    assert len(configs) == 1
 
 
 @pytest.fixture(scope="session")
