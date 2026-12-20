@@ -244,14 +244,14 @@ def _enable_response_store_compression(config: str) -> str:
     )
 
 
-def _persist_config(config: str) -> str:
-    """Write a generated Praxis config to a temp file and return its path.
+def _allow_root_when_needed(config: str) -> str:
+    """Return ``config`` with ``insecure_options.allow_root`` injected when root.
 
     When the harness runs as root — as it does on the ephemeral EC2 GPU runner
     used by the nightly/label-triggered full suite — Praxis refuses to start
-    unless ``insecure_options.allow_root`` is set. Inject it here so every config
-    writer inherits the override in one place; non-root local and CPU CI runs are
-    left byte-for-byte unchanged.
+    unless ``insecure_options.allow_root`` is set. Apply this to every config
+    handed to a spawned Praxis so the override lives in one place; non-root
+    local and CPU CI runs are left byte-for-byte unchanged.
     """
     if os.geteuid() == 0 and "allow_root:" not in config:
         block = "\ninsecure_options:\n"
@@ -262,10 +262,14 @@ def _persist_config(config: str) -> str:
             config = "insecure_options:\n  allow_root: true\n" + config[len("insecure_options:\n") :]
         else:
             config = config.rstrip("\n") + override
+    return config
 
+
+def _persist_config(config: str) -> str:
+    """Write a generated Praxis config to a temp file and return its path."""
     fd, path = tempfile.mkstemp(suffix=".yaml")
     with os.fdopen(fd, "w") as handle:
-        handle.write(config)
+        handle.write(_allow_root_when_needed(config))
     return path
 
 
@@ -12145,7 +12149,7 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
     config_dir = tmp_path / "config"
     config_dir.mkdir()
     config_path = config_dir / "proxy.yaml"
-    config_path.write_text(config)
+    config_path.write_text(_allow_root_when_needed(config))
     log_path = tmp_path / "proxy.log"
     binary = str(Path(_find_binary()).resolve())
     with log_path.open("w") as log:
@@ -12209,6 +12213,35 @@ def test_file_search_nullable_filters(file_search_filters_env, filter_fields, st
             f"{search['path']}: each search must preserve the query and rewrite policy; "
             "null or omitted filters must be absent, and structured filters must remain unchanged"
         )
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize("uid", [0, 1000], ids=["root", "non-root"])
+def test_file_search_fixture_inherits_root_override(tmp_path, monkeypatch, request, uid):
+    """Check the file-search fixture's launch config without needing a root process."""
+    monkeypatch.setattr(os, "geteuid", lambda: uid)
+    monkeypatch.setattr(sys.modules[__name__], "_find_binary", lambda: "praxis-ai")
+    monkeypatch.setattr(sys.modules[__name__], "_wait_for_proxy", lambda *args: None)
+    configs = []
+
+    def launch_proxy(argv, **kwargs):
+        config_path = Path(argv[2])
+        configs.append(config_path)
+        config = config_path.read_text()
+        if uid == 0:
+            assert config.count("allow_root: true") == 1, config
+        else:
+            assert "allow_root:" not in config, config
+        return Mock()
+
+    monkeypatch.setattr(subprocess, "Popen", launch_proxy)
+    fixture = file_search_filters_env.__wrapped__(
+        tmp_path, request, stream=False, native_call=False
+    )
+    try:
+        next(fixture)
+    finally:
+        fixture.close()
 
 
 @pytest.fixture(scope="session")
