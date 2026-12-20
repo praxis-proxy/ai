@@ -13441,13 +13441,14 @@ def nullable_function_tool_env(tmp_path_factory, request):
                 content_type = "application/json"
             elif body.get("stream"):
                 chunks = [
-                    {**completion, "object": "chat.completion.chunk", "choices": [{
+                    {**completion, "object": "chat.completion.chunk", "usage": None, "choices": [{
                         "index": 0, "delta": {"role": "assistant", "content": "Hello"},
                         "finish_reason": None,
                     }]},
-                    {**completion, "object": "chat.completion.chunk", "choices": [{
+                    {**completion, "object": "chat.completion.chunk", "usage": None, "choices": [{
                         "index": 0, "delta": {}, "finish_reason": "stop",
                     }]},
+                    {**completion, "object": "chat.completion.chunk", "choices": []},
                 ]
                 payload = ("".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
                            + "data: [DONE]\n\n").encode()
