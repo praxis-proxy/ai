@@ -1,0 +1,130 @@
+{
+  "version": 1,
+  "scenario_id": "vertex/json-schema-wire-fields",
+  "protocol": "openai_chat_completions",
+  "provenance": {
+    "kind": "synthetic",
+    "provider": "synthetic",
+    "model": "synthetic-vertex-model",
+    "source_id": "controlled-vertex-json-schema-wire-fields"
+  },
+  "normalization": {
+    "version": 1,
+    "linked_ids": {}
+  },
+  "turns": [
+    {
+      "name": "nullable-schema-in-output-and-tool",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": ["application/json"]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "model": "synthetic-vertex-model",
+              "messages": [{"role": "user", "content": "Return a nullable label."}],
+              "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                  "name": "result",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "label": {"type": ["string", "null"]},
+                      "choice": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+                    }
+                  }
+                }
+              },
+              "tools": [{
+                "type": "function",
+                "function": {
+                  "name": "lookup",
+                  "description": "Look up a nullable value.",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {"value": {"type": ["string", "null"]}}
+                  }
+                }
+              }]
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {"content-type": ["application/json"]},
+          "body": {
+            "kind": "json",
+            "value": {
+              "id": "resp-json-schema",
+              "object": "chat.completion",
+              "created": 0,
+              "model": "synthetic-vertex-model",
+              "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "{\"label\":null}", "refusal": null},
+                "finish_reason": "stop",
+                "logprobs": null
+              }]
+            }
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/projects/my-gcp-project/locations/us-central1/publishers/google/models/synthetic-vertex-model:generateContent",
+          "headers": {"content-type": ["application/json"]},
+          "body": {
+            "kind": "json",
+            "value": {
+              "contents": [{"role": "user", "parts": [{"text": "Return a nullable label."}]}],
+              "generationConfig": {
+                "responseFormat": [{
+                  "text": {
+                    "mimeType": "APPLICATION_JSON",
+                    "schema": {
+                      "type": "object",
+                      "properties": {
+                        "label": {"type": ["string", "null"]},
+                        "choice": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+                      }
+                    }
+                  }
+                }]
+              },
+              "tools": [{
+                "functionDeclarations": [{
+                  "name": "lookup",
+                  "description": "Look up a nullable value.",
+                  "parametersJsonSchema": {
+                    "type": "object",
+                    "properties": {"value": {"type": ["string", "null"]}}
+                  }
+                }]
+              }]
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {"content-type": ["application/json"]},
+          "body": {
+            "kind": "json",
+            "value": {
+              "responseId": "resp-json-schema",
+              "candidates": [{
+                "content": {"parts": [{"text": "{\"label\":null}"}]},
+                "finishReason": "STOP"
+              }]
+            }
+          }
+        }
+      }
+    }
+  ]
+}

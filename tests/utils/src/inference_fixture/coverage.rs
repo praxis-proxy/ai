@@ -1321,6 +1321,7 @@ mod tests {
                 vec!["openai_chat_completions_to_azureai_chat_completions"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
+                vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["chat_completions_to_bedrock_converse"],
@@ -1502,11 +1503,12 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 130, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 99, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 104, "manifest recording inventory count");
+        assert_eq!(report.features_total, 131, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 100, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 105, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1607,11 +1609,12 @@ mod tests {
                 "vertex/cached-usage",
                 "vertex/fallback-response-id",
                 "vertex/invalid-content",
+                "vertex/json-schema-wire-fields",
                 "vertex/no-argument-tool-call",
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 130, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 131, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -2019,6 +2022,10 @@ mod tests {
                 (
                     &"vertex.gemini.request.strict_json_schema".to_owned(),
                     &vec!["vertex/invalid-content".to_owned()]
+                ),
+                (
+                    &"vertex.gemini.request.json_schema_fields".to_owned(),
+                    &vec!["vertex/json-schema-wire-fields".to_owned()]
                 ),
                 (
                     &"bedrock.converse.request.invalid_content".to_owned(),

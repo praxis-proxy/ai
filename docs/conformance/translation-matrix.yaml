@@ -620,33 +620,32 @@ surfaces:
       function-tools:
         status: translated-lossy
         note: >-
-          parameters JSON Schema is copied verbatim with no conversion to
-          Gemini's OpenAPI subset, so unsupported keywords reach Vertex
-          unchanged and fail upstream rather than at the edge. function.strict
-          true is rejected 400.
-        evidence: apis/src/vertex/gemini/request.rs:1005-1060
+          Parameters are sent through Vertex's parametersJsonSchema field, so
+          JSON Schema unions and composition keywords retain their client shape.
+          function.strict true is rejected 400.
+        evidence: apis/src/vertex/gemini/request.rs:1040-1044; apis/src/vertex/gemini/request.rs:1060-1062; apis/src/vertex/gemini/request.rs:1064-1075
       tool-choice:
         status: translated
-        evidence: apis/src/vertex/gemini/request.rs:1072-1101
+        evidence: apis/src/vertex/gemini/request.rs:1106-1135
       parallel-tool-calls:
         status: rejected
         note: Only the default true is accepted and discarded; false is rejected 400.
         evidence: apis/src/vertex/gemini/request.rs:119-127
       hosted-tools:
         status: rejected
-        evidence: apis/src/vertex/gemini/request.rs:1016-1019
+        evidence: apis/src/vertex/gemini/request.rs:1040-1044
       structured-output:
         status: dropped
         blocker: https://github.com/praxis-proxy/ai/issues/1754
         note: >-
-          Maps json_schema.schema to responseSchema. Requests with
+          Maps json_schema.schema to responseFormat[].text.schema. Requests with
           json_schema.strict set to true are rejected with HTTP 400 because
           the translator cannot preserve strictness. The administrator can opt in
           with allow_lossy_features: [strict_json_schema]. Malformed strict
-          values are rejected even with the opt-in. The cell is dropped because
-          name and description are silently omitted. Some JSON Schema shapes, such as
-          nullable type unions, are incompatible with Vertex responseSchema.
-        evidence: apis/src/vertex/gemini/request.rs:148-172
+          values are rejected even with the opt-in. JSON Schema is preserved
+          through Vertex's dedicated schema field. The cell is dropped because
+          json_schema.name and description are omitted.
+        evidence: apis/src/vertex/gemini/request.rs:148-172; apis/src/vertex/gemini/request.rs:971-1011
       streaming:
         status: translated
         evidence: apis/src/vertex/gemini/response.rs:622-649; apis/src/vertex/gemini/response.rs:762-804; apis/src/vertex/gemini/mod.rs:405-455

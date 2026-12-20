@@ -70,6 +70,24 @@ fn translate_non_streaming(response_body: &str) -> serde_json::Value {
     serde_json::from_str(&parse_body(&raw)).expect("response should be valid JSON")
 }
 
+fn forward_request_and_capture(request: &serde_json::Value) -> serde_json::Value {
+    let backend =
+        start_capturing_backend(r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#);
+    let proxy_port = free_port();
+    let config = load_example_config(
+        "vertex/chat-completions-to-gemini.yaml",
+        proxy_port,
+        HashMap::from([("127.0.0.1:3000", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", &request.to_string()));
+
+    assert_eq!(parse_status(&raw), 200, "request should reach the capturing backend");
+    let forwarded = serde_json::from_str(&backend.body()).expect("captured backend body should be JSON");
+    drop(proxy);
+    forwarded
+}
+
 // -----------------------------------------------------------------------------
 // Non-streaming
 // -----------------------------------------------------------------------------
@@ -128,6 +146,76 @@ fn vertex_gemini_non_streaming_translates_response() {
     );
 
     drop(proxy);
+}
+
+#[test]
+fn vertex_gemini_structured_output_schema_uses_json_schema_wire_field() {
+    let request = serde_json::json!({
+        "model": "gemini-2.0-flash",
+        "messages": [{"role": "user", "content": "Return a result."}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": ["string", "null"]},
+                        "values": {"type": "array", "items": {"type": ["integer", "null"]}},
+                        "choice": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+                    }
+                }
+            }
+        }
+    });
+    let forwarded = forward_request_and_capture(&request);
+
+    assert_eq!(
+        forwarded["generationConfig"]["responseFormat"][0]["text"]["mimeType"],
+        "APPLICATION_JSON"
+    );
+    assert_eq!(
+        forwarded["generationConfig"]["responseFormat"][0]["text"]["schema"]["properties"]["label"]["type"],
+        serde_json::json!(["string", "null"])
+    );
+    assert_eq!(
+        forwarded["generationConfig"]["responseFormat"][0]["text"]["schema"]["properties"]["choice"]["anyOf"],
+        serde_json::json!([{"type": "string"}, {"type": "integer"}])
+    );
+}
+
+#[test]
+fn vertex_gemini_tool_schema_uses_json_schema_wire_field() {
+    let request = serde_json::json!({
+        "model": "gemini-2.0-flash",
+        "messages": [{"role": "user", "content": "Look up the value."}],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "value": {"type": ["string", "null"]},
+                        "choice": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+                    }
+                }
+            }
+        }]
+    });
+    let forwarded = forward_request_and_capture(&request);
+
+    assert_eq!(
+        forwarded["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["type"],
+        "object"
+    );
+    assert_eq!(
+        forwarded["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["properties"]["value"]["type"],
+        serde_json::json!(["string", "null"])
+    );
+    assert_eq!(
+        forwarded["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["properties"]["choice"]["anyOf"],
+        serde_json::json!([{"type": "string"}, {"type": "integer"}])
+    );
 }
 
 #[test]
