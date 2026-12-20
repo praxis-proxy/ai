@@ -305,6 +305,10 @@ impl praxis_filter::HttpFilter for AzureAdFilter {
         "azure_ad"
     }
 
+    fn injects_upstream_credential(&self) -> bool {
+        true
+    }
+
     fn request_body_access(&self) -> praxis_filter::BodyAccess {
         praxis_filter::BodyAccess::None
     }

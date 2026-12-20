@@ -23,7 +23,7 @@ use self::config::{AnthropicMessagesToChatCompletionsStreamConfig, build_config}
 use crate::{
     anthropic::{
         messages_to_chat_completions::client_stop_sequences,
-        wire::{ContentBlock, MessageDeltaUsage, MessageUsage, non_cached_input_tokens},
+        wire::{CacheTokens, ContentBlock, MessageDeltaUsage, MessageUsage, non_cached_input_tokens},
     },
     is_event_stream_content_type,
 };
@@ -412,10 +412,10 @@ struct StreamState {
     output_tokens: u64,
     /// Most recently reported prompt token count.
     input_tokens: Option<u64>,
-    /// Most recently reported cached prompt token count.
-    cache_read_tokens: Option<u64>,
-    /// Cached prompt token count emitted in the opening `message_start`.
-    start_cache_read_tokens: Option<u64>,
+    /// Most recently reported prompt-cache read and write counts.
+    cache: CacheTokens,
+    /// Prompt-cache counts emitted in the opening `message_start`.
+    start_cache: CacheTokens,
 }
 
 /// Seed or access instance state in direct-hook tests.
@@ -821,7 +821,7 @@ fn reject_untranslatable_choice(state: &mut StreamState, choice: &Value, output:
 
 /// Retain typed token usage from a chunk.
 ///
-/// Each usage object replaces the input-side counts as a unit: a cache-read
+/// Each usage object replaces the input-side counts as a unit: a cache
 /// detail is only retained alongside the prompt count it arrived with, so a
 /// later usage object without `prompt_tokens_details` resets the cache count
 /// instead of mixing chunks' counts.
@@ -832,10 +832,7 @@ fn extract_usage_tokens(state: &mut StreamState, chunk: &Value) {
         }
         if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
             state.input_tokens = Some(pt);
-            state.cache_read_tokens = usage
-                .get("prompt_tokens_details")
-                .and_then(|d| d.get("cached_tokens"))
-                .and_then(Value::as_u64);
+            state.cache = CacheTokens::from_usage(usage);
         }
     }
 }
@@ -864,7 +861,7 @@ fn emit_message_start(state: &mut StreamState, chunk: &Value, output: &mut Vec<u
             }
         }),
     );
-    state.start_cache_read_tokens = state.cache_read_tokens;
+    state.start_cache = state.cache;
     state.progress = StreamProgress::Started;
 }
 
@@ -1231,19 +1228,12 @@ fn emit_message_delta(state: &StreamState, output: &mut Vec<u8>) {
 /// Build terminal delta usage from the retained typed counts.
 ///
 /// A cache count cleared by the final usage object is emitted as an explicit
-/// zero rather than null: SDK accumulation treats an omitted delta count as
-/// "the `message_start` value survives", so null would leave the opening
-/// event's stale cache count in the client's final message.
+/// zero rather than null (see [`CacheTokens::zero_cleared`]).
 fn collect_delta_usage(state: &StreamState) -> MessageDeltaUsage {
-    let cache_read = match state.cache_read_tokens {
-        Some(cached) => Some(cached),
-        None => state.start_cache_read_tokens.map(|_| 0),
-    };
-
     MessageDeltaUsage::new(
         state.output_tokens,
-        non_cached_input_tokens(state.input_tokens, state.cache_read_tokens),
-        cache_read,
+        non_cached_input_tokens(state.input_tokens, state.cache),
+        state.cache.zero_cleared(state.start_cache),
     )
 }
 
@@ -1259,9 +1249,9 @@ fn collect_delta_usage(state: &StreamState) -> MessageDeltaUsage {
 /// authoritative output count arrives in the final `message_delta` usage.
 fn message_start_usage(state: &StreamState) -> MessageUsage {
     MessageUsage::new(
-        non_cached_input_tokens(state.input_tokens, state.cache_read_tokens).unwrap_or(0),
+        non_cached_input_tokens(state.input_tokens, state.cache).unwrap_or(0),
         0,
-        state.cache_read_tokens,
+        state.cache,
     )
 }
 
@@ -2537,6 +2527,57 @@ mod tests {
             "input_tokens should exclude cached (100 - 80)",
         );
         assert_u64_field(usage, "cache_read_input_tokens", 80, "message_delta usage");
+    }
+
+    #[tokio::test]
+    async fn cache_write_tokens_map_to_cache_creation_on_start_and_delta() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":0,\"prompt_tokens_details\":{\"cached_tokens\":60,\"cache_write_tokens\":30}}}\n\n";
+        let mut body1 = Some(Bytes::from(chunk1));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
+
+        let out1 = String::from_utf8(body1.unwrap().to_vec()).unwrap();
+        let start = event_data(&out1, "message_start");
+        let start_usage = start.pointer("/message/usage").unwrap();
+        assert_u64_field(start_usage, "input_tokens", 10, "message_start usage");
+        assert_u64_field(start_usage, "cache_read_input_tokens", 60, "message_start usage");
+        assert_u64_field(start_usage, "cache_creation_input_tokens", 30, "message_start usage");
+
+        let chunk2 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":60,\"cache_write_tokens\":30}}}\n\n";
+        let mut body2 = Some(Bytes::from(chunk2));
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
+        let mut body3 = Some(Bytes::from("data: [DONE]\n\n"));
+        drop(filter.on_response_body(&mut ctx, &mut body3, false).await.unwrap());
+
+        let out3 = String::from_utf8(body3.unwrap().to_vec()).unwrap();
+        let delta = event_data(&out3, "message_delta");
+        let usage = delta.get("usage").unwrap();
+        assert_u64_field(usage, "input_tokens", 10, "message_delta usage");
+        assert_u64_field(usage, "cache_read_input_tokens", 60, "message_delta usage");
+        assert_u64_field(usage, "cache_creation_input_tokens", 30, "message_delta usage");
+    }
+
+    #[tokio::test]
+    async fn cleared_cache_write_count_is_zeroed_in_delta() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":0,\"prompt_tokens_details\":{\"cache_write_tokens\":5}}}\n\n";
+        let mut body1 = Some(Bytes::from(chunk1));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
+
+        let chunk2 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":2}}\n\n";
+        let mut body2 = Some(Bytes::from(chunk2));
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
+        let mut body3 = Some(Bytes::from("data: [DONE]\n\n"));
+        drop(filter.on_response_body(&mut ctx, &mut body3, false).await.unwrap());
+
+        let out3 = String::from_utf8(body3.unwrap().to_vec()).unwrap();
+        let delta = event_data(&out3, "message_delta");
+        let usage = delta.get("usage").unwrap();
+        assert_u64_field(usage, "input_tokens", 20, "message_delta usage");
+        assert_u64_field(usage, "cache_creation_input_tokens", 0, "stale start count is cleared");
+        assert_null_fields(usage, &["cache_read_input_tokens"], "never reported");
     }
 
     #[tokio::test]
