@@ -52,9 +52,6 @@ CI enforces reviewability on every PR:
   repository. Drafts are excluded. When a PR takes its author over the limit,
   the Praxis bot fails its limit check. Once the count is back to three or
   fewer, edit or update the waiting PR to refresh the check.
-- Non-empty **Why**, **What**, and **How** sections, plus a related issue.
-  Follow the shared [PR conventions], including the guidance for new filter
-  parameters.
 - Maintainer review starts only after all required CI checks pass. A maintainer
   assignment signals that review has started; contributors should wait for CI
   to be green before requesting or expecting that assignment.
