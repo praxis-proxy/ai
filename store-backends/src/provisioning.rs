@@ -275,16 +275,16 @@ mod sqlite {
             } else {
                 super::pool_fingerprint(cfg.pool.as_ref())
             };
-            // Fold conversations/items so coalesce can share ASCII case-only
-            // spellings. Keep responses_table exact so standalone private
-            // Responses listeners that differ only by responses table case keep
-            // independent pools; combined configs lowercase responses via
-            // discovery before this key is computed.
+            // Keep responses/conversations spellings exact so standalone private
+            // listeners that differ only by table case keep independent pools.
+            // Combined configs lowercase conversations/items in plan::combined_config
+            // before this key is computed; Folded identity compares fold in
+            // filter_identity_match.
             let key = format!(
                 "sqlite\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
                 url,
                 cfg.responses_table,
-                cfg.conversations_table.to_ascii_lowercase(),
+                cfg.conversations_table,
                 cfg.items_table.as_deref().unwrap_or("").to_ascii_lowercase(),
                 pool,
                 super::compression_fingerprint(cfg.compression.as_ref()),
@@ -868,35 +868,47 @@ mod tests {
         }
     }
 
+    fn sqlite_table_case_fixture(responses: &str, conversations: &str, items: &str) -> serde_json::Value {
+        json!({
+            "database_url": "sqlite::memory:",
+            "responses_table": responses,
+            "conversations_table": conversations,
+            "items_table": items,
+        })
+    }
+
     #[test]
-    fn sqlite_effective_key_folds_conversations_and_items_case_only() {
+    fn sqlite_effective_key_folds_items_table_case_only() {
         let factory = SqliteBackendFactory;
-        let lower = json!({
-            "database_url": "sqlite::memory:",
-            "responses_table": "responses",
-            "conversations_table": "conversations",
-            "items_table": "items",
-        });
-        let mixed_conv_items = json!({
-            "database_url": "sqlite::memory:",
-            "responses_table": "responses",
-            "conversations_table": "CONVERSATIONS",
-            "items_table": "Items",
-        });
+        let lower = sqlite_table_case_fixture("responses", "conversations", "items");
+        let mixed_items = sqlite_table_case_fixture("responses", "conversations", "Items");
         assert_eq!(
             factory.effective_key(&lower).expect("lower key"),
-            factory.effective_key(&mixed_conv_items).expect("mixed conv/items key"),
-            "ASCII case-only conversations/items spellings must share one SQLite identity"
+            factory.effective_key(&mixed_items).expect("mixed items key"),
+            "ASCII case-only items_table spellings must share one SQLite identity"
         );
-        let mixed_responses = json!({
-            "database_url": "sqlite::memory:",
-            "responses_table": "Responses",
-            "conversations_table": "conversations",
-            "items_table": "items",
-        });
+    }
+
+    #[test]
+    fn sqlite_effective_key_keeps_conversations_table_case() {
+        let factory = SqliteBackendFactory;
+        let lower = sqlite_table_case_fixture("responses", "conversations", "items");
+        let mixed = sqlite_table_case_fixture("responses", "CONVERSATIONS", "items");
         assert_ne!(
             factory.effective_key(&lower).expect("lower key"),
-            factory.effective_key(&mixed_responses).expect("mixed responses key"),
+            factory.effective_key(&mixed).expect("mixed conversations key"),
+            "standalone conversations_table case must keep distinct private pool identities"
+        );
+    }
+
+    #[test]
+    fn sqlite_effective_key_keeps_responses_table_case() {
+        let factory = SqliteBackendFactory;
+        let lower = sqlite_table_case_fixture("responses", "conversations", "items");
+        let mixed = sqlite_table_case_fixture("Responses", "conversations", "items");
+        assert_ne!(
+            factory.effective_key(&lower).expect("lower key"),
+            factory.effective_key(&mixed).expect("mixed responses key"),
             "standalone Responses table case must keep distinct private pool identities"
         );
     }

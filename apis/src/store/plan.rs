@@ -442,8 +442,8 @@ fn files_store_ref(filter_config: &serde_yaml::Value) -> Result<StoreRef, Filter
 ///
 /// Table-name ASCII case is left untouched here so coalesce can prefer an
 /// exact `conversations_table` spelling when case-fold makes a second
-/// Responses listener eligible. The SQLite factory `effective_key` and
-/// [`combined_config`] fold spellings for pool identity.
+/// Responses listener eligible. [`combined_config`] folds conversations/items
+/// for pool identity while keeping `responses_table` exact.
 fn normalize_sqlite_factory_config(backend: &str, config: &mut Value) {
     if backend != "sqlite" {
         return;
@@ -572,8 +572,10 @@ fn combined_config(
         return Ok(None);
     };
     if fold_ascii_case {
-        // Fold so ASCII case-only spellings share one SQLite effective_key.
-        ascii_lowercase_table_fields(object, &["responses_table", "conversations_table"]);
+        // Fold conversations/items so case-only Conversations spellings coalesce.
+        // Keep responses_table exact so independently configured pairs that differ
+        // only by Responses table case keep distinct private pools.
+        ascii_lowercase_table_fields(object, &["conversations_table"]);
         object.insert("items_table".to_owned(), ascii_lowercase_value(items_value));
     } else {
         object.insert("items_table".to_owned(), items_value.clone());
@@ -1344,22 +1346,19 @@ mod tests {
 
     #[cfg(feature = "openai-conversations")]
     #[test]
-    fn ascii_case_only_conversations_table_unifies_multiple_responses_keys() {
-        // Case-only spellings on responses/conversations/items must share one
-        // effective key, or private memory splits and nothing promotes.
-        let mut responses_lower = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
-        responses_lower.config["responses_table"] = json!("responses");
-        responses_lower.config["conversations_table"] = json!("conversations");
-        let mut responses_upper = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
-        responses_upper.config["responses_table"] = json!("RESPONSES");
-        responses_upper.config["conversations_table"] = json!("CONVERSATIONS");
+    fn ascii_case_only_conversations_table_unifies_matching_responses_keys() {
+        // Case-only conversations/items unify when responses_table spelling matches.
+        // Distinct responses_table case keeps independent pair pools.
+        let mut responses_a = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        responses_a.config["responses_table"] = json!("responses");
+        responses_a.config["conversations_table"] = json!("conversations");
+        let mut responses_b = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        responses_b.config["responses_table"] = json!("responses");
+        responses_b.config["conversations_table"] = json!("CONVERSATIONS");
         let mut conversation = reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:");
         conversation.config["conversations_table"] = json!("Conversations");
         conversation.config["items_table"] = json!("ITEMS");
-        let mut plans = vec![
-            vec![responses_lower, conversation.clone()],
-            vec![responses_upper, conversation],
-        ];
+        let mut plans = vec![vec![responses_a, conversation.clone()], vec![responses_b, conversation]];
         let promoted = coalesce_compatible_filter_refs(&mut plans, &factories()).expect("case-only keys");
         assert_eq!(promoted.len(), 4);
         assert_eq!(plans[0][0].config, plans[0][1].config);
@@ -1367,6 +1366,40 @@ mod tests {
         assert_eq!(plans[0][0].config["responses_table"], "responses");
         assert_eq!(plans[0][0].config["conversations_table"], "conversations");
         assert_eq!(plans[0][0].config["items_table"], "items");
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn case_only_responses_table_keeps_independent_pair_pools() {
+        let pair_a = vec![
+            with_tables(
+                reference(DEFAULT_STORE_NAME, "sqlite::memory:"),
+                &[("responses_table", "Responses"), ("conversations_table", "Chat")],
+            ),
+            with_tables(
+                reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:"),
+                &[("conversations_table", "Chat"), ("items_table", "items")],
+            ),
+        ];
+        let pair_b = vec![
+            with_tables(
+                reference(DEFAULT_STORE_NAME, "sqlite::memory:"),
+                &[("responses_table", "responses"), ("conversations_table", "chat")],
+            ),
+            with_tables(
+                reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:"),
+                &[("conversations_table", "chat"), ("items_table", "items")],
+            ),
+        ];
+        let mut plans = vec![pair_a, pair_b];
+        let promoted = coalesce_compatible_filter_refs(&mut plans, &factories()).expect("pairs");
+        assert_eq!(promoted.len(), 4, "each exact pair still promotes");
+        assert_ne!(
+            plans[0][0].config["responses_table"], plans[1][0].config["responses_table"],
+            "case-only Responses pairs must keep distinct pool keys"
+        );
+        assert_eq!(plans[0][0].config, plans[0][1].config);
+        assert_eq!(plans[1][0].config, plans[1][1].config);
     }
 
     #[cfg(feature = "openai-conversations")]
