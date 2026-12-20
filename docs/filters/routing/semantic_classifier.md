@@ -9,6 +9,12 @@ Read-only, experimental classifier for text Chat Completions.
 
 Native Candle inference runs on bounded dedicated threads in this process; no gRPC service is called. Configure method/path conditions and use separate chains for requests that must bypass inference. This producer never chooses a model, rejects a request, or changes request/response bytes. It publishes `ComplexityEvidence` for the existing policy and bounded metadata for logs.
 
+`chat-text-v1` retains ordered text messages (system, developer, user, assistant), with `role: content` separated by blank lines. A single user message is bare trimmed text, matching the upstream adapter's model input. Messages support only role/content fields; other message fields decline input. Text content arrays are joined with newlines. Top-level `tools` or `functions` fields (even empty), multimodal content, empty input, more than 16 KiB of serialized text, and tokens beyond the artifact's tokenizer limit (256 including special tokens in the pinned fixture) yield explicit not-attempted evidence. Nothing is silently truncated. History support is serialization, not a model-quality guarantee. `delta` deliberately abstains through the native library.
+
+Limits must be positive and workers cannot exceed total admission. The finite classifier cutoff includes extraction and queue wait and honors an earlier trusted request deadline. Cancellation drops the native receiver: queued canceled/expired jobs never start; running inference finishes in the background and retains its admission slot. Pin `RAYON_NUM_THREADS` in the deployment.
+
+Startup verifies and warms the local `ModelCar`. Reload re-verifies artifacts and reuses the runtime owned by existing pipelines. Conflicting artifact, worker or admission settings require a restart while that runtime is owned. Rejected candidates release their ownership; the previous pipeline keeps serving. This feature does not establish a supported target image or FIPS profile.
+
 ## Configuration
 
 | Field | Type | Required | Description |
@@ -18,7 +24,7 @@ Native Candle inference runs on bounded dedicated threads in this process; no gR
 | `workers` | NonZeroUsize | yes | Native worker width, not Tokio concurrency. |
 | `queue_bound` | NonZeroUsize | yes | Maximum running plus queued native requests. |
 | `timeout_ms` | NonZeroU64 | yes | Local classifier budget, not an ordinary-route latency objective. |
-| `context_completeness` | `unspecified` \| `full` \| `delta` | no | Completeness is never inferred from a conversation's length. |
+| `context_completeness` | ContextCompleteness | no | `unspecified` (default), `full`, or `delta`; never inferred from history length. |
 
 ## Example
 

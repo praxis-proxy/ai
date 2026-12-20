@@ -19,6 +19,7 @@ mod tests;
 
 use std::{
     num::{NonZeroU64, NonZeroUsize},
+    ops::ControlFlow,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -47,6 +48,30 @@ use super::complexity_policy::{
 /// a model, rejects a request, or changes request/response bytes. It publishes
 /// `ComplexityEvidence` for the existing policy and bounded metadata for logs.
 ///
+/// `chat-text-v1` retains ordered text messages (system, developer, user,
+/// assistant), with `role: content` separated by blank lines. A single user
+/// message is bare trimmed text, matching the upstream adapter's model input.
+/// Messages support only role/content fields; other message fields decline input.
+/// Text content arrays are joined with newlines. Top-level `tools` or `functions`
+/// fields (even empty), multimodal content,
+/// empty input, more than 16 KiB of serialized text, and tokens beyond the
+/// artifact's tokenizer limit (256 including special tokens in the pinned fixture)
+/// yield explicit not-attempted evidence. Nothing
+/// is silently truncated. History support is serialization, not a model-quality
+/// guarantee. `delta` deliberately abstains through the native library.
+///
+/// Limits must be positive and workers cannot exceed total admission. The finite
+/// classifier cutoff includes extraction and queue wait and honors an earlier
+/// trusted request deadline. Cancellation drops the native receiver: queued
+/// canceled/expired jobs never start; running inference finishes in the background
+/// and retains its admission slot. Pin `RAYON_NUM_THREADS` in the deployment.
+///
+/// Startup verifies and warms the local `ModelCar`. Reload re-verifies artifacts
+/// and reuses the runtime owned by existing pipelines. Conflicting artifact,
+/// worker or admission settings require a restart while that runtime is owned.
+/// Rejected candidates release their ownership; the previous pipeline keeps serving.
+/// This feature does not establish a supported target image or FIPS profile.
+///
 /// # YAML configuration
 ///
 /// ```yaml
@@ -60,27 +85,6 @@ use super::complexity_policy::{
 /// timeout_ms: 100
 /// context_completeness: unspecified # full requires the caller's complete history
 /// ```
-///
-/// `chat-text-v1` retains ordered text messages (system, developer, user,
-/// assistant), with `role: content` separated by blank lines. A single user
-/// message is bare trimmed text, matching the upstream adapter's model input.
-/// Messages support only role/content fields; other message fields decline input.
-/// Text content arrays are joined with newlines. Tools, multimodal content,
-/// empty input, more than 16 KiB of serialized text, and tokens beyond the
-/// artifact's tokenizer limit yield explicit not-attempted evidence. Nothing
-/// is silently truncated. History support is serialization, not a model-quality
-/// guarantee. `delta` deliberately abstains through the native library.
-///
-/// Limits must be positive and workers cannot exceed total admission. The finite
-/// classifier cutoff includes extraction and queue wait and honors an earlier
-/// trusted request deadline. Cancellation drops the native receiver: queued
-/// canceled/expired jobs never start; running inference finishes in the background
-/// and retains its admission slot. Pin `RAYON_NUM_THREADS` in the deployment.
-///
-/// Startup verifies and warms the local `ModelCar`. Reload re-verifies artifacts
-/// and reuses one resident runtime. Artifact, worker, and admission changes
-/// require a restart; rejected reloads leave the previous pipeline serving.
-/// This feature does not establish a supported target image or FIPS profile.
 pub struct SemanticClassifierFilter {
     /// Shared, already warmed native runtime.
     resident: Arc<Resident>,
@@ -104,32 +108,21 @@ struct Config {
     queue_bound: NonZeroUsize,
     /// Local classifier budget, not an ordinary-route latency objective.
     timeout_ms: NonZeroU64,
-    /// Completeness is never inferred from a conversation's length.
-    #[serde(default)]
-    context_completeness: Completeness,
+    /// `unspecified` (default), `full`, or `delta`; never inferred from history length.
+    #[serde(default, with = "Completeness")]
+    context_completeness: ContextCompleteness,
 }
 
 /// Transport-independent input completeness vocabulary.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Deserialize)]
+#[serde(remote = "ContextCompleteness", rename_all = "snake_case")]
 enum Completeness {
     /// Caller supplied no completeness assertion.
-    #[default]
     Unspecified,
     /// Caller supplied all semantically necessary history.
     Full,
     /// Follow-up without full history; cannot yield ranked evidence.
     Delta,
-}
-
-impl From<Completeness> for ContextCompleteness {
-    fn from(value: Completeness) -> Self {
-        match value {
-            Completeness::Unspecified => Self::Unspecified,
-            Completeness::Full => Self::Full,
-            Completeness::Delta => Self::Delta,
-        }
-    }
 }
 
 impl SemanticClassifierFilter {
@@ -140,18 +133,15 @@ impl SemanticClassifierFilter {
     /// resident settings fail construction before the pipeline is installed.
     pub fn from_config(value: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
         let cfg: Config = parse_filter_config("semantic_classifier", value)?;
-        if cfg.workers > cfg.queue_bound
-            || Instant::now()
-                .checked_add(Duration::from_millis(cfg.timeout_ms.get()))
-                .is_none()
-        {
+        let timeout = Duration::from_millis(cfg.timeout_ms.get());
+        if cfg.workers > cfg.queue_bound || Instant::now().checked_add(timeout).is_none() {
             return Err("semantic_classifier: invalid worker/admission limits or deadline".into());
         }
         let resident = Resident::get(&cfg)?;
         Ok(Box::new(Self {
             resident,
-            timeout: Duration::from_millis(cfg.timeout_ms.get()),
-            completeness: cfg.context_completeness.into(),
+            timeout,
+            completeness: cfg.context_completeness,
         }))
     }
 
@@ -227,13 +217,29 @@ impl HttpFilter for SemanticClassifierFilter {
         let evidence = if deadline <= started {
             result::failure(ClassificationFailure::Timeout, ClassificationCause::LocalDeadline)
         } else {
-            match input::extract(body.as_deref().unwrap_or_default()) {
-                Ok(text) => self.resident.classify(text, self.completeness, deadline).await,
-                Err(reason) => ComplexityEvidence::NotAttempted(reason),
+            match checked_extraction(input::extract(body.as_deref().unwrap_or_default()), deadline) {
+                ControlFlow::Continue(text) => self.resident.classify(text, self.completeness, deadline).await,
+                ControlFlow::Break(evidence) => evidence,
             }
         };
         self.observe(ctx, &evidence, started);
         ctx.extensions.insert(evidence);
         Ok(FilterAction::Continue)
+    }
+}
+
+
+/// Deadline expiry takes precedence even when extraction declines the input.
+fn checked_extraction(
+    extracted: Result<String, super::complexity_policy::NotAttemptedReason>,
+    deadline: Instant,
+) -> ControlFlow<ComplexityEvidence, String> {
+    match extracted {
+        _ if Instant::now() >= deadline => ControlFlow::Break(result::failure(
+            ClassificationFailure::Timeout,
+            ClassificationCause::LocalDeadline,
+        )),
+        Ok(text) => ControlFlow::Continue(text),
+        Err(reason) => ControlFlow::Break(ComplexityEvidence::NotAttempted(reason)),
     }
 }

@@ -61,12 +61,14 @@ embedded semantic_classifier (#2405; auto-route pipeline only)
 
 The embedded producer owns input extraction, completeness and correlation. It
 publishes `ComplexityEvidence` into request extensions before `model_selection`'s
-body hook. Install it only in the auto-route pipeline. The trusted request
-runtime supplies `ClassificationRequestBudget`; the native producer honors an
-earlier deadline without inventing a budget when it is absent. Use `Unbounded`
-only after the runtime has established that the request has no deadline. The classifier's own timeout
-does not establish the caller budget. Both handoffs must come from trusted
-runtime state. A producer or model initialization failure rejects the pipeline
+body hook. Install it only in the auto-route pipeline. A trusted deployment
+integration must supply `ClassificationRequestBudget`; the stock example does
+not install that integration. Without it, the producer uses its local cutoff,
+the policy treats caller budget as unknown, and a classifier timeout rejects
+instead of taking the configured `unavailable` fallback. The producer honors
+an earlier supplied deadline. Use `Unbounded` only after trusted runtime state
+establishes that the request has no deadline. The classifier's own timeout does
+not establish the caller budget. A producer or model initialization failure rejects the pipeline
 build.
 
 Only the top received label is considered. An unknown/unmapped top label never

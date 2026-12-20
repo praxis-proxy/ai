@@ -3,7 +3,8 @@
 This guide is for operators evaluating the experimental native classifier.
 It does not select the project's first backend or qualify a release image.
 
-Build with `--no-default-features --features llmd-semantic-classifier`.
+Install system `protoc` before building (`protobuf-compiler` on Debian/Ubuntu),
+then build with `--no-default-features --features llmd-semantic-classifier`.
 The feature is absent from standard and FIPS profiles. The pinned upstream
 library still compiles server/protobuf dependencies; this runtime opens no
 gRPC connection. Its packaging split remains an upstream prerequisite.
@@ -19,8 +20,10 @@ The producer runs before `model_selection` and only publishes evidence.
 The existing policy owns mapping and degradation. Keep respect-client and
 ordinary traffic on chains without the producer. Apply method/path conditions
 before body pre-read. Classifier failures never select a fallback implicitly.
-Restart after removing the producer if its resident model and native worker
-threads must also be released.
+Pipelines and in-flight requests own the resident runtime. Compatible reloads
+reuse it; a rejected first-enable candidate releases its ownership. After the
+last owner drops, the executor closes and running forwards finish before their
+resources are released. Restart to change an actively owned model or worker settings.
 See the [filter reference](../filters/routing/semantic_classifier.md) for
 configuration and the supported `chat-text-v1` input profile.
 

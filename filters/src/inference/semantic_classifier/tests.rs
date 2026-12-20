@@ -175,17 +175,24 @@ fn zero_limits_and_unknown_fields_fail_before_loading() {
         "workers: 5\nqueue_bound: 4\ntimeout_ms: 100",
     ] {
         let value = serde_yaml::from_str(&format!("model_dir: /missing\nexpected_digest: invalid\n{fields}")).unwrap();
-        assert!(SemanticClassifierFilter::from_config(&value).is_err());
+        let error = SemanticClassifierFilter::from_config(&value).err().unwrap().to_string();
+        assert!(
+            error.contains(if fields.starts_with("workers: 5") {
+                "invalid worker/admission limits"
+            } else if fields.contains("unknown:") {
+                "unknown field"
+            } else {
+                "nonzero"
+            }),
+            "expected configuration validation, got {error}"
+        );
     }
 }
 
 #[test]
 fn completeness_is_explicit_and_delta_is_not_full() {
     let cfg:Config=serde_yaml::from_str("model_dir: /missing\nexpected_digest: invalid\nworkers: 4\nqueue_bound: 4\ntimeout_ms: 100\ncontext_completeness: delta").unwrap();
-    assert!(matches!(
-        ContextCompleteness::from(cfg.context_completeness),
-        ContextCompleteness::Delta
-    ));
+    assert!(matches!(cfg.context_completeness, ContextCompleteness::Delta));
 }
 
 
@@ -199,6 +206,21 @@ async fn real_model_filter_and_reload() {
     use crate::test_utils::{make_filter_context, make_request};
     let dir = std::env::var("EMBEDDED_CLASSIFIER_MODEL_DIR").expect("model fixture directory");
     let cfg:serde_yaml::Value=serde_yaml::from_str(&format!("model_dir: {dir}\nexpected_digest: blake3:d6a7f9582d3af81a88673f53c9512427c6d13c35f9fc93ec574840d4841cf995\nworkers: 4\nqueue_bound: 4\ntimeout_ms: 500\ncontext_completeness: full")).unwrap();
+    {
+        let candidate = SemanticClassifierFilter::from_config(&cfg).unwrap();
+        let owner = resident::RESIDENT.lock().unwrap().clone();
+        drop(candidate);
+        assert!(
+            owner.upgrade().is_none(),
+            "discarded first candidate must release residency"
+        );
+        let mut corrected = cfg.clone();
+        corrected["workers"] = 3.into();
+        assert!(
+            SemanticClassifierFilter::from_config(&corrected).is_ok(),
+            "corrected candidate can change settings before activation"
+        );
+    }
     let filter = SemanticClassifierFilter::from_config(&cfg).unwrap();
     let factual = "What is the capital of France?";
     let induction =
@@ -296,4 +318,52 @@ fn role_only_history_and_unknown_message_semantics_are_declined() {
     ] {
         assert_eq!(extract(value), Err(NotAttemptedReason::UnsupportedInput));
     }
+}
+
+
+#[test]
+fn warmup_requires_policy_usable_complexity_evidence() {
+    assert!(resident::validate_warmup(answer(), &metadata()).is_ok());
+    let mut unknown = answer();
+    unknown.ranked[0].id = "OTHER_TAXONOMY".into();
+    assert!(resident::validate_warmup(unknown, &metadata()).is_err());
+    for status in [ClassifyStatus::Abstain, ClassifyStatus::Error] {
+        let mut rejected = answer();
+        rejected.status = status;
+        rejected.ranked.clear();
+        assert!(resident::validate_warmup(rejected, &metadata()).is_err());
+    }
+    let mut invalid = answer();
+    invalid.model_revision = "wrong-revision".into();
+    assert!(resident::validate_warmup(invalid, &metadata()).is_err());
+}
+
+#[test]
+fn extraction_expiry_overrides_both_valid_and_declined_input() {
+    for extracted in [
+        Ok("text".into()),
+        Err(NotAttemptedReason::InputLimit),
+        Err(NotAttemptedReason::UnsupportedInput),
+    ] {
+        assert!(matches!(
+            checked_extraction(extracted, Instant::now()),
+            ControlFlow::Break(ComplexityEvidence::Failed {
+                failure: ClassificationFailure::Timeout,
+                cause: ClassificationCause::LocalDeadline
+            })
+        ));
+    }
+    assert!(matches!(
+        checked_extraction(
+            Err(NotAttemptedReason::InputLimit),
+            Instant::now() + Duration::from_secs(1)
+        ),
+        ControlFlow::Break(ComplexityEvidence::NotAttempted(NotAttemptedReason::InputLimit))
+    ));
+    assert_eq!(
+        checked_extraction(Ok("text".into()), Instant::now() + Duration::from_secs(1))
+            .continue_value()
+            .unwrap(),
+        "text"
+    );
 }

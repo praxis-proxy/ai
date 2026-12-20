@@ -5,7 +5,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Instant,
 };
 
@@ -26,8 +26,8 @@ use crate::inference::complexity_policy::{
     ClassificationCause, ClassificationFailure, ComplexityEvidence, NotAttemptedReason,
 };
 
-/// Strong residency deliberately outlives pipeline snapshots, including rollback.
-static RESIDENT: Mutex<Option<Arc<Resident>>> = Mutex::new(None);
+/// Pipelines own residency; a rejected candidate cannot retain a global commitment.
+pub(super) static RESIDENT: Mutex<Weak<Resident>> = Mutex::new(Weak::new());
 
 /// Native tokenizer preflight error, kept internal and never matched from clients.
 const INPUT_LIMIT: &str = "praxis_chat_text_token_limit";
@@ -56,7 +56,7 @@ impl Resident {
         let mut slot = RESIDENT
             .lock()
             .map_err(|_poisoned| FilterError::from("semantic_classifier: resident lock poisoned"))?;
-        if let Some(resident) = slot.as_ref() {
+        if let Some(resident) = slot.upgrade() {
             if resident.metadata.artifact_digest.as_deref() != Some(digest.as_str())
                 || resident.executor.workers() != cfg.workers.get()
                 || resident.executor.bound() != cfg.queue_bound.get()
@@ -64,10 +64,10 @@ impl Resident {
                 return Err("semantic_classifier: changing resident model/workers/admission requires restart".into());
             }
             tracing::info!("semantic_classifier_model_reused");
-            return Ok(Arc::clone(resident));
+            return Ok(resident);
         }
         let resident = Arc::new(Self::load(cfg)?);
-        *slot = Some(Arc::clone(&resident));
+        *slot = Arc::downgrade(&resident);
         Ok(resident)
     }
 
@@ -148,12 +148,13 @@ fn load_classifier(cfg: &Config) -> Result<Box<CandleClassifier>, FilterError> {
     if metadata.artifact_digest.as_deref() != Some(cfg.expected_digest.as_str()) {
         return Err("semantic_classifier: ModelCar changed while loading".into());
     }
-    classifier
+    let warmup = classifier
         .classify(input(
             "What is the capital of France?".to_owned(),
             ContextCompleteness::Full,
         ))
         .map_err(|e| FilterError::from(e.to_string()))?;
+    validate_warmup(warmup, &metadata)?;
     Ok(Box::new(classifier))
 }
 
@@ -218,5 +219,14 @@ impl ClassifierRuntime for Preflight {
 
     fn rank(&self, embedding: &Embedding, input: &ClassificationInput) -> Result<ClassificationResult, ClassifyError> {
         self.classifier.rank(embedding, input)
+    }
+}
+
+
+/// Warmup is a readiness gate for policy-usable evidence, not just a successful call.
+pub(super) fn validate_warmup(answer: ClassificationResult, metadata: &RuntimeMetadata) -> Result<(), FilterError> {
+    match result::validate(answer, metadata) {
+        ComplexityEvidence::Classified(_) => Ok(()),
+        _ => Err("semantic_classifier: warmup did not produce usable complexity evidence".into()),
     }
 }
