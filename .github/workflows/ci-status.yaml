@@ -47,12 +47,6 @@ jobs:
               'ci-status',
             ]);
 
-            // PRs opened before the description check was retired can still
-            // have its result on their head commit. Edits no longer refresh it.
-            if (context.eventName === 'pull_request') {
-              excludedChecks.add('pr-context / pr-description-check');
-            }
-
             const terminalStatuses = new Set(['completed']);
             const successConclusions = new Set(['success', 'skipped', 'neutral']);
             const failureConclusions = new Set([
