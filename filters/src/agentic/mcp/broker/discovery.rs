@@ -807,6 +807,22 @@ impl Discovery {
         self.timeout
     }
 
+    /// Age all cached listings past `max_age` without waiting in a test.
+    #[cfg(test)]
+    pub(crate) fn age_cache_for_test(&self) -> bool {
+        let now = Instant::now();
+        let Some(discovered_at) = now.checked_sub(self.cache.max_age.saturating_add(Duration::from_nanos(1))) else {
+            return false;
+        };
+        let mut inner = self.cache.lock();
+        inner.last_sweep = now;
+        for entry in inner.entries.values_mut() {
+            entry.discovered_at = discovered_at;
+        }
+        drop(inner);
+        true
+    }
+
     /// The stateless-profile callout settings: no forwarded client header,
     /// the discovery deadline, and the transport used when the request
     /// exposes none. `None` for the current profile, whose discovery runs

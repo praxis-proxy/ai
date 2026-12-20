@@ -467,7 +467,10 @@ async fn pagination_follows_next_cursor() {
 async fn a_failing_server_keeps_the_last_good_tools_and_is_counted() {
     let backend = Arc::new(ScriptedBackend::default());
     backend.serve("weather-mcp", &["radar"]);
-    let yaml = CURRENT_YAML.replace("backend_sessions:", "discovery:\n  max_age_ms: 20\nbackend_sessions:");
+    let yaml = CURRENT_YAML.replace(
+        "backend_sessions:",
+        "discovery:\n  max_age_ms: 10000\nbackend_sessions:",
+    );
     let filter = current_broker(&backend, &yaml);
     let gateway = issue(&filter).await;
     let req = request(Some(&gateway), "Bearer alice");
@@ -475,7 +478,8 @@ async fn a_failing_server_keeps_the_last_good_tools_and_is_counted() {
     assert!(before.contains(&"weather_radar".to_owned()));
 
     backend.fail("weather-mcp", McpBackendError::Rejected { status: 503 });
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    let cache_aged = filter.discovery.as_ref().is_some_and(Discovery::age_cache_for_test);
+    assert!(cache_aged, "the broker's cached listing should be aged for refresh");
     let recorder = metrics_util::debugging::DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let (action, ..) = {
