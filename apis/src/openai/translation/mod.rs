@@ -2885,6 +2885,60 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
+    fn function_tools_omit_only_null_description_and_parameters() {
+        for (fields, expected) in [
+            (json!({}), json!({"name": "lookup"})),
+            (json!({"description": null}), json!({"name": "lookup"})),
+            (json!({"parameters": null}), json!({"name": "lookup"})),
+            (
+                json!({"description": null, "parameters": {}}),
+                json!({"name": "lookup", "parameters": {}}),
+            ),
+            (
+                json!({"description": "Look up a value", "parameters": null}),
+                json!({"name": "lookup", "description": "Look up a value"}),
+            ),
+            (
+                json!({"description": null, "parameters": null, "strict": null}),
+                json!({"name": "lookup", "strict": null}),
+            ),
+            (
+                json!({"description": "", "parameters": {}, "strict": false}),
+                json!({"name": "lookup", "description": "", "parameters": {}, "strict": false}),
+            ),
+            (
+                json!({"description": "Look up a value", "parameters": {
+                    "type": "object", "properties": {"value": {"type": ["string", "null"], "default": null}}
+                }, "strict": true}),
+                json!({"name": "lookup", "description": "Look up a value", "parameters": {
+                    "type": "object", "properties": {"value": {"type": ["string", "null"], "default": null}}
+                }, "strict": true}),
+            ),
+            (
+                json!({"description": false, "parameters": []}),
+                json!({"name": "lookup", "description": false, "parameters": []}),
+            ),
+        ] {
+            let mut tool = fields;
+            tool["type"] = json!("function");
+            tool["name"] = json!("lookup");
+            let request = json!({"model": "m", "input": "hello", "tools": [tool]});
+            let expected = json!([{"type": "function", "function": expected}]);
+            assert_eq!(map(&request)["tools"], expected, "direct translation: {request}");
+            assert_eq!(
+                map_state(
+                    &request,
+                    &[json!({"role": "user", "content": "hello"})],
+                    request["tools"].as_array().unwrap(),
+                    &json!("auto")
+                )["tools"],
+                expected,
+                "canonical state translation: {request}"
+            );
+        }
+    }
+
+    #[test]
     fn pre_wrapped_function_tool_passes_through() {
         let mapped = map(&json!({
             "model": "m",
