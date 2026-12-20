@@ -157,6 +157,10 @@ struct ChatStreamOutputHandoff(usize);
 /// Configure `path_rewrite` after this filter when the upstream endpoint must
 /// change from `/v1/responses` to `/v1/chat/completions`.
 ///
+/// Function tools omit null `description` and `parameters` fields from the
+/// outgoing Chat definition. Supplied strings and parameter objects, including
+/// empty values and nulls inside a parameter schema, are preserved.
+///
 /// Requests using `previous_response_id` require
 /// `openai_responses_store` and `openai_responses_rehydrate` earlier in the
 /// request pipeline. The filter fails closed if stored history has not been

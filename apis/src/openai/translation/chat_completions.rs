@@ -1672,8 +1672,12 @@ fn convert_function_tool(tool: &Map<String, Value>) -> Value {
 
     let mut function = Map::new();
     copy_field(tool, &mut function, "name");
-    copy_field(tool, &mut function, "description");
-    copy_field(tool, &mut function, "parameters");
+    // Responses permits null here; Chat requires these optional fields to be absent.
+    for field in ["description", "parameters"] {
+        if let Some(value) = tool.get(field).filter(|value| !value.is_null()) {
+            function.insert(field.to_owned(), value.clone());
+        }
+    }
     copy_field(tool, &mut function, "strict");
 
     json!({
