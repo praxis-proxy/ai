@@ -20,7 +20,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    uses: praxis-proxy/conventions/.github/workflows/pr-conventions.yaml@8c76b333791fccbc8fb437f031ce2cc0997ba41b # conventions PR #84
+    uses: praxis-proxy/conventions/.github/workflows/pr-conventions.yaml@fa1891ab2ca358a3461345df6405fea451517ef5 # conventions PR #84
     with:
       context-only: true
       max-open-prs: 3
