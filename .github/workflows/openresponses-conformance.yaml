@@ -156,9 +156,7 @@ jobs:
           # Eager boot flags (bounded KV cache, see images-cpu.json): the
           # inductor compile can outlast any readiness window on a contended
           # hosted runner.
-          # The pinned suite leaves sampling settings unspecified. Use greedy
-          # generation without changing its requests or validators.
-          extra-args: ${{ steps.vllm_image.outputs.extra-serve-args }} --override-generation-config={"temperature":0}
+          extra-args: ${{ steps.vllm_image.outputs.extra-serve-args }}
           tool-call-parser: ${{ steps.vllm_image.outputs.tool-call-parser }}
           reasoning-parser: ${{ steps.vllm_image.outputs.reasoning-parser }}
 
