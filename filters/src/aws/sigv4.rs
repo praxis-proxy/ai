@@ -263,6 +263,10 @@ impl praxis_filter::HttpFilter for Sigv4SignFilter {
         "aws_sigv4_sign"
     }
 
+    fn injects_upstream_credential(&self) -> bool {
+        true
+    }
+
     fn selected_upstream_request_body_access(&self) -> praxis_filter::BodyAccess {
         praxis_filter::BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }

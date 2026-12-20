@@ -235,9 +235,32 @@ fn normalize_identity_configs(
     }
 }
 
+/// Lowercase `responses_table` for Folded key compares only.
+///
+/// The SQLite factory keeps responses spelling exact in `effective_key` so
+/// standalone private pools stay distinct; Folded identity still needs ASCII
+/// case-only spellings to share one compare key.
+#[cfg(feature = "openai-conversations")]
+fn fold_responses_table_for_identity_key(config: &mut serde_json::Value) {
+    let Some(object) = config.as_object_mut() else {
+        return;
+    };
+    let Some(name) = object.get("responses_table").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    let folded = name.to_ascii_lowercase();
+    if folded != name {
+        object.insert("responses_table".to_owned(), serde_json::Value::String(folded));
+    }
+}
+
 /// Classify whether `candidate` is the same filter-owned store as `active`,
 /// ignoring only the other filter's table added during promotion.
 #[cfg(feature = "openai-conversations")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "owned-table match, promotion normalize, and folded key compare are one identity decision"
+)]
 fn filter_identity_match(
     candidate: &StoreRef,
     active: &StoreRef,
@@ -264,6 +287,10 @@ fn filter_identity_match(
     };
     if !normalize_identity_configs(candidate.name.as_ref(), candidate_object, active_object) {
         return Ok(None);
+    }
+    if fold_ascii {
+        fold_responses_table_for_identity_key(&mut candidate_config);
+        fold_responses_table_for_identity_key(&mut active_config);
     }
     if factory.effective_key(&active_config)? != factory.effective_key(&candidate_config)? {
         return Ok(None);
@@ -375,32 +402,66 @@ fn preserve_active_store_configs(
                                 name: Arc::clone(&store_ref.name),
                                 source,
                             })?;
-                    for active_ref in active_plans.iter().flat_map(|active| &active.refs) {
-                        if active_ref.backend_id == store_ref.backend_id {
+                    // Skip the expansion veto only when the same registry role
+                    // (Responses vs Conversations) already hosts this candidate
+                    // pool. Matching Conversations on the listener must not prove
+                    // Responses continuity. A brand-new listener may join a pool
+                    // already live for that role elsewhere; an existing listener
+                    // retargeting onto another listener's key still restarts.
+                    let listener_existed = active_plans.iter().any(|p| p.listener == plan.listener);
+                    let mut same_role_key_live = false;
+                    for active in active_plans {
+                        if listener_existed && active.listener != plan.listener {
+                            continue;
+                        }
+                        for active_ref in &active.refs {
+                            if active_ref.name != store_ref.name || active_ref.backend_id != store_ref.backend_id {
+                                continue;
+                            }
                             let active_key = factory.effective_key(&active_ref.config).map_err(|source| {
                                 ProvisionError::Backend {
                                     name: Arc::clone(&store_ref.name),
                                     source,
                                 }
                             })?;
-                            if active_key == candidate_key {
-                                continue;
+                            if active_key == candidate_key && cache.contains(active_ref)? {
+                                same_role_key_live = true;
+                                break;
                             }
                         }
-                        let is_source = same_filter_identity(store_ref, active_ref, *factory).map_err(|source| {
-                            ProvisionError::Backend {
-                                name: Arc::clone(&store_ref.name),
-                                source,
+                        if same_role_key_live {
+                            break;
+                        }
+                    }
+                    if !same_role_key_live {
+                        for active_ref in active_plans.iter().flat_map(|active| &active.refs) {
+                            if active_ref.backend_id == store_ref.backend_id {
+                                let active_key = factory.effective_key(&active_ref.config).map_err(|source| {
+                                    ProvisionError::Backend {
+                                        name: Arc::clone(&store_ref.name),
+                                        source,
+                                    }
+                                })?;
+                                if active_key == candidate_key {
+                                    continue;
+                                }
                             }
-                        })?;
-                        if is_source && cache.contains(active_ref)? {
-                            return Err(ProvisionError::Backend {
-                                name: Arc::clone(&store_ref.name),
-                                source: BackendError::Config(
-                                    "adding a compatible Conversations store to an active private SQLite Responses store requires a restart because replacing its pool would lose persisted state"
-                                        .to_owned(),
-                                ),
-                            });
+                            let is_source =
+                                same_filter_identity(store_ref, active_ref, *factory).map_err(|source| {
+                                    ProvisionError::Backend {
+                                        name: Arc::clone(&store_ref.name),
+                                        source,
+                                    }
+                                })?;
+                            if is_source && cache.contains(active_ref)? {
+                                return Err(ProvisionError::Backend {
+                                    name: Arc::clone(&store_ref.name),
+                                    source: BackendError::Config(
+                                        "adding a compatible Conversations store to an active private SQLite Responses store requires a restart because replacing its pool would lose persisted state"
+                                            .to_owned(),
+                                    ),
+                                });
+                            }
                         }
                     }
                 }
@@ -435,14 +496,23 @@ fn preserve_active_store_configs(
                 }
                 matches.push((strength, active_ref));
             }
+            // Case-only siblings Folded-match each other while Exact still
+            // points at the live spelling. Prefer that Exact hit; only reject
+            // when private Folded matches are ambiguous with no unique Exact.
             if matches.len() > 1 && is_private_sqlite(store_ref) {
-                return Err(ProvisionError::Backend {
-                    name: Arc::clone(&store_ref.name),
-                    source: BackendError::Config(
-                        "multiple active private SQLite stores match this Responses configuration after ASCII case folding; keep distinct table identities or restart"
-                            .to_owned(),
-                    ),
-                });
+                let exact_count = matches
+                    .iter()
+                    .filter(|(strength, _)| *strength == FilterIdentityMatch::Exact)
+                    .count();
+                if exact_count != 1 {
+                    return Err(ProvisionError::Backend {
+                        name: Arc::clone(&store_ref.name),
+                        source: BackendError::Config(
+                            "multiple active private SQLite stores match this Responses configuration after ASCII case folding; keep distinct table identities or restart"
+                                .to_owned(),
+                        ),
+                    });
+                }
             }
             if let Some((_, active_ref)) = matches
                 .iter()
@@ -3172,13 +3242,8 @@ filter_chains:
         chain
     }
 
-    /// Two case-only private siblings that differ only by `items_table` stay as
-    /// distinct pools. Shrinking to Responses-only (no items) folds onto both,
-    /// so reload must error instead of first-wins reuse.
     #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
-    #[tokio::test]
-    async fn private_sqlite_reload_rejects_ambiguous_case_sibling_shrink() {
-        let factories = store_backend_factories();
+    fn case_sibling_private_sqlite_config() -> Config {
         let mut active = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
         set_yaml_tables(
             active
@@ -3213,9 +3278,21 @@ filter_chains:
             &[("conversations_table", "chat"), ("items_table", "items_b")],
         );
         active.filter_chains.extend([right_responses, right_conversations]);
-        active.listeners.get_mut(1).expect("right").filter_chains =
-            vec!["responses-b".to_owned(), "conversations-b".to_owned()];
+        active.listeners.first_mut().expect("left").name = "left".to_owned();
+        let right = active.listeners.get_mut(1).expect("right");
+        right.name = "right".to_owned();
+        right.filter_chains = vec!["responses-b".to_owned(), "conversations-b".to_owned()];
+        active
+    }
 
+    /// Two case-only private siblings that differ only by `items_table` stay as
+    /// distinct pools. Shrinking to Responses-only (no items) folds onto both,
+    /// so reload must error instead of first-wins reuse.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn private_sqlite_reload_rejects_ambiguous_case_sibling_shrink() {
+        let factories = store_backend_factories();
+        let mut active = case_sibling_private_sqlite_config();
         let mut active_plans = build_listener_store_plans(&active).expect("active plans");
         validate_and_deduplicate_refs(&mut active_plans, &factories, None, None).expect("active stores");
         let cache = BackendCache::new(factories.clone());
@@ -3235,6 +3312,308 @@ filter_chains:
             error.to_string().contains("multiple active private SQLite"),
             "actionable ambiguity: {error}"
         );
+        for lease in leases {
+            lease.release().await;
+        }
+    }
+
+    /// Case-only siblings already live as distinct pools must survive an
+    /// unchanged reload; the expansion veto must not treat the other sibling
+    /// as a Responses-only source that requires a restart.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn private_sqlite_unchanged_reload_keeps_case_sibling_pools() {
+        let factories = store_backend_factories();
+        let active = case_sibling_private_sqlite_config();
+        let mut active_plans = build_listener_store_plans(&active).expect("active plans");
+        validate_and_deduplicate_refs(&mut active_plans, &factories, None, None).expect("active stores");
+        let cache = BackendCache::new(factories.clone());
+        let mut leases = Vec::new();
+        for plan in &active_plans {
+            leases.push(cache.provision_into(&plan.refs, &plan.registry).await.expect("pool"));
+        }
+        assert_eq!(leases.len(), 2);
+
+        let mut reload_plans = build_listener_store_plans(&active).expect("reload plans");
+        validate_and_deduplicate_refs(&mut reload_plans, &factories, Some(&cache), Some(&active_plans))
+            .expect("unchanged sibling reload must reuse each live pool");
+        for lease in leases {
+            lease.release().await;
+        }
+    }
+
+    /// Retargeting a listener's `items_table` onto another listener's already-live
+    /// combined key must still require a restart; the live-key carve-out is only
+    /// when this listener already hosts that pool.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn private_sqlite_reload_rejects_items_retarget_onto_live_sibling() {
+        let factories = store_backend_factories();
+        let mut active = case_sibling_private_sqlite_config();
+        let mut active_plans = build_listener_store_plans(&active).expect("active plans");
+        validate_and_deduplicate_refs(&mut active_plans, &factories, None, None).expect("active stores");
+        let cache = BackendCache::new(factories.clone());
+        let mut leases = Vec::new();
+        for plan in &active_plans {
+            leases.push(cache.provision_into(&plan.refs, &plan.registry).await.expect("pool"));
+        }
+
+        set_yaml_tables(
+            active
+                .filter_chains
+                .iter_mut()
+                .find(|c| c.name == "conversations")
+                .and_then(|c| c.filters.first_mut())
+                .and_then(|f| f.config.as_mapping_mut())
+                .expect("conversations"),
+            &[("conversations_table", "Chat"), ("items_table", "items_b")],
+        );
+        let mut retarget_plans = build_listener_store_plans(&active).expect("retarget plans");
+        let error = validate_and_deduplicate_refs(&mut retarget_plans, &factories, Some(&cache), Some(&active_plans))
+            .expect_err("retargeting items onto a live sibling private pool requires a restart");
+        assert!(
+            error.to_string().contains("requires a restart"),
+            "actionable remediation: {error}"
+        );
+        for lease in leases {
+            lease.release().await;
+        }
+    }
+
+    /// Prepending a distinct store-bearing listener shifts plan indices; an
+    /// unchanged sibling reload must still succeed when the carve-out matches by
+    /// listener name. Index-keyed matching would see the other sibling at the
+    /// shifted slot and false-restart.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn private_sqlite_unchanged_reload_survives_listener_prepend() {
+        let factories = store_backend_factories();
+        let active = case_sibling_private_sqlite_config();
+        let mut active_plans = build_listener_store_plans(&active).expect("active plans");
+        validate_and_deduplicate_refs(&mut active_plans, &factories, None, None).expect("active stores");
+        let cache = BackendCache::new(factories.clone());
+        let mut leases = Vec::new();
+        for plan in &active_plans {
+            leases.push(cache.provision_into(&plan.refs, &plan.registry).await.expect("pool"));
+        }
+
+        let mut reload = case_sibling_private_sqlite_config();
+        let front_responses = rename_chain_with_tables(
+            &reload,
+            "responses",
+            "responses-front",
+            &[
+                ("responses_table", "front_responses"),
+                ("conversations_table", "front_chat"),
+            ],
+        );
+        let front_conversations = rename_chain_with_tables(
+            &reload,
+            "conversations",
+            "conversations-front",
+            &[("conversations_table", "front_chat"), ("items_table", "front_items")],
+        );
+        reload.filter_chains.extend([front_responses, front_conversations]);
+        let mut prepend = reload.listeners.first().expect("left").clone();
+        prepend.name = "new-front".to_owned();
+        prepend.filter_chains = vec!["responses-front".to_owned(), "conversations-front".to_owned()];
+        reload.listeners.insert(0, prepend);
+        let mut reload_plans = build_listener_store_plans(&reload).expect("reload plans");
+        assert_eq!(
+            reload_plans.iter().position(|p| p.listener == "left"),
+            Some(1),
+            "prepend must shift left off plan index 0"
+        );
+        validate_and_deduplicate_refs(&mut reload_plans, &factories, Some(&cache), Some(&active_plans))
+            .expect("unchanged siblings must reload after a distinct listener prepend");
+        for lease in leases {
+            lease.release().await;
+        }
+    }
+
+    /// A new listener that reuses an existing sibling's filter chains must join
+    /// that already-live same-role pool without a restart.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn private_sqlite_reload_allows_new_listener_to_reuse_sibling_pool() {
+        let factories = store_backend_factories();
+        let active = case_sibling_private_sqlite_config();
+        let mut active_plans = build_listener_store_plans(&active).expect("active plans");
+        validate_and_deduplicate_refs(&mut active_plans, &factories, None, None).expect("active stores");
+        let cache = BackendCache::new(factories.clone());
+        let mut leases = Vec::new();
+        for plan in &active_plans {
+            leases.push(cache.provision_into(&plan.refs, &plan.registry).await.expect("pool"));
+        }
+
+        let mut reload = case_sibling_private_sqlite_config();
+        let mut copy_left = reload.listeners.first().expect("left").clone();
+        copy_left.name = "copy-left".to_owned();
+        reload.listeners.push(copy_left);
+        let mut reload_plans = build_listener_store_plans(&reload).expect("reload plans");
+        validate_and_deduplicate_refs(&mut reload_plans, &factories, Some(&cache), Some(&active_plans))
+            .expect("new listener reusing left's chains must join the live pool");
+        for lease in leases {
+            lease.release().await;
+        }
+    }
+
+    /// Conversations holding the candidate key on this listener must not prove
+    /// Responses continuity when a case-folded extra Responses promotes onto that
+    /// pool after a second pair is removed.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn private_sqlite_reload_rejects_responses_promotion_when_only_conversations_holds_key() {
+        let factories = store_backend_factories();
+        let active = Config::from_yaml(
+            r#"
+listeners:
+  - name: pair-a-conversations
+    address: "127.0.0.1:8080"
+    filter_chains: [conversations-a, responses-extra]
+  - name: pair-a-responses
+    address: "127.0.0.1:8081"
+    filter_chains: [responses-a]
+  - name: pair-b
+    address: "127.0.0.1:8082"
+    filter_chains: [responses-b, conversations-b]
+filter_chains:
+  - name: responses-a
+    filters:
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        responses_table: responses_a
+        conversations_table: Chat
+  - name: conversations-a
+    filters:
+      - filter: openai_conversations
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        conversations_table: Chat
+        items_table: items_a
+  - name: responses-extra
+    filters:
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        responses_table: responses_a
+        conversations_table: CHAT
+  - name: responses-b
+    filters:
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        responses_table: responses_b
+        conversations_table: chat
+  - name: conversations-b
+    filters:
+      - filter: openai_conversations
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        conversations_table: chat
+        items_table: items_b
+"#,
+        )
+        .expect("same-role continuity config");
+
+        let mut active_plans = build_listener_store_plans(&active).expect("active plans");
+        validate_and_deduplicate_refs(&mut active_plans, &factories, None, None).expect("active stores");
+        let host = active_plans
+            .iter()
+            .find(|p| p.listener == "pair-a-conversations")
+            .expect("host listener");
+        assert_eq!(host.refs.len(), 2);
+        let extra = host
+            .refs
+            .iter()
+            .find(|r| r.name.as_ref() == DEFAULT_STORE_NAME)
+            .expect("extra Responses");
+        let conversations = host
+            .refs
+            .iter()
+            .find(|r| r.name.as_ref() == CONVERSATIONS_STORE_NAME)
+            .expect("Conversations");
+        assert!(
+            extra.config.get("items_table").is_none(),
+            "extra Responses must stay unpromoted while both pairs exist"
+        );
+        assert!(
+            conversations.config.get("responses_table").is_some(),
+            "Conversations must already hold the pair-a combined pool"
+        );
+        assert_ne!(&extra.config, &conversations.config);
+        let cache = BackendCache::new(factories.clone());
+        let mut leases = Vec::new();
+        for plan in &active_plans {
+            leases.push(cache.provision_into(&plan.refs, &plan.registry).await.expect("pool"));
+        }
+
+        let mut reload = active.clone();
+        reload.listeners.retain(|listener| listener.name != "pair-b");
+        reload
+            .filter_chains
+            .retain(|chain| chain.name != "responses-b" && chain.name != "conversations-b");
+        let mut reload_plans = build_listener_store_plans(&reload).expect("reload plans");
+        let error = validate_and_deduplicate_refs(&mut reload_plans, &factories, Some(&cache), Some(&active_plans))
+            .expect_err("Responses must not adopt Conversations' live key without a restart");
+        assert!(
+            error.to_string().contains("requires a restart"),
+            "actionable remediation: {error}"
+        );
+        for lease in leases {
+            lease.release().await;
+        }
+    }
+
+    /// Standalone private Responses listeners that differ only by `responses_table`
+    /// ASCII case must keep independent pools (factory key keeps responses exact).
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn standalone_responses_case_only_tables_keep_distinct_private_pools() {
+        let factories = store_backend_factories();
+        let config = Config::from_yaml(
+            r#"
+listeners:
+  - name: left
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+  - name: right
+    address: "127.0.0.1:8081"
+    filter_chains: [main-b]
+filter_chains:
+  - name: main
+    filters:
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        responses_table: Responses
+        conversations_table: conversations
+  - name: main-b
+    filters:
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        responses_table: responses
+        conversations_table: conversations
+"#,
+        )
+        .expect("case-only standalone Responses config");
+        let mut plans = build_listener_store_plans(&config).expect("plans");
+        validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("stores");
+        let cache = BackendCache::new(factories.clone());
+        let mut leases = Vec::new();
+        for plan in &plans {
+            leases.push(cache.provision_into(&plan.refs, &plan.registry).await.expect("pool"));
+        }
+        assert_eq!(
+            leases.len(),
+            2,
+            "case-only responses_table spellings must not share one private pool"
+        );
+        let mut reload_plans = build_listener_store_plans(&config).expect("reload plans");
+        validate_and_deduplicate_refs(&mut reload_plans, &factories, Some(&cache), Some(&plans))
+            .expect("unchanged reload must keep each Exact spelling's private pool");
         for lease in leases {
             lease.release().await;
         }

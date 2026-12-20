@@ -52,7 +52,10 @@ The validator recognizes a Core `policy` covering chat after selection and a
 `token_rate_limit` that reads the selected model as admission. For custom admission,
 such as an `http_callout` that authorizes the stamped header, place it after
 selection and explicitly defer request guardrails until after that callout.
-Place selected-upstream body writers after deferred guardrails.
+Deferred request guardrails can be chained. Each screens the previous guardrail's
+output, and the worker receives the final screened body. For example, one NeMo
+provider can mask a customer name before a second provider screens ticket numbers.
+Place independent selected-upstream body writers after the last deferred guardrail.
 
 Listeners without model-aware admission can retain pre-read guardrails, including combined request and response screening.
 On listeners with model-aware admission, request guardrails screen the inference payload after admission. Use the

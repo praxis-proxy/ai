@@ -275,12 +275,15 @@ mod sqlite {
             } else {
                 super::pool_fingerprint(cfg.pool.as_ref())
             };
-            // Fold table spellings so standalone and combined configs agree on
-            // identity even if a caller skipped discovery-time normalization.
+            // Fold conversations/items so coalesce can share ASCII case-only
+            // spellings. Keep responses_table exact so standalone private
+            // Responses listeners that differ only by responses table case keep
+            // independent pools; combined configs lowercase responses via
+            // discovery before this key is computed.
             let key = format!(
                 "sqlite\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
                 url,
-                cfg.responses_table.to_ascii_lowercase(),
+                cfg.responses_table,
                 cfg.conversations_table.to_ascii_lowercase(),
                 cfg.items_table.as_deref().unwrap_or("").to_ascii_lowercase(),
                 pool,
@@ -866,7 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_effective_key_folds_ascii_table_name_case() {
+    fn sqlite_effective_key_folds_conversations_and_items_case_only() {
         let factory = SqliteBackendFactory;
         let lower = json!({
             "database_url": "sqlite::memory:",
@@ -874,16 +877,27 @@ mod tests {
             "conversations_table": "conversations",
             "items_table": "items",
         });
-        let mixed = json!({
+        let mixed_conv_items = json!({
             "database_url": "sqlite::memory:",
-            "responses_table": "Responses",
+            "responses_table": "responses",
             "conversations_table": "CONVERSATIONS",
             "items_table": "Items",
         });
         assert_eq!(
             factory.effective_key(&lower).expect("lower key"),
-            factory.effective_key(&mixed).expect("mixed key"),
-            "ASCII case-only table spellings must share one SQLite identity"
+            factory.effective_key(&mixed_conv_items).expect("mixed conv/items key"),
+            "ASCII case-only conversations/items spellings must share one SQLite identity"
+        );
+        let mixed_responses = json!({
+            "database_url": "sqlite::memory:",
+            "responses_table": "Responses",
+            "conversations_table": "conversations",
+            "items_table": "items",
+        });
+        assert_ne!(
+            factory.effective_key(&lower).expect("lower key"),
+            factory.effective_key(&mixed_responses).expect("mixed responses key"),
+            "standalone Responses table case must keep distinct private pool identities"
         );
     }
 
