@@ -82,8 +82,9 @@ and status checks.
 
 ## Pull Request Review Assignment
 
-Every pull request must link the issue it addresses: `Closes #123` when
-merging completes the issue, `Refs #123` when the issue stays open.
+If your pull request addresses an issue, link it with `Closes #123` when
+merging completes the issue or `Refs #123` when the issue stays open.
+You can submit a small change without opening an issue just to link it.
 
 Each contributor may have at most three open pull requests ready for review in
 this repository; drafts do not count. If opening a ready PR or marking a draft
