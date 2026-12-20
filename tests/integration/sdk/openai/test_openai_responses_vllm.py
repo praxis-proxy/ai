@@ -13467,6 +13467,13 @@ def nullable_function_tool_env(tmp_path_factory, request):
     server = ThreadingHTTPServer(("127.0.0.1", 0), StrictChatHandler)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
+
+    def stop_server():
+        server.shutdown()
+        worker.join()
+        server.server_close()
+
+    request.addfinalizer(stop_server)
     directory = tmp_path_factory.mktemp("nullable-function-tools")
     port = _free_port()
     config = (Path(__file__).resolve().parents[4]
@@ -13490,9 +13497,6 @@ def nullable_function_tool_env(tmp_path_factory, request):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-            server.shutdown()
-            worker.join()
-            server.server_close()
 
 
 @qualification_profile("supporting")
