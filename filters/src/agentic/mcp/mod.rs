@@ -249,7 +249,7 @@ impl HttpFilter for McpFilter {
                 tool_name: {
                     let raw = mcp_envelope.name.unwrap_or_default();
                     if raw.len() > 128 {
-                        raw[..raw.floor_char_boundary(128)].to_owned()
+                        raw.split_at(raw.floor_char_boundary(128)).0.to_owned()
                     } else {
                         raw
                     }
