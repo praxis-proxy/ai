@@ -496,6 +496,54 @@ async fn a_call_joins_a_list_discovery_in_flight() {
 }
 
 #[tokio::test]
+async fn unresolved_calls_report_discovery_capacity_and_can_retry() {
+    const NAME: &str = "weather_radar";
+    for stateless in [false, true] {
+        let backend = Arc::new(ScriptedBackend::default());
+        backend.serve("weather-mcp", &["radar"]);
+        let (filter, mut req, body) = if stateless {
+            (
+                stateless_broker(&backend, STATELESS_YAML),
+                stateless_request("tools/call", Some(NAME)),
+                stateless_body("tools/call", r#""name":"weather_radar","arguments":{},"#),
+            )
+        } else {
+            let filter = current_broker(&backend, CURRENT_YAML);
+            let gateway = issue(&filter).await;
+            (filter, request(Some(&gateway), "Bearer alice"), call(NAME))
+        };
+        let admission = filter.discovery.as_ref().unwrap().admission();
+        let occupied = admission
+            .try_acquire_many(u32::try_from(admission.available_permits()).unwrap())
+            .unwrap();
+
+        let (action, ..) = send(&filter, &req, &body).await;
+        let (status, reply) = json_of(&action);
+        assert_eq!(reply["error"]["data"]["reason"], "discovery_capacity", "{reply}");
+        assert_eq!(reply["error"]["code"], -32603);
+        assert_eq!(status, if stateless { 503 } else { 200 });
+        assert!(backend.page_requests("weather-mcp").is_empty());
+
+        drop(occupied);
+        let (action, ..) = send(&filter, &req, &body).await;
+        assert!(matches!(action, FilterAction::Release));
+        assert_eq!(backend.page_requests("weather-mcp").len(), 1);
+
+        let body = if stateless {
+            req.headers
+                .insert("mcp-name", HeaderValue::from_static("weather_missing"));
+            stateless_body("tools/call", r#""name":"weather_missing","arguments":{},"#)
+        } else {
+            call("weather_missing")
+        };
+        let (action, ..) = send(&filter, &req, &body).await;
+        let (status, reply) = json_of(&action);
+        assert_eq!(reply["error"]["message"], "unknown tool");
+        assert_eq!(status, if stateless { 400 } else { 200 });
+    }
+}
+
+#[tokio::test]
 async fn waiters_receive_a_shared_failure_counted_once() {
     let backend = Arc::new(ScriptedBackend::gated());
     backend.fail("weather-mcp", McpBackendError::Rejected { status: 500 });

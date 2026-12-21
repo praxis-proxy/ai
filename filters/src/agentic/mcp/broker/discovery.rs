@@ -215,11 +215,14 @@ impl CallerCatalog {
 
     /// Whether the catalog is fresh and local discovery capacity was available.
     pub(crate) fn is_cacheable(&self) -> bool {
-        !self.stale
-            && !self
-                .discovery_failures
-                .iter()
-                .any(|failure| failure.reason == DiscoveryError::AtCapacity.reason())
+        !self.stale && !self.at_capacity()
+    }
+
+    /// Whether discovery admission left this catalog incomplete.
+    pub(crate) fn at_capacity(&self) -> bool {
+        self.discovery_failures
+            .iter()
+            .any(|failure| failure.reason == DiscoveryError::AtCapacity.reason())
     }
 
     /// The failed servers when every server discovers its tools and each
@@ -1139,6 +1142,12 @@ pub(crate) struct CallerListings {
 }
 
 impl Discovery {
+    /// Admission permits held by the saturation tests.
+    #[cfg(test)]
+    pub(super) fn admission(&self) -> &Semaphore {
+        &self.cache.admission
+    }
+
     /// Build the runtime from validated settings. `stateless_pages` fetches
     /// stateless-profile listings and is ignored without stateless settings.
     pub(crate) fn new(
@@ -1344,7 +1353,7 @@ impl Discovery {
         *self.cache.cache_clock.lock().unwrap() = Some(now);
     }
 
-    /// The caller's catalog. A `tools/list` response also reports discovery failures.
+    /// The caller's catalog and the discovery failures relevant to this request.
     pub(crate) fn catalog(
         &self,
         view: BrokerView<'_>,
@@ -1352,8 +1361,8 @@ impl Discovery {
         report_failures: bool,
     ) -> CallerCatalog {
         let mut catalog = listings.catalog(view);
+        catalog.discovery_failures = listings.discovery_failures(view, report_failures);
         if report_failures {
-            catalog.discovery_failures = listings.discovery_failures(view);
             catalog.outage = self.servers.iter().all(Option::is_some)
                 && listings.listings.iter().all(Option::is_none)
                 && catalog.discovery_failures.len() == view.servers.len();
@@ -1474,16 +1483,18 @@ impl CallerListings {
         }
     }
 
-    /// Failed discoveries, including attempts deferred during the retry interval.
-    fn discovery_failures(&self, view: BrokerView<'_>) -> Vec<ServerFailure> {
+    /// Failed discoveries. A tool lookup only needs failures due to local capacity.
+    fn discovery_failures(&self, view: BrokerView<'_>, report_all: bool) -> Vec<ServerFailure> {
         view.servers
             .iter()
             .zip(&self.failures)
             .filter_map(|(server, failure)| {
-                failure.map(|reason| ServerFailure {
-                    server: server.name.clone(),
-                    reason,
-                })
+                failure
+                    .filter(|&reason| report_all || reason == DiscoveryError::AtCapacity.reason())
+                    .map(|reason| ServerFailure {
+                        server: server.name.clone(),
+                        reason,
+                    })
             })
             .collect()
     }

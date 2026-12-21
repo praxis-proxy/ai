@@ -778,9 +778,8 @@ impl McpBrokerFilter {
     }
 
     /// The caller's catalog tool a `tools/call` names, or the error to
-    /// return. A name the catalog does not hold gets `unknown tool`: a
-    /// JSON-RPC error with HTTP 200 in the current profile, HTTP 400 in the
-    /// stateless profile.
+    /// return. If a missing listing could not be discovered at capacity,
+    /// an unresolved name gets a retryable discovery error.
     async fn find_call_tool(
         &self,
         ctx: &HttpFilterContext<'_>,
@@ -792,10 +791,18 @@ impl McpBrokerFilter {
             ProtocolProfile::Stateless => invalid_params_action(envelope, detail),
         };
         let tool_name = extract_tool_name(value).map_err(invalid)?;
-        self.caller_catalog(ctx, envelope, Some(tool_name))
-            .await?
-            .find(tool_name)
-            .ok_or_else(|| invalid("unknown tool"))
+        let catalog = self.caller_catalog(ctx, envelope, Some(tool_name)).await?;
+        if let Some(tool) = catalog.find(tool_name) {
+            return Ok(tool);
+        }
+        if catalog.at_capacity() {
+            let status = match self.protocol_profile {
+                ProtocolProfile::Current => 200,
+                ProtocolProfile::Stateless => 503,
+            };
+            return Err(discovery_capacity_action(envelope, status));
+        }
+        Err(invalid("unknown tool"))
     }
 
     /// Resolve the server, the session map key, and the backend protocol
@@ -2228,6 +2235,24 @@ fn initialize_response_body(envelope: &JsonRpcEnvelope, protocol_version: &str) 
             },
         },
     })
+}
+
+/// A `tools/call` whose tool could not be resolved because discovery is full.
+fn discovery_capacity_action(envelope: &JsonRpcEnvelope, http_status: u16) -> FilterAction {
+    let response = serde_json::json!({
+        "jsonrpc": "2.0",
+        "error": {
+            "code": ERR_INTERNAL,
+            "message": "Tool discovery is busy. Retry the call.",
+            "data": { "reason": DiscoveryError::AtCapacity.reason() },
+        },
+        "id": id_value(envelope),
+    });
+    FilterAction::Reject(
+        Rejection::status(http_status)
+            .with_header("content-type", "application/json")
+            .with_body(Bytes::from(response.to_string())),
+    )
 }
 
 /// The `tools/list` answer when discovery left the caller no tools:

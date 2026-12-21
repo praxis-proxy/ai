@@ -169,6 +169,9 @@ one background discovery per server. The broker admits at most 128 discovery
 jobs at a time, or one per discovering server if the configuration has more
 than 128. At capacity, a request can still join a running job. A new discovery
 reports `discovery_capacity` and can be retried on the next request.
+If capacity prevents a `tools/call` from resolving a name, the broker returns
+JSON-RPC `-32603` with `error.data.reason: discovery_capacity`. The current
+profile uses HTTP `200` and the stateless profile uses HTTP `503`.
 
 Each request stops waiting at its own deadline. Discovery through outbound
 filters uses that deadline for backend exchanges. Shared discovery can run for
