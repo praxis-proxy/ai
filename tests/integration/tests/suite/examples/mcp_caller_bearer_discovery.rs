@@ -3,9 +3,9 @@
 
 //! Functional tests for the mcp-caller-bearer-discovery example config.
 //!
-//! The `/mcp` chain runs `policy` (verifying only the caller's own
-//! `Authorization` bearer against the shared resource audience) directly in
-//! front of the stateless `mcp` broker. `cluster-status` opts in with
+//! Before discovery, `policy` validates the caller's original `Authorization`
+//! bearer against the shared resource audience and leaves the header unchanged.
+//! `cluster-status` opts in with
 //! `discovery_auth: caller_bearer` and has no service credential configured;
 //! `docs` keeps the default `discovery_auth: shared` and gets a static
 //! credential from `discovery.outbound_filters`. These tests prove the
@@ -314,6 +314,8 @@ fn tools_call_discovers_the_private_server_on_demand() {
         "a tools/call for an undiscovered caller_bearer tool should still resolve: {raw}"
     );
     assert_eq!(gateway.private.tool_call_count("pod_status"), 1);
+    let private_call = recorded_request(&gateway.private, "tools/call");
+    assert_authorization(&private_call, &format!("Bearer {alice}"));
     assert_eq!(
         gateway.private.method_count("tools/list"),
         1,

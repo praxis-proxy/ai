@@ -5,13 +5,9 @@
 # discovery credential never needs provisioning: OpenShift MCP, for example,
 # can validate the same bearer its ingress policy already verifies.
 #
-# `policy` is the dedicated bearer-only route in front of the broker: it
-# authenticates only the caller's `Authorization` header against the shared
-# resource audience and never rewrites or strips it, so the mcp broker still
-# has the caller's own bearer to forward. `on_error: fail` denies a missing,
-# invalid, or wrong-audience token with 401 before the broker runs any
-# discovery or cache lookup — no shared credential ever stands in for a
-# private listing. See mcp-caller-bearer-discovery.ppe.yaml.
+# The policy authenticates the caller's original `Authorization` bearer
+# against the shared resource audience before discovery and leaves the header
+# unchanged. See mcp-caller-bearer-discovery.ppe.yaml.
 #
 # `cluster-status` opts in with `discovery_auth: caller_bearer`: its
 # `tools/list` is discovered per caller, using the caller's own forwarded

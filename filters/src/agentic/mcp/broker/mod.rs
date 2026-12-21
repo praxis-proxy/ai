@@ -259,10 +259,10 @@ struct ForwardedCall {
 /// `backend_sessions`). Stateless discovery sends no caller headers by default.
 /// Set `discovery_auth: caller_bearer` on a stateless discovering server to
 /// send the caller bearer without running `discovery.outbound_filters`.
-/// Put policy before the broker on a dedicated route. Policy must authenticate
-/// only the original `Authorization` bearer and require an audience intended
-/// for every opted-in backend. Do not use alternate authentication or rewrite
-/// the bearer on this route. The broker checks for an authenticated identity
+/// Before discovery can run, policy must authenticate the original
+/// `Authorization` bearer as the sole credential and validate an audience
+/// intended for every opted-in backend. Leave that header unchanged so the
+/// broker can forward it. The broker checks for an authenticated identity
 /// and one bearer before consulting the catalog. It does not verify that the
 /// configured policy checked that exact bearer or audience. Listings for
 /// opted-in servers are cached by backend and bearer fingerprint.
@@ -770,9 +770,8 @@ impl McpBrokerFilter {
         };
         let scope = self.discovery_scope(ctx, envelope)?;
         let bearer_settings = discovery.caller_bearer_transport();
-        // On this dedicated route, policy authenticates this header against
-        // the backend's audience and leaves it unchanged. Identity presence
-        // is necessary, but does not prove that configuration contract.
+        // Policy must authenticate the original bearer for the backend's
+        // audience before discovery. Identity presence alone cannot prove that.
         if bearer_settings.is_some()
             && (ctx.extensions.get::<AuthenticatedIdentity>().is_none() || !has_single_bearer(&ctx.request.headers))
         {

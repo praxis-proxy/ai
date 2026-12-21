@@ -898,6 +898,14 @@ impl Discovery {
         })
     }
 
+    /// The discovery cache scope for this server, if the caller can list it.
+    fn cache_key(&self, index: usize, caller: CatalogCaller, bearer: Option<CatalogCaller>) -> Option<CatalogCaller> {
+        match self.servers.get(index)?.as_ref()?.auth {
+            DiscoveryAuth::Shared => Some(caller),
+            DiscoveryAuth::CallerBearer => bearer,
+        }
+    }
+
     /// The caller's cached listings, marking them used.
     pub(crate) fn cached(&self, caller: CatalogCaller, bearer: Option<CatalogCaller>) -> CallerListings {
         let now = Instant::now();
@@ -906,11 +914,8 @@ impl Discovery {
         let mut served_until = Vec::with_capacity(self.servers.len());
         let mut needed = Vec::new();
         let mut stale = Vec::new();
-        for (index, settings) in self.servers.iter().enumerate() {
-            let key = settings.as_ref().and_then(|settings| match settings.auth {
-                DiscoveryAuth::Shared => Some(caller),
-                DiscoveryAuth::CallerBearer => bearer,
-            });
+        for index in 0..self.servers.len() {
+            let key = self.cache_key(index, caller, bearer);
             let cached = key.and_then(|key| self.cache.get(key, index, now));
             if key.is_some() && !cached.as_ref().is_some_and(|cached| cached.fresh) {
                 needed.push(index);
@@ -942,14 +947,9 @@ impl Discovery {
         let results = discover_concurrently(needed, |index| self.discover_server(view, run, index)).await;
         let now = Instant::now();
         for (index, result) in results {
-            let caller = if self.is_caller_bearer(index) {
-                let Some(bearer) = listings.bearer else {
-                    debug_assert!(false, "a caller-bearer server in `needed` has a bearer key");
-                    continue;
-                };
-                bearer
-            } else {
-                listings.caller
+            let Some(caller) = self.cache_key(index, listings.caller, listings.bearer) else {
+                debug_assert!(false, "a server in `needed` has a discovery cache key");
+                continue;
             };
             match result.and_then(|listing| self.vet_listing(view, index, listing)) {
                 Ok(tools) => {

@@ -1,8 +1,8 @@
 # PPE policy for mcp-caller-bearer-discovery.yaml.
 #
-# A dedicated bearer-only route in front of the mcp broker: the identity/jwt
-# plugin authenticates only the caller's original `Authorization` bearer
-# against the resource audience every caller-scoped backend shares.
+# Before discovery, the identity/jwt plugin authenticates only the caller's
+# original `Authorization` bearer against the resource audience shared by
+# the caller-bearer backends.
 # `on_error: fail` with `global.authentication` denies a missing, invalid, or
 # wrong-audience token with HTTP 401 before the broker runs any discovery or
 # cache lookup. The plugin verifies the token; it does not rewrite or remove

@@ -575,13 +575,10 @@ fn validate_server_paths_rejects_second_server_bad_path() {
             tools: vec![],
         },
     ];
-    let result = validate_server_paths(&servers);
+    let error = validate_server_paths(&servers)
+        .expect_err("should reject config when only the second server has an invalid path");
     assert!(
-        result.is_err(),
-        "should reject config when only the second server has an invalid path"
-    );
-    assert!(
-        result.err().unwrap().to_string().contains("must start with /"),
+        error.to_string().contains("must start with /"),
         "error should mention leading slash"
     );
 }
