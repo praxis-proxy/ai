@@ -169,16 +169,13 @@ fn vertex_gemini_structured_output_schema_uses_json_schema_wire_field() {
     });
     let forwarded = forward_request_and_capture(&request);
 
+    assert_eq!(forwarded["generationConfig"]["responseMimeType"], "application/json");
     assert_eq!(
-        forwarded["generationConfig"]["responseFormat"][0]["text"]["mimeType"],
-        "APPLICATION_JSON"
-    );
-    assert_eq!(
-        forwarded["generationConfig"]["responseFormat"][0]["text"]["schema"]["properties"]["label"]["type"],
+        forwarded["generationConfig"]["responseJsonSchema"]["properties"]["label"]["type"],
         serde_json::json!(["string", "null"])
     );
     assert_eq!(
-        forwarded["generationConfig"]["responseFormat"][0]["text"]["schema"]["properties"]["choice"]["anyOf"],
+        forwarded["generationConfig"]["responseJsonSchema"]["properties"]["choice"]["anyOf"],
         serde_json::json!([{"type": "string"}, {"type": "integer"}])
     );
 }

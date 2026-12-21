@@ -84,18 +84,14 @@
             "value": {
               "contents": [{"role": "user", "parts": [{"text": "Return a nullable label."}]}],
               "generationConfig": {
-                "responseFormat": [{
-                  "text": {
-                    "mimeType": "APPLICATION_JSON",
-                    "schema": {
-                      "type": "object",
-                      "properties": {
-                        "label": {"type": ["string", "null"]},
-                        "choice": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
-                      }
-                    }
+                "responseMimeType": "application/json",
+                "responseJsonSchema": {
+                  "type": "object",
+                  "properties": {
+                    "label": {"type": ["string", "null"]},
+                    "choice": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
                   }
-                }]
+                }
               },
               "tools": [{
                 "functionDeclarations": [{

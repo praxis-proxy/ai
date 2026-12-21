@@ -575,9 +575,8 @@ class TestVertexGeminiChatCompletions:
         )
         assert response.choices, "lossy opt-in should forward the request"
         config = json.loads(FakeVertexGeminiHandler.last_request_body)["generationConfig"]
-        text_format = config["responseFormat"][0]["text"]
-        assert text_format["schema"] == schema
-        assert text_format["mimeType"] == "APPLICATION_JSON"
+        assert config["responseJsonSchema"] == schema
+        assert config["responseMimeType"] == "application/json"
 
     def test_non_string_text_part_is_rejected_before_vertex(self, openai_client: OpenAI) -> None:
         """A malformed text part is rejected, not silently dropped from the request."""

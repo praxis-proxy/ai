@@ -787,7 +787,7 @@ mod tests {
         assert!(!logs.contains("SCHEMA-PROPERTY-MARKER"), "schema property reached logs");
         let forwarded: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
         assert_eq!(
-            forwarded["generationConfig"]["responseFormat"][0]["text"]["schema"]["description"],
+            forwarded["generationConfig"]["responseJsonSchema"]["description"],
             "SCHEMA-CONTENT-MARKER"
         );
     }
