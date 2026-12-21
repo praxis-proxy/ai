@@ -49,7 +49,8 @@ pub trait VectorStoreCatalog: Send + Sync {
     ///
     /// # Errors
     ///
-    /// A capacity violation or conflict aborts the entire create.
+    /// Returns `InvalidSettings` for a name or description containing U+0000.
+    /// Invalid attributes, a capacity violation or a conflict also abort the entire create.
     #[expect(
         clippy::too_many_arguments,
         reason = "admit the store, pinned profile and initial files in one operation"
@@ -83,8 +84,8 @@ pub trait VectorStoreCatalog: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns `StoreMissing` for an invisible store. If already due, commit
-    /// expiry without applying changes and return `StoreExpired`.
+    /// Returns `InvalidSettings` for a name containing U+0000 or `StoreMissing` for an
+    /// invisible store. If already due, commit expiry without applying changes and return `StoreExpired`.
     async fn update_store(
         &self,
         owner: &StateOwner,
@@ -104,7 +105,7 @@ pub trait VectorStoreCatalog: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Rejects missing or expired stores, duplicate memberships and capacity violations.
+    /// Rejects missing or expired stores, invalid attributes, duplicate memberships and capacity violations.
     /// Failed attachments count toward capacity until detached.
     async fn attach_pending(
         &self,
@@ -134,11 +135,12 @@ pub trait VectorStoreCatalog: Send + Sync {
     ) -> CatalogResult<RecordPage<AttachmentRecord>>;
 
     /// Replace the entire attribute map or clear it with `None`. A change
-    /// advances the search revision without triggering re-embedding.
+    /// advances the search revision without triggering re-embedding. Numerically
+    /// equal values such as `1` and `1.0` are not a change.
     ///
     /// # Errors
     ///
-    /// Fails for a missing or expired store or missing attachment.
+    /// Fails for invalid attributes, a missing or expired store or a missing attachment.
     async fn replace_attributes(
         &self,
         owner: &StateOwner,
@@ -202,7 +204,7 @@ pub trait VectorStoreCatalog: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Fails for a missing or expired store.
+    /// Fails for an invalid filter or a missing or expired store.
     async fn prepare_search(
         &self,
         owner: &StateOwner,

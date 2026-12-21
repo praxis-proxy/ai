@@ -69,8 +69,10 @@ pub type Metadata = BTreeMap<String, String>;
 /// Filterable membership attributes with the same key and string bounds as metadata.
 pub type Attributes = BTreeMap<String, AttributeValue>;
 
-/// Scalar attribute, preserving the JSON number representation.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Scalar attribute. Storage and filtering preserve numeric value, not the
+/// spelling of a JSON number or whether it was written with an exponent.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
 pub enum AttributeValue {
     /// String value.
     Text(String),

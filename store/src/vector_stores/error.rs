@@ -47,6 +47,15 @@ pub enum CatalogError {
     /// A cursor did not resolve in the requested scope.
     #[error("invalid vector store list cursor")]
     InvalidCursor(CursorSide),
+    /// A store name or description contains a NUL character.
+    #[error("vector store names and descriptions must not contain U+0000")]
+    InvalidSettings,
+    /// An attachment attribute key or text value contains a NUL character.
+    #[error("attribute keys and text values must not contain U+0000")]
+    InvalidAttributes,
+    /// A filter contains a NUL character or exceeds the catalog's depth or parameter limit.
+    #[error("search filter contains U+0000 or exceeds the nesting or parameter limit")]
+    InvalidFilter,
     /// Store expiry is committed or the deadline has been reached.
     #[error("vector store expired")]
     StoreExpired,
@@ -74,7 +83,7 @@ pub enum CatalogError {
 }
 
 /// Stable failure code persisted on a failed attachment.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub enum IngestionFailureCode {
     /// Unsupported document format.
     UnsupportedFile,
@@ -87,11 +96,11 @@ pub enum IngestionFailureCode {
 /// A controlled client message. Static text keeps runtime dependency details
 /// and downloaded error bodies out of the persisted failure. A catalog
 /// restores stored messages from the same vocabulary of approved text.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct SafeClientMessage(pub &'static str);
 
 /// The public failure retained after ingestion ends permanently.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct IngestionFailure {
     /// Public failure category.
     pub code: IngestionFailureCode,

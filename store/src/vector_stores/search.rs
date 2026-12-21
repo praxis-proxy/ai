@@ -8,19 +8,19 @@ use serde_json::Number;
 use super::{AttributeValue, Attributes, FileId};
 
 /// Identifier of a pinned embedding configuration.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct ProfileId(pub String);
 
 /// Identifier of an embedding model.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct ModelId(pub String);
 
 /// Identifier of the tokenizer used for chunk boundaries and token counts.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct TokenizerId(pub String);
 
 /// Store-wide embedding configuration used for both ingestion and search.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct EmbeddingProfile {
     /// Pinned profile identifier.
     pub id: ProfileId,
@@ -33,7 +33,7 @@ pub struct EmbeddingProfile {
 }
 
 /// Scalar comparison on an attribute.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum ComparisonOp {
     /// Equal.
     Eq,
@@ -50,7 +50,7 @@ pub enum ComparisonOp {
 }
 
 /// Set comparison on an attribute.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum MembershipOp {
     /// Included in the supplied values.
     In,
@@ -59,7 +59,8 @@ pub enum MembershipOp {
 }
 
 /// Membership tests accept only strings and numbers.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
 pub enum MembershipValue {
     /// String operand.
     Text(String),
@@ -69,7 +70,7 @@ pub enum MembershipValue {
 
 /// Predicate applied to published attachments before candidate selection
 /// and rechecked when finalizing the search.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum AttributeFilter {
     /// Compare against one scalar.
     Compare {

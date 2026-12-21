@@ -138,7 +138,7 @@ pub struct IngestionClaim {
 }
 
 /// Totals used to verify that a parsed content stream ended cleanly.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct ContentManifest {
     /// Number of chunks, including the final flush, counted once each.
     pub chunk_count: u32,
@@ -147,7 +147,7 @@ pub struct ContentManifest {
 }
 
 /// Disposition of a claimed generation.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub enum IngestionOutcome {
     /// Publish the sealed generation for content and search together.
     Publish {
