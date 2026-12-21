@@ -53,56 +53,63 @@ def cleanup(launch_config, run_tag, runner=None, log=print):
 
     runner = runner or subprocess.run
     regions = dict.fromkeys(entry["region"] for entry in entries)
+    failures = []
     for region in regions:
-        instance_ids = []
-        for attempt in range(DESCRIBE_ATTEMPTS):
-            output = _aws(
+        try:
+            instance_ids = []
+            for attempt in range(DESCRIBE_ATTEMPTS):
+                output = _aws(
+                    [
+                        "describe-instances",
+                        "--region", region,
+                        "--filters",
+                        f"Name=tag:praxis-gpu-run,Values={run_tag}",
+                        f"Name=instance-state-name,Values={ACTIVE_STATES}",
+                        "--output", "json",
+                    ],
+                    runner,
+                )
+                try:
+                    response = json.loads(output)
+                    reservations = response["Reservations"]
+                    instance_ids = [
+                        instance["InstanceId"]
+                        for reservation in reservations
+                        for instance in reservation["Instances"]
+                    ]
+                except (json.JSONDecodeError, KeyError, TypeError) as error:
+                    message = f"invalid describe-instances response in {region}"
+                    raise CleanupError(message) from error
+                if instance_ids:
+                    break
+                if attempt + 1 < DESCRIBE_ATTEMPTS:
+                    time.sleep(DESCRIBE_RETRY_DELAY_SECONDS)
+
+            if not instance_ids:
+                log(
+                    "No active GPU runners tagged for this workflow "
+                    f"attempt in {region}"
+                )
+                continue
+
+            _aws(
                 [
-                    "describe-instances",
+                    "terminate-instances",
                     "--region", region,
-                    "--filters",
-                    f"Name=tag:praxis-gpu-run,Values={run_tag}",
-                    f"Name=instance-state-name,Values={ACTIVE_STATES}",
-                    "--output", "json",
+                    "--instance-ids",
+                    *instance_ids,
                 ],
                 runner,
             )
-            try:
-                response = json.loads(output)
-                reservations = response["Reservations"]
-                instance_ids = [
-                    instance["InstanceId"]
-                    for reservation in reservations
-                    for instance in reservation["Instances"]
-                ]
-            except (json.JSONDecodeError, KeyError, TypeError) as error:
-                message = f"invalid describe-instances response in {region}"
-                raise CleanupError(message) from error
-            if instance_ids:
-                break
-            if attempt + 1 < DESCRIBE_ATTEMPTS:
-                time.sleep(DESCRIBE_RETRY_DELAY_SECONDS)
-
-        if not instance_ids:
             log(
-                "No active GPU runners tagged for this workflow "
-                f"attempt in {region}"
+                f"Requested termination of {len(instance_ids)} tagged GPU "
+                f"runner(s) in {region}"
             )
-            continue
+        except CleanupError as error:
+            failures.append(f"{region}: {error}")
 
-        _aws(
-            [
-                "terminate-instances",
-                "--region", region,
-                "--instance-ids",
-                *instance_ids,
-            ],
-            runner,
-        )
-        log(
-            f"Requested termination of {len(instance_ids)} tagged GPU "
-            f"runner(s) in {region}"
-        )
+    if failures:
+        raise CleanupError("; ".join(failures))
 
 
 def main(argv=None):

@@ -39,20 +39,6 @@ inputs:
 runs:
   using: composite
   steps:
-    # When both outputs exist, the pinned stop action deregisters the runner
-    # before terminating by ID. Use tag cleanup when either output is missing.
-    - name: Clean up tagged GPU runners
-      id: tag-cleanup
-      if: ${{ inputs.label == '' || inputs.ec2-instance-id == '' }}
-      continue-on-error: true
-      uses: ./.github/actions/cleanup-ec2-runner
-      with:
-        launch-config: ${{ inputs.launch-config }}
-        aws-role-arn: ${{ inputs.aws-role-arn }}
-        aws-region: ${{ inputs.aws-region }}
-        run-tag: ${{ inputs.run-tag }}
-        role-session-name: ${{ inputs.role-session-name }}
-
     - name: Configure AWS credentials for the published instance
       # v4.0.2
       uses: "aws-actions/configure-aws-credentials@\
@@ -71,6 +57,22 @@ runs:
         github-token: ${{ inputs.github-token }}
         label: ${{ inputs.label }}
         ec2-instance-id: ${{ inputs.ec2-instance-id }}
+
+    # Always run tag cleanup: when outputs exist it catches a late-visible
+    # primary that appears after the pre-fallback sweep; when outputs are
+    # missing it is the primary cleanup path. Runs after stop so the
+    # fallback is deregistered before any tag-based termination.
+    - name: Clean up tagged GPU runners
+      id: tag-cleanup
+      if: ${{ always() }}
+      continue-on-error: true
+      uses: ./.github/actions/cleanup-ec2-runner
+      with:
+        launch-config: ${{ inputs.launch-config }}
+        aws-role-arn: ${{ inputs.aws-role-arn }}
+        aws-region: ${{ inputs.aws-region }}
+        run-tag: ${{ inputs.run-tag }}
+        role-session-name: ${{ inputs.role-session-name }}
 
     - name: Report tagged cleanup failure
       if: ${{ always() && steps.tag-cleanup.outcome == 'failure' }}
