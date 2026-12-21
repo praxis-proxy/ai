@@ -132,7 +132,7 @@ fn main() {
     let service: Arc<dyn FileService> = Arc::new(FixtureFile { fail_read_signal });
     let config = praxis_ai::load_config(Some(&path)).unwrap_or_else(|error| praxis_ai::fatal(&error));
     let _tracing_guard = praxis_ai::init_tracing(&config).unwrap_or_else(|error| praxis_ai::fatal(&error));
-    let client = praxis_ai::create_subrequest_client(&config);
+    let client = praxis_ai::create_subrequest_client(&config).unwrap_or_else(|error| praxis_ai::fatal(&error));
     let mut registry = praxis_ai::build_full_registry(&client);
     registry
         .register(

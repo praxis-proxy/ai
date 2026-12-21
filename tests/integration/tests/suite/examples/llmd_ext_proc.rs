@@ -248,6 +248,166 @@ fn start_raw_worker(response: &'static [u8]) -> io::Result<(String, std::thread:
 // -----------------------------------------------------------------------------
 
 #[test]
+fn llmd_ext_proc_uses_runtime_ca_unless_the_cluster_overrides_it() {
+    use praxis_test_utils::net::{TestCertificates, ext_proc_mock::start_tls_endpoint_picker};
+    use serde_json::json;
+
+    let runtime_ca = TestCertificates::generate_for_san("picker.example");
+    let other_ca = TestCertificates::generate_for_san("other.example");
+    let worker = StatefulCapturingBackend::new(vec![(200, "picked".into())]).start_with_shutdown();
+    let destination = format!("127.0.0.1:{}", worker.port());
+    let picker = start_tls_endpoint_picker(&destination, &runtime_ca, false);
+
+    for (tls, expected) in [
+        (json!({"sni": "picker.example"}), 200),
+        (
+            json!({"sni": "picker.example", "ca": {"ca_path": other_ca.ca_cert_path}}),
+            503,
+        ),
+    ] {
+        let mut config = super::load_example_config(
+            "llmd-ext-proc-routing.yaml",
+            free_port(),
+            HashMap::from([("127.0.0.1:3001", picker.port())]),
+        );
+        config.runtime.upstream_ca_file = Some(runtime_ca.ca_cert_path.to_str().unwrap().to_owned());
+        config.clusters[0].tls = Some(serde_json::from_value(tls).unwrap());
+        let proxy = start_proxy(&config);
+        let before = worker.requests().len();
+        let response = http_send(proxy.addr(), &json_post(CHAT_PATH, CHAT_REQUEST));
+        assert_eq!(parse_status(&response), expected, "{response}");
+        assert_eq!(worker.requests().len() - before, usize::from(expected == 200));
+    }
+}
+
+#[test]
+fn llmd_ext_proc_authenticates_the_picker_before_forwarding() {
+    use praxis_test_utils::net::{TestCertificates, ext_proc_mock::start_tls_endpoint_picker};
+    use serde_json::json;
+
+    let trusted = TestCertificates::generate_for_san("picker.example");
+    let other = TestCertificates::generate_for_san("other.example");
+    let client = trusted.generate_client_cert();
+    let wrong_client = other.generate_client_cert();
+    let worker = StatefulCapturingBackend::new(vec![(200, "picked".into()); 2]).start_with_shutdown();
+    let destination = format!("127.0.0.1:{}", worker.port());
+    for (case, require_client, ca, sni, identity, expected) in [
+        ("trusted server", false, &trusted, "picker.example", None, 200),
+        ("private CA mismatch", false, &other, "picker.example", None, 503),
+        ("wrong server name", false, &trusted, "wrong.example", None, 503),
+        ("mutual TLS", true, &trusted, "picker.example", Some(&client), 200),
+        ("client identity missing", true, &trusted, "picker.example", None, 503),
+        (
+            "client issuer unknown",
+            true,
+            &trusted,
+            "picker.example",
+            Some(&wrong_client),
+            503,
+        ),
+    ] {
+        let picker = start_tls_endpoint_picker(&destination, &trusted, require_client);
+        let mut config = super::load_example_config(
+            "llmd-ext-proc-routing.yaml",
+            free_port(),
+            HashMap::from([("127.0.0.1:3001", picker.port())]),
+        );
+        let mut tls = json!({"sni": sni, "ca": {"ca_path": ca.ca_cert_path}});
+        if let Some(identity) = identity {
+            tls["client_cert"] = json!({"cert_path": identity.cert_path, "key_path": identity.key_path});
+        }
+        config.clusters[0].tls = Some(serde_json::from_value(tls).unwrap());
+        let proxy = start_proxy(&config);
+        let before = worker.requests().len();
+        let response = http_send(proxy.addr(), &json_post(CHAT_PATH, CHAT_REQUEST));
+        assert_eq!(parse_status(&response), expected, "{case}: {response}");
+        assert_eq!(worker.requests().len() - before, usize::from(expected == 200), "{case}");
+        assert_eq!(picker.stream_count(), u32::from(expected == 200), "{case}");
+        if expected == 200 {
+            assert_eq!(
+                picker.served_endpoint().as_deref(),
+                Some(destination.as_str()),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn llmd_ext_proc_reloads_picker_client_certificate_from_the_same_paths() -> Result<(), Box<dyn Error>> {
+    use praxis_test_utils::{
+        net::{TestCertificates, ext_proc_mock::start_tls_endpoint_picker},
+        start_reloadable_proxy,
+    };
+    use serde_json::json;
+
+    let trusted = TestCertificates::generate_for_san("picker.example");
+    let other = TestCertificates::generate_for_san("other.example");
+    let current = other.generate_client_cert();
+    let replacement = trusted.generate_client_cert();
+    let worker = StatefulCapturingBackend::new(vec![(200, "picked".into())]).start_with_shutdown();
+    let destination = format!("127.0.0.1:{}", worker.port());
+    let picker = start_tls_endpoint_picker(&destination, &trusted, true);
+    let mut config = super::load_example_config(
+        "llmd-ext-proc-routing.yaml",
+        free_port(),
+        HashMap::from([("127.0.0.1:3001", picker.port())]),
+    );
+    config.clusters[0].tls = Some(serde_json::from_value(json!({
+        "sni": "picker.example",
+        "ca": {"ca_path": trusted.ca_cert_path},
+        "client_cert": {"cert_path": current.cert_path, "key_path": current.key_path},
+    }))?);
+    let yaml = serde_yaml::to_string(&config)?;
+    let proxy = start_reloadable_proxy(&yaml);
+    let request = json_post(CHAT_PATH, CHAT_REQUEST);
+
+    let raw = http_send(proxy.addr(), &request);
+    assert_eq!(
+        parse_status(&raw),
+        503,
+        "the picker must reject the original identity: {raw}"
+    );
+
+    std::fs::copy(&replacement.cert_path, &current.cert_path)?;
+    std::fs::copy(&replacement.key_path, &current.key_path)?;
+    let raw = http_send(proxy.addr(), &request);
+    assert_eq!(
+        parse_status(&raw),
+        503,
+        "the active pipeline still has the original identity: {raw}"
+    );
+    assert!(worker.requests().is_empty());
+
+    let mut next_reload = Instant::now();
+    let deadline = next_reload + Duration::from_secs(10);
+    loop {
+        // HTTP readiness can precede watcher registration. Retry the write
+        // at intervals longer than the watcher's debounce window.
+        let now = Instant::now();
+        if now >= next_reload {
+            proxy.write_config(&yaml);
+            next_reload = now + Duration::from_secs(1);
+        }
+        let raw = http_send(proxy.addr(), &request);
+        let status = parse_status(&raw);
+        if status == 200 {
+            assert_eq!(parse_body(&raw), "picked");
+            break;
+        }
+        assert_eq!(status, 503, "unexpected status during reload: {raw}");
+        assert!(
+            Instant::now() < deadline,
+            "reload did not load the replacement identity: {raw}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(worker.requests().len(), 1);
+    assert_eq!(picker.stream_count(), 1);
+    Ok(())
+}
+
+#[test]
 fn llmd_ext_proc_routing_example_runs_the_endpoint_picker_response_lifecycle() {
     let backend = start_backend_with_shutdown("llmd-selected-backend");
     let selected_endpoint = format!("127.0.0.1:{}", backend.port());
@@ -1399,6 +1559,128 @@ fn llmd_ext_proc_worker_disconnect_leaves_incomplete_stream_and_next_chat_succee
     );
     assert_eq!(processor.completions(), 1, "only the recovery stream completes");
     Ok(())
+}
+
+#[test]
+fn llmd_ext_proc_client_disconnect_releases_picker_slot() -> Result<(), Box<dyn Error>> {
+    assert_epp_admission_recovers_after_client_disconnect(None, Some(1))
+}
+
+#[test]
+fn llmd_ext_proc_client_disconnect_releases_shared_runtime_slot() -> Result<(), Box<dyn Error>> {
+    assert_epp_admission_recovers_after_client_disconnect(Some(1), None)
+}
+
+/// Verify that the configured limit blocks a second pick until the client disconnects.
+fn assert_epp_admission_recovers_after_client_disconnect(
+    runtime_limit: Option<usize>,
+    picker_limit: Option<u32>,
+) -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let processor = start_mock_endpoint_picker_processor(&listener.local_addr()?.to_string());
+    let mut config = super::load_example_config(
+        "llmd-ext-proc-routing.yaml",
+        free_port(),
+        HashMap::from([("127.0.0.1:3001", processor.port())]),
+    );
+    config.runtime.subrequest_max_connections = runtime_limit;
+    config.clusters[0].max_connections = picker_limit;
+    config.clusters[0].total_connection_timeout_ms = Some(1_000);
+    let ext_proc = config.filter_chains[0]
+        .filters
+        .iter_mut()
+        .find(|entry| entry.filter_type == "ext_proc")
+        .expect("the routing example should configure ext_proc");
+    // An EPP timeout must not free the slots before the test deadline.
+    ext_proc.config["message_timeout_ms"] = 10_000.into();
+    ext_proc.config["lifecycle_timeout_ms"] = 15_000.into();
+    let proxy = start_proxy(&config);
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let (client_closed, wait_for_disconnect) = tokio::sync::oneshot::channel();
+        let (worker_closed, wait_for_cleanup) = tokio::sync::oneshot::channel();
+        let worker = async {
+            let mut stream = accept_streaming_request(&listener).await?;
+            stream.write_all(SSE_HEADERS.as_bytes()).await?;
+            write_sse_chunk(&mut stream, FIRST_TEXT).await?;
+            wait_for_disconnect.await?;
+            // Keep generating until Praxis observes the disconnect. Never send
+            // EOF from this worker, which would release the slot on its own.
+            loop {
+                match tokio::time::timeout(Duration::from_millis(20), stream.read_u8()).await {
+                    Ok(Err(error)) if is_closed_stream(&error) => break,
+                    Ok(Err(error)) => return Err(error.into()),
+                    Ok(Ok(byte)) => panic!("unexpected request byte after the chat body: {byte}"),
+                    Err(_) => match write_sse_chunk(&mut stream, FIRST_TEXT).await {
+                        Ok(()) => {},
+                        Err(error) if is_closed_stream(&error) => break,
+                        Err(error) => return Err(error.into()),
+                    },
+                }
+            }
+            worker_closed
+                .send(())
+                .expect("client should wait for upstream cancellation");
+
+            let mut stream = accept_streaming_request(&listener).await?;
+            stream.write_all(SSE_HEADERS.as_bytes()).await?;
+            write_sse_chunk(&mut stream, FIRST_TEXT).await?;
+            finish_sse(&mut stream).await?;
+            Ok::<(), Box<dyn Error>>(())
+        };
+        let client = async {
+            let mut first = request_sse(proxy.addr()).await?;
+            assert_sse_head(&mut first).await?;
+            assert_sse_data(&mut first, FIRST_TEXT.as_bytes()).await?;
+
+            let mut blocked = request_sse(proxy.addr()).await?;
+            let head = read_http_head(&mut blocked).await?;
+            assert_eq!(
+                parse_status(&head),
+                503,
+                "the live slot must block another pick: {head}"
+            );
+            assert_eq!(processor.stream_count(), 1, "the blocked request must never reach EPP");
+
+            first.get_ref().set_zero_linger()?;
+            drop(first);
+            client_closed.send(()).expect("the worker should still be generating");
+            wait_for_cleanup.await?;
+
+            // The worker socket and EPP exchange can finish in either order.
+            let mut next = loop {
+                let mut next = request_sse(proxy.addr()).await?;
+                let head = read_http_head(&mut next).await?;
+                let status = parse_status(&head);
+                if status == 200 {
+                    break next;
+                }
+                assert_eq!(status, 503, "unexpected status during cleanup: {head}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert_sse_data(&mut next, format!("{FIRST_TEXT}{SSE_DONE}").as_bytes()).await?;
+            assert_sse_end(&mut next).await?;
+            Ok::<(), Box<dyn Error>>(())
+        };
+        tokio::time::timeout(Duration::from_secs(8), async { tokio::try_join!(worker, client) })
+            .await
+            .expect("client cancellation must release the slot before the picker lifecycle expires")?;
+        Ok::<(), Box<dyn Error>>(())
+    })?;
+    assert_eq!(processor.stream_count(), 2);
+    assert_eq!(processor.completions(), 1, "only the second stream completes");
+    Ok(())
+}
+
+/// A read or write can be the first operation to observe the peer closing.
+fn is_closed_stream(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+    )
 }
 
 /// Route a normal request to the worker returned by the mock processor.

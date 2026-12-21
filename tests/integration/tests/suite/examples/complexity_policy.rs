@@ -704,7 +704,7 @@ fn complexity_policy_required_hook_allows_bodyless_non_chat_requests() {
 
 /// Exercise the production resolver, including startup/reload contract checks.
 fn policy_pipeline_error(config: &praxis_core::config::Config) -> String {
-    let client = praxis_ai::create_subrequest_client(config);
+    let client = praxis_ai::create_subrequest_client(config).unwrap();
     praxis_ai::resolve_pipelines(
         config,
         &registry(),
@@ -833,7 +833,7 @@ fn complexity_policy_server_accepts_inert_mcp_schema_examples() {
             "filter: mcp\nconditions: [{when: {path: /mcp}}]\nservers:\n  - name: tools\n    cluster: small\n    tools:\n      - name: echo\n        input_schema: {type: object, examples: [{filter: model_selection, complexity_policy: {}}]}",
         ).unwrap());
         let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
-        let client = praxis_ai::create_subrequest_client(&config);
+        let client = praxis_ai::create_subrequest_client(&config).unwrap();
         let result = praxis_ai::resolve_pipelines(
             &config,
             &registry(),

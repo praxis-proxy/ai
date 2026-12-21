@@ -34,7 +34,7 @@ pub(crate) fn load_and_validate_for_cli(
 /// Validate a parsed configuration by building filter pipelines.
 pub(crate) fn validate_config_for_startup(config: &Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     praxis_core::logging::validate_log_overrides(config)?;
-    let subrequest_client = praxis_ai::create_subrequest_client(config);
+    let subrequest_client = praxis_ai::create_subrequest_client(config)?;
     let registry = praxis_ai::build_full_registry(&subrequest_client);
     // The same refusal the server makes at boot, so `--validate` under
     // PRAXIS_REQUIRE_FIPS answers for the binary it runs as.

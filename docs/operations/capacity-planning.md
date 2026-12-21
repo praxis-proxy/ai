@@ -38,6 +38,25 @@ Every other [outbound callout](../architecture/outbound-callouts.md)
 (guardrails, web search, file resolution, token fetches, MCP) also holds a
 descriptor while it runs.
 
+## llm-d picker
+
+Each EPP exchange opens a new HTTP/2 connection and, when configured, performs
+a TLS handshake before worker selection. Size for peak concurrent EPP streams
+and measure picker latency, connection count, and first-token latency at the
+expected concurrency with the deployed TLS and timeout settings.
+
+When configured, the picker cluster's `max_connections` and the shared
+`runtime.subrequest_max_connections` each count an EPP stream for the life of
+the exchange. With response-body reporting, that can last through generation.
+Size the shared cap for simultaneous EPP streams and other callouts such as
+metering and guardrails to keep them from waiting behind long inference
+responses.
+
+When `runtime.subrequest_circuit_breaker` is configured, EPP RPCs and HTTP
+callouts share a breaker for the same resolved address and TLS server name.
+An open breaker refuses the RPC before dialing the picker. The routing
+example returns `503` through `ext_proc.status_on_error` in that case.
+
 ## Bounding callouts
 
 | Setting | Effect |

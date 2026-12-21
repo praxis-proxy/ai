@@ -3,7 +3,7 @@
 
 //! HTTP/gRPC coverage for model admission, guardrails, routing and EPP.
 
-use praxis_test_utils::{parse_header, start_mock_endpoint_picker_processor};
+use praxis_test_utils::start_mock_endpoint_picker_processor;
 use serde_json::{Value, json};
 
 use super::*;
@@ -32,7 +32,7 @@ fn semantic_pipeline_authorizes_selected_model_before_pool_specific_epp() {
     filters.insert(route, serde_yaml::from_str(&format!("filter: ai_guardrails\ndefer_request_processing: true\nprovider:\n  type: nemo\n  endpoint: http://127.0.0.1:{}/v1/checks", rails.port())).unwrap());
     filters.insert(0, serde_yaml::from_str("filter: ai_operation").unwrap());
     install_pickers(
-        filters,
+        &mut yaml,
         &[
             ("small-model", "small", small.port()),
             ("reasoning-model", "reasoning", reasoning.port()),
@@ -125,6 +125,44 @@ fn semantic_pipeline_authorizes_selected_model_before_pool_specific_epp() {
 }
 
 #[test]
+fn semantic_pipeline_picker_certificate_failure_is_isolated_to_its_pool() {
+    use praxis_test_utils::net::{TestCertificates, ext_proc_mock::start_tls_endpoint_picker};
+
+    let fixture = Fixture::new();
+    let certs = TestCertificates::generate_for_san("picker.example");
+    let small = start_tls_endpoint_picker(&format!("127.0.0.1:{}", fixture.small.port()), &certs, false);
+    let reasoning = start_mock_endpoint_picker_processor(&format!("127.0.0.1:{}", fixture.reasoning.port()));
+    let mut yaml = serde_yaml::to_value(fixture.config(true)).unwrap();
+    install_pickers(
+        &mut yaml,
+        &[
+            ("small-model", "small", small.port()),
+            ("reasoning-model", "reasoning", reasoning.port()),
+        ],
+    );
+    let mut config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    let picker = config
+        .clusters
+        .iter_mut()
+        .find(|cluster| cluster.name.as_ref() == "small-model-picker")
+        .unwrap();
+    picker.tls =
+        Some(serde_json::from_value(json!({"sni": "wrong.example", "ca": {"ca_path": certs.ca_cert_path}})).unwrap());
+    let proxy = start_proxy_with_registry(&config, &registry());
+    let failed = http_send(proxy.addr(), &post("SIMPLE", ""));
+    // This fixture configures the picker error response as 502.
+    assert_eq!(parse_status(&failed), 502, "{failed}");
+    fixture.assert_no_requests();
+    assert_eq!(small.stream_count(), 0);
+    assert_eq!(reasoning.stream_count(), 0);
+    let ok = http_send(proxy.addr(), &post("REASONING", ""));
+    assert_eq!(parse_status(&ok), 200, "{ok}");
+    assert_eq!(parse_body(&ok), "pool-b");
+    assert_eq!(reasoning.stream_count(), 1);
+    assert!(fixture.small.requests().is_empty());
+}
+
+#[test]
 fn semantic_pipeline_rejects_missing_or_wrong_pool_before_opening_epp_stream() {
     let fixture = Fixture::new();
     let picker = start_mock_endpoint_picker_processor(&format!("127.0.0.1:{}", fixture.small.port()));
@@ -135,8 +173,7 @@ fn semantic_pipeline_rejects_missing_or_wrong_pool_before_opening_epp_stream() {
             configured_filter(&mut yaml, "intelligent_route")["conditions"] =
                 serde_yaml::from_str("[{when: {headers: {x-test-route: enabled}}}]").unwrap();
         }
-        let filters = yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
-        install_pickers(filters, &[("small-model", required_pool, picker.port())]);
+        install_pickers(&mut yaml, &[("small-model", required_pool, picker.port())]);
         let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
         let proxy = start_proxy_with_registry(&config, &registry());
         let response = http_send(proxy.addr(), &post("SIMPLE", ""));
@@ -162,8 +199,11 @@ fn semantic_pipeline_skipped_picker_stops_before_fallback_balancing() {
         balancer["filter"], "load_balancer",
         "fixture must end with fallback balancing"
     );
-    install_pickers(filters, &[("small-model", "small", picker.port())]);
-    filters.push(balancer);
+    install_pickers(&mut yaml, &[("small-model", "small", picker.port())]);
+    yaml["filter_chains"][0]["filters"]
+        .as_sequence_mut()
+        .unwrap()
+        .push(balancer);
     let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
     let proxy = start_proxy_with_registry(&config, &registry());
     let response = http_send(proxy.addr(), &post("REASONING", ""));
@@ -210,7 +250,7 @@ routes:
     filters[auth]["config_path"] = policy.path().to_str().unwrap().into();
     filters.insert(auth + 1, serde_yaml::from_str(&format!("filter: ai_guardrails\ndefer_request_processing: true\nprovider: {{type: nemo, endpoint: 'http://127.0.0.1:{}/v1/checks'}}", rails.port())).unwrap());
     filters.insert(0, serde_yaml::from_str("filter: ai_operation").unwrap());
-    install_pickers(filters, &[("small-model", "small", picker.port())]);
+    install_pickers(&mut yaml, &[("small-model", "small", picker.port())]);
     let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
     // Rebuilding the same listener against an HTTP-only policy must fail
     // before activation, even though the filter order itself is identical.
@@ -310,9 +350,21 @@ fn assert_screened_messages(rails: &StatefulCapturingGuard, expected: &[&str]) {
 }
 
 /// Replace ordinary balancing with deferred pickers and a required endpoint selector.
-fn install_pickers(filters: &mut Vec<serde_yaml::Value>, pickers: &[(&str, &str, u16)]) {
+fn install_pickers(yaml: &mut serde_yaml::Value, pickers: &[(&str, &str, u16)]) {
+    if yaml["clusters"].is_null() {
+        yaml["clusters"] = serde_yaml::Value::Sequence(Vec::new());
+    }
+    for (model, _, port) in pickers {
+        let cluster = serde_yaml::from_str(&format!(
+            "name: {model}-picker\nendpoints: ['127.0.0.1:{port}']\nhttp: {{version: h2}}"
+        ))
+        .unwrap();
+        yaml["clusters"].as_sequence_mut().unwrap().push(cluster);
+    }
+    yaml["insecure_options"]["allow_private_endpoints"] = true.into();
+    let filters = yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
     filters.retain(|entry| entry["filter"] != "load_balancer");
-    for (model, pool, port) in pickers {
+    for (model, pool, _) in pickers {
         filters.push(
             serde_yaml::from_str(&format!(
                 r#"
@@ -321,7 +373,7 @@ conditions:
   - when:
       headers:
         x-gateway-model-name: {model}
-target: http://127.0.0.1:{port}
+cluster: {model}-picker
 defer_request_processing: true
 endpoint_picker_protocol: true
 required_pool: {pool}
@@ -373,7 +425,7 @@ rules:
     // RFC 9110 §9.1 makes methods case-sensitive; §15.5.6 requires Allow on 405.
     assert_eq!(parse_status(&rejected), 405, "{rejected}");
     assert_eq!(
-        parse_header(&rejected, "allow").as_deref(),
+        praxis_test_utils::parse_header(&rejected, "allow").as_deref(),
         Some("POST"),
         "lowercase post must advertise POST: {rejected}"
     );
@@ -408,7 +460,7 @@ fn validate_pipeline(
     config: &praxis_core::config::Config,
     registry: &praxis_filter::FilterRegistry,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let client = praxis_ai::create_subrequest_client(config);
+    let client = praxis_ai::create_subrequest_client(config).unwrap();
     praxis_ai::resolve_pipelines(
         config,
         registry,
