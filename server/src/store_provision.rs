@@ -183,22 +183,22 @@ fn same_filter_identity(
     Ok(factory.effective_key(&active_config)? == factory.effective_key(&candidate_config)?)
 }
 
-/// Active refs to compare with a candidate on `listener`: every listener's refs
-/// exactly, then that listener's own refs with SQLite table case folded, so a
-/// case-only match never reaches a peer listener's pool.
+/// Active refs to compare with a candidate on `listener`: that listener's own
+/// refs first, with SQLite table case folded, then peer listeners' refs
+/// exactly. A listener keeps its own pool ahead of an identically spelled
+/// peer, and a case-only match never reaches a peer's pool.
 #[cfg(feature = "openai-conversations")]
 fn active_identity_candidates<'a>(
     active_plans: &'a [ListenerStorePlan],
     listener: &'a str,
 ) -> impl Iterator<Item = (&'a StoreRef, bool)> {
-    let exact = active_plans
-        .iter()
-        .flat_map(|active| active.refs.iter().map(|active_ref| (active_ref, false)));
-    let folded = active_plans
-        .iter()
-        .filter(move |active| active.listener == listener)
-        .flat_map(|active| active.refs.iter().map(|active_ref| (active_ref, true)));
-    exact.chain(folded)
+    let refs = move |own: bool| {
+        active_plans
+            .iter()
+            .filter(move |active| (active.listener == listener) == own)
+            .flat_map(move |active| active.refs.iter().map(move |active_ref| (active_ref, own)))
+    };
+    refs(true).chain(refs(false))
 }
 
 /// Whether a store reference targets a SQLite database private to its pool.
@@ -2480,7 +2480,7 @@ filter_chains:
         }
     }
 
-    #[cfg(feature = "openai-conversations")]
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
     fn set_store_field(config: &mut Config, chain: &str, field: &str, value: &str) {
         config
             .filter_chains
@@ -2496,7 +2496,7 @@ filter_chains:
     }
 
     /// Provision `config` as the active generation behind a table-aware factory.
-    #[cfg(feature = "openai-conversations")]
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
     async fn provision_active(
         config: &Config,
         factories: &[Arc<dyn StoreBackendFactory>],
@@ -2516,7 +2516,7 @@ filter_chains:
         (plans, cache, leases)
     }
 
-    #[cfg(feature = "openai-conversations")]
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
     fn table_aware_factories() -> Vec<Arc<dyn StoreBackendFactory>> {
         vec![Arc::new(TableAwareFactory {
             backend_id: "sqlite",
@@ -2671,6 +2671,55 @@ filter_chains:
             .and_then(|plan| plan.refs.first())
             .map(|store_ref| &store_ref.config);
         assert_eq!(config, Some(&active_config), "same listener keeps the combined pool");
+
+        for lease in leases {
+            lease.release().await;
+        }
+    }
+
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn unchanged_reload_keeps_own_pool_over_an_exactly_spelled_peer() {
+        let factories = table_aware_factories();
+        let mut paired = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        set_store_field(&mut paired, "conversations", "conversations_table", "CONVERSATIONS");
+        paired.listeners.truncate(1);
+        let (paired_plans, cache, mut leases) = provision_active(&paired, &factories).await;
+
+        // Responses leaves `combined`; `peer` enables the same Conversations declaration.
+        let mut config = paired.clone();
+        config.listeners.first_mut().expect("combined listener").filter_chains = vec!["conversations".to_owned()];
+        let mut peer = config.listeners.first().expect("combined listener").clone();
+        peer.name = "peer".to_owned();
+        peer.address = "127.0.0.1:8082".to_owned();
+        config.listeners.push(peer);
+        let mut active_plans = build_listener_store_plans(&config).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut active_plans, &factories, Some(&cache), Some(&paired_plans))
+            .expect("first reload");
+        for plan in &active_plans {
+            leases.push(
+                cache
+                    .provision_into(&plan.refs, &plan.registry)
+                    .await
+                    .expect("first reload backend"),
+            );
+        }
+        let own_config = |plans: &[ListenerStorePlan]| {
+            plans
+                .iter()
+                .find(|plan| plan.listener == "combined")
+                .and_then(|plan| plan.refs.first())
+                .map(|store_ref| store_ref.config.clone())
+        };
+
+        let mut plans = build_listener_store_plans(&config).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut plans, &factories, Some(&cache), Some(&active_plans))
+            .expect("unchanged reload");
+        assert_eq!(
+            own_config(&plans),
+            own_config(&active_plans),
+            "an unchanged reload keeps the listener's own private pool"
+        );
 
         for lease in leases {
             lease.release().await;
