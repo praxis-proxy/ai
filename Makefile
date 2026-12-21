@@ -899,6 +899,7 @@ fips-host-facts:
 	@echo "kernel fips_enabled: $$(cat /proc/sys/crypto/fips_enabled 2>/dev/null || echo unreadable)"
 	@echo "kernel cmdline fips=1: $$(tr ' ' '\n' < /proc/cmdline | grep -qx 'fips=1' && echo yes || echo no)"
 	@echo "crypto policy: $$(grep -v '^#' /etc/crypto-policies/config 2>/dev/null | grep -m1 . || echo none)"
+	@echo "rustc: $$(rustc --version 2>/dev/null || echo 'no rustc command')"
 	@echo "packages: $$(rpm -q openssl-libs openssl-fips-provider-so 2>/dev/null | tr '\n' ' ')"
 	@echo "openssl: $$(openssl version 2>/dev/null || echo 'no openssl command')"
 	@openssl list -providers 2>/dev/null | sed 's/^/  /'
