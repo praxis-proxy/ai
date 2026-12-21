@@ -48,7 +48,7 @@ use tokio::sync::Semaphore;
 use tracing::{Instrument as _, debug, warn};
 
 use super::{
-    BackendSessions, BrokerServer, HandshakeCleanup,
+    BackendSessions, BrokerServer, HandshakeCleanup, SessionToTerminate,
     backend::{BackendCallout, BackendInit, BackendTarget, McpBackendError},
     config::{CatalogTool, InvalidToolPolicy, ServerDiscovery, ValidatedDiscovery, validate_schema_object},
     sessions::{BackendSessionKey, CredentialFingerprint, credential_fingerprint},
@@ -478,7 +478,8 @@ impl DiscoveryCache {
         let cache = Arc::clone(self);
         let task = tokio::spawn(
             async move {
-                let result = job.run().await;
+                let mut abandoned = None;
+                let result = job.run(&mut abandoned).await;
                 if let Some((key, generation)) = registered {
                     cache.finish(key, generation, result.as_ref().map(Arc::clone), cache.cache_time());
                 }
@@ -488,7 +489,18 @@ impl DiscoveryCache {
                 if let JobScope::Session { backend, .. } = &job.run.scope {
                     backend.retire(&job.servers, &job.run.callout);
                 }
-                drop(permit);
+                if let Some(session) = abandoned {
+                    // Keep this job's admission slot until its cleanup finishes.
+                    drop(tokio::spawn(
+                        async move {
+                            job.terminate_abandoned(session).await;
+                            drop(permit);
+                        }
+                        .in_current_span(),
+                    ));
+                } else {
+                    drop(permit);
+                }
                 result
             }
             .in_current_span(),
@@ -1374,7 +1386,7 @@ impl Discovery {
 impl DiscoveryJob {
     /// Fetch and vet the listing for this server.
     #[expect(clippy::too_many_lines, reason = "lists tools in either profile before vetting")]
-    async fn run(&self) -> DiscoveryResult {
+    async fn run(&self, abandoned: &mut Option<SessionToTerminate>) -> DiscoveryResult {
         let server = self
             .servers
             .get(self.index)
@@ -1398,7 +1410,7 @@ impl DiscoveryJob {
                     key: &key,
                     version,
                 };
-                Box::pin(session.list(backend.pages(), target, &self.run.callout, self.limits)).await
+                Box::pin(session.list(target, &self.run.callout, self.limits, abandoned)).await
             },
             JobScope::Stateless { pages, version } => {
                 let scope = ListingScope::Stateless {
@@ -1415,6 +1427,21 @@ impl DiscoveryJob {
             tool_prefix: server.tool_prefix.as_deref(),
         };
         build_server_tools(listed, &self.settings, listing)
+    }
+
+    /// Wait for room in the cleanup pool before terminating the failed handshake's session.
+    #[expect(clippy::expect_used, reason = "the private cleanup semaphore is never closed")]
+    async fn terminate_abandoned(&self, session: SessionToTerminate) {
+        if let JobScope::Session { backend, .. } = &self.run.scope
+            && let Some(server) = self.servers.get(self.index)
+        {
+            let _permit = backend.cleanup.acquire().await.expect("cleanup pool is open");
+            let target = BackendTarget {
+                cluster: &server.cluster,
+                path: &server.path,
+            };
+            backend.terminate_abandoned(target, session, &self.run.callout).await;
+        }
     }
 }
 
@@ -1548,16 +1575,18 @@ impl SessionListing<'_> {
     /// dropped and the listing retried once on a new session.
     async fn list(
         &self,
-        pages: &dyn McpToolPages,
         target: BackendTarget<'_>,
         callout: &BackendCallout,
         limits: McpListingLimits,
+        abandoned: &mut Option<SessionToTerminate>,
     ) -> Result<Vec<serde_json::Value>, DiscoveryError> {
+        let pages = self.backend.pages();
+        let mut cleanup = HandshakeCleanup::Deferred(abandoned);
         let mut retried = false;
         loop {
             let (slot, init) = self
                 .backend
-                .ensure_session(self.key, target, self.version, callout, HandshakeCleanup::Background)
+                .ensure_session(self.key, target, self.version, callout, &mut cleanup)
                 .await
                 .map_err(DiscoveryError::Backend)?;
             let result = list_server_tools(pages, target, ListingScope::Session(&init), callout, limits).await;
@@ -2171,7 +2200,7 @@ mod tests {
     #[test]
     fn discovery_job_future_is_send_and_static() {
         fn assert_send_and_static<F: Future + Send + 'static>(_: fn(DiscoveryJob) -> F) {}
-        assert_send_and_static(|job| async move { job.run().await });
+        assert_send_and_static(|job| async move { job.run(&mut None).await });
     }
 
     #[tokio::test]

@@ -177,7 +177,9 @@ Each request stops waiting at its own deadline. Discovery through outbound
 filters uses that deadline for backend exchanges. Shared discovery can run for
 `discovery.timeout_ms` even after its waiters leave. When a discovery handshake
 fails, the broker reports the failure while it terminates the abandoned backend
-session in the background.
+session in the background. The job keeps its discovery slot until termination
+finishes. If all cleanup slots are busy, it waits for one before starting the
+termination timeout.
 Reacting to `notifications/tools/list_changed` and dropping tools of unhealthy
 servers are tracked in #2191.
 

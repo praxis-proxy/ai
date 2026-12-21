@@ -54,6 +54,15 @@ struct PageRequest {
     deadline: Instant,
 }
 
+/// A backend session the broker tried to terminate.
+struct CleanupRequest {
+    cluster: String,
+    session_id: Option<HeaderValue>,
+    endpoint: Option<Arc<str>>,
+    authorization: String,
+    deadline: Instant,
+}
+
 /// Backend answering the handshake and serving scripted listings.
 #[derive(Default)]
 struct ScriptedBackend {
@@ -66,6 +75,7 @@ struct ScriptedBackend {
     page_requested: Notify,
     initialized_error: Option<McpBackendError>,
     cleanup_gate: Option<(Notify, Notify)>,
+    cleanup_requests: Mutex<Vec<CleanupRequest>>,
     outbound_chain: Option<FilterPipeline>,
 }
 
@@ -175,11 +185,18 @@ impl McpBackendClient for ScriptedBackend {
 
     async fn terminate(
         &self,
-        _target: BackendTarget<'_>,
-        _session: &BackendInit,
+        target: BackendTarget<'_>,
+        session: &BackendInit,
         callout: &BackendCallout,
     ) -> Result<(), McpBackendError> {
         if let Some((started, release)) = &self.cleanup_gate {
+            self.cleanup_requests.lock().unwrap().push(CleanupRequest {
+                cluster: target.cluster.to_string(),
+                session_id: session.session_id.clone(),
+                endpoint: session.endpoint.clone(),
+                authorization: authorization(callout),
+                deadline: callout.deadline,
+            });
             started.notify_one();
             tokio::time::timeout_at(callout.deadline.into(), release.notified())
                 .await
@@ -716,6 +733,57 @@ async fn failed_discovery_publishes_while_session_cleanup_waits() {
     tokio::time::timeout(Duration::from_secs(1), started.notified())
         .await
         .unwrap();
+    release.notify_one();
+}
+
+#[tokio::test]
+async fn failed_discovery_retains_cleanup_when_the_pool_is_full() {
+    let backend = Arc::new(ScriptedBackend {
+        initialized_error: Some(McpBackendError::Rejected { status: 503 }),
+        cleanup_gate: Some((Notify::new(), Notify::new())),
+        ..ScriptedBackend::default()
+    });
+    let filter = current_broker(&backend, CURRENT_YAML);
+    let sessions = filter.backend.as_ref().unwrap();
+    let admission = filter.discovery.as_ref().unwrap().admission();
+    let discovery_slots = admission.available_permits();
+    let full = sessions
+        .cleanup
+        .try_acquire_many(u32::try_from(sessions.cleanup.available_permits()).unwrap())
+        .unwrap();
+    let gateway = issue(&filter).await;
+    let req = request(Some(&gateway), "Bearer alice");
+
+    let Ok((action, ..)) = tokio::time::timeout(Duration::from_secs(1), send(&filter, &req, TOOLS_LIST)).await else {
+        panic!("discovery must report the failure while cleanup is queued");
+    };
+    let (_, body) = json_of(&action);
+    assert_eq!(
+        body["result"]["_meta"]["io.github.praxis-proxy/discoveryFailures"],
+        json!([{"server": "weather", "reason": "rejected"}])
+    );
+    assert!(backend.cleanup_requests.lock().unwrap().is_empty());
+    assert_eq!(admission.available_permits(), discovery_slots - 1);
+
+    let released = Instant::now();
+    drop(full);
+    let (started, release) = backend.cleanup_gate.as_ref().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .is_ok(),
+        "cleanup must run once there is room"
+    );
+    let attempts = backend.cleanup_requests.lock().unwrap();
+    let [attempt] = attempts.as_slice() else {
+        panic!("expected one cleanup attempt");
+    };
+    assert_eq!(attempt.cluster, "weather-mcp");
+    assert_eq!(attempt.session_id.as_ref().unwrap(), "weather-mcp-1");
+    assert_eq!(attempt.endpoint.as_deref(), Some("10.0.0.1:3001"));
+    assert_eq!(attempt.authorization, "Bearer alice");
+    assert!(attempt.deadline >= released + sessions.handshake_timeout);
+    drop(attempts);
     release.notify_one();
 }
 

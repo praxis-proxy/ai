@@ -155,17 +155,15 @@ struct BrokerServer {
     tool_prefix: Option<String>,
 }
 
-/// Most retired backend sessions terminated concurrently; beyond that the
-/// backend's own idle expiry applies.
+/// Most concurrent background terminations per broker.
 const MAX_CONCURRENT_CLEANUPS: usize = 16;
 
 /// When a failed handshake's backend session is terminated.
-#[derive(Clone, Copy)]
-enum HandshakeCleanup {
+enum HandshakeCleanup<'a> {
     /// Finish termination before returning a direct call's error.
     Inline,
-    /// Let discovery publish its error while termination runs separately.
-    Background,
+    /// Hand the session back to the discovery job for termination.
+    Deferred(&'a mut Option<SessionToTerminate>),
 }
 
 /// Backend session to end after eviction or an unsuccessful handshake.
@@ -178,7 +176,7 @@ enum SessionToTerminate {
 
 /// Current-profile backend session runtime.
 struct BackendSessions {
-    /// Bounds concurrent background terminations of retired sessions.
+    /// Bounds concurrent background terminations.
     cleanup: Arc<tokio::sync::Semaphore>,
     /// Lifecycle callout client.
     client: Arc<dyn McpBackendClient>,
@@ -669,7 +667,7 @@ impl McpBrokerFilter {
             cluster: &server.cluster,
             path: &server.path,
         };
-        let cleanup = HandshakeCleanup::Inline;
+        let cleanup = &mut HandshakeCleanup::Inline;
         let session = backend.ensure_session(&key, target, version, &callout, cleanup).await;
         backend.retire(&self.servers, &callout);
         let (slot, init) = match session {
@@ -1446,7 +1444,7 @@ impl BackendSessions {
         target: BackendTarget<'_>,
         protocol_version: &str,
         callout: &BackendCallout,
-        cleanup: HandshakeCleanup,
+        cleanup: &mut HandshakeCleanup<'_>,
     ) -> Result<(Arc<SessionSlot>, BackendInit), McpBackendError> {
         let credential = credential_fingerprint(&callout.forwarded_headers);
         let slot = self.store.slot(key, || self.gateway.is_live(&key.gateway_session))?;
@@ -1488,7 +1486,7 @@ impl BackendSessions {
         target: BackendTarget<'_>,
         protocol_version: &str,
         callout: &BackendCallout,
-        cleanup: HandshakeCleanup,
+        cleanup: &mut HandshakeCleanup<'_>,
     ) -> Result<(Option<Publish>, BackendInit), McpBackendError> {
         let live = || self.gateway.is_live(&key.gateway_session);
         // A call that waited for the permit while a DELETE ended the gateway
@@ -1584,7 +1582,7 @@ impl BackendSessions {
         target: BackendTarget<'_>,
         protocol_version: &str,
         callout: &BackendCallout,
-        cleanup: HandshakeCleanup,
+        cleanup: &mut HandshakeCleanup<'_>,
     ) -> Result<BackendInit, McpBackendError> {
         let init = match self.client.initialize(target, protocol_version, callout).await {
             Ok(init) => init,
@@ -1613,22 +1611,33 @@ impl BackendSessions {
         Ok(init)
     }
 
-    /// Best-effort termination of a backend session that will not be used.
-    ///
-    /// Runs with a fresh deadline: the handshake that failed may have used up
-    /// the request's.
+    /// Terminate a failed handshake's session or hand it back to discovery.
     async fn abandon(
         &self,
         target: BackendTarget<'_>,
         session: SessionToTerminate,
         callout: &BackendCallout,
-        mode: HandshakeCleanup,
+        mode: &mut HandshakeCleanup<'_>,
+    ) {
+        match mode {
+            HandshakeCleanup::Inline => self.terminate_abandoned(target, session, callout).await,
+            HandshakeCleanup::Deferred(abandoned) => {
+                if !matches!(&session, SessionToTerminate::Initialized(init) if init.session_id.is_none()) {
+                    **abandoned = Some(session);
+                }
+            },
+        }
+    }
+
+    /// Terminate the session with a fresh deadline once cleanup can run.
+    async fn terminate_abandoned(
+        &self,
+        target: BackendTarget<'_>,
+        session: SessionToTerminate,
+        callout: &BackendCallout,
     ) {
         let cleanup = self.detached_callout(callout, callout.forwarded_headers.clone());
-        match mode {
-            HandshakeCleanup::Inline => session.terminate(&*self.client, target, &cleanup).await,
-            HandshakeCleanup::Background => self.spawn_cleanup(target, session, cleanup),
-        }
+        session.terminate(&*self.client, target, &cleanup).await;
     }
 }
 
