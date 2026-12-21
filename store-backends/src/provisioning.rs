@@ -209,10 +209,7 @@ mod sqlite {
     use sqlx::sqlite::SqliteConnectOptions;
 
     use super::{BACKEND_INITIALIZATION_TIMEOUT, BackendError, permanent};
-    use crate::{
-        SqliteResponseStore,
-        sqlite::{is_memory_database_url, is_shared_memdb_database_name},
-    };
+    use crate::{SqliteResponseStore, sqlite::is_memory_database_url};
 
     /// Backend id the SQLite factory answers to.
     pub(crate) const BACKEND_ID: &str = "sqlite";
@@ -275,17 +272,13 @@ mod sqlite {
             } else {
                 super::pool_fingerprint(cfg.pool.as_ref())
             };
-            // Keep responses/conversations spellings exact so standalone private
-            // listeners that differ only by table case keep independent pools.
-            // Combined configs lowercase conversations/items in plan::combined_config
-            // before this key is computed; Folded identity compares fold in
-            // filter_identity_match.
+            // The pool + url + table names identify one SQLite store instance.
             let key = format!(
                 "sqlite\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
                 url,
                 cfg.responses_table,
                 cfg.conversations_table,
-                cfg.items_table.as_deref().unwrap_or("").to_ascii_lowercase(),
+                cfg.items_table.as_deref().unwrap_or(""),
                 pool,
                 super::compression_fingerprint(cfg.compression.as_ref()),
             );
@@ -317,30 +310,26 @@ mod sqlite {
             let database = percent_decode_str(database).decode_utf8_lossy();
             let mut memory_mode = false;
             let mut shared_cache = false;
-            let mut last_vfs = None;
+            let mut memory_vfs = false;
             for parameter in query.split('&') {
                 let parameter = percent_decode_str(parameter).decode_utf8_lossy();
-                let Some((key, value)) = parameter.split_once('=') else {
-                    continue;
-                };
-                if key.eq_ignore_ascii_case("mode") && value.eq_ignore_ascii_case("memory") {
+                if parameter.eq_ignore_ascii_case("mode=memory") {
                     memory_mode = true;
                     shared_cache = true;
-                } else if key.eq_ignore_ascii_case("cache") && value.eq_ignore_ascii_case("private") {
+                } else if parameter.eq_ignore_ascii_case("cache=private") {
                     shared_cache = false;
-                } else if key.eq_ignore_ascii_case("cache") && value.eq_ignore_ascii_case("shared") {
+                } else if parameter.eq_ignore_ascii_case("cache=shared") {
                     shared_cache = true;
-                } else if key.eq_ignore_ascii_case("vfs") {
-                    last_vfs = Some(value.to_ascii_lowercase());
+                } else if parameter.eq_ignore_ascii_case("vfs=memdb") {
+                    memory_vfs = true;
                 }
             }
-            let memory_vfs = last_vfs.as_deref() == Some("memdb");
-            let shared_memdb = memory_vfs && is_shared_memdb_database_name(database.as_ref());
+            let absolute_memdb = memory_vfs && std::path::Path::new(database.as_ref()).is_absolute();
             let private_memory = database.is_empty()
                 || database == ":memory:"
                 || (database == "file::memory:" && !shared_cache)
                 || (memory_mode && !shared_cache)
-                || (memory_vfs && !shared_memdb);
+                || (memory_vfs && !absolute_memdb);
             if private_memory {
                 return Ok(None);
             }
@@ -868,51 +857,6 @@ mod tests {
         }
     }
 
-    fn sqlite_table_case_fixture(responses: &str, conversations: &str, items: &str) -> serde_json::Value {
-        json!({
-            "database_url": "sqlite::memory:",
-            "responses_table": responses,
-            "conversations_table": conversations,
-            "items_table": items,
-        })
-    }
-
-    #[test]
-    fn sqlite_effective_key_folds_items_table_case_only() {
-        let factory = SqliteBackendFactory;
-        let lower = sqlite_table_case_fixture("responses", "conversations", "items");
-        let mixed_items = sqlite_table_case_fixture("responses", "conversations", "Items");
-        assert_eq!(
-            factory.effective_key(&lower).expect("lower key"),
-            factory.effective_key(&mixed_items).expect("mixed items key"),
-            "ASCII case-only items_table spellings must share one SQLite identity"
-        );
-    }
-
-    #[test]
-    fn sqlite_effective_key_keeps_conversations_table_case() {
-        let factory = SqliteBackendFactory;
-        let lower = sqlite_table_case_fixture("responses", "conversations", "items");
-        let mixed = sqlite_table_case_fixture("responses", "CONVERSATIONS", "items");
-        assert_ne!(
-            factory.effective_key(&lower).expect("lower key"),
-            factory.effective_key(&mixed).expect("mixed conversations key"),
-            "standalone conversations_table case must keep distinct private pool identities"
-        );
-    }
-
-    #[test]
-    fn sqlite_effective_key_keeps_responses_table_case() {
-        let factory = SqliteBackendFactory;
-        let lower = sqlite_table_case_fixture("responses", "conversations", "items");
-        let mixed = sqlite_table_case_fixture("Responses", "conversations", "items");
-        assert_ne!(
-            factory.effective_key(&lower).expect("lower key"),
-            factory.effective_key(&mixed).expect("mixed responses key"),
-            "standalone Responses table case must keep distinct private pool identities"
-        );
-    }
-
     #[test]
     #[expect(
         clippy::too_many_lines,
@@ -995,6 +939,33 @@ mod tests {
             factory.effective_key(&file_config(8)).expect("second file pool key"),
             "file-backed pool settings remain part of backend identity"
         );
+    }
+
+    #[test]
+    fn sqlite_effective_key_keeps_table_spelling() {
+        // Private pools of standalone listeners must stay separate even when
+        // their table names differ only in case; pairing folds case in the planner.
+        let factory = SqliteBackendFactory;
+        let config = |field: &str, table: &str| {
+            let mut config = json!({
+                "database_url": "sqlite::memory:",
+                "responses_table": "responses",
+                "conversations_table": "conversations",
+                "items_table": "items",
+            });
+            config
+                .as_object_mut()
+                .expect("config object")
+                .insert(field.to_owned(), json!(table));
+            factory.effective_key(&config).expect("SQLite key")
+        };
+        for (field, lower, upper) in [
+            ("responses_table", "responses", "RESPONSES"),
+            ("conversations_table", "conversations", "CONVERSATIONS"),
+            ("items_table", "items", "ITEMS"),
+        ] {
+            assert_ne!(config(field, lower), config(field, upper), "{field}");
+        }
     }
 
     #[test]

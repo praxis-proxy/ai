@@ -275,39 +275,14 @@ pub(crate) fn is_memory_database_url(database_url: &str) -> bool {
         .unwrap_or_else(|| database_url.trim());
     let (database, query) = url.split_once('?').unwrap_or((url, ""));
     let database = percent_decode_str(database).decode_utf8_lossy();
-    // Empty path (`sqlite://`, `sqlite://?mode=rwc`) and private memory/memdb URLs
-    // are connection-local; pin them to one connection like `:memory:`. Shared
-    // memdb names (`/` or `\` prefix, length > 1) stay multi-connection.
-    // A bare empty string is not a URL.
-    if database.is_empty() {
-        return !database_url.trim().is_empty();
-    }
     if matches!(database.as_ref(), ":memory:" | "file::memory:") {
         return true;
     }
-    let mut memory_mode = false;
-    let mut last_vfs = None;
-    for param in query.split('&') {
-        let param = percent_decode_str(param).decode_utf8_lossy();
-        let Some((key, value)) = param.split_once('=') else {
-            continue;
-        };
-        if key.eq_ignore_ascii_case("mode") && value.eq_ignore_ascii_case("memory") {
-            memory_mode = true;
-        } else if key.eq_ignore_ascii_case("vfs") {
-            last_vfs = Some(value.to_ascii_lowercase());
-        }
-    }
-    if memory_mode {
-        return true;
-    }
-    last_vfs.as_deref() == Some("memdb") && !is_shared_memdb_database_name(database.as_ref())
-}
-
-/// Memdb VFS shares decoded names longer than one byte that start with `/` or `\`.
-pub(crate) fn is_shared_memdb_database_name(database: &str) -> bool {
-    let bytes = database.as_bytes();
-    matches!(bytes.first(), Some(b'/' | b'\\') if bytes.len() > 1)
+    query.split('&').any(|param| {
+        percent_decode_str(param)
+            .decode_utf8_lossy()
+            .eq_ignore_ascii_case("mode=memory")
+    })
 }
 
 /// Fetch column names for a `SQLite` table via `PRAGMA table_info`.
@@ -3554,48 +3529,6 @@ mod tests {
         assert!(
             !is_memory_database_url(""),
             "empty URL should not be detected as memory"
-        );
-    }
-
-    #[test]
-    fn empty_sqlite_path_and_relative_memdb_are_single_connection() {
-        for url in [
-            "sqlite://",
-            "sqlite://?mode=rwc",
-            "sqlite://private?vfs=memdb",
-            "sqlite://%2F?vfs=memdb",
-            "sqlite://%5C?vfs=memdb",
-        ] {
-            assert!(
-                is_memory_database_url(url),
-                "connection-private SQLite URL must pin one connection: {url}"
-            );
-        }
-        for url in [
-            "sqlite:///tmp/praxis-absolute-memdb?vfs=memdb",
-            "sqlite://%5Cshared?vfs=memdb",
-            r"sqlite://\shared?vfs=memdb",
-        ] {
-            assert!(
-                !is_memory_database_url(url),
-                "shared memdb names stay multi-connection: {url}"
-            );
-        }
-    }
-
-    #[test]
-    fn vfs_query_uses_final_parameter_value() {
-        assert!(
-            !is_memory_database_url("sqlite:///tmp/disposable.db?vfs=memdb&vfs=unix"),
-            "final vfs=unix must keep file-backed handling"
-        );
-        assert!(
-            is_memory_database_url("sqlite://private?vfs=unix&vfs=memdb"),
-            "final vfs=memdb on a relative name must stay single-connection"
-        );
-        assert!(
-            !is_memory_database_url("sqlite:///tmp/shared?vfs=unix&vfs=memdb"),
-            "final vfs=memdb on an absolute name stays multi-connection"
         );
     }
 
