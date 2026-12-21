@@ -1,0 +1,53 @@
+version: 1
+id: vertex/json-schema-wire-fields
+description: Forward nullable and composed JSON Schema through Vertex's dedicated schema fields.
+protocol: openai_chat_completions
+example_config: vertex/chat-completions-to-gemini.yaml
+upstream_authority: 127.0.0.1:3000
+features:
+  - vertex.gemini.request.json_schema_fields
+turns:
+  - name: nullable-schema-in-output-and-tool
+    request:
+      method: POST
+      path: /v1/chat/completions
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          messages:
+            - role: user
+              content: Return a nullable label.
+          response_format:
+            type: json_schema
+            json_schema:
+              name: result
+              schema:
+                type: object
+                properties:
+                  label:
+                    type: [string, 'null']
+                  choice:
+                    anyOf:
+                      - type: string
+                      - type: integer
+          tools:
+            - type: function
+              function:
+                name: lookup
+                description: Look up a nullable value.
+                parameters:
+                  type: object
+                  properties:
+                    value:
+                      type: [string, 'null']
+    expect:
+      client_status: 200
+      client_body_kind: json
+      upstream_path: /v1/projects/my-gcp-project/locations/us-central1/publishers/google/models/synthetic-vertex-model:generateContent
+      upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []

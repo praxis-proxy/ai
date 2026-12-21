@@ -422,6 +422,15 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: responses.chat.tools.nullable_fields
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-nullable-function-tools
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: responses.chat.shared_controls
     scopes:
       - openai_responses_to_chat_completions
@@ -866,6 +875,15 @@ features:
     # Covers default strict rejection and malformed strict input before Vertex.
     scenarios:
       - vertex/invalid-content
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: vertex.gemini.request.json_schema_fields
+    scopes:
+      - openai_chat_completions_to_vertexai_gemini
+    status: synthetic_only
+    scenarios:
+      - vertex/json-schema-wire-fields
     providers:
       synthetic:
         status: synthetic_only

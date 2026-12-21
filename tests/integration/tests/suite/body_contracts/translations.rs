@@ -28,7 +28,7 @@ fn tools(shape: &str) -> Value {
             "responses" => json!({"type":"function","name":name,"description":"ordered","parameters":schema}),
             "chat" => json!({"type":"function","function":{"name":name,"description":"ordered","parameters":schema}}),
             "bedrock" => json!({"toolSpec":{"name":name,"description":"ordered","inputSchema":{"json":schema}}}),
-            "gemini" => json!({"name":name,"description":"ordered","parameters":schema}),
+            "gemini" => json!({"name":name,"description":"ordered","parametersJsonSchema":schema}),
             _ => panic!("unknown test tool envelope"),
         })
         .collect();

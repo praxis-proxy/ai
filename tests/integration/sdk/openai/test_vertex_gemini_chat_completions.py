@@ -582,7 +582,7 @@ class TestVertexGeminiChatCompletions:
         )
         assert response.choices, "lossy opt-in should forward the request"
         config = json.loads(FakeVertexGeminiHandler.last_request_body)["generationConfig"]
-        assert config["responseSchema"] == schema
+        assert config["responseJsonSchema"] == schema
         assert config["responseMimeType"] == "application/json"
 
     def test_non_string_text_part_is_rejected_before_vertex(self, openai_client: OpenAI) -> None:
@@ -758,7 +758,7 @@ class TestVertexGeminiChatCompletions:
                     {
                         "name": "get_weather",
                         "description": "Get weather for a location",
-                        "parameters": {
+                        "parametersJsonSchema": {
                             "type": "object",
                             "properties": {"location": {"type": "string"}},
                             "required": ["location"],
