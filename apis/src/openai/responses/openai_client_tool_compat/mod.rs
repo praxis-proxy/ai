@@ -168,7 +168,10 @@ use super::{
     error::responses_error_rejection,
     state::{ClientToolEcho, ClientToolRestore, LoweredClientTool, ResponsesState, is_client_executed_tool_call},
 };
-use crate::json_body::{SerializedJson, serialize_json_body};
+use crate::{
+    RecordAiMetadata as _,
+    json_body::{BoundedJsonBody, SerializedJson, serialize_json_body_within},
+};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -469,22 +472,21 @@ impl ClientToolCompatFilter {
 
         if let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) {
             for item in output.iter_mut() {
-                restore_output_item(item, &state.client_tool_lowering).map_err(reject_lossy_restore)?;
+                restore_output_item(item, &state.client_tool_lowering)
+                    .map_err(|failure| reject_lossy_restore(&failure))?;
             }
         }
 
         restore_snapshot_tools(&mut response, state.client_tool_echo.as_ref());
 
-        let serialized = serialize_json_body(&response).map_err(|error| {
-            FilterAction::Reject(responses_error_rejection(502, "server_error", &error.to_string()))
-        })?;
-        if serialized.len() > self.max_rewritten_body_bytes {
-            return Err(reject_rewritten_body_too_large(
-                serialized.len(),
-                self.max_rewritten_body_bytes,
-            ));
+        match serialize_json_body_within(&response, self.max_rewritten_body_bytes)
+            .map_err(|error| FilterAction::Reject(responses_error_rejection(502, "server_error", &error.to_string())))?
+        {
+            BoundedJsonBody::Fits(serialized) => Ok(Some(serialized)),
+            BoundedJsonBody::TooLarge { actual } => {
+                Err(reject_rewritten_body_too_large(actual, self.max_rewritten_body_bytes))
+            },
         }
-        Ok(Some(serialized))
     }
 
     /// Ratchet the upstream response to a bounded `StreamBuffer` and strip the
@@ -525,7 +527,7 @@ impl HttpFilter for ClientToolCompatFilter {
     fn request_body_access(&self) -> BodyAccess {
         // Lowering mutates `ResponsesState`; the outbound body is serialized by
         // `openai_responses_proxy`. The raw request bytes are not needed here.
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -535,7 +537,7 @@ impl HttpFilter for ClientToolCompatFilter {
     }
 
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn response_body_mode(&self) -> BodyMode {
@@ -562,7 +564,10 @@ impl HttpFilter for ClientToolCompatFilter {
             return Ok(FilterAction::Continue);
         }
         let streaming = request_is_streaming(ctx);
-        let stream_restoration_armed = ctx.get_metadata("responses.client_tool_stream_restoration").is_some();
+        let stream_restoration_armed = ctx
+            .filter_metadata
+            .get("responses.client_tool_stream_restoration")
+            .is_some();
         let Some(state) = ctx.extensions.get_mut::<ResponsesState>() else {
             return Ok(FilterAction::Continue);
         };
@@ -587,7 +592,7 @@ impl HttpFilter for ClientToolCompatFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -604,7 +609,7 @@ impl HttpFilter for ClientToolCompatFilter {
         };
         if !reserve_client_tool_restoration(state, bytes) {
             *body = None;
-            ctx.set_metadata("responses.skip_persist", "true");
+            ctx.record_ai_metadata("responses.skip_persist", "true");
             return Ok(FilterAction::Reject(responses_error_rejection(
                 502,
                 "server_error",
@@ -966,7 +971,7 @@ fn restore_request_tools_and_choice(state: &mut ResponsesState, tools: Vec<Value
 /// Return the client's stream preference: the classifier metadata first, falling
 /// back to the request body's `stream` flag.
 fn request_is_streaming(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.get_metadata("openai_responses_request.stream").map_or_else(
+    ctx.filter_metadata.get("openai_responses_request.stream").map_or_else(
         || {
             ctx.extensions
                 .get::<ResponsesState>()
@@ -2711,13 +2716,13 @@ pub(crate) fn restore_snapshot_tools(response: &mut Value, echo: Option<&ClientT
 }
 
 /// Restore every lowered `function_call` in an echoed response's `output` array
-/// to its canonical typed item (#1159). Fallible: `Err(item_type)` on the first
+/// to its canonical typed item (#1159). Fallible: `Err(LossyRestore)` on the first
 /// lossy item so the caller can fail the response closed. No-op when `output` is
 /// absent or not an array.
-pub(crate) fn restore_snapshot(
+pub(crate) fn restore_snapshot<'a>(
     response: &mut Value,
-    reverse: &HashMap<String, LoweredClientTool>,
-) -> Result<(), &'static str> {
+    reverse: &'a HashMap<String, LoweredClientTool>,
+) -> Result<(), LossyRestore<'a>> {
     let Some(items) = response.get_mut("output").and_then(Value::as_array_mut) else {
         return Ok(());
     };
@@ -2729,10 +2734,10 @@ pub(crate) fn restore_snapshot(
 
 /// Restore one output item, re-typing a lowered `function_call` when its name is
 /// in the reverse map.
-pub(crate) fn restore_output_item(
+pub(crate) fn restore_output_item<'a>(
     item: &mut Value,
-    reverse: &HashMap<String, LoweredClientTool>,
-) -> Result<(), &'static str> {
+    reverse: &'a HashMap<String, LoweredClientTool>,
+) -> Result<(), LossyRestore<'a>> {
     if item.get("type").and_then(Value::as_str) != Some("function_call") {
         return Ok(());
     }
@@ -2744,16 +2749,16 @@ pub(crate) fn restore_output_item(
     };
     match lowered.restore {
         ClientToolRestore::Custom | ClientToolRestore::NamespaceCustom => {
-            *item = restore_custom_like(item, lowered).map_err(|()| "custom_tool_call")?;
+            *item = restore_custom_like(item, lowered).map_err(|()| LossyRestore::new("custom_tool_call", lowered))?;
         },
         ClientToolRestore::Namespace => {
             restore_namespace_call(item, &lowered.original_name, lowered.namespace.as_deref());
         },
         ClientToolRestore::Shell => {
-            *item = restore_shell_call(item).map_err(|()| "shell_call")?;
+            *item = restore_shell_call(item).map_err(|()| LossyRestore::new("shell_call", lowered))?;
         },
         ClientToolRestore::ToolSearch => {
-            *item = restore_tool_search_call(item).map_err(|()| "tool_search_call")?;
+            *item = restore_tool_search_call(item).map_err(|()| LossyRestore::new("tool_search_call", lowered))?;
         },
     }
     Ok(())
@@ -3275,11 +3280,64 @@ fn reject_streaming_missing_owner() -> FilterAction {
     ))
 }
 
+/// A lowered backend call that could not be restored to its canonical typed item.
+///
+/// Carries both the restoration target's item type and the client's own declared
+/// tool name (never the private lowered wire name, which must not reach the
+/// client even in an error message; see [`LoweredClientTool::original_name`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LossyRestore<'a> {
+    /// The canonical output item type the backend call could not be restored to.
+    pub(crate) item_type: &'static str,
+    /// The client's own declared tool name, not the private lowered wire name.
+    /// Borrowed from the reverse map's `LoweredClientTool` rather than cloned —
+    /// a namespace member's declared name has no upper bound, so this error path
+    /// copies it only once, at `bounded_display_name`'s rendering boundary.
+    pub(crate) original_name: &'a str,
+}
+
+impl<'a> LossyRestore<'a> {
+    /// Build a lossy-restore failure naming `item_type` and `lowered`'s client-declared
+    /// (never private lowered) tool name.
+    fn new(item_type: &'static str, lowered: &'a LoweredClientTool) -> Self {
+        Self {
+            item_type,
+            original_name: &lowered.original_name,
+        }
+    }
+}
+
 /// Reject a response whose lowered call cannot be restored losslessly.
-fn reject_lossy_restore(item_type: &str) -> FilterAction {
+fn reject_lossy_restore(failure: &LossyRestore<'_>) -> FilterAction {
     FilterAction::Reject(responses_error_rejection(
         502,
         "server_error",
-        &format!("backend returned a {item_type} function call that cannot be restored losslessly"),
+        &format!(
+            "backend returned a {} function call for tool '{}' that cannot be restored losslessly",
+            failure.item_type,
+            bounded_display_name(failure.original_name)
+        ),
     ))
+}
+
+/// Bound a client-declared tool name for display in a client-visible error message.
+///
+/// A top-level tool's name is already bounded by [`is_valid_function_name`]
+/// ([`MAX_FUNCTION_NAME_LEN`]), but a `namespace` member's declared name has no
+/// such limit ([`ClientToolCompatFilter::lower_namespace_custom_member`] only
+/// requires it non-empty) — only the synthesized wire name
+/// ([`namespace_member_name`]) is bounded. Truncating here, at the one place
+/// that renders a declared name into a 502, keeps that unbounded client input
+/// from reaching the response body unbounded.
+fn bounded_display_name(name: &str) -> String {
+    if name.len() <= MAX_FUNCTION_NAME_LEN {
+        return name.to_owned();
+    }
+    let mut end = MAX_FUNCTION_NAME_LEN.min(name.len());
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = name.get(..end).unwrap_or_default().to_owned();
+    truncated.push('…');
+    truncated
 }

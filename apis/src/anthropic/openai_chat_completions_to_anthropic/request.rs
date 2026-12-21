@@ -9,6 +9,9 @@ use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use super::config::ChatToAnthropicLossyFeature;
+use crate::lossy_translation::require_opt_in;
+
 /// Request details retained for response JSON and SSE conversion.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RequestProfile {
@@ -61,14 +64,18 @@ pub(crate) fn rewrite_openai_target_model(bytes: &[u8], target_model: &str) -> R
     clippy::too_many_lines,
     reason = "The strict request mapping keeps validation adjacent to each field conversion"
 )]
-pub(crate) fn translate_request(bytes: &[u8], target_model: &str) -> Result<(Vec<u8>, RequestProfile), String> {
+pub(crate) fn translate_request(
+    bytes: &[u8],
+    target_model: &str,
+    allowed: &[ChatToAnthropicLossyFeature],
+) -> Result<(Vec<u8>, RequestProfile), String> {
     let mut value: Value =
         serde_json::from_slice(bytes).map_err(|error| format!("invalid Chat Completions JSON: {error}"))?;
     let object = value
         .as_object_mut()
         .ok_or("Chat Completions request must be a JSON object")?;
     reject_unknown_fields(object)?;
-    validate_ignored_legacy_fields(object)?;
+    validate_ignored_legacy_fields(object, allowed)?;
 
     let client_model = take_string(object, "model")?;
     if client_model.trim().is_empty() {
@@ -101,19 +108,25 @@ pub(crate) fn translate_request(bytes: &[u8], target_model: &str) -> Result<(Vec
             output.insert(destination.to_owned(), value);
         }
     }
-    if let Some(stop) = object.remove("stop") {
-        output.insert("stop_sequences".to_owned(), normalize_stop(stop)?);
+    match object.remove("stop") {
+        None | Some(Value::Null) => {},
+        Some(stop) => {
+            output.insert("stop_sequences".to_owned(), normalize_stop(stop)?);
+        },
     }
     let tools = object.remove("tools");
     let tool_choice = object.remove("tool_choice");
+    let disable_parallel = match object.remove("parallel_tool_calls") {
+        Some(Value::Bool(parallel)) => !parallel,
+        Some(_) => return Err("Chat Completions parallel_tool_calls must be a boolean".to_owned()),
+        None => false,
+    };
     match tools {
         Some(Value::Array(tools)) => {
             let translated = translate_tools(&tools)?;
             if !translated.is_empty() {
                 output.insert("tools".to_owned(), Value::Array(translated));
-                if let Some(choice) = tool_choice.as_ref()
-                    && let Some(choice) = translate_tool_choice(choice)?
-                {
+                if let Some(choice) = translate_tool_choice(tool_choice.as_ref(), disable_parallel)? {
                     output.insert("tool_choice".to_owned(), choice);
                 }
             } else if tool_choice.as_ref().is_some_and(|choice| !is_tool_choice_none(choice)) {
@@ -156,7 +169,7 @@ fn reject_unknown_fields(object: &Map<String, Value>) -> Result<(), String> {
     ];
     if let Some(field) = object.keys().find(|key| !ALLOWED.contains(&key.as_str())) {
         return Err(format!(
-            "unsupported Chat Completions field {field:?} cannot be preserved by Anthropic Messages"
+            "unsupported Chat Completions field {field:?} cannot be preserved by Anthropic Messages. Omit that field from the request."
         ));
     }
     Ok(())
@@ -178,26 +191,30 @@ fn resolve_max_tokens(object: &mut Map<String, Value>) -> Result<u64, String> {
 
 /// Validate the small set of legacy-accepted fields whose semantics are not
 /// represented by Anthropic Messages, then drop them from the upstream body.
-fn validate_ignored_legacy_fields(object: &mut Map<String, Value>) -> Result<(), String> {
+fn validate_ignored_legacy_fields(
+    object: &mut Map<String, Value>,
+    allowed: &[ChatToAnthropicLossyFeature],
+) -> Result<(), String> {
     if let Some(user) = object.remove("user")
         && !user.is_string()
     {
         return Err("Chat Completions user must be a string".to_owned());
     }
-    if let Some(n) = object.remove("n")
-        && n.as_u64().is_none_or(|value| value == 0)
-    {
-        return Err("Chat Completions n must be a positive integer".to_owned());
+    if let Some(n) = object.remove("n") {
+        match n.as_u64() {
+            Some(1) => {},
+            None | Some(0) => return Err("Chat Completions n must be a positive integer".to_owned()),
+            Some(_) => require_opt_in(
+                allowed,
+                &ChatToAnthropicLossyFeature::MultipleChoices,
+                "Anthropic Messages returns one choice. Set n to 1 or ask your administrator to enable lossy translation for multiple choices.",
+            )?,
+        }
     }
     if let Some(seed) = object.remove("seed")
         && seed.as_i64().is_none()
     {
         return Err("Chat Completions seed must be an integer".to_owned());
-    }
-    if let Some(parallel) = object.remove("parallel_tool_calls")
-        && !parallel.is_boolean()
-    {
-        return Err("Chat Completions parallel_tool_calls must be a boolean".to_owned());
     }
     Ok(())
 }
@@ -222,15 +239,17 @@ fn translate_messages(value: &Value) -> Result<(Vec<Value>, Option<String>), Str
             .get("role")
             .and_then(Value::as_str)
             .ok_or("each Chat Completions message requires a string role")?;
-        let allowed: &[&str] = match role {
-            "system" | "developer" | "user" => &["role", "content"],
-            "assistant" => &["role", "content", "tool_calls"],
-            "tool" => &["role", "content", "tool_call_id"],
-            _ => &[],
+        let allowed: Option<&[&str]> = match role {
+            "system" | "developer" | "user" => Some(&["role", "content"]),
+            "assistant" => Some(&["role", "content", "tool_calls"]),
+            "tool" => Some(&["role", "content", "tool_call_id"]),
+            _ => None,
         };
-        if let Some(field) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        if let Some(allowed) = allowed
+            && let Some(field) = object.keys().find(|key| !allowed.contains(&key.as_str()))
+        {
             return Err(format!(
-                "unsupported Chat Completions message field {field:?} cannot be preserved by Anthropic Messages"
+                "unsupported Chat Completions message field {field:?} cannot be preserved by Anthropic Messages. Omit that field from the request."
             ));
         }
         match role {
@@ -248,7 +267,7 @@ fn translate_messages(value: &Value) -> Result<(Vec<Value>, Option<String>), Str
                         .iter()
                         .any(|block| block.get("type").and_then(Value::as_str) == Some("image"))
                     {
-                        return Err("image_url content is supported only in user messages".to_owned());
+                        return Err("image_url content is supported only in user messages. Move the image to a user message or replace it with text.".to_owned());
                     }
                     content.extend(blocks);
                 }
@@ -271,7 +290,11 @@ fn translate_messages(value: &Value) -> Result<(Vec<Value>, Option<String>), Str
                     json!({"role":"user","content":[{"type":"tool_result","tool_use_id":call_id,"content":result}]}),
                 );
             },
-            other => return Err(format!("unsupported Chat Completions message role {other:?}")),
+            other => {
+                return Err(format!(
+                    "unsupported Chat Completions message role {other:?}. Use `system`, `developer`, `user`, `assistant`, or `tool`."
+                ));
+            },
         }
     }
     if output.is_empty() {
@@ -305,7 +328,7 @@ fn translate_content(value: Option<&Value>) -> Result<Vec<Value>, String> {
                     Ok(json!({"type":"text","text":text}))
                 },
                 Some("image_url") => translate_image_url(object),
-                Some(kind) => Err(format!("unsupported Chat Completions content block {kind:?}")),
+                Some(kind) => Err(format!("unsupported Chat Completions content block {kind:?}. Use text or, in a user message, an `image_url` part.")),
                 None => Err("Chat Completions content block requires type".to_owned()),
             }
         })
@@ -412,7 +435,7 @@ fn translate_tool_call(value: &Value) -> Result<Value, String> {
     let call = value.as_object().ok_or("tool call must be an object")?;
     reject_nested_fields(call, &["id", "type", "function"], "tool call")?;
     if call.get("type").and_then(Value::as_str) != Some("function") {
-        return Err("only function tool calls can be translated to Anthropic Messages".to_owned());
+        return Err("only function tool calls can be translated to Anthropic Messages. Remove non-function calls from `messages[].tool_calls`.".to_owned());
     }
     let id = call
         .get("id")
@@ -451,7 +474,10 @@ fn translate_tool(value: &Value) -> Result<Value, String> {
     let tool = value.as_object().ok_or("tool must be an object")?;
     reject_nested_fields(tool, &["type", "function"], "tool")?;
     if tool.get("type").and_then(Value::as_str) != Some("function") {
-        return Err("only function tools can be translated to Anthropic Messages".to_owned());
+        return Err(
+            "only function tools can be translated to Anthropic Messages. Remove non-function entries from `tools`."
+                .to_owned(),
+        );
     }
     let function = tool
         .get("function")
@@ -478,15 +504,35 @@ fn translate_tool(value: &Value) -> Result<Value, String> {
 }
 
 /// Convert OpenAI tool selection into the corresponding Anthropic choice.
-fn translate_tool_choice(value: &Value) -> Result<Option<Value>, String> {
-    if let Some(choice) = value.as_str() {
-        return match choice {
-            "auto" => Ok(Some(json!({"type":"auto"}))),
-            "required" => Ok(Some(json!({"type":"any"}))),
-            "none" => Ok(Some(json!({"type":"none"}))),
-            other => Err(format!("unsupported tool_choice value {other:?}")),
-        };
+fn translate_tool_choice(value: Option<&Value>, disable_parallel: bool) -> Result<Option<Value>, String> {
+    let mut choice = Map::new();
+    let kind = match value {
+        None if disable_parallel => "auto",
+        None => return Ok(None),
+        Some(Value::String(value)) => match value.as_str() {
+            "auto" => "auto",
+            "required" => "any",
+            "none" => return Ok(Some(json!({"type":"none"}))),
+            other => {
+                return Err(format!(
+                    "unsupported tool_choice value {other:?}. Use `auto`, `none`, `required`, or a named function."
+                ));
+            },
+        },
+        Some(value) => {
+            choice.insert("name".to_owned(), Value::String(named_tool_choice(value)?.to_owned()));
+            "tool"
+        },
+    };
+    choice.insert("type".to_owned(), Value::String(kind.to_owned()));
+    if disable_parallel {
+        choice.insert("disable_parallel_tool_use".to_owned(), Value::Bool(true));
     }
+    Ok(Some(Value::Object(choice)))
+}
+
+/// Return the name selected by an OpenAI function tool choice.
+fn named_tool_choice(value: &Value) -> Result<&str, String> {
     let object = value
         .as_object()
         .ok_or("tool_choice must be a string or function object")?;
@@ -500,9 +546,11 @@ fn translate_tool_choice(value: &Value) -> Result<Option<Value>, String> {
                 .and_then(Value::as_str)
                 .filter(|name| !name.is_empty())
                 .ok_or("named tool_choice requires function.name")?;
-            Ok(Some(json!({"type":"tool","name":name})))
+            Ok(name)
         },
-        Some(kind) => Err(format!("unsupported tool_choice type {kind:?}")),
+        Some(kind) => Err(format!(
+            "unsupported tool_choice type {kind:?}. Use a function object with `function.name`."
+        )),
         None => Err("tool_choice function object requires type".to_owned()),
     }
 }
@@ -528,7 +576,7 @@ fn include_usage_from(object: &mut Map<String, Value>) -> Result<bool, String> {
     };
     let options = value.as_object().ok_or("stream_options must be an object")?;
     if options.keys().any(|key| key != "include_usage") {
-        return Err("unsupported stream_options field".to_owned());
+        return Err("unsupported stream_options field. Keep only `include_usage` in `stream_options`.".to_owned());
     }
     options.get("include_usage").map_or(Ok(false), |value| {
         value
@@ -549,7 +597,7 @@ fn take_string(object: &mut Map<String, Value>, key: &str) -> Result<String, Str
 fn reject_nested_fields(object: &Map<String, Value>, allowed: &[&str], context: &str) -> Result<(), String> {
     if let Some(field) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
         return Err(format!(
-            "unsupported {context} field {field:?} cannot be preserved by Anthropic Messages"
+            "unsupported {context} field {field:?} cannot be preserved by Anthropic Messages. Omit that field from the request."
         ));
     }
     Ok(())

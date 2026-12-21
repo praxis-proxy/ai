@@ -57,7 +57,10 @@ fn unknown_fields_rejected() {
 #[test]
 fn declares_read_only_buffering() {
     let filter = make_filter("{}");
-    assert_eq!(filter.request_body_access(), BodyAccess::ReadOnly);
+    assert_eq!(
+        filter.request_body_access(),
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
+    );
     assert!(
         matches!(
             filter.request_body_mode(),
@@ -72,36 +75,35 @@ fn declares_read_only_buffering() {
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
-async fn create_request_publishes_model_fact() {
+async fn create_request_publishes_routing_facts() {
     let (ctx, action) = run_filter(
         Method::POST,
         "/v1/chat/completions",
-        r#"{"model":"gpt-4","messages":[{"role":"user","content":"Hi"}],"stream":true}"#,
+        r#"{"model":"gpt-4","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.test/image.png"}}]}],"stream":true}"#,
     )
     .await;
 
     assert!(matches!(action, FilterAction::Release), "create should release");
 
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_chat_completions_request.format")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_chat_completions_request.format"),
         Some("openai_chat_completions"),
         "format fact comes from the authoritative head"
     );
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_chat_completions_request.model")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_chat_completions_request.model"),
         Some("gpt-4"),
         "model fact comes from the buffered body"
     );
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_chat_completions_request.stream")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_chat_completions_request.stream"),
         Some("true"),
         "stream flag comes from the buffered body"
+    );
+    assert_eq!(
+        ctx.filter_metadata.get("ai.modality"),
+        Some("image"),
+        "modality comes from structured message content"
     );
 
     let results = ctx
@@ -111,6 +113,7 @@ async fn create_request_publishes_model_fact() {
     assert_eq!(results.get("format"), Some("openai_chat_completions"));
     assert_eq!(results.get("model"), Some("gpt-4"));
     assert_eq!(results.get("stream"), Some("true"));
+    assert_eq!(results.get("modality"), Some("image"));
 }
 
 #[tokio::test]
@@ -124,15 +127,59 @@ async fn create_request_without_model_publishes_format_only() {
 
     assert!(matches!(action, FilterAction::Release));
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_chat_completions_request.format")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_chat_completions_request.format"),
         Some("openai_chat_completions"),
     );
     assert!(
         !ctx.filter_metadata
             .contains_key("openai_chat_completions_request.model"),
         "no model field means no model fact"
+    );
+}
+
+#[tokio::test]
+async fn repeated_top_level_model_is_rejected_before_any_fact() {
+    for body in [
+        r#"{"model":"gpt-4","messages":[],"model":"gpt-4o"}"#,
+        r#"{"model":"gpt-4","model":"gpt-4"}"#,
+    ] {
+        let (ctx, action) = run_filter(Method::POST, "/v1/chat/completions", body).await;
+
+        let FilterAction::Reject(rejection) = action else {
+            panic!("repeated model must be rejected: {body}");
+        };
+        assert_eq!(rejection.status, 400, "repeated model is a client error: {body}");
+        let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error", "OpenAI error shape");
+        assert!(
+            !ctx.filter_metadata
+                .contains_key("openai_chat_completions_request.model"),
+            "no model fact is published: {body}"
+        );
+        assert!(
+            !ctx.filter_results.contains_key("openai_chat_completions_request"),
+            "no filter results are published: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nested_model_keys_do_not_count_as_repeats() {
+    let (ctx, action) = run_filter(
+        Method::POST,
+        "/v1/chat/completions",
+        r#"{"model":"gpt-4","messages":[{"role":"user","content":"Hi","model":"x"}],"metadata":{"model":"y"}}"#,
+    )
+    .await;
+
+    assert!(
+        matches!(action, FilterAction::Release),
+        "single top-level model releases"
+    );
+    assert_eq!(
+        ctx.filter_metadata.get("openai_chat_completions_request.model"),
+        Some("gpt-4"),
+        "the top-level model is published"
     );
 }
 

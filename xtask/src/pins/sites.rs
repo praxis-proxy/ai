@@ -7,9 +7,12 @@
 //! value) and `bump-pins` (every site is rewritten together), so the check and
 //! the rewrite cannot disagree about what a bump touches.
 //!
-//! Only mechanical references belong here. Behavioral claims ("verified
-//! against X", observed-behavior comments, replay recordings) stay out on
-//! purpose: changing them is a judgment a person makes after re-validating.
+//! Only mechanical references belong here, plus "verified against X" claims
+//! that an acceptance lane re-proves on every PR: the bump PR cannot merge
+//! until that lane passes against the new version, so the green run is the
+//! re-validation. Other behavioral claims (observed-behavior comments, claims
+//! no lane exercises) stay out on purpose: changing them is a judgment a
+//! person makes after re-validating.
 
 use super::manifest::{self, Manifests};
 
@@ -32,6 +35,15 @@ const VLLM_DEV_ENDPOINT: &str = ".github/workflows/vllm-dev-endpoint.yaml";
 /// Baked-model GPU image.
 const CONTAINERFILE: &str = "vllm/Containerfile";
 
+/// Baked-model CPU image.
+const CONTAINERFILE_CPU: &str = "vllm/Containerfile.cpu";
+
+/// Baked-model CPU image manifest; carries the upstream CPU base image pin.
+const IMAGES_CPU: &str = "vllm/images-cpu.json";
+
+/// Client setup guide.
+const GUIDE: &str = "docs/developing/cli-vllm-through-praxis.md";
+
 // -----------------------------------------------------------------------------
 // Pins
 // -----------------------------------------------------------------------------
@@ -49,19 +61,25 @@ pub(crate) enum Pin {
     Pi,
     /// Codex version.
     Codex,
-    /// vLLM GPU image reference (`tag@sha256:digest`).
+    /// Upstream vLLM base image reference (`tag@sha256:digest`).
     Vllm,
+    /// Upstream vLLM CPU base image reference (`tag@sha256:digest`).
+    ///
+    /// Same upstream release as the GPU pin; only the repository and digest
+    /// differ. Kept in lockstep by `check-pins`.
+    VllmCpu,
 }
 
 impl Pin {
     /// Every pin, in report order.
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Claude,
         Self::Opencode,
         Self::OpencodeV2,
         Self::Pi,
         Self::Codex,
         Self::Vllm,
+        Self::VllmCpu,
     ];
 
     /// Human-readable name.
@@ -73,6 +91,7 @@ impl Pin {
             Self::Pi => "pi",
             Self::Codex => "Codex",
             Self::Vllm => "vLLM image",
+            Self::VllmCpu => "vLLM CPU image",
         }
     }
 
@@ -90,8 +109,13 @@ impl Pin {
                     .vllm
                     .as_ref()
                     .ok_or_else(|| format!("{}: must declare [vllm]", manifest::OPENCODE))?
-                    .image
+                    .base_image
             },
+            Self::VllmCpu => manifests
+                .images_cpu
+                .base_image
+                .as_deref()
+                .ok_or_else(|| format!("{}: must carry `base_image`", manifest::IMAGES_CPU))?,
         })
     }
 
@@ -104,6 +128,7 @@ impl Pin {
             Self::Pi => PI_SITES,
             Self::Codex => CODEX_SITES,
             Self::Vllm => VLLM_SITES,
+            Self::VllmCpu => VLLM_CPU_SITES,
         }
     }
 }
@@ -177,6 +202,7 @@ const OPENCODE_SITES: &[Site] = &[
     site(manifest::OPENCODE, "version = \"{v}\"", 1),
     site(HARNESS, "OPENCODE_PINNED_VERSION: &str = \"{v}\";", 1),
     site(INTEGRATION, "OPENCODE_VERSION: \"{v}\"", 1),
+    site(GUIDE, "prints a bare version such as `{v}`", 1),
 ];
 
 /// `OpenCode` 2.x version sites.
@@ -185,14 +211,21 @@ const OPENCODE_V2_SITES: &[Site] = &[
     site(manifest::OPENCODE_V2, "version_output = \"opencode v{v}\"", 1),
     site(HARNESS, "OPENCODE_V2_PINNED_VERSION: &str = \"{v}\";", 1),
     site(INTEGRATION, "OPENCODE_V2_VERSION: \"{v}\"", 1),
+    site(GUIDE, "prints `opencode v{v}`", 1),
 ];
 
 /// pi version sites.
+///
+/// The guide's "verified against" claims are re-proved by the `pi-cpu` lane,
+/// which runs the guide's own `models.json` through the gateway.
 const PI_SITES: &[Site] = &[
     site(manifest::PI, "version = \"{v}\"", 1),
     site(manifest::PI, "releases/download/v{v}/", 1),
     site(HARNESS, "PI_PINNED_VERSION: &str = \"{v}\";", 1),
     site(INTEGRATION, "PI_VERSION: \"{v}\"", 1),
+    site(GUIDE, "verified against pi {v}", 2),
+    site(GUIDE, "earendil-works/pi/releases/tag/v{v})", 1),
+    site(GUIDE, "pi-coding-agent@{v}`", 1),
 ];
 
 /// Codex version sites.
@@ -204,13 +237,26 @@ const CODEX_SITES: &[Site] = &[
     site(VLLM_INTEGRATION, "CODEX_VERSION: \"{v}\"", 1),
 ];
 
-/// vLLM GPU image sites.
+/// vLLM base image sites.
+///
+/// The GPU acceptance lanes serve the model-baked image built `FROM` this one,
+/// so the Containerfile is what ties the manifests to what runs.
 const VLLM_SITES: &[Site] = &[
-    site(manifest::OPENCODE, "image = \"{v}\"", 1),
-    site(manifest::CLAUDE, "image = \"{v}\"", 1),
-    site(VLLM_INTEGRATION, "VLLM_GPU_IMAGE: \"{v}\"", 1),
+    site(manifest::OPENCODE, "base_image = \"{v}\"", 1),
+    site(manifest::CLAUDE, "base_image = \"{v}\"", 1),
+    site(manifest::CODEX, "base_image = \"{v}\"", 1),
     site(VLLM_DEV_ENDPOINT, "VLLM_GPU_IMAGE: {v}\n", 1),
     site(CONTAINERFILE, "FROM {v}\n", 1),
+];
+
+/// vLLM CPU base image sites.
+///
+/// The CPU lanes serve the model-baked image built `FROM` this one. The
+/// manifest carries the pin so one file is the source of truth; the
+/// Containerfile must agree with it.
+const VLLM_CPU_SITES: &[Site] = &[
+    site(IMAGES_CPU, "\"base_image\": \"{v}\",\n", 1),
+    site(CONTAINERFILE_CPU, "FROM {v}\n", 1),
 ];
 
 // -----------------------------------------------------------------------------
@@ -274,7 +320,9 @@ fn fixture(pin: Pin, version: &str, platform: &str, artifact: String) -> Fixture
         Pin::OpencodeV2 => "tests/integration/fixtures/opencode-cli-v2",
         Pin::Pi => "tests/integration/fixtures/pi-cli",
         Pin::Codex => "tests/integration/fixtures/codex-cli",
-        Pin::Claude | Pin::Vllm => unreachable!("{} has no checksum fixture", pin.name()),
+        Pin::Claude | Pin::Vllm | Pin::VllmCpu => {
+            unreachable!("{} has no checksum fixture", pin.name())
+        },
     };
     Fixture {
         pin,

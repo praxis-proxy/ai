@@ -9,6 +9,7 @@
 //! client-supplied values before setting replacements. Provider gateways consume
 //! peer fields only after mTLS peer authentication and authorization.
 
+use praxis_ai_apis::RecordAiMetadata as _;
 use praxis_filter::HttpFilterContext;
 use serde::Deserialize;
 
@@ -121,8 +122,10 @@ pub(crate) struct CredentialRef {
     pub namespace: String,
 }
 
-/// Provider-local reference to credential bytes resolved by
-/// `credential_inject`.
+/// Reference to the credential a provider needs.
+///
+/// Published in the route decision, and copied to the legacy metadata
+/// `credential_inject` reads.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct CandidateCredential {
@@ -139,10 +142,10 @@ pub(crate) fn set_credential_metadata(ctx: &mut HttpFilterContext<'_>, credentia
     let Some(credential) = credential else {
         return;
     };
-    ctx.set_metadata(CREDENTIAL_STRATEGY, &credential.strategy);
-    ctx.set_metadata(CREDENTIAL_NAME, &credential.secret_ref.name);
-    ctx.set_metadata(CREDENTIAL_NAMESPACE, &credential.secret_ref.namespace);
-    ctx.set_metadata(CREDENTIAL_KEY, &credential.secret_ref.key);
+    ctx.record_ai_metadata(CREDENTIAL_STRATEGY, &credential.strategy);
+    ctx.record_ai_metadata(CREDENTIAL_NAME, &credential.secret_ref.name);
+    ctx.record_ai_metadata(CREDENTIAL_NAMESPACE, &credential.secret_ref.namespace);
+    ctx.record_ai_metadata(CREDENTIAL_KEY, &credential.secret_ref.key);
 }
 
 /// Remove any previously written credential-reference metadata.

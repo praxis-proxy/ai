@@ -305,7 +305,7 @@ pub(crate) fn ddl_error(statement: &str, error: &sqlx::Error) -> StoreError {
             .as_database_error()
             .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
     {
-        "; see docs/store/legacy-item-position-repair.md for pre-index data repair"
+        "; see docs/operations/store/legacy-item-position-repair.md for pre-index data repair"
     } else {
         ""
     };
@@ -449,7 +449,7 @@ fn append_items_ddl(stmts: &mut Vec<String>, i: &str) {
          ON {i}(conversation_id, position, item_id)"
     ));
     // Pre-index databases with duplicate positions need the operator-run repair in
-    // docs/store/legacy-item-position-repair.md before this DDL can succeed.
+    // docs/operations/store/legacy-item-position-repair.md before this DDL can succeed.
     stmts.push(format!(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_{i}_position \
          ON {i}(tenant_id, owner_issuer, owner_subject, conversation_id, position)"
@@ -596,7 +596,7 @@ fn validate_items_table<'a>(items: &'a str, responses: &str, conversations: &str
 
 /// Reject a `PostgreSQL` identifier that would be truncated.
 #[cfg(feature = "_postgres")]
-fn validate_postgres_identifier_len(kind: &str, name: &str, max_len: usize) -> Result<(), StoreError> {
+pub(crate) fn validate_postgres_identifier_len(kind: &str, name: &str, max_len: usize) -> Result<(), StoreError> {
     if name.len() > max_len {
         return Err(StoreError::Database(format!(
             "{kind} exceeds PostgreSQL identifier limit of {max_len} bytes: {name}"
@@ -620,7 +620,7 @@ fn validate_postgres_identifier_len(kind: &str, name: &str, max_len: usize) -> R
 /// This is `PostgreSQL`-only. `SQLite` compares table names case-insensitively,
 /// so a mixed-case name resolves to the same table on both paths there.
 #[cfg(feature = "_postgres")]
-fn validate_postgres_identifier_case(kind: &str, name: &str) -> Result<(), StoreError> {
+pub(crate) fn validate_postgres_identifier_case(kind: &str, name: &str) -> Result<(), StoreError> {
     if name.bytes().any(|b| b.is_ascii_uppercase()) {
         return Err(StoreError::Database(format!(
             "{kind} must be lowercase for PostgreSQL, which folds unquoted identifiers: {name}"
@@ -1165,6 +1165,21 @@ mod tests {
 
     use super::*;
 
+    /// Names a DDL batch creates, in sorted order.
+    fn created_names(ddl: &[String]) -> Vec<String> {
+        let mut names: Vec<String> = ddl
+            .iter()
+            .flat_map(|statement| {
+                statement.split(';').filter_map(|part| {
+                    let (_, rest) = part.split_once("IF NOT EXISTS ")?;
+                    Some(rest.split([' ', '(']).next()?.to_owned())
+                })
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn valid_table_name() {
         validate_identifier("openai_responses").expect("valid name should pass");
@@ -1268,7 +1283,8 @@ mod tests {
         .err()
         .expect("new unique index must reject duplicate legacy positions");
         assert!(
-            err.to_string().contains("docs/store/legacy-item-position-repair.md"),
+            err.to_string()
+                .contains("docs/operations/store/legacy-item-position-repair.md"),
             "startup must provide the repair path: {err}"
         );
         let pool = sqlx::SqlitePool::connect(&url)
@@ -1306,7 +1322,8 @@ mod tests {
             .expect_err("duplicate positions should prevent index creation");
         let err = ddl_error(index, &cause);
         assert!(
-            err.to_string().contains("docs/store/legacy-item-position-repair.md"),
+            err.to_string()
+                .contains("docs/operations/store/legacy-item-position-repair.md"),
             "startup error should identify the operator-run repair: {err}"
         );
 
@@ -1333,6 +1350,25 @@ mod tests {
             !err.to_string().contains("legacy-item-position-repair"),
             "non-database errors must not suggest a duplicate-position repair: {err}"
         );
+    }
+
+    #[test]
+    fn schema_objects_match_generated_ddl() {
+        for items in [None, Some("test_items")] {
+            let tables = TableNames {
+                responses: "test_responses".to_owned(),
+                conversations: "test_conversations".to_owned(),
+                items: items.map(str::to_owned),
+            };
+            let ddl = generate_ddl(&tables, SqlDialect::Sqlite).expect("valid names");
+            let mut inventory: Vec<String> =
+                praxis_ai_store::responses_schema_objects("test_responses", "test_conversations", items)
+                    .into_iter()
+                    .map(|object| object.name)
+                    .collect();
+            inventory.sort();
+            assert_eq!(inventory, created_names(&ddl), "items: {items:?}");
+        }
     }
 
     #[test]

@@ -1,0 +1,53 @@
+name: Real EPP integration
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/real-epp.yaml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Containerfile"
+      - "Makefile"
+      - "examples/configs/llmd-ext-proc-routing.yaml"
+      - "filters/src/inference/model_to_header.rs"
+      - "integrations/llmd/ext-proc/**"
+      - "server/src/**"
+      - "tests/environment/real_epp/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  real-epp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Make room for the Praxis build, kind node and vLLM workers
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h .
+          free -h
+
+      - name: Run real-EPP routing, streaming, failure, and P/D contract cases on kind
+        # Use rootful Podman for both the image build and the kind node.
+        run: |
+          sudo install -d /etc/containers/registries.conf.d
+          echo 'unqualified-search-registries = ["docker.io"]' | sudo tee /etc/containers/registries.conf.d/99-real-epp.conf
+          kind version
+          sudo env PATH="$PATH" make test-environment-real-epp
+
+      - name: Report runner resources after the suite
+        if: always()
+        run: |
+          df -h .
+          free -h

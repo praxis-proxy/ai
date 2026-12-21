@@ -7,10 +7,11 @@ use std::{collections::HashMap, time::Duration};
 
 use futures::{SinkExt as _, StreamExt as _};
 use praxis_test_utils::{
-    Backend, CapturedWsMessage, McpMockConfig, McpToolFixture, StatefulCapturingBackend, TempSqlite, WsBackendEvent,
-    WsServerAction, example_config_path, free_port, http_send, json_post as raw_json_post, parse_body, parse_header,
-    parse_status, patch_yaml, start_backend_with_shutdown, start_echo_backend, start_mcp_mock_server_with_config,
-    start_proxy, start_scripted_websocket_backend, start_stateful_backend,
+    Backend, CapturedWsMessage, McpMockConfig, McpMockServerGuard, McpToolFixture, StatefulCapturingBackend,
+    TempSqlite, WsBackendEvent, WsServerAction, example_config_path, free_port, http_send, json_post as raw_json_post,
+    parse_body, parse_header, parse_status, resolve_example_config_paths, start_backend_with_shutdown,
+    start_echo_backend, start_mcp_mock_server_with_config, start_proxy, start_scripted_websocket_backend,
+    start_stateful_backend,
 };
 use serde_json::{Value, json};
 use tokio_tungstenite::{
@@ -59,9 +60,24 @@ const TEST_TENANT: &str = "integration-tenant";
 const TEST_SUBJECT: &str = "integration-user";
 const TEST_OGX_CREDENTIAL: &str = "Bearer integration-ogx-key";
 
+/// Per-user MCP credential the trusted boundary sets.
+const MCP_CREDENTIAL: &str = "integration-mcp-key";
+
+/// Verified assertion the trusted boundary sets.
+const MCP_ASSERTION: &str = "Bearer integration-mcp-assertion";
+
+/// Value a client supplies to impersonate trusted MCP context.
+const SPOOFED: &str = "spoofed-by-client";
+
 // -----------------------------------------------------------------------------
 // Helpers
 // -----------------------------------------------------------------------------
+
+/// [`praxis_test_utils::patch_yaml`] with the example's repository-relative
+/// `config_path` entries (the `policy` document) made absolute.
+fn patch_yaml(yaml: &str, listener_port: u16, port_map: &HashMap<&str, u16>) -> String {
+    praxis_test_utils::patch_yaml(&resolve_example_config_paths(yaml), listener_port, port_map)
+}
 
 /// Add the trusted identity headers expected by the shipped full-flow config.
 fn authenticated_request(request: &str) -> String {
@@ -1940,6 +1956,155 @@ fn full_flow_agentic_web_search_result_passes_guardrail_before_reentry() {
 }
 
 #[test]
+fn full_flow_agentic_web_search_enforces_domain_filters() {
+    // Regression for issue #1768: the provider returns one result outside the
+    // client's `filters.allowed_domains` and one on a blocked subdomain. Neither
+    // may reach the guardrail, the second inference round, or the public
+    // `action.sources`.
+    let first_model_response = json!({
+        "id": "resp_web_search_domains",
+        "object": "response",
+        "status": "completed",
+        "output": [{
+            "type": "web_search_call",
+            "id": "ws_full_flow_domains",
+            "status": "completed",
+            "action": {"type": "search", "query": "Praxis proxy"}
+        }],
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+    });
+    let final_model_response = json!({
+        "id": "resp_web_search_domains_final",
+        "object": "response",
+        "status": "completed",
+        "output": [{
+            "id": "msg_web_search_domains_final",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Praxis is a proxy.", "annotations": []}]
+        }],
+        "usage": {"input_tokens": 20, "output_tokens": 7, "total_tokens": 27}
+    });
+    let model = StatefulCapturingBackend::new(vec![
+        (200, first_model_response.to_string()),
+        (200, final_model_response.to_string()),
+    ])
+    .start_with_shutdown();
+    let search = StatefulCapturingBackend::new(vec![(
+        200,
+        json!({
+            "web": {"results": [
+                {"title": "Outside", "url": "https://outside.example/result", "description": "Disallowed."},
+                {"title": "Blocked", "url": "https://docs.praxis-proxy.github.io/private", "description": "Blocked."},
+                {"title": "Praxis proxy", "url": "https://praxis-proxy.github.io/", "description": "Allowed."}
+            ]}
+        })
+        .to_string(),
+    )])
+    .start_with_shutdown();
+    let nemo = StatefulCapturingBackend::new(vec![(200, r#"{"status":"passed","content":"safe"}"#.to_owned())])
+        .start_with_shutdown();
+
+    let proxy_port = free_port();
+    let db = TempSqlite::new("full_flow_agentic_web_search_domains");
+    let path = example_config_path("openai/responses/full-flow-agentic.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let yaml = yaml.replace("sqlite://responses.db?mode=rwc", db.url()).replace(
+        "env_var: WEB_SEARCH_API_KEY",
+        &format!(
+            "value: test-key\n                base_url: http://127.0.0.1:{}",
+            search.port()
+        ),
+    );
+    let patched = patch_yaml(
+        &yaml,
+        proxy_port,
+        &HashMap::from([("127.0.0.1:3001", model.port()), ("127.0.0.1:3003", nemo.port())]),
+    );
+    let config = praxis_core::config::Config::from_yaml(&patched).expect("patched config should parse");
+    let proxy = start_proxy(&config);
+
+    let request = json!({
+        "model": "gpt-4.1",
+        "input": "Search for Praxis proxy",
+        "include": ["web_search_call.action.sources"],
+        "tools": [{"type": "web_search", "filters": {
+            "allowed_domains": ["github.io"],
+            "blocked_domains": ["docs.praxis-proxy.github.io"],
+        }}]
+    });
+    let request = json_post("/v1/responses", &request.to_string()).replacen(
+        "Content-Type: application/json",
+        "x-user-brave-key: test-key\r\nContent-Type: application/json",
+        1,
+    );
+    let raw = http_send(proxy.addr(), &request);
+
+    assert_eq!(parse_status(&raw), 200, "web-search round trip failed: {raw}");
+    let response: Value = serde_json::from_str(&parse_body(&raw)).expect("response should be JSON");
+    let sources: Vec<&str> = response["output"]
+        .as_array()
+        .and_then(|output| output.iter().find(|item| item["type"] == "web_search_call"))
+        .and_then(|call| call["action"]["sources"].as_array())
+        .expect("web_search_call should carry included sources")
+        .iter()
+        .filter_map(|source| source["url"].as_str())
+        .collect();
+    assert_eq!(
+        sources,
+        ["https://praxis-proxy.github.io/"],
+        "only permitted results may be public sources: {response:#}"
+    );
+    assert_eq!(search.requests().len(), 1, "the web-search dispatcher should run once");
+    let model_requests = model.requests();
+    assert_eq!(model_requests.len(), 2, "the filtered result should reach round two");
+    // Assert on the tool output rather than the whole body: round two echoes the
+    // client's `tools`, whose filters name the domains the results must not have.
+    let second_input = serde_json::from_str::<Value>(&model_requests[1].body).expect("second inference JSON");
+    let tool_outputs: Vec<&str> = second_input["input"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item["type"] == "function_call_output")
+                .filter_map(|item| item["output"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        tool_outputs.len(),
+        1,
+        "round two should carry one web-search tool output: {second_input:#}"
+    );
+    assert!(
+        tool_outputs[0].contains("https://praxis-proxy.github.io/"),
+        "the permitted result should reach inference round two: {second_input:#}"
+    );
+    let nemo_requests = nemo.requests();
+    assert_eq!(nemo_requests.len(), 1, "NeMo should check the web-search result once");
+    let check: Value = serde_json::from_str(&nemo_requests[0].body).expect("NeMo request JSON");
+    let checked = check["messages"][0]["content"].as_str().unwrap_or_default();
+    assert!(
+        checked.contains("https://praxis-proxy.github.io/"),
+        "NeMo should receive the permitted result: {check:#}"
+    );
+    for rejected in [
+        "https://outside.example/result",
+        "https://docs.praxis-proxy.github.io/private",
+    ] {
+        assert!(
+            !tool_outputs[0].contains(rejected),
+            "a filtered result ({rejected}) must not reach inference round two: {second_input:#}"
+        );
+        assert!(
+            !checked.contains(rejected),
+            "a filtered result ({rejected}) must not reach the guardrail: {check:#}"
+        );
+    }
+}
+
+#[test]
 fn full_flow_agentic_file_search_round_trip() {
     let first_model_response = json!({
         "id": "resp_search",
@@ -2041,12 +2206,8 @@ fn full_flow_agentic_file_search_round_trip() {
             "every inference round should retain client authorization: {headers}"
         );
         assert!(
-            headers.contains("x-tenant-id: integration-tenant"),
-            "inference should receive the projected tenant: {headers}"
-        );
-        assert!(
-            headers.contains("x-user-id: integration-user"),
-            "inference should receive the projected subject: {headers}"
+            !headers.contains("x-tenant-id:") && !headers.contains("x-user-id:"),
+            "the projected identity is for hosted-tool callouts, not inference: {headers}"
         );
         assert!(
             !headers.contains("x-auth-tenant:") && !headers.contains("x-auth-user:"),
@@ -2132,12 +2293,8 @@ fn full_flow_agentic_non_responses_path_bypasses_irr() {
 }
 
 /// Flatten every filter the gateway listener composes, in the listener's
-/// declared chain order, into one owned sequence. The full-flow config expresses
-/// its pipeline as three named chains (`ingress-and-binding`, `managed-responses`,
-/// `managed-execution`) so the shared managed-provider gate is inherited once at
-/// the chain level (praxis #1280). Tests that reason about the whole pipeline —
-/// filter presence, relative order across the binding boundary — must see that
-/// composed view rather than a single chain.
+/// declared chain order, into one owned sequence. Tests that check filter order across
+/// the binding boundary need the composed sequence.
 fn flatten_listener_pipeline(config: &serde_yaml::Value) -> Vec<serde_yaml::Value> {
     let chains = config["filter_chains"]
         .as_sequence()
@@ -2180,7 +2337,7 @@ fn full_flow_agentic_irr_step_contains_all_hosted_tool_dispatchers() {
 
     for dispatcher in [
         "openai_web_search_dispatch",
-        "openai_mcp_dispatch",
+        "openai_mcp_connector",
         "openai_file_search_dispatch",
         "openai_agentic_loop",
     ] {
@@ -2277,85 +2434,48 @@ fn full_flow_agentic_establishes_scoped_callout_credentials_before_irr() {
         .expect("IRR inference step should contain openai_file_search_dispatch");
     assert_eq!(file_search["user_credential"].as_str(), Some("ogx_files"));
 
-    let mcp_resolve = outer_filters
-        .iter()
-        .find(|filter| filter["filter"].as_str() == Some("openai_mcp_tool_resolve"))
-        .expect("outer chain should contain openai_mcp_tool_resolve");
-    assert_eq!(mcp_resolve["user_credential"].as_str(), Some("mcp_gateway"));
-    assert_eq!(mcp_resolve["authorization_assertion"].as_str(), Some("mcp_gateway"));
-    assert_eq!(mcp_resolve["require_connector"].as_bool(), Some(true));
     let mcp_dispatch = outer_filters[irr_index]["steps"][0]["filters"]
         .as_sequence()
         .expect("IRR inference step should contain filters")
         .iter()
-        .find(|filter| filter["filter"].as_str() == Some("openai_mcp_dispatch"))
-        .expect("IRR inference step should contain openai_mcp_dispatch");
+        .find(|filter| filter["filter"].as_str() == Some("openai_mcp_connector"))
+        .expect("IRR inference step should contain openai_mcp_connector");
     assert_eq!(mcp_dispatch["user_credential"].as_str(), Some("mcp_gateway"));
     assert_eq!(mcp_dispatch["authorization_assertion"].as_str(), Some("mcp_gateway"));
+    assert_eq!(mcp_dispatch["require_connector"].as_bool(), Some(true));
 }
 
+/// Through the broker, each MCP server receives the caller's bearer, the
+/// trusted assertion exactly once, and the projected tenant and subject on
+/// every exchange it sees, and only the named tool's server gets the call; spoofed copies from the client never arrive,
+/// and the inference backend receives no MCP credential.
 #[test]
-fn full_flow_mcp_connector_only_assertion_reaches_discovery_and_call() {
-    let model = StatefulCapturingBackend::new(vec![
-        (
-            200,
-            json!({
-                "id": "resp_mcp_call",
-                "created_at": 1000,
-                "model": "gpt-4.1",
-                "object": "response",
-                "status": "completed",
-                "output": [{
-                    "type": "function_call",
-                    "id": "fc_mcp_call",
-                    "call_id": "call_mcp_weather",
-                    "name": "weather__get_weather",
-                    "arguments": r#"{"location":"SF"}"#,
-                    "status": "completed"
-                }]
-            })
-            .to_string(),
-        ),
-        (
-            200,
-            json!({
-                "id": "resp_mcp_final",
-                "created_at": 2000,
-                "model": "gpt-4.1",
-                "object": "response",
-                "status": "completed",
-                "output": [{
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "The weather in SF is 72F."}]
-                }]
-            })
-            .to_string(),
-        ),
-    ])
-    .start_with_shutdown();
+fn full_flow_mcp_broker_forwards_caller_context_to_the_server_only() {
+    let model = StatefulCapturingBackend::new(vec![(200, mcp_function_call_round()), (200, mcp_final_round())])
+        .start_with_shutdown();
     let mcp = start_mcp_mock_server_with_config(McpMockConfig {
+        enforce_sessions: true,
         tools: vec![McpToolFixture::new("get_weather")],
         ..McpMockConfig::default()
     });
-    let direct = start_mcp_mock_server_with_config(McpMockConfig {
-        tools: vec![McpToolFixture::new("get_weather")],
-        ..McpMockConfig::default()
-    });
+    let clock = start_clock_mcp_server();
     let nemo = start_backend_with_shutdown(r#"{"status":"passed","content":"safe"}"#);
     let proxy_port = free_port();
-    let db = TempSqlite::new("full_flow_mcp_connector_only");
+    let db = TempSqlite::new("full_flow_mcp_broker_context");
     let config = load_full_flow_config_with_db(
         proxy_port,
         &db,
         &HashMap::from([
             ("127.0.0.1:3001", model.port()),
             ("127.0.0.1:8001", mcp.port()),
+            ("127.0.0.1:8002", clock.port()),
             ("127.0.0.1:3003", nemo.port()),
         ]),
     );
     let proxy = start_proxy(&config);
 
+    // The client tries to supply its own assertion and identity on the MCP
+    // tool entry and on the ingress request.
     let request = json!({
         "model": "gpt-4.1",
         "input": "What is the weather in SF?",
@@ -2363,53 +2483,184 @@ fn full_flow_mcp_connector_only_assertion_reaches_discovery_and_call() {
             "type": "mcp",
             "server_label": "weather",
             "connector_id": "trusted-mcp",
-            "allowed_tools": ["get_weather"],
+            "allowed_tools": ["weather_get_weather"],
+            "require_approval": "never",
+            "headers": {
+                "x-mcp-authorized": SPOOFED,
+                "x-tenant-id": SPOOFED,
+                "x-user-id": SPOOFED
+            }
+        }]
+    });
+    let raw = json_post_with_mcp_context("/v1/responses", &request.to_string(), MCP_CREDENTIAL, MCP_ASSERTION)
+        .replacen(
+            "\r\n\r\n",
+            &format!("\r\nx-tenant-id: {SPOOFED}\r\nx-user-id: {SPOOFED}\r\n\r\n"),
+            1,
+        );
+    let raw = http_send(proxy.addr(), &raw);
+    assert_eq!(parse_status(&raw), 200, "broker round trip should succeed: {raw}");
+    assert!(
+        parse_body(&raw).contains("mock result for get_weather"),
+        "the server result reaches the response: {raw}"
+    );
+
+    let mut requests = mcp.received_requests();
+    for method in ["initialize", "tools/list", "tools/call"] {
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.json_rpc_method.as_deref() == Some(method)),
+            "the weather server should receive {method}"
+        );
+    }
+    let clock_requests = clock.received_requests();
+    assert!(
+        clock_requests
+            .iter()
+            .any(|request| request.json_rpc_method.as_deref() == Some("tools/list")),
+        "the clock server is discovered too"
+    );
+    assert_eq!(clock.method_count("tools/call"), 0, "the call goes to one server");
+    requests.extend(clock_requests);
+    for request in requests.iter().filter(|request| request.json_rpc_method.is_some()) {
+        let method = request.json_rpc_method.as_deref().unwrap_or_default();
+        for (name, expected) in [
+            ("authorization", format!("Bearer {MCP_CREDENTIAL}")),
+            ("x-mcp-authorized", MCP_ASSERTION.to_owned()),
+            ("x-tenant-id", TEST_TENANT.to_owned()),
+            ("x-user-id", TEST_SUBJECT.to_owned()),
+        ] {
+            assert_eq!(
+                header_values(&request.headers, name),
+                [expected.as_str()],
+                "{method} should carry exactly one trusted {name}"
+            );
+        }
+    }
+    assert_eq!(mcp.tool_call_count("get_weather"), 1);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.headers.iter().all(|(_, value)| !value.contains(SPOOFED))),
+        "no spoofed value reaches the MCP server"
+    );
+
+    let model_requests = model.requests();
+    assert_eq!(model_requests.len(), 2, "the tool result re-enters inference");
+    for request in model_requests {
+        let headers = request.headers.to_lowercase();
+        // Name each value instead of printing it in the failure message.
+        for (label, value) in [
+            ("the MCP credential", MCP_CREDENTIAL),
+            ("the MCP assertion", MCP_ASSERTION),
+            ("a spoofed value", SPOOFED),
+        ] {
+            assert!(
+                !headers.contains(&value.to_lowercase()) && !request.body.contains(value),
+                "the inference backend must not receive {label}"
+            );
+        }
+        // The client's own Authorization may reach inference; the MCP bearer
+        // is covered by the value check above.
+        for name in ["x-mcp-authorized", "x-tenant-id", "x-user-id"] {
+            assert!(
+                !headers.contains(&format!("\n{name}:")) && !headers.starts_with(&format!("{name}:")),
+                "the inference backend must not receive {name}: {headers}"
+            );
+        }
+    }
+}
+
+/// The shipped policy (`openai/responses/full-flow-agentic.ppe.yaml`) denies
+/// `weather_delete_forecast`, a tool the broker discovers; the call fails before it
+/// reaches the MCP server.
+#[test]
+fn full_flow_mcp_policy_denies_broker_tool() {
+    let policy = std::fs::read_to_string(example_config_path("openai/responses/full-flow-agentic.ppe.yaml"))
+        .expect("policy document should exist");
+    assert!(
+        policy.contains("tool: weather_delete_forecast"),
+        "the test relies on the policy naming weather_delete_forecast"
+    );
+    let model = StatefulCapturingBackend::new(vec![
+        (
+            200,
+            mcp_function_call_round().replace("weather__weather_get_weather", "weather__weather_delete_forecast"),
+        ),
+        (200, mcp_final_round()),
+    ])
+    .start_with_shutdown();
+    let mcp = start_mcp_mock_server_with_config(McpMockConfig {
+        enforce_sessions: true,
+        tools: vec![
+            McpToolFixture::new("get_weather"),
+            McpToolFixture::new("delete_forecast"),
+        ],
+        ..McpMockConfig::default()
+    });
+    let clock = start_clock_mcp_server();
+    let nemo = start_backend_with_shutdown(r#"{"status":"passed","content":"safe"}"#);
+    let db = TempSqlite::new("full_flow_mcp_policy_deny");
+    let config = load_full_flow_config_with_db(
+        free_port(),
+        &db,
+        &HashMap::from([
+            ("127.0.0.1:3001", model.port()),
+            ("127.0.0.1:8001", mcp.port()),
+            ("127.0.0.1:8002", clock.port()),
+            ("127.0.0.1:3003", nemo.port()),
+        ]),
+    );
+    let proxy = start_proxy(&config);
+
+    let request = json!({
+        "model": "gpt-4.1",
+        "input": "Delete the SF forecast.",
+        "tools": [{
+            "type": "mcp",
+            "server_label": "weather",
+            "connector_id": "trusted-mcp",
             "require_approval": "never"
         }]
     });
     let raw = http_send(
         proxy.addr(),
-        &json_post_with_mcp_context(
-            "/v1/responses",
-            &request.to_string(),
-            "integration-mcp-key",
-            "Bearer integration-mcp-assertion",
-        ),
+        &json_post_with_mcp_context("/v1/responses", &request.to_string(), MCP_CREDENTIAL, MCP_ASSERTION),
     );
-    assert_eq!(parse_status(&raw), 200, "connector round trip should succeed: {raw}");
-
-    let requests = mcp.received_requests();
-    let assertion_values: Vec<&str> = ["initialize", "tools/list", "tools/call"]
-        .into_iter()
-        .map(|method| {
-            let request = requests
-                .iter()
-                .find(|request| request.json_rpc_method.as_deref() == Some(method))
-                .unwrap_or_else(|| panic!("configured connector should receive {method}"));
-            let authorization = request
-                .headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-                .map(|(_, value)| value.as_str());
-            assert_eq!(
-                authorization,
-                Some("Bearer integration-mcp-key"),
-                "{method} should carry the caller's bearer credential"
-            );
-            request
-                .headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("x-mcp-authorized"))
-                .map(|(_, value)| value.as_str())
-                .unwrap_or_else(|| panic!("{method} should carry x-mcp-authorized"))
-        })
-        .collect();
-    assert_eq!(assertion_values[0], "Bearer integration-mcp-assertion");
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "a denied tool is a tool error, not a request error: {raw}"
+    );
+    let response: Value = serde_json::from_str(&parse_body(&raw)).expect("response should be JSON");
+    let call = response["output"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["type"] == "mcp_call"))
+        .unwrap_or_else(|| panic!("the denied call should be an mcp_call item: {response:#}"));
     assert!(
-        assertion_values.windows(2).all(|values| values[0] == values[1]),
-        "discovery and execution must observe the same assertion: {assertion_values:?}"
+        call["error"].is_object() || call["error"].is_string(),
+        "denied call carries an error: {call:#}"
     );
-    assert_eq!(mcp.tool_call_count("get_weather"), 1);
+    assert_eq!(
+        mcp.tool_call_count("delete_forecast"),
+        0,
+        "a denied call never reaches the server"
+    );
+}
+
+/// `require_connector` rejects a client-selected MCP `server_url` before any
+/// request reaches it.
+#[test]
+fn full_flow_mcp_rejects_client_server_url() {
+    let model = start_backend_with_shutdown(r#"{"id":"resp_1","object":"response","status":"completed","output":[]}"#);
+    let direct = start_mcp_mock_server_with_config(McpMockConfig {
+        tools: vec![McpToolFixture::new("get_weather")],
+        ..McpMockConfig::default()
+    });
+    let proxy_port = free_port();
+    let (config, _db) = load_full_flow_agentic_config(proxy_port, &HashMap::from([("127.0.0.1:3001", model.port())]));
+    let proxy = start_proxy(&config);
 
     let direct_request = json!({
         "model": "gpt-4.1",
@@ -2427,8 +2678,8 @@ fn full_flow_mcp_connector_only_assertion_reaches_discovery_and_call() {
         &json_post_with_mcp_context(
             "/v1/responses",
             &direct_request.to_string(),
-            "integration-mcp-key",
-            "Bearer integration-mcp-assertion",
+            MCP_CREDENTIAL,
+            MCP_ASSERTION,
         ),
     );
     assert_eq!(parse_status(&raw), 400, "direct server_url must be rejected: {raw}");
@@ -2548,6 +2799,61 @@ fn full_flow_agentic_connection_nominated_header_not_forwarded() {
         !headers.contains("authorization: bearer secret"),
         "connection-nominated inference credential must not reach the vector store: {headers}"
     );
+}
+
+/// The second MCP server behind the broker.
+fn start_clock_mcp_server() -> McpMockServerGuard {
+    start_mcp_mock_server_with_config(McpMockConfig {
+        enforce_sessions: true,
+        tools: vec![McpToolFixture::new("get_time")],
+        ..McpMockConfig::default()
+    })
+}
+
+/// A model round calling the broker's `weather_get_weather` through the `weather` tool.
+fn mcp_function_call_round() -> String {
+    json!({
+        "id": "resp_mcp_call",
+        "created_at": 1000,
+        "model": "gpt-4.1",
+        "object": "response",
+        "status": "completed",
+        "output": [{
+            "type": "function_call",
+            "id": "fc_mcp_call",
+            "call_id": "call_mcp_weather",
+            "name": "weather__weather_get_weather",
+            "arguments": r#"{"location":"SF"}"#,
+            "status": "completed"
+        }]
+    })
+    .to_string()
+}
+
+/// The model's final answer after the MCP result.
+fn mcp_final_round() -> String {
+    json!({
+        "id": "resp_mcp_final",
+        "created_at": 2000,
+        "model": "gpt-4.1",
+        "object": "response",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "The weather in SF is 72F."}]
+        }]
+    })
+    .to_string()
+}
+
+/// Every value of `name` (case-insensitive) in `headers`.
+fn header_values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+    headers
+        .iter()
+        .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+        .collect()
 }
 
 // -----------------------------------------------------------------------------

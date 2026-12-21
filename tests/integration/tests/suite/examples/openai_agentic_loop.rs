@@ -48,10 +48,10 @@ impl praxis_filter::HttpFilter for FinalMessageOnly {
     }
 
     fn response_body_access(&self) -> praxis_filter::BodyAccess {
-        praxis_filter::BodyAccess::ReadWrite
+        praxis_filter::BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut praxis_filter::HttpFilterContext<'_>,
         body: &mut Option<bytes::Bytes>,
@@ -172,7 +172,8 @@ fn retained_budget_preserves_responses_with_chat_prompt_enrichment_filter() {
     assert_ne!(yaml, original, "insert the chat prompt filter before Responses parsing");
     let yaml = patch_yaml(&yaml, free_port(), &HashMap::from([("127.0.0.1:3001", model.port())]));
     let yaml = patch_web_search_api_key(&yaml);
-    let config = praxis_core::config::Config::from_yaml(&yaml).expect("parse bounded agentic config");
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse bounded agentic config");
     let proxy = start_proxy(&config);
 
     let raw = http_send(
@@ -928,7 +929,7 @@ fn round_trip_captures_tool_and_model_requests() {
             .all(|(name, _)| !name.eq_ignore_ascii_case("x-tenant-id")),
         "ambient identity must not cross the request-selected MCP URL boundary"
     );
-    // The example's openai_mcp_dispatch binds an inline outbound_chain whose
+    // The example's openai_mcp_connector binds an inline outbound_chain whose
     // `headers` filter stamps X-MCP-Client. tools/call is issued only by dispatch
     // (tool_resolve issues initialize/tools/list), so its presence here proves the
     // dispatch outbound_chain is bound and runs on the callout inside the IRR step.
@@ -1435,7 +1436,10 @@ fn combined_agentic_guardrail_config(model_port: u16, nemo_port: u16) -> Box<pra
         free_port(),
         &HashMap::from([("127.0.0.1:3001", model_port), ("127.0.0.1:3002", nemo_port)]),
     );
-    Box::new(praxis_core::config::Config::from_yaml(&yaml).expect("parse combined guardrail phases"))
+    Box::new(
+        praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+            .expect("parse combined guardrail phases"),
+    )
 }
 
 #[expect(
@@ -1621,7 +1625,8 @@ fn layered_agentic_guardrails_each_check_the_local_mcp_result() {
             ("127.0.0.1:3003", second_nemo.port()),
         ]),
     );
-    let config = praxis_core::config::Config::from_yaml(&config).expect("two-policy config should parse");
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&config))
+        .expect("two-policy config should parse");
     let proxy = start_proxy(&config);
     let request = serde_json::json!({
         "model": "gpt-4.1",
@@ -3866,15 +3871,12 @@ fn two_tool_rounds_accumulate_output_and_usage() {
         "model backend should receive exactly three requests"
     );
 
-    // This example enables max_retained_bytes. Each budgeted tools/call uses a
-    // fresh transport so an older pooled session cannot carry a larger wire or
-    // parser ceiling into the next round. Discovery and both dispatch rounds
-    // therefore initialize separately; unbudgeted pooling is covered by the
-    // mcp_client session-pool tests.
+    // Discovery closes its session; the second round's budgeted tools/call
+    // reuses the first round's pooled session under its own limits.
     assert_eq!(
         mcp.method_count("initialize"),
-        3,
-        "one discovery handshake and one bounded dispatch handshake per tool round"
+        2,
+        "one discovery handshake and one dispatch handshake shared by both rounds"
     );
     assert_eq!(
         mcp.method_count("tools/list"),
@@ -5265,6 +5267,310 @@ fn all_three_dispatchers_execute_in_one_irr_continuation() {
     );
 }
 
+// -----------------------------------------------------------------------------
+// Round-Trip: File-Search Context Across Stored Continuations (#2036)
+// -----------------------------------------------------------------------------
+//
+// A gateway-executed file search feeds the next inference round a private
+// `function_call`/`function_call_output` bridge. The answer need not repeat the
+// retrieved passage, so a `previous_response_id` continuation and a later
+// reactive compaction must replay that bridge from the store.
+// https://github.com/praxis-proxy/ai/issues/2036
+
+/// Unique passage marker the follow-up answers deliberately never repeat.
+const FILE_SEARCH_MARKER: &str = "FILE-SEARCH-PASSAGE-MARKER-2036";
+
+/// Model round that reasons, then asks the gateway for a hosted file search.
+fn file_search_reasoning_round(response_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": response_id,
+        "object": "response",
+        "created_at": 1_760_000_000,
+        "model": "gpt-4.1",
+        "status": "completed",
+        "output": [
+            {"type": "reasoning", "id": "rs_fs_2036", "summary": [{"type": "summary_text", "text": "Search the policy."}]},
+            {"type": "file_search_call", "id": "fs_2036", "status": "searching", "queries": ["policy details"]}
+        ]
+    })
+}
+
+/// Assistant answer that intentionally omits [`FILE_SEARCH_MARKER`].
+fn file_search_answer(response_id: &str, text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": response_id,
+        "object": "response",
+        "created_at": 1_760_000_001,
+        "model": "gpt-4.1",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "id": format!("msg_{response_id}"),
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": text}]
+        }]
+    })
+}
+
+/// Return the `[reasoning, function_call, function_call_output]` file-search
+/// prefix a model request received, asserting order and correlation.
+fn file_search_prefix(input: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let start = input
+        .iter()
+        .position(|item| item["type"] == "reasoning" && item["id"] == "rs_fs_2036")
+        .unwrap_or_else(|| panic!("request must carry the search round's reasoning: {input:#?}"));
+    let prefix = input
+        .get(start..start + 3)
+        .expect("reasoning, call, and result")
+        .to_vec();
+    assert_eq!(
+        prefix.iter().map(output_item_type).collect::<Vec<_>>(),
+        ["reasoning", "function_call", "function_call_output"],
+        "file-search context must keep reasoning/call/result order: {input:#?}"
+    );
+    assert_eq!(
+        prefix[1]["call_id"], prefix[2]["call_id"],
+        "correlation id must survive"
+    );
+    assert!(
+        prefix[2]["output"]
+            .as_str()
+            .is_some_and(|output| output.contains(FILE_SEARCH_MARKER)),
+        "the private result must carry the retrieved passage: {prefix:#?}"
+    );
+    assert!(
+        input.iter().all(|item| item["type"] != "file_search_call"),
+        "a hosted file_search_call is never valid inference input: {input:#?}"
+    );
+    prefix
+}
+
+/// Answer text that cites the earlier passage without a fresh search.
+const CITING_FOLLOW_UP: &str = "Still documented <|file-42|>.";
+
+/// Private stored-response key the gateway uses for restored citations.
+const STORED_CITATION_KEY: &str = "_praxis_file_search_citation_files";
+
+/// Assert a continuation answer resolved its restored citation marker into a
+/// public `file_citation` annotation with cleaned text.
+fn assert_restored_citation(response: &serde_json::Value) {
+    let message = response["output"]
+        .as_array()
+        .and_then(|output| output.iter().find(|item| item["type"] == "message"))
+        .unwrap_or_else(|| panic!("continuation must return an assistant message: {response}"));
+    let part = &message["content"][0];
+    let text = part["text"].as_str().expect("output text");
+    assert!(
+        !text.contains("<|file-") && text.starts_with("Still documented"),
+        "the restored citation marker must be removed from the answer: {text:?}"
+    );
+    let annotations = part["annotations"].as_array().expect("annotations array");
+    assert!(
+        annotations
+            .iter()
+            .any(|annotation| annotation["type"] == "file_citation"
+                && annotation["file_id"] == "file-42"
+                && annotation["filename"] == "handbook.txt"),
+        "a continuation citing an earlier passage must carry its file_citation: {annotations:#?}"
+    );
+    assert!(
+        response.get(STORED_CITATION_KEY).is_none(),
+        "the private citation map must never reach the client: {response}"
+    );
+}
+
+#[test]
+fn file_search_context_survives_stored_continuation_and_compaction() {
+    // Pad the passage past the minimum compaction threshold so the follow-up
+    // turn's reactive compaction is driven by the retrieved context itself.
+    let passage = format!("{FILE_SEARCH_MARKER} {}", "Retained policy clause. ".repeat(600));
+    let summary = r#"{"id":"chatcmpl-fs","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Summary."},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":5,"total_tokens":55}}"#;
+    let model = StatefulCapturingBackend::new(vec![
+        (200, file_search_reasoning_round("resp_fs_round_1").to_string()),
+        (
+            200,
+            file_search_answer("resp_fs_turn_1", "The policy is documented.").to_string(),
+        ),
+        (200, file_search_answer("resp_fs_turn_2", CITING_FOLLOW_UP).to_string()),
+        (200, summary.to_owned()),
+        (
+            200,
+            file_search_answer("resp_fs_turn_3", "Compacted answer.").to_string(),
+        ),
+    ])
+    .start_with_shutdown();
+    let vector_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let vector_port = vector_listener.local_addr().unwrap().port();
+    let vector_calls = spawn_vector_store_mock_with_text(vector_listener, &passage);
+    let db = TempSqlite::new("file_search_continuation");
+    let config = load_file_search_store_config(free_port(), model.port(), vector_port, db.url());
+    let proxy = start_proxy(&config);
+
+    let first = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "What does the policy say?",
+        "tools": [{"type": "file_search", "vector_store_ids": ["vs_policy"]}]
+    });
+    let first_raw = http_send(proxy.addr(), &json_post("/v1/responses", &first.to_string()));
+    assert_eq!(parse_status(&first_raw), 200, "searched turn: {first_raw}");
+    let first_body: serde_json::Value = serde_json::from_str(&parse_body(&first_raw)).unwrap();
+    assert_eq!(vector_calls.load(Ordering::SeqCst), 1, "one vector-store callout");
+    assert!(
+        first_body["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "file_search_call")
+            .all(|item| item.get("results").is_none_or(serde_json::Value::is_null)),
+        "public results stay opt-in: {first_body}"
+    );
+    assert!(
+        !first_body.to_string().contains(FILE_SEARCH_MARKER),
+        "marker is private"
+    );
+
+    let continuation = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "And what else?",
+        "previous_response_id": first_body["id"],
+        "tools": [{"type": "file_search", "vector_store_ids": ["vs_policy"]}]
+    });
+    let continuation_raw = http_send(proxy.addr(), &json_post("/v1/responses", &continuation.to_string()));
+    assert_eq!(parse_status(&continuation_raw), 200, "continuation: {continuation_raw}");
+    let continuation_body: serde_json::Value = serde_json::from_str(&parse_body(&continuation_raw)).unwrap();
+    assert_restored_citation(&continuation_body);
+    for id in [&first_body["id"], &continuation_body["id"]] {
+        let (status, stored) = http_get(proxy.addr(), &format!("/v1/responses/{}", id.as_str().unwrap()), None);
+        assert_eq!(status, 200, "stored response must be retrievable: {stored}");
+        assert!(
+            !stored.contains(STORED_CITATION_KEY),
+            "retrieval must strip the private citation map: {stored}"
+        );
+    }
+
+    // Branch compaction from the searched turn: compaction fails closed on the
+    // continuation's non-empty citation annotations, which its text-only
+    // summary cannot represent; the search turn's stored bridge is the source
+    // under test here.
+    let compacting = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "Summarize everything.",
+        "previous_response_id": first_body["id"],
+        "context_management": [{"type": "compaction", "compact_threshold": 1000}]
+    });
+    let compacting_raw = http_send(proxy.addr(), &json_post("/v1/responses", &compacting.to_string()));
+    assert_eq!(parse_status(&compacting_raw), 200, "compacting turn: {compacting_raw}");
+
+    let requests = model.requests();
+    assert_eq!(
+        requests.len(),
+        5,
+        "two search rounds, one continuation, one summarizer, one compacted inference"
+    );
+    let live_input = request_input(&requests[1].body);
+    let continuation_input = request_input(&requests[2].body);
+    assert_eq!(
+        file_search_prefix(&continuation_input),
+        file_search_prefix(&live_input),
+        "continuation must replay the exact file-search prefix the live round received"
+    );
+    assert_eq!(
+        vector_calls.load(Ordering::SeqCst),
+        1,
+        "continuation must not search again"
+    );
+    assert!(
+        requests[3].uri.ends_with("/chat/completions") && requests[3].body.contains(FILE_SEARCH_MARKER),
+        "the compaction summarizer must see the retrieved passage: {}",
+        requests[3].uri
+    );
+}
+
+#[test]
+fn streaming_file_search_context_survives_stored_continuation() {
+    let round = file_search_reasoning_round("resp_fs_stream_1");
+    let answer = file_search_answer("resp_fs_stream_2", "The policy is documented.");
+    let follow_up = file_search_answer("resp_fs_stream_3", CITING_FOLLOW_UP);
+    let as_stream = |response: &serde_json::Value| {
+        let id = response["id"].as_str().unwrap();
+        let mut events = vec![sse_event(
+            "response.created",
+            serde_json::json!({
+                "response": {"id": id, "object": "response", "status": "in_progress", "output": []},
+                "sequence_number": 0
+            }),
+        )];
+        let output = response["output"].as_array().unwrap();
+        for (index, item) in output.iter().enumerate() {
+            events.push(sse_event(
+                "response.output_item.added",
+                serde_json::json!({"response_id": id, "output_index": index, "item": item, "sequence_number": events.len()}),
+            ));
+            events.push(sse_event(
+                "response.output_item.done",
+                serde_json::json!({"response_id": id, "output_index": index, "item": item, "sequence_number": events.len()}),
+            ));
+        }
+        let mut completed = response.clone();
+        completed["usage"] = usage_json((8, 2, 10));
+        events.push(sse_event(
+            "response.completed",
+            serde_json::json!({"response": completed, "sequence_number": events.len()}),
+        ));
+        events
+    };
+    let (model_port, model_requests, model_thread) =
+        start_streaming_model(vec![as_stream(&round), as_stream(&answer), as_stream(&follow_up)]);
+    let vector_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let vector_port = vector_listener.local_addr().unwrap().port();
+    let vector_calls = spawn_vector_store_mock_with_text(vector_listener, FILE_SEARCH_MARKER);
+    let db = TempSqlite::new("file_search_stream_continuation");
+    let config = load_file_search_store_config(free_port(), model_port, vector_port, db.url());
+    let proxy = start_proxy(&config);
+
+    let first = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "What does the policy say?",
+        "stream": true,
+        "tools": [{"type": "file_search", "vector_store_ids": ["vs_policy"]}]
+    });
+    let first_raw = http_send(proxy.addr(), &json_post("/v1/responses", &first.to_string()));
+    assert_eq!(parse_status(&first_raw), 200, "streamed search turn: {first_raw}");
+    let first_id = completed_response_id(&parse_body(&first_raw));
+    assert_eq!(vector_calls.load(Ordering::SeqCst), 1, "one vector-store callout");
+
+    let continuation = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "And what else?",
+        "stream": true,
+        "previous_response_id": first_id,
+        "tools": [{"type": "file_search", "vector_store_ids": ["vs_policy"]}]
+    });
+    let continuation_raw = http_send(proxy.addr(), &json_post("/v1/responses", &continuation.to_string()));
+    assert_eq!(
+        parse_status(&continuation_raw),
+        200,
+        "streamed continuation: {continuation_raw}"
+    );
+    assert_restored_citation(&extract_completed_response(&parse_body(&continuation_raw)));
+    drop(proxy);
+    model_thread.join().expect("streaming model should finish");
+
+    let requests = model_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3, "two search rounds and one continuation");
+    assert_eq!(
+        file_search_prefix(&request_input(&requests[2])),
+        file_search_prefix(&request_input(&requests[1])),
+        "streamed continuation must replay the exact live file-search prefix"
+    );
+    assert_eq!(
+        vector_calls.load(Ordering::SeqCst),
+        1,
+        "continuation must not search again"
+    );
+}
+
 #[test]
 fn web_search_batch_respects_response_wide_max_tool_calls() {
     let first_response = serde_json::json!({
@@ -5497,26 +5803,26 @@ fn web_search_provider_failure_continues_loop_with_failed_result() {
     );
 }
 
-#[test]
-fn streaming_web_search_round_trip_resumes_one_logical_response() {
+/// Script a search round that omits `output_item.done` so Praxis synthesizes the lifecycle.
+fn web_search_stream_round(response_id: &str, item_id: &str, query: &str) -> Vec<String> {
     let search_call = serde_json::json!({
         "type": "web_search_call",
-        "id": "ws_stream_1",
+        "id": item_id,
         "status": "completed",
-        "action": {"type": "search", "query": "Rust 2025 edition"}
+        "action": {"type": "search", "query": query}
     });
-    let first_response = vec![
+    vec![
         sse_event(
             "response.created",
             serde_json::json!({
-                "response": {"id": "resp_ws_stream_1", "object": "response", "status": "in_progress", "output": []},
+                "response": {"id": response_id, "object": "response", "status": "in_progress", "output": []},
                 "sequence_number": 0
             }),
         ),
         sse_event(
             "response.output_item.added",
             serde_json::json!({
-                "response_id": "resp_ws_stream_1",
+                "response_id": response_id,
                 "output_index": 0,
                 "item": search_call,
                 "sequence_number": 1
@@ -5526,7 +5832,7 @@ fn streaming_web_search_round_trip_resumes_one_logical_response() {
             "response.completed",
             serde_json::json!({
                 "response": {
-                    "id": "resp_ws_stream_1",
+                    "id": response_id,
                     "object": "response",
                     "status": "completed",
                     "output": [search_call],
@@ -5535,7 +5841,12 @@ fn streaming_web_search_round_trip_resumes_one_logical_response() {
                 "sequence_number": 2
             }),
         ),
-    ];
+    ]
+}
+
+#[test]
+fn streaming_web_search_round_trip_resumes_one_logical_response() {
+    let first_response = web_search_stream_round("resp_ws_stream_1", "ws_stream_1", "Rust 2025 edition");
     let final_message = serde_json::json!({
         "type": "message",
         "id": "msg_ws_stream_2",
@@ -5781,6 +6092,72 @@ fn streaming_web_search_round_trip_resumes_one_logical_response() {
         Some(bridge_call_id),
         "bridge function_call_output must reuse the bridge function_call call_id: {input:?}"
     );
+}
+
+#[test]
+fn streaming_web_search_emits_one_progress_lifecycle_per_round() {
+    let (model_port, _, model_thread) = start_streaming_model(vec![
+        web_search_stream_round("resp_first", "ws_first", "Rust release"),
+        web_search_stream_round("resp_second", "ws_second", "Rust release notes"),
+        vec![sse_event(
+            "response.completed",
+            serde_json::json!({
+                "response": {
+                    "id": "resp_final",
+                    "object": "response",
+                    "status": "completed",
+                    "output": []
+                },
+                "sequence_number": 0
+            }),
+        )],
+    ]);
+    let search_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let search_port = search_listener.local_addr().unwrap().port();
+    let search_calls = spawn_search_mock(search_listener);
+    let proxy_port = free_port();
+    let config = load_web_search_config(proxy_port, model_port, search_port);
+    let proxy = start_proxy(&config);
+    let request = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "Find the Rust release and release notes",
+        "stream": true,
+        "store": false,
+        "tools": [{"type": "web_search"}]
+    });
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &request.to_string()));
+    assert_eq!(parse_status(&raw), 200, "{raw}");
+
+    let body = parse_body(&raw);
+    let frames = assert_logical_stream_conformance(&body, "resp_first");
+    let progress: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame.event_type.starts_with("response.web_search_call."))
+        .map(|frame| {
+            (
+                frame.event_type.as_str(),
+                frame.data["item_id"].as_str(),
+                frame.data["output_index"].as_u64(),
+            )
+        })
+        .collect();
+    let lifecycle = [
+        "response.web_search_call.in_progress",
+        "response.web_search_call.searching",
+        "response.web_search_call.completed",
+    ];
+    let expected: Vec<_> = [(0, "ws_first"), (1, "ws_second")]
+        .into_iter()
+        .flat_map(|(index, id)| lifecycle.map(|event| (event, Some(id), Some(index))))
+        .collect();
+    assert_eq!(progress, expected, "{body}");
+
+    let output = terminal_output(&frames);
+    assert_eq!(output.len(), 2, "{body}");
+    assert_eq!(output[0]["id"], "ws_first", "{body}");
+    assert_eq!(output[1]["id"], "ws_second", "{body}");
+    assert_eq!(search_calls.load(Ordering::SeqCst), 2);
+    model_thread.join().expect("streaming model thread should finish");
 }
 
 #[test]
@@ -6621,13 +6998,18 @@ fn spawn_capturing_search_mock(listener: TcpListener) -> Arc<Mutex<Vec<String>>>
 /// can assert exactly how many vector-store callouts the file-search dispatcher
 /// issued across an agentic-loop continuation.
 fn spawn_vector_store_mock(listener: TcpListener) -> Arc<AtomicUsize> {
+    spawn_vector_store_mock_with_text(listener, "The answer is 42.")
+}
+
+/// [`spawn_vector_store_mock`] returning one chunk with caller-chosen text.
+fn spawn_vector_store_mock_with_text(listener: TcpListener, text: &str) -> Arc<AtomicUsize> {
     use std::io::{Read as _, Write as _};
     let body = serde_json::json!({
         "data": [{
             "file_id": "file-42",
             "filename": "handbook.txt",
             "score": 0.98,
-            "content": [{"type": "text", "text": "The answer is 42."}],
+            "content": [{"type": "text", "text": text}],
             "attributes": null
         }]
     })
@@ -7658,7 +8040,8 @@ fn load_web_search_config(proxy_port: u16, model_port: u16, search_port: u16) ->
     // agentic-loop.yaml already declares `allow_private_upstreams: true` in its
     // `insecure_options`, which is the operator opt-in the executor's SSRF check
     // requires for the loopback provider callout — no test-time injection needed.
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse web search config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse web search config")
 }
 
 /// Unified dispatch config (#1046 boundary test 3): the single agentic-loop
@@ -7699,18 +8082,23 @@ fn load_unified_dispatch_config(
     // outbound pipeline), not a per-filter opt-in, so no `allow_loopback` field
     // is injected.
     let yaml = yaml.replacen(
-        "      - filter: openai_mcp_tool_resolve\n        connectors:\n          - id: corp_drive\n            server_url: https://drive-mcp.internal:8443/mcp\n",
+        "                connectors:\n                  - id: corp_drive\n                    server_url: https://drive-mcp.internal:8443/mcp\n",
         &format!(
-            "      - filter: openai_mcp_tool_resolve\n        forward_headers: [x-tenant-id]\n        connectors:\n          - id: trusted-mcp\n            server_url: http://127.0.0.1:{mcp_port}/mcp\n"
+            "                forward_headers: [x-tenant-id]\n                connectors:\n                  - id: trusted-mcp\n                    server_url: http://127.0.0.1:{mcp_port}/mcp\n"
         ),
         1,
     );
+    assert!(
+        !yaml.contains("drive-mcp.internal"),
+        "expected to retarget the example connector"
+    );
     let yaml = yaml.replacen(
-        "              - filter: openai_mcp_dispatch\n",
-        "              - filter: project_state_owner_headers\n                tenant_header: x-tenant-id\n                subject_header: x-user-id\n              - filter: openai_mcp_dispatch\n                forward_headers: [x-tenant-id]\n",
+        "              - filter: openai_mcp_connector\n",
+        "              - filter: project_state_owner_headers\n                tenant_header: x-tenant-id\n                subject_header: x-user-id\n              - filter: openai_mcp_connector\n",
         1,
     );
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse unified dispatch config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse unified dispatch config")
 }
 
 // -----------------------------------------------------------------------------
@@ -7814,7 +8202,7 @@ fn approval_benign_response() -> String {
 /// The MCP tool definition (approval always required) sent on every turn.
 ///
 /// Re-sending the tools on the follow-up turn is required so
-/// `openai_mcp_tool_resolve` repopulates the tool map for target binding.
+/// `openai_mcp_connector` repopulates the tool map for target binding.
 fn approval_tools(mcp_port: u16) -> serde_json::Value {
     serde_json::json!([{
         "type": "mcp",
@@ -8969,7 +9357,7 @@ fn approval_two_call_response() -> String {
 }
 
 /// The MCP tool definition (both tools, approval always required) re-sent on
-/// every turn so `openai_mcp_tool_resolve` repopulates the tool map on resume.
+/// every turn so `openai_mcp_connector` repopulates the tool map on resume.
 fn approval_two_tools(mcp_port: u16) -> serde_json::Value {
     serde_json::json!([{
         "type": "mcp",
@@ -9225,7 +9613,7 @@ fn approval_without_configured_store_is_rejected() {
 // Operator Approval Floor (issue #1723)
 // -----------------------------------------------------------------------------
 //
-// An operator can set `openai_mcp_dispatch.minimum_approval: always` to require
+// An operator can set `openai_mcp_connector.minimum_approval: always` to require
 // approval for EVERY MCP call, combined monotonically with each client's per-tool
 // policy: `approval_required = operator_floor || client_requires_approval`. A
 // client `require_approval: "never"` can no longer suppress the operator
@@ -9237,7 +9625,7 @@ fn approval_without_configured_store_is_rejected() {
 // a denial executes nothing.
 
 /// Like [`load_approval_config`] but enables the operator approval floor on
-/// `openai_mcp_dispatch` (`minimum_approval: always`).
+/// `openai_mcp_connector` (`minimum_approval: always`).
 fn load_approval_floor_config(proxy_port: u16, model_port: u16, db_url: &str) -> praxis_core::config::Config {
     let path = example_config_path("openai/responses/agentic-loop.yaml");
     let yaml = std::fs::read_to_string(path).expect("read agentic-loop example");
@@ -9245,15 +9633,16 @@ fn load_approval_floor_config(proxy_port: u16, model_port: u16, db_url: &str) ->
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = patch_web_search_api_key(&yaml);
     let floored = yaml.replacen(
-        "              - filter: openai_mcp_dispatch\n",
-        "              - filter: openai_mcp_dispatch\n                minimum_approval: always\n",
+        "              - filter: openai_mcp_connector\n",
+        "              - filter: openai_mcp_connector\n                minimum_approval: always\n",
         1,
     );
     assert_ne!(
         floored, yaml,
-        "expected to inject minimum_approval into the openai_mcp_dispatch block; its config may have changed"
+        "expected to inject minimum_approval into the openai_mcp_connector block; its config may have changed"
     );
-    praxis_core::config::Config::from_yaml(&floored).expect("parse approval-floor config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&floored))
+        .expect("parse approval-floor config")
 }
 
 /// Like [`load_approval_floor_config`] but also rewrites the example's
@@ -9271,25 +9660,22 @@ fn load_approval_floor_connector_config(
     let yaml = yaml.replace("sqlite://responses.db?mode=rwc", db_url);
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = patch_web_search_api_key(&yaml);
-    let yaml = yaml.replacen(
-        "          - id: corp_drive\n            server_url: https://drive-mcp.internal:8443/mcp\n",
-        &format!("          - id: corp_drive\n            server_url: {connector_url}\n"),
-        1,
-    );
+    let yaml = yaml.replacen("https://drive-mcp.internal:8443/mcp", connector_url, 1);
     assert!(
         yaml.contains(&format!("server_url: {connector_url}")),
         "expected to rewrite the corp_drive connector url"
     );
     let floored = yaml.replacen(
-        "              - filter: openai_mcp_dispatch\n",
-        "              - filter: openai_mcp_dispatch\n                minimum_approval: always\n",
+        "              - filter: openai_mcp_connector\n",
+        "              - filter: openai_mcp_connector\n                minimum_approval: always\n",
         1,
     );
     assert_ne!(
         floored, yaml,
-        "expected to inject minimum_approval into openai_mcp_dispatch"
+        "expected to inject minimum_approval into openai_mcp_connector"
     );
-    praxis_core::config::Config::from_yaml(&floored).expect("parse approval-floor connector config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&floored))
+        .expect("parse approval-floor connector config")
 }
 
 /// The same MCP tool as [`approval_tools`] but with the client policy set to
@@ -9906,7 +10292,8 @@ fn load_agentic_config(proxy_port: u16, model_port: u16) -> praxis_core::config:
     let yaml = std::fs::read_to_string(path).expect("read agentic-loop example");
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = patch_web_search_api_key(&yaml);
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse agentic-loop config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse agentic-loop config")
 }
 
 fn load_agentic_config_with_model_rewrite(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
@@ -9930,7 +10317,8 @@ fn load_agentic_config_with_model_rewrite(proxy_port: u16, model_port: u16) -> p
     );
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = patch_web_search_api_key(&yaml);
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse agentic-loop config with model rewrite")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse agentic-loop config with model rewrite")
 }
 
 fn load_agentic_config_with_budget(
@@ -9948,7 +10336,8 @@ fn load_agentic_config_with_budget(
     assert_ne!(yaml, original, "expected the example's retained-payload limit");
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = patch_web_search_api_key(&yaml);
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse bounded agentic-loop config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse bounded agentic-loop config")
 }
 
 fn load_agentic_config_with_budget_and_store(
@@ -9972,7 +10361,31 @@ fn load_agentic_config_with_budget_and_store(
         &HashMap::from([("127.0.0.1:3001", model_port)]),
     );
     let yaml = patch_web_search_api_key(&yaml);
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse bounded agentic-loop config with Store")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse bounded agentic-loop config with Store")
+}
+
+/// Agentic-loop example with a temporary Store and the model and vector-store
+/// endpoints retargeted at loopback mocks; the compaction summarizer shares
+/// the model endpoint.
+fn load_file_search_store_config(
+    proxy_port: u16,
+    model_port: u16,
+    vector_port: u16,
+    db_url: &str,
+) -> praxis_core::config::Config {
+    let path = example_config_path("openai/responses/agentic-loop.yaml");
+    let original = std::fs::read_to_string(path).expect("read agentic-loop example");
+    let with_store = original.replace("sqlite://responses.db?mode=rwc", db_url);
+    assert_ne!(with_store, original, "expected the example's SQLite URL");
+    let yaml = patch_yaml(
+        &with_store,
+        proxy_port,
+        &HashMap::from([("127.0.0.1:3001", model_port), ("127.0.0.1:8001", vector_port)]),
+    );
+    let yaml = patch_web_search_api_key(&yaml);
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse file-search agentic-loop config with Store")
 }
 
 fn load_agentic_config_without_stream_events(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
@@ -9993,7 +10406,8 @@ fn load_agentic_config_without_stream_events(proxy_port: u16, model_port: u16) -
         patched, yaml,
         "expected to remove openai_stream_events from agentic-loop.yaml; its inference step may have changed"
     );
-    praxis_core::config::Config::from_yaml(&patched).expect("parse agentic-loop config without openai_stream_events")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("parse agentic-loop config without openai_stream_events")
 }
 
 fn load_agentic_rejection_config(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
@@ -10010,7 +10424,8 @@ fn load_agentic_rejection_config(proxy_port: u16, model_port: u16) -> praxis_cor
         patched, yaml,
         "expected to inject the loop action into agentic-loop-fixture.yaml; its on_result block may have changed"
     );
-    praxis_core::config::Config::from_yaml(&patched).expect("parse agentic-loop rejection config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("parse agentic-loop rejection config")
 }
 
 fn load_loopback_mcp_config(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
@@ -10032,7 +10447,8 @@ fn load_loopback_mcp_config_with_budget(
     assert_ne!(yaml, original, "expected the example's retained-payload limit");
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = patch_web_search_api_key(&yaml);
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse bounded loopback MCP config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse bounded loopback MCP config")
 }
 
 fn load_agentic_guardrails_config(proxy_port: u16, model_port: u16, nemo_port: u16) -> praxis_core::config::Config {
@@ -10043,7 +10459,8 @@ fn load_agentic_guardrails_config(proxy_port: u16, model_port: u16, nemo_port: u
         proxy_port,
         &HashMap::from([("127.0.0.1:3001", model_port), ("127.0.0.1:3002", nemo_port)]),
     );
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse guarded agentic-loop config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse guarded agentic-loop config")
 }
 
 fn load_loopback_mcp_config_inner(
@@ -10057,19 +10474,15 @@ fn load_loopback_mcp_config_inner(
     let yaml = patch_web_search_api_key(&yaml);
     let yaml = if forward_headers {
         yaml.replacen(
-            "      - filter: openai_mcp_tool_resolve\n",
-            "      - filter: openai_mcp_tool_resolve\n        forward_headers: [x-tenant-id]\n",
-            1,
-        )
-        .replacen(
-            "              - filter: openai_mcp_dispatch\n",
-            "              - filter: openai_mcp_dispatch\n                forward_headers: [x-tenant-id]\n",
+            "              - filter: openai_mcp_connector\n",
+            "              - filter: openai_mcp_connector\n                forward_headers: [x-tenant-id]\n",
             1,
         )
     } else {
         yaml
     };
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse loopback MCP config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse loopback MCP config")
 }
 
 fn load_loopback_mcp_config_with_connector(
@@ -10092,18 +10505,19 @@ fn load_loopback_mcp_config_with_connectors(
     let yaml = patch_web_search_api_key(&yaml);
     let connector_yaml: String = connectors
         .iter()
-        .map(|(id, url)| format!("          - id: {id}\n            server_url: {url}\n"))
+        .map(|(id, url)| format!("                  - id: {id}\n                    server_url: {url}\n"))
         .collect();
     let yaml = yaml.replacen(
-        "      - filter: openai_mcp_tool_resolve\n        connectors:\n          - id: corp_drive\n            server_url: https://drive-mcp.internal:8443/mcp\n",
-        &format!("      - filter: openai_mcp_tool_resolve\n        connectors:\n{connector_yaml}"),
+        "                connectors:\n                  - id: corp_drive\n                    server_url: https://drive-mcp.internal:8443/mcp\n",
+        &format!("                connectors:\n{connector_yaml}"),
         1,
     );
     assert!(
-        connectors.iter().all(|(id, _)| yaml.contains(&format!("id: {id}"))),
+        !yaml.contains("drive-mcp.internal") && connectors.iter().all(|(id, _)| yaml.contains(&format!("id: {id}"))),
         "expected to rewrite example connector config for {connectors:?}"
     );
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse loopback MCP connector config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse loopback MCP connector config")
 }
 
 fn load_loopback_mcp_config_without_rehydrate(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
@@ -10127,7 +10541,8 @@ fn load_loopback_mcp_config_without_rehydrate(proxy_port: u16, model_port: u16) 
         !yaml.contains("      - filter: openai_responses_rehydrate\n"),
         "expected to remove rehydration from the agentic-loop config"
     );
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse loopback MCP config without rehydration")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse loopback MCP config without rehydration")
 }
 
 /// Loopback MCP config backed by a real (file) SQLite store so the approval
@@ -10138,7 +10553,8 @@ fn load_approval_config(proxy_port: u16, model_port: u16, db_url: &str) -> praxi
     let yaml = yaml.replace("sqlite://responses.db?mode=rwc", db_url);
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = patch_web_search_api_key(&yaml);
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse approval round-trip config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse approval round-trip config")
 }
 
 /// Like [`load_approval_config`] but with the `openai_responses_store` backend
@@ -10156,5 +10572,6 @@ fn load_approval_config_without_store(proxy_port: u16, model_port: u16) -> praxi
         without_store, yaml,
         "expected to remove the openai_responses_store block from agentic-loop.yaml; its config may have changed"
     );
-    praxis_core::config::Config::from_yaml(&without_store).expect("parse store-less approval config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&without_store))
+        .expect("parse store-less approval config")
 }

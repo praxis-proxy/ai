@@ -46,6 +46,15 @@ reviews:
     - "!tests/integration/fixtures/inference/recordings/**"
 
   path_instructions:
+    - path: "{apis,filters}/src/**"
+      instructions: |
+        Review against the protocol spec Praxis speaks (SSE, MCP, OpenAI,
+        Anthropic, etc.). Let upstream violations fail. Decline suggestions
+        for lenient parsing, synthetic terminators, or retries that only help
+        a spec-violating upstream, and cite the relevant spec section.
+        Flag gaps for permitted behavior, including SHOULD-level choices such
+        as an MCP server keeping an SSE stream open after its response.
+
     # ---------------------------------------------------------------
     # Cross-cutting apis/ conventions
     # ---------------------------------------------------------------
@@ -165,11 +174,10 @@ reviews:
 
     - path: "apis/src/openai/responses/store/**"
       instructions: |
-        Keep persistence durable-before-observable: the record must be upserted
-        synchronously (block_in_place + Handle::block_on) before the completed
-        response is released to the client, so a following DELETE cannot race
-        the upsert. Flag async/fire-and-forget persistence or releasing the
-        final chunk before the upsert.
+        The response-body hook must await the upsert before releasing the
+        completed response so a following DELETE cannot race the write.
+        Flag detached writes or releasing a terminal frame before the record
+        and any captured replay events are durable.
 
         Locally owned endpoints (GET/DELETE, persistence, rehydrate) must
         reject with 500 on store-init failure and never fall through to the
@@ -400,8 +408,9 @@ reviews:
         re-derivation. Preserve the precedence that MCP tool-name metadata
         (mcp.method/mcp.name) is matched before the client model header — flag a
         change that lets a client-supplied model name override or hijack MCP
-        tool routing. A credential reference selected here must be consumed only
-        by credential_inject, never injected directly.
+        tool routing. A router publishes its credential reference in a
+        RouteDecision and never reads or injects the credential. Only the
+        policy filter and the deprecated credential_inject may consume it.
 
     - path: "filters/src/routing/credential_inject.rs"
       instructions: |

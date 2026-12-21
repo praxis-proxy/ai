@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use bytes::Bytes;
 use http::HeaderMap;
+use praxis_ai_apis::RecordAiMetadata as _;
 use praxis_filter::{FilterAction, HttpFilter as _};
 
 use super::{
@@ -226,7 +227,7 @@ async fn null_context_id_header_disables_header_but_promotes_metadata_and_result
 
     assert!(matches!(action, FilterAction::Release), "should release");
     assert_eq!(
-        ctx.get_metadata("a2a.context_id"),
+        ctx.filter_metadata.get("a2a.context_id"),
         Some("ctx-null-hdr"),
         "metadata should still promote context_id when header is null"
     );
@@ -682,9 +683,9 @@ async fn send_message_extracts_metadata() {
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Release), "should release on valid A2A");
-    assert_eq!(ctx.get_metadata("a2a.method"), Some("SendMessage"));
-    assert_eq!(ctx.get_metadata("a2a.family"), Some("message"));
-    assert_eq!(ctx.get_metadata("a2a.streaming"), Some("false"));
+    assert_eq!(ctx.filter_metadata.get("a2a.method"), Some("SendMessage"));
+    assert_eq!(ctx.filter_metadata.get("a2a.family"), Some("message"));
+    assert_eq!(ctx.filter_metadata.get("a2a.streaming"), Some("false"));
 }
 
 #[tokio::test]
@@ -699,7 +700,7 @@ async fn send_message_context_id_promoted_to_metadata_headers_results() {
 
     assert!(matches!(action, FilterAction::Release), "should release");
     assert_eq!(
-        ctx.get_metadata("a2a.context_id"),
+        ctx.filter_metadata.get("a2a.context_id"),
         Some("ctx-promo"),
         "context_id should be in durable metadata"
     );
@@ -738,12 +739,12 @@ async fn streaming_message_sets_streaming_true() {
         "streaming message should release"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.streaming"),
+        ctx.filter_metadata.get("a2a.streaming"),
         Some("true"),
         "streaming should be true"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.family"),
+        ctx.filter_metadata.get("a2a.family"),
         Some("message"),
         "family should be message"
     );
@@ -761,13 +762,17 @@ async fn get_task_extracts_task_id() {
 
     assert!(matches!(action, FilterAction::Release), "GetTask should release");
     assert_eq!(
-        ctx.get_metadata("a2a.method"),
+        ctx.filter_metadata.get("a2a.method"),
         Some("GetTask"),
         "method should be GetTask"
     );
-    assert_eq!(ctx.get_metadata("a2a.family"), Some("task"), "family should be task");
     assert_eq!(
-        ctx.get_metadata("a2a.task_id"),
+        ctx.filter_metadata.get("a2a.family"),
+        Some("task"),
+        "family should be task"
+    );
+    assert_eq!(
+        ctx.filter_metadata.get("a2a.task_id"),
         Some("task-999"),
         "task_id should be extracted"
     );
@@ -789,12 +794,12 @@ async fn push_notification_config_extracts_task_id_from_params() {
         "push notification config should release"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.family"),
+        ctx.filter_metadata.get("a2a.family"),
         Some("push_notification"),
         "family should be push_notification"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.task_id"),
+        ctx.filter_metadata.get("a2a.task_id"),
         Some("task-abc"),
         "task_id should be extracted from params"
     );
@@ -812,12 +817,12 @@ async fn alias_resolves_and_sets_original_method() {
 
     assert!(matches!(action, FilterAction::Release));
     assert_eq!(
-        ctx.get_metadata("a2a.method"),
+        ctx.filter_metadata.get("a2a.method"),
         Some("SendMessage"),
         "canonical method should be promoted"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.original_method"),
+        ctx.filter_metadata.get("a2a.original_method"),
         Some("message/send"),
         "original aliased method should be stored"
     );
@@ -838,12 +843,12 @@ async fn unknown_method_classifies_as_family_unknown() {
         "unknown methods should still be classified, not rejected"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.method"),
+        ctx.filter_metadata.get("a2a.method"),
         Some("CustomUnknown"),
         "unknown method should be promoted"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.family"),
+        ctx.filter_metadata.get("a2a.family"),
         Some("unknown"),
         "unknown method family should be unknown"
     );
@@ -862,7 +867,7 @@ async fn version_header_extracted_to_metadata() {
 
     assert!(matches!(action, FilterAction::Release), "should release with version");
     assert_eq!(
-        ctx.get_metadata("a2a.version"),
+        ctx.filter_metadata.get("a2a.version"),
         Some("1.0"),
         "A2A-Version header should be promoted to metadata"
     );
@@ -946,7 +951,7 @@ fn body_access_is_read_only() {
     let filter = make_default_filter();
     assert_eq!(
         filter.request_body_access(),
-        praxis_filter::body::BodyAccess::ReadOnly,
+        praxis_filter::body::BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional),
         "A2A filter should use ReadOnly body access"
     );
 }
@@ -1111,7 +1116,7 @@ async fn notification_sets_kind() {
 
     assert!(matches!(action, FilterAction::Release), "notification should release");
     assert_eq!(
-        ctx.get_metadata("json_rpc.kind"),
+        ctx.filter_metadata.get("json_rpc.kind"),
         Some("notification"),
         "message without id should be a notification"
     );
@@ -1186,7 +1191,7 @@ async fn control_char_method_skips_all_promotions() {
     );
 
     assert_eq!(
-        ctx.get_metadata("a2a.method"),
+        ctx.filter_metadata.get("a2a.method"),
         None,
         "method with control chars should not be set in durable metadata"
     );
@@ -1207,7 +1212,7 @@ async fn control_char_task_id_skips_promotion() {
         "control char task ID should still release"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.task_id"),
+        ctx.filter_metadata.get("a2a.task_id"),
         None,
         "task ID with control chars should not be promoted to metadata"
     );
@@ -1229,7 +1234,7 @@ async fn too_long_task_id_not_promoted() {
         "too-long task ID should still release"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.task_id"),
+        ctx.filter_metadata.get("a2a.task_id"),
         None,
         "task ID exceeding 256 bytes should not be promoted"
     );
@@ -1260,7 +1265,7 @@ async fn context_id_control_chars_not_promoted() {
         "control char context ID should still release"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.context_id"),
+        ctx.filter_metadata.get("a2a.context_id"),
         None,
         "context ID with control chars should not be promoted to metadata"
     );
@@ -1300,7 +1305,7 @@ async fn context_id_too_long_not_promoted() {
         "too-long context ID should still release"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.context_id"),
+        ctx.filter_metadata.get("a2a.context_id"),
         None,
         "context ID exceeding 256 bytes should not be promoted"
     );
@@ -1338,7 +1343,7 @@ async fn too_long_version_not_promoted() {
         "too-long version should still release"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.version"),
+        ctx.filter_metadata.get("a2a.version"),
         None,
         "version exceeding 256 bytes should not be promoted"
     );
@@ -1359,7 +1364,11 @@ async fn too_long_unknown_method_releases_without_error() {
         matches!(action, FilterAction::Release),
         "257-byte unknown method should still release, not error"
     );
-    assert_eq!(ctx.get_metadata("a2a.method"), None, "too-long method skips metadata");
+    assert_eq!(
+        ctx.filter_metadata.get("a2a.method"),
+        None,
+        "too-long method skips metadata"
+    );
 
     let headers: std::collections::HashMap<_, _> = ctx
         .extra_request_headers
@@ -1388,17 +1397,17 @@ async fn alias_stores_original_in_json_rpc_method() {
 
     assert!(matches!(action, FilterAction::Release));
     assert_eq!(
-        ctx.get_metadata("json_rpc.method"),
+        ctx.filter_metadata.get("json_rpc.method"),
         Some("message/send"),
         "json_rpc.method should store the original wire method"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.method"),
+        ctx.filter_metadata.get("a2a.method"),
         Some("SendMessage"),
         "a2a.method should store the canonical method"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.original_method"),
+        ctx.filter_metadata.get("a2a.original_method"),
         Some("message/send"),
         "a2a.original_method should track the alias input"
     );
@@ -1419,17 +1428,17 @@ async fn canonical_method_stores_same_in_json_rpc_method() {
         "canonical method should release"
     );
     assert_eq!(
-        ctx.get_metadata("json_rpc.method"),
+        ctx.filter_metadata.get("json_rpc.method"),
         Some("SendMessage"),
         "json_rpc.method should match body method when no alias"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.method"),
+        ctx.filter_metadata.get("a2a.method"),
         Some("SendMessage"),
         "a2a.method should match canonical"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.original_method"),
+        ctx.filter_metadata.get("a2a.original_method"),
         None,
         "a2a.original_method should be absent for canonical methods"
     );
@@ -1683,7 +1692,7 @@ async fn task_route_miss_continues_without_route_cluster_header() {
         "task route miss should not inject route cluster header"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.route_decision"),
+        ctx.filter_metadata.get("a2a.route_decision"),
         Some("task_route_miss"),
         "task miss should record task_route_miss, not generic route_miss"
     );
@@ -1703,12 +1712,12 @@ async fn task_route_hit_records_bounded_route_metadata() {
     drop(filter.on_request_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert_eq!(
-        ctx.get_metadata("a2a.route_decision"),
+        ctx.filter_metadata.get("a2a.route_decision"),
         Some("task_route_hit"),
         "route decision metadata should be set"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.route_cluster"),
+        ctx.filter_metadata.get("a2a.route_cluster"),
         Some("agent-b"),
         "route cluster metadata should be set"
     );
@@ -1731,18 +1740,18 @@ async fn json_response_split_across_chunks_defers_capture_until_eos() {
     let (chunk1, chunk2) = json.split_at(40);
 
     let mut body1 = Some(Bytes::from(chunk1.to_owned()));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-split").is_none(),
         "incomplete JSON should not capture"
     );
 
     let mut body2 = Some(Bytes::from(chunk2.to_owned()));
-    drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
     assert_tentative_pending(store, &ctx, "task-split");
 
     let mut eos = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap());
     assert_eq!(
         store.get_by_task_id("task-split").as_deref(),
         Some("agent-a"),
@@ -1762,14 +1771,14 @@ async fn complete_json_prefix_then_garbage_does_not_capture_route() {
     let json =
         r#"{"jsonrpc":"2.0","id":1,"result":{"task":{"id":"task-poison","status":{"state":"TASK_STATE_WORKING"}}}}"#;
     let mut body1 = Some(Bytes::from(json));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-poison").is_none(),
         "fnd_sig-feat-custom-ai-agentic-class_e1322f3e62: route must not be committed before EOS"
     );
 
     let mut body2 = Some(Bytes::from_static(b"garbage!"));
-    drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
     assert!(
         store.get_by_task_id("task-poison").is_none(),
         "trailing garbage must prevent the route from being committed"
@@ -1788,10 +1797,10 @@ async fn tentative_survives_whitespace_chunk_before_eos() {
     let json =
         r#"{"jsonrpc":"2.0","id":1,"result":{"task":{"id":"task-ws-wait","status":{"state":"TASK_STATE_WORKING"}}}}"#;
     let mut body1 = Some(Bytes::from(json));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
     let mut ws = Some(Bytes::from_static(b"  \n"));
-    drop(filter.on_response_body(&mut ctx, &mut ws, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut ws, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-ws-wait").is_none(),
         "route must not be committed while EOS has not arrived"
@@ -1803,7 +1812,7 @@ async fn tentative_survives_whitespace_chunk_before_eos() {
     );
 
     let mut eos = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap());
     assert_eq!(
         store.get_by_task_id("task-ws-wait").as_deref(),
         Some("agent-a"),
@@ -1822,10 +1831,10 @@ async fn complete_json_followed_by_whitespace_at_eos_captures_route() {
 
     let json = r#"{"jsonrpc":"2.0","id":1,"result":{"task":{"id":"task-ws","status":{"state":"TASK_STATE_WORKING"}}}}"#;
     let mut body1 = Some(Bytes::from(json));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
     let mut eos = Some(Bytes::from_static(b"   \n"));
-    drop(filter.on_response_body(&mut ctx, &mut eos, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap());
     assert_eq!(
         store.get_by_task_id("task-ws").as_deref(),
         Some("agent-a"),
@@ -1853,10 +1862,10 @@ async fn multibyte_char_split_across_chunks_still_captures_route() {
     let split = json_bytes.iter().position(|&b| b == 0xA9).expect("should contain 0xA9");
 
     let mut body1 = Some(Bytes::from(json_bytes[..split].to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
     let mut body2 = Some(Bytes::from(json_bytes[split..].to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-mb").as_deref(),
@@ -1881,7 +1890,7 @@ async fn oversized_response_passes_through_without_route_capture() {
         "x".repeat(64)
     );
     let mut body = Some(Bytes::from(large_json));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert!(
         store.get_by_task_id("task-big").is_none(),
@@ -1900,7 +1909,7 @@ async fn invalid_json_response_body_does_not_error() {
     seed_response_capture(&mut ctx);
 
     let mut body = Some(Bytes::from("not valid json at all"));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue), "should continue");
     assert_eq!(
@@ -1918,8 +1927,7 @@ async fn on_response_enables_capture_for_success_non_sse_send_message() {
     let req = make_a2a_request(&[]);
     let mut ctx = make_ctx(&req);
     ctx.cluster = Some(Arc::from("agent-a"));
-    ctx.filter_metadata
-        .insert("a2a.method".to_owned(), "SendMessage".to_owned());
+    ctx.record_ai_metadata("a2a.method".to_owned(), "SendMessage".to_owned());
 
     let mut resp = praxis_filter::Response {
         status: http::StatusCode::OK,
@@ -1940,8 +1948,7 @@ async fn sse_response_skips_task_route_capture() {
     let req = make_a2a_request(&[]);
     let mut ctx = make_ctx(&req);
     ctx.cluster = Some(Arc::from("agent-a"));
-    ctx.filter_metadata
-        .insert("a2a.method".to_owned(), "SendMessage".to_owned());
+    ctx.record_ai_metadata("a2a.method".to_owned(), "SendMessage".to_owned());
 
     let mut resp = praxis_filter::Response {
         status: http::StatusCode::OK,
@@ -1955,7 +1962,7 @@ async fn sse_response_skips_task_route_capture() {
     ctx.response_header = None;
 
     assert_eq!(
-        ctx.get_metadata("a2a.response.is_sse"),
+        ctx.filter_metadata.get("a2a.response.is_sse"),
         Some("true"),
         "SSE response should be flagged"
     );
@@ -1973,8 +1980,7 @@ async fn mixed_case_sse_content_type_skips_capture() {
     let req = make_a2a_request(&[]);
     let mut ctx = make_ctx(&req);
     ctx.cluster = Some(Arc::from("agent-a"));
-    ctx.filter_metadata
-        .insert("a2a.method".to_owned(), "SendMessage".to_owned());
+    ctx.record_ai_metadata("a2a.method".to_owned(), "SendMessage".to_owned());
 
     let mut resp = praxis_filter::Response {
         status: http::StatusCode::OK,
@@ -1988,7 +1994,7 @@ async fn mixed_case_sse_content_type_skips_capture() {
     ctx.response_header = None;
 
     assert_eq!(
-        ctx.get_metadata("a2a.response.is_sse"),
+        ctx.filter_metadata.get("a2a.response.is_sse"),
         Some("true"),
         "mixed-case SSE content-type should be detected"
     );
@@ -2012,7 +2018,7 @@ async fn many_single_byte_chunks_capture_route_at_eos() {
 
     for &byte in json.as_bytes() {
         let mut body = Some(Bytes::from(vec![byte]));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
     }
 
     assert!(
@@ -2021,7 +2027,7 @@ async fn many_single_byte_chunks_capture_route_at_eos() {
     );
 
     let mut eos = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-many-chunks").as_deref(),
@@ -2046,14 +2052,14 @@ async fn balanced_but_invalid_json_abandons_capture_immediately() {
     // capture must abandon immediately rather than holding the growing
     // buffer for a doomed final parse at end_of_stream.
     let mut first = Some(Bytes::from_static(br#"{"a":1,}"#));
-    drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut first, false).await.unwrap());
 
     assert_capture_cleared(&ctx);
 
     // Capture is fully disabled now, not merely gated: further chunks
     // (even ones that would otherwise look like valid JSON) are ignored.
     let mut more = Some(Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#));
-    let action = filter.on_response_body(&mut ctx, &mut more, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut more, false).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_capture_cleared(&ctx);
 }
@@ -2072,12 +2078,12 @@ async fn mismatched_bracket_types_abandon_capture_immediately() {
     // chunk up to max_response_body_bytes only to hit the same dead end at
     // end_of_stream.
     let mut first = Some(Bytes::from_static(b"{]"));
-    drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut first, false).await.unwrap());
 
     assert_capture_cleared(&ctx);
 
     let mut more = Some(Bytes::from_static(b"more-bytes-that-must-be-ignored"));
-    let action = filter.on_response_body(&mut ctx, &mut more, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut more, false).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_capture_cleared(&ctx);
 }
@@ -2113,17 +2119,17 @@ async fn context_route_hit_injects_route_cluster_header_for_list_tasks() {
         "ListTasks context route hit should inject route cluster header"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.route_decision"),
+        ctx.filter_metadata.get("a2a.route_decision"),
         Some("context_route_hit"),
         "route_decision should reflect context hit"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.route_source"),
+        ctx.filter_metadata.get("a2a.route_source"),
         Some("context"),
         "route_source should be context"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.route_cluster"),
+        ctx.filter_metadata.get("a2a.route_cluster"),
         Some("agent-a"),
         "route_cluster metadata should be set"
     );
@@ -2154,7 +2160,7 @@ async fn context_route_hit_injects_route_cluster_header_for_send_message() {
         Some(&"agent-a"),
         "SendMessage context route hit should inject route cluster header"
     );
-    assert_eq!(ctx.get_metadata("a2a.route_decision"), Some("context_route_hit"));
+    assert_eq!(ctx.filter_metadata.get("a2a.route_decision"), Some("context_route_hit"));
 }
 
 #[tokio::test]
@@ -2182,7 +2188,7 @@ async fn context_route_hit_injects_route_cluster_header_for_send_streaming_messa
         Some(&"agent-a"),
         "SendStreamingMessage context route hit should inject route cluster header"
     );
-    assert_eq!(ctx.get_metadata("a2a.route_decision"), Some("context_route_hit"));
+    assert_eq!(ctx.filter_metadata.get("a2a.route_decision"), Some("context_route_hit"));
 }
 
 #[tokio::test]
@@ -2208,7 +2214,7 @@ async fn context_route_miss_continues_without_route_header() {
         "context route miss should not inject route cluster header"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.route_decision"),
+        ctx.filter_metadata.get("a2a.route_decision"),
         Some("context_route_miss"),
         "context miss should record context_route_miss"
     );
@@ -2278,7 +2284,7 @@ async fn classifier_only_unchanged_when_task_routing_disabled() {
 
     // No task_routing.enabled means no route lookup attempted.
     assert_eq!(
-        ctx.get_metadata("a2a.route_decision"),
+        ctx.filter_metadata.get("a2a.route_decision"),
         None,
         "classifier-only mode should not set route_decision"
     );
@@ -2306,11 +2312,11 @@ async fn context_route_hit_records_bounded_metadata() {
 
     drop(filter.on_request_body(&mut ctx, &mut body, true).await.unwrap());
 
-    assert_eq!(ctx.get_metadata("a2a.route_decision"), Some("context_route_hit"));
-    assert_eq!(ctx.get_metadata("a2a.route_source"), Some("context"));
-    assert_eq!(ctx.get_metadata("a2a.route_cluster"), Some("agent-b"));
+    assert_eq!(ctx.filter_metadata.get("a2a.route_decision"), Some("context_route_hit"));
+    assert_eq!(ctx.filter_metadata.get("a2a.route_source"), Some("context"));
+    assert_eq!(ctx.filter_metadata.get("a2a.route_cluster"), Some("agent-b"));
     assert_eq!(
-        ctx.get_metadata("a2a.context_id"),
+        ctx.filter_metadata.get("a2a.context_id"),
         Some("ctx-meta"),
         "classifier-promoted context_id should still be in metadata"
     );
@@ -2341,7 +2347,7 @@ async fn context_id_with_control_chars_is_not_promoted_and_does_not_route() {
         "context ID with control chars should not route"
     );
     assert_eq!(
-        ctx.get_metadata("a2a.context_id"),
+        ctx.filter_metadata.get("a2a.context_id"),
         None,
         "context ID with control chars should not be promoted"
     );
@@ -2385,7 +2391,7 @@ async fn non_streaming_task_response_stores_task_and_context_routes() {
 
     let json = r#"{"jsonrpc":"2.0","id":1,"result":{"task":{"id":"task-ctx-1","contextId":"ctx-resp-1","status":{"state":"TASK_STATE_WORKING"}}}}"#;
     let mut body = Some(Bytes::from(json));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-ctx-1").as_deref(),
@@ -2412,7 +2418,7 @@ async fn terminal_task_zero_ttl_removes_task_but_keeps_context_route() {
 
     let json = r#"{"jsonrpc":"2.0","id":1,"result":{"task":{"id":"task-term","contextId":"ctx-term","status":{"state":"TASK_STATE_COMPLETED"}}}}"#;
     let mut body = Some(Bytes::from(json));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert!(
         store.get_by_task_id("task-term").is_none(),
@@ -2439,7 +2445,7 @@ async fn completed_task_context_uses_normal_ttl() {
 
     let json = r#"{"jsonrpc":"2.0","id":1,"result":{"task":{"id":"task-norml-ctx","contextId":"ctx-norml","status":{"state":"TASK_STATE_COMPLETED"}}}}"#;
     let mut body = Some(Bytes::from(json));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // Wait long enough for terminal TTL (1s) to expire.
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -2469,21 +2475,21 @@ async fn split_json_response_with_context_stores_context_route() {
     let (chunk1, chunk2) = json.split_at(50);
 
     let mut body1 = Some(Bytes::from(chunk1.to_owned()));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
     assert!(
         store.get_by_context_id("ctx-split").is_none(),
         "incomplete JSON should not capture"
     );
 
     let mut body2 = Some(Bytes::from(chunk2.to_owned()));
-    drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
     assert!(
         store.get_by_context_id("ctx-split").is_none(),
         "context route must not be committed before EOS is confirmed"
     );
 
     let mut eos = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap());
     assert_eq!(
         store.get_by_context_id("ctx-split").as_deref(),
         Some("agent-a"),
@@ -2507,7 +2513,7 @@ async fn oversized_response_does_not_store_context_route() {
         "x".repeat(64)
     );
     let mut body = Some(Bytes::from(large_json));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert!(
         store.get_by_context_id("ctx-big").is_none(),
@@ -2525,7 +2531,7 @@ async fn invalid_json_response_does_not_store_context_route() {
     seed_response_capture(&mut ctx);
 
     let mut body = Some(Bytes::from("not valid json"));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert!(
         store.get_by_context_id("anything").is_none(),
@@ -2545,7 +2551,7 @@ async fn sse_task_event_with_context_stores_context_route() {
     let sse_data =
         b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-sse-ctx\",\"contextId\":\"ctx-sse-1\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-sse-ctx").as_deref(),
@@ -2677,8 +2683,7 @@ async fn sse_streaming_response_enables_capture_for_send_streaming_message() {
     let req = make_a2a_request(&[]);
     let mut ctx = make_ctx(&req);
     ctx.cluster = Some(Arc::from("agent-a"));
-    ctx.filter_metadata
-        .insert("a2a.method".to_owned(), "SendStreamingMessage".to_owned());
+    ctx.record_ai_metadata("a2a.method".to_owned(), "SendStreamingMessage".to_owned());
 
     let mut resp = praxis_filter::Response {
         status: http::StatusCode::OK,
@@ -2719,7 +2724,7 @@ async fn sse_streaming_capture_single_frame() {
 
     let sse_data = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-sse-1\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-sse-1").as_deref(),
@@ -2741,14 +2746,14 @@ async fn sse_streaming_capture_split_across_chunks() {
     let (chunk1, chunk2) = full.split_at(30);
 
     let mut body1 = Some(Bytes::from(chunk1.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-split").is_none(),
         "incomplete SSE should not capture"
     );
 
     let mut body2 = Some(Bytes::from(chunk2.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
     assert_eq!(
         store.get_by_task_id("task-split").as_deref(),
         Some("agent-a"),
@@ -2767,12 +2772,12 @@ async fn sse_streaming_capture_line_split_across_chunks() {
 
     // Split in the middle of "data:" field name
     let mut body1 = Some(Bytes::from("da"));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
     let mut body2 = Some(Bytes::from(
         "ta: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-line-split\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n",
     ));
-    drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-line-split").as_deref(),
@@ -2795,7 +2800,7 @@ async fn sse_streaming_capture_multiline_data() {
                      data: \"result\":{\"task\":{\"id\":\"task-multi\",\n\
                      data: \"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-multi").as_deref(),
@@ -2815,7 +2820,7 @@ async fn sse_streaming_capture_crlf_line_endings() {
 
     let sse_data = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-crlf\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\r\n\r\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-crlf").as_deref(),
@@ -2835,7 +2840,7 @@ async fn sse_streaming_capture_ignores_comments_and_unknown_fields() {
 
     let sse_data = b": this is a comment\nevent: task_update\nid: 42\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-ignore\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\nretry: 5000\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-ignore").as_deref(),
@@ -2855,7 +2860,7 @@ async fn sse_streaming_capture_invalid_json_does_not_fail() {
 
     let sse_data = b"data: not valid json at all\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue), "invalid JSON should not fail");
     assert!(
@@ -2882,7 +2887,7 @@ async fn sse_streaming_capture_oversized_scratch_drops_event_and_continues() {
 
     let sse_data = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-big\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert!(
         store.get_by_task_id("task-big").is_none(),
@@ -2909,7 +2914,7 @@ async fn sse_streaming_capture_terminal_state_uses_terminal_ttl() {
 
     let working = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-term\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(working.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-term").is_some(),
         "working task should be stored"
@@ -2918,7 +2923,7 @@ async fn sse_streaming_capture_terminal_state_uses_terminal_ttl() {
     // Then see a terminal state (terminal_ttl_seconds=0 means remove immediately)
     let completed = b"data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"task\":{\"id\":\"task-term\",\"status\":{\"state\":\"TASK_STATE_COMPLETED\"}}}}\n\n";
     let mut body = Some(Bytes::from(completed.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-term").is_none(),
         "terminal task with ttl=0 should be removed"
@@ -2934,7 +2939,7 @@ async fn sse_streaming_capture_clears_on_eos() {
     seed_sse_capture(&mut ctx);
 
     let mut body: Option<Bytes> = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert_capture_cleared(&ctx);
 }
@@ -2950,7 +2955,7 @@ async fn sse_streaming_capture_flushes_pending_event_at_eos_without_trailing_bla
 
     let sse_data = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-no-trail\",\"contextId\":\"ctx-no-trail\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert!(
         store.get_by_task_id("task-no-trail").is_none(),
@@ -2958,7 +2963,7 @@ async fn sse_streaming_capture_flushes_pending_event_at_eos_without_trailing_bla
     );
 
     let mut eos_body: Option<Bytes> = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-no-trail").as_deref(),
@@ -2980,8 +2985,7 @@ async fn non_sse_response_does_not_enter_sse_capture_path() {
     let req = make_a2a_request(&[]);
     let mut ctx = make_ctx(&req);
     ctx.cluster = Some(Arc::from("agent-a"));
-    ctx.filter_metadata
-        .insert("a2a.method".to_owned(), "SendStreamingMessage".to_owned());
+    ctx.record_ai_metadata("a2a.method".to_owned(), "SendStreamingMessage".to_owned());
 
     let mut resp = praxis_filter::Response {
         status: http::StatusCode::OK,
@@ -3008,7 +3012,7 @@ async fn non_sse_response_falls_through_to_non_streaming_capture() {
         let req = make_a2a_request(&[]);
         let mut ctx = make_ctx(&req);
         ctx.cluster = Some(Arc::from("agent-a"));
-        ctx.filter_metadata.insert("a2a.method".to_owned(), method.to_owned());
+        ctx.record_ai_metadata("a2a.method".to_owned(), method.to_owned());
 
         let mut resp = praxis_filter::Response {
             status: http::StatusCode::OK,
@@ -3040,8 +3044,7 @@ async fn wrong_method_does_not_enter_sse_capture() {
     let req = make_a2a_request(&[]);
     let mut ctx = make_ctx(&req);
     ctx.cluster = Some(Arc::from("agent-a"));
-    ctx.filter_metadata
-        .insert("a2a.method".to_owned(), "GetTask".to_owned());
+    ctx.record_ai_metadata("a2a.method".to_owned(), "GetTask".to_owned());
 
     let mut resp = praxis_filter::Response {
         status: http::StatusCode::OK,
@@ -3069,7 +3072,7 @@ async fn error_sse_response_does_not_enable_capture() {
         let req = make_a2a_request(&[]);
         let mut ctx = make_ctx(&req);
         ctx.cluster = Some(Arc::from("agent-a"));
-        ctx.filter_metadata.insert("a2a.method".to_owned(), method.to_owned());
+        ctx.record_ai_metadata("a2a.method".to_owned(), method.to_owned());
 
         let mut resp = praxis_filter::Response {
             status: http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -3104,7 +3107,7 @@ async fn sse_streaming_bytes_pass_through_unchanged() {
 
     let original = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-pass\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(original.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         body.as_deref(),
@@ -3120,8 +3123,7 @@ async fn sse_streaming_capture_mixed_case_content_type() {
     let req = make_a2a_request(&[]);
     let mut ctx = make_ctx(&req);
     ctx.cluster = Some(Arc::from("agent-a"));
-    ctx.filter_metadata
-        .insert("a2a.method".to_owned(), "SendStreamingMessage".to_owned());
+    ctx.record_ai_metadata("a2a.method".to_owned(), "SendStreamingMessage".to_owned());
 
     let mut resp = praxis_filter::Response {
         status: http::StatusCode::OK,
@@ -3153,7 +3155,7 @@ async fn sse_streaming_capture_direct_result_shape() {
     let sse_data =
         b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"id\":\"task-direct\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-direct").as_deref(),
@@ -3178,7 +3180,7 @@ async fn sse_streaming_capture_status_update_event() {
     let sse_data =
         b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"statusUpdate\":{\"taskId\":\"task-su\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-su").as_deref(),
@@ -3202,7 +3204,7 @@ async fn sse_streaming_capture_terminal_status_update() {
     let working =
         b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-su-term\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(working.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-su-term").is_some(),
         "working task should be stored"
@@ -3212,7 +3214,7 @@ async fn sse_streaming_capture_terminal_status_update() {
     let completed =
         b"data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"statusUpdate\":{\"taskId\":\"task-su-term\",\"status\":{\"state\":\"TASK_STATE_COMPLETED\"}}}}\n\n";
     let mut body = Some(Bytes::from(completed.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-su-term").is_none(),
         "terminal statusUpdate with ttl=0 should remove the route"
@@ -3231,7 +3233,7 @@ async fn sse_streaming_capture_artifact_update_event() {
     let sse_data =
         b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"artifactUpdate\":{\"taskId\":\"task-au\",\"contextId\":\"ctx-1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"text\":\"chunk\"}]}}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-au").as_deref(),
@@ -3266,7 +3268,7 @@ async fn valid_task_before_and_after_oversized_sse_frame_are_both_stored() {
     );
     let sse_data = sse.as_bytes();
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-pre-overflow").as_deref(),
@@ -3295,8 +3297,7 @@ async fn on_response_enables_capture_for_success_sse_subscribe_to_task() {
     let req = make_a2a_request(&[]);
     let mut ctx = make_ctx(&req);
     ctx.cluster = Some(Arc::from("agent-a"));
-    ctx.filter_metadata
-        .insert("a2a.method".to_owned(), "SubscribeToTask".to_owned());
+    ctx.record_ai_metadata("a2a.method".to_owned(), "SubscribeToTask".to_owned());
 
     let mut resp = praxis_filter::Response {
         status: http::StatusCode::OK,
@@ -3333,7 +3334,7 @@ async fn subscribe_to_task_sse_status_update_stores_route() {
     let sse_data =
         b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"statusUpdate\":{\"taskId\":\"task-sub-1\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-sub-1").as_deref(),

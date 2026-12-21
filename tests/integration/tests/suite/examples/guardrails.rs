@@ -3,10 +3,10 @@
 
 //! Functional integration tests for the `guardrails.yaml` example config.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, env, process::Command};
 
 use praxis_test_utils::{
-    Backend, BackendGuard, StatefulCapturingBackend, free_port, http_post, http_send, json_post,
+    Backend, BackendGuard, StatefulCapturingBackend, free_port, http_get_retry, http_post, http_send, json_post,
     start_backend_with_shutdown, start_body_aware_backend, start_echo_backend, start_proxy,
 };
 
@@ -15,6 +15,131 @@ use super::load_example_config;
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
+
+#[test]
+fn model_selection_guardrails_example_defers_redaction_and_blocks_dispatch() {
+    let backend = StatefulCapturingBackend::new(vec![(200, "ok".into())]).start_with_shutdown();
+    let nemo = StatefulCapturingBackend::new(vec![
+        (200, r#"{"status":"modified","content":"masked"}"#.into()),
+        (200, r#"{"status":"blocked","content":"secret"}"#.into()),
+    ])
+    .start_with_shutdown();
+    let config = load_example_config(
+        "model-selection-guardrails.yaml",
+        free_port(),
+        HashMap::from([("127.0.0.1:3000", backend.port()), ("127.0.0.1:3001", nemo.port())]),
+    );
+    let proxy = start_proxy(&config);
+    let body = r#"{"model":"small","messages":[{"role":"user","content":"secret"}],"stream":false}"#;
+    let (status, response) = http_post(proxy.addr(), "/v1/chat/completions", body);
+    assert_eq!(status, 200, "{response}");
+    let requests = backend.requests();
+    assert_eq!(requests.len(), 1);
+    let forwarded: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(forwarded["model"], "small");
+    assert_eq!(forwarded["messages"][0]["content"], "masked");
+    assert!(
+        requests[0]
+            .headers
+            .to_ascii_lowercase()
+            .contains("x-gateway-model-name: small")
+    );
+    let (status, response) = http_post(proxy.addr(), "/v1/chat/completions", body);
+    assert_eq!(status, 403, "{response}");
+    assert_eq!(nemo.requests().len(), 2);
+    assert_eq!(backend.requests().len(), 1, "blocked content cannot reach inference");
+}
+
+#[test]
+fn chained_deferred_guardrails_dispatch_the_final_screened_body() {
+    let original = "Alice, ticket 42";
+    for (first_status, after_first, second_status, dispatched) in [
+        ("modified", "[name], ticket 42", "modified", "[name], ticket [id]"),
+        ("modified", "[name], ticket 42", "passed", "[name], ticket 42"),
+        ("passed", original, "modified", "Alice, ticket [id]"),
+    ] {
+        let provider = |status: &str, content: &str| {
+            let verdict = serde_json::json!({"status": status, "content": content});
+            StatefulCapturingBackend::new(vec![(200, verdict.to_string())]).start_with_shutdown()
+        };
+        let first = provider(first_status, after_first);
+        let second = provider(second_status, dispatched);
+        let worker = StatefulCapturingBackend::new(vec![(200, "ok".into())]).start_with_shutdown();
+        let mut config = load_example_config(
+            "model-selection-guardrails.yaml",
+            free_port(),
+            HashMap::from([("127.0.0.1:3000", worker.port()), ("127.0.0.1:3001", first.port())]),
+        );
+        let filters = &mut config.filter_chains[0].filters;
+        let index = filters
+            .iter()
+            .position(|e| e.filter_type == "ai_guardrails")
+            .expect("guardrail fixture");
+        filters[index].name = Some("first".into());
+        let mut next = filters[index].clone();
+        next.name = Some("second".into());
+        next.config["provider"]["endpoint"] = format!("http://127.0.0.1:{}/v1/checks", second.port()).into();
+        filters.insert(index + 1, next);
+        let proxy = start_proxy(&config);
+        let chat = |content: &str| serde_json::json!({"model":"small","messages":[{"role":"user","content":content}]});
+        let (status, response) = http_post(proxy.addr(), "/v1/chat/completions", &chat(original).to_string());
+        assert_eq!(status, 200, "{first_status}/{second_status}: {response}");
+        for (guard, content) in [(&first, original), (&second, after_first)] {
+            let checks = guard.requests();
+            assert_eq!(checks.len(), 1, "each guardrail should screen once");
+            let check: serde_json::Value = serde_json::from_str(&checks[0].body).unwrap();
+            assert_eq!(
+                check["messages"],
+                chat(content)["messages"],
+                "guardrail received the wrong conversation"
+            );
+        }
+        let forwarded = worker.requests();
+        assert_eq!(forwarded.len(), 1, "worker should receive one screened request");
+        let payload: serde_json::Value = serde_json::from_str(&forwarded[0].body).unwrap();
+        assert_eq!(
+            payload,
+            chat(dispatched),
+            "wrong dispatch body for {first_status}/{second_status}"
+        );
+    }
+}
+
+#[test]
+fn deferred_guardrails_provider_error_honors_failure_mode() {
+    use praxis_core::config::FailureMode;
+
+    let input = r#"{"model":"small","messages":[{"role":"user","content":"hello"}]}"#;
+    for mode in [FailureMode::Closed, FailureMode::Open] {
+        let backend = StatefulCapturingBackend::new(vec![(200, "ok".into())]).start_with_shutdown();
+        let nemo = StatefulCapturingBackend::new(vec![(503, "unavailable".into())]).start_with_shutdown();
+        let mut config = load_example_config(
+            "model-selection-guardrails.yaml",
+            free_port(),
+            HashMap::from([("127.0.0.1:3000", backend.port()), ("127.0.0.1:3001", nemo.port())]),
+        );
+        config.insecure_options.allow_open_security_filters = mode == FailureMode::Open;
+        config
+            .filter_chains
+            .iter_mut()
+            .flat_map(|chain| &mut chain.filters)
+            .find(|entry| entry.filter_type == "ai_guardrails")
+            .expect("guardrail fixture")
+            .failure_mode = mode;
+        let proxy = start_proxy(&config);
+        let (status, response) = http_post(proxy.addr(), "/v1/chat/completions", input);
+        assert_eq!(nemo.requests().len(), 1, "screening must be attempted once");
+        let forwarded = backend.requests();
+        if mode == FailureMode::Open {
+            assert_eq!(status, 200, "explicit fail-open must reach the worker: {response}");
+            assert_eq!(forwarded.len(), 1, "worker must receive the request once");
+            assert_eq!(forwarded[0].body, input, "worker must receive the original body");
+        } else {
+            assert!((500..600).contains(&status), "provider failure must reject: {response}");
+            assert!(forwarded.is_empty(), "fail-closed must stop before the worker");
+        }
+    }
+}
 
 #[test]
 fn nemo_guardrails_config_parses_correctly() {
@@ -63,6 +188,147 @@ fn nemo_guardrails_forwards_to_backend() {
         }),
         "example must select guardrails without overriding the configured NeMo model"
     );
+}
+
+/// Value of a Prometheus counter sample with the given label set.
+fn metric_counter(body: &str, name: &str, labels: &[(&str, &str)]) -> Option<u64> {
+    let mut expected: Vec<String> = labels.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect();
+    expected.sort_unstable();
+    body.lines().find_map(|line| {
+        let (sample, value) = line.rsplit_once(' ')?;
+        let (sample_name, sample_labels) = match sample.split_once('{') {
+            Some((n, rest)) => (n, rest.strip_suffix('}')?),
+            None => (sample, ""),
+        };
+        if sample_name != name {
+            return None;
+        }
+        let mut actual: Vec<String> = sample_labels
+            .split(',')
+            .filter(|label| !label.is_empty())
+            .map(str::to_owned)
+            .collect();
+        actual.sort_unstable();
+        (actual == expected).then(|| value.trim().parse::<f64>().ok().map(|v| v.round() as u64))?
+    })
+}
+
+/// Other proxies in this binary can advance process-global counters, so the
+/// metrics contract runs in an isolated process.
+#[test]
+fn nemo_guardrails_callout_metrics_are_published() {
+    let output = Command::new(env::current_exe().expect("locate integration test binary"))
+        .args([
+            "--exact",
+            "examples::guardrails::isolated_nemo_guardrail_callout_metrics",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .expect("run NeMo callout metrics contract in an isolated process");
+    assert!(
+        output.status.success(),
+        "isolated NeMo callout metrics contract must pass:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "the isolated process must execute exactly the metrics contract"
+    );
+}
+
+/// Startup zeros plus one successful `check_messages` observation.
+#[test]
+#[ignore = "spawned by nemo_guardrails_callout_metrics_are_published in an isolated process"]
+fn isolated_nemo_guardrail_callout_metrics() {
+    let backend = start_backend_with_shutdown("ok");
+    let nemo = StatefulCapturingBackend::new(vec![(
+        200,
+        r#"{"status":"passed","content":"Hello, how are you?"}"#.to_owned(),
+    )])
+    .start_with_shutdown();
+    let proxy_port = free_port();
+    let config = load_example_config(
+        "nemo-guardrails.yaml",
+        proxy_port,
+        HashMap::from([("127.0.0.1:3000", backend.port()), ("127.0.0.1:3001", nemo.port())]),
+    );
+    let metrics_addr = config
+        .admin
+        .metrics_address
+        .clone()
+        .expect("example publishes metrics_address");
+    let proxy = start_proxy(&config);
+
+    let (status, metrics) = http_get_retry(&metrics_addr, "/metrics", None);
+    assert_eq!(status, 200, "metrics listener must serve /metrics: {metrics}");
+    assert_eq!(
+        metric_counter(
+            &metrics,
+            "praxis_ai_guardrail_callout_attempts_total",
+            &[("provider", "nemo"), ("phase", "request")]
+        ),
+        Some(0),
+        "attempt counters seed at zero before NeMo traffic:\n{metrics}"
+    );
+
+    // Empty messages: ai_guardrails continues without dialing NeMo.
+    let (status, body) = http_post(
+        proxy.addr(),
+        "/v1/chat/completions",
+        r#"{"model":"test","messages":[]}"#,
+    );
+    assert_eq!(status, 200, "empty messages should skip NeMo and forward; body: {body}");
+    assert_eq!(nemo.requests().len(), 0, "empty messages must not dial NeMo");
+    let (status, metrics) = http_get_retry(&metrics_addr, "/metrics", None);
+    assert_eq!(status, 200);
+    assert_eq!(
+        metric_counter(
+            &metrics,
+            "praxis_ai_guardrail_callout_attempts_total",
+            &[("provider", "nemo"), ("phase", "request")]
+        ),
+        Some(0),
+        "skipping NeMo must leave attempts at the seed value:\n{metrics}"
+    );
+
+    let (status, body) = http_post(
+        proxy.addr(),
+        "/v1/chat/completions",
+        r#"{"model":"test","messages":[{"role":"user","content":"Hello, how are you?"}]}"#,
+    );
+    assert_eq!(status, 200, "passed NeMo check should forward; body: {body}");
+    let (status, metrics) = http_get_retry(&metrics_addr, "/metrics", None);
+    assert_eq!(status, 200);
+    assert_eq!(
+        metric_counter(
+            &metrics,
+            "praxis_ai_guardrail_callout_attempts_total",
+            &[("provider", "nemo"), ("phase", "request")]
+        ),
+        Some(1),
+        "check_messages must increment attempts:\n{metrics}"
+    );
+    assert_eq!(
+        metric_counter(
+            &metrics,
+            "praxis_ai_guardrail_callout_results_total",
+            &[("provider", "nemo"), ("phase", "request"), ("result", "passed")]
+        ),
+        Some(1),
+        "successful check_messages must record passed:\n{metrics}"
+    );
+    assert_eq!(
+        metric_counter(
+            &metrics,
+            "praxis_ai_guardrail_callout_attempts_total",
+            &[("provider", "nemo"), ("phase", "response")]
+        ),
+        Some(0),
+        "unselected response phase must stay at zero attempts:\n{metrics}"
+    );
+    drop(proxy);
 }
 
 /// The example's `ai_operation` filter identifies a native Responses request

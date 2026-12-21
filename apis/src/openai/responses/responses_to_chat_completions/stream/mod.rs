@@ -45,9 +45,9 @@ use crate::openai::{
     responses::state::ResponsesState,
     translation::{
         chat_completions::{
-            ResponseContext, chat_response_to_response_resource, context_has_web_search,
-            function_call_output_item_from_parts, in_progress_response_resource_with_service_tier, message_item_id,
-            message_output_item, output_text_item, refusal_item, web_search_call_output_item_from_parts,
+            ResponseContext, chat_response_to_response_resource, function_call_output_item_from_parts,
+            in_progress_response_resource_with_service_tier, message_item_id, message_output_item, output_text_item,
+            refusal_item, tools_have_web_search, web_search_call_output_item_from_parts,
         },
         reasoning::{ReasoningOptions, reasoning_item_id},
     },
@@ -118,6 +118,8 @@ struct EmitState {
     sequence_number: u64,
     /// Count of events emitted so far.
     events_emitted: usize,
+    /// Add padding to generated delta events.
+    include_obfuscation: bool,
 }
 
 /// Errors produced while translating a stream.
@@ -125,6 +127,8 @@ struct EmitState {
 enum ConvertError {
     /// Serializing a Responses event failed; surfaces as a [`FilterError`].
     Serialize(serde_json::Error),
+    /// The random source failed while generating stream padding.
+    ObfuscationRandomness,
     /// A Chat chunk was not valid JSON.
     MalformedJson,
     /// Accumulated stream state could not form a valid terminal response.
@@ -401,6 +405,11 @@ pub(super) struct StreamConverter {
 }
 
 impl StreamConverter {
+    /// Set the effective client preference before emitting any events.
+    pub(super) fn set_include_obfuscation(&mut self, enabled: bool) {
+        self.emit.include_obfuscation = enabled;
+    }
+
     /// Create a converter for a streaming response.
     #[expect(clippy::too_many_lines, reason = "initializes every converter field")]
     pub(super) fn new(
@@ -418,6 +427,7 @@ impl StreamConverter {
             emit: EmitState {
                 sequence_number: 0,
                 events_emitted: 0,
+                include_obfuscation: true,
             },
             lifecycle_started: false,
             initial_metadata_checked: false,
@@ -1124,13 +1134,13 @@ impl StreamConverter {
             }
             self.charge_bytes(name.len())?;
             self.tool_calls[position].name.push_str(name);
+            self.tool_calls[position].is_web_search =
+                self.tool_calls[position].name == "web_search" && tools_have_web_search(inputs.tools);
         }
+        let is_web_search = self.tool_calls[position].is_web_search;
         if let Some(arguments) = function.arguments.as_deref()
             && !arguments.is_empty()
         {
-            let context = self.response_context(inputs, None);
-            let is_web_search = self.tool_calls[position].name == "web_search" && context_has_web_search(&context);
-            self.tool_calls[position].is_web_search = is_web_search;
             if is_web_search {
                 // The private Chat function's arguments are not a public
                 // Responses function call. Accumulate them until the query is
@@ -1466,10 +1476,13 @@ impl StreamConverter {
                 let name = self.tool_calls[position].name.clone();
                 let arguments = self.tool_calls[position].arguments.clone();
                 let item = if self.tool_calls[position].is_web_search {
-                    web_search_call_output_item_from_parts(&call_id, &arguments, "in_progress").map_err(|error| {
-                        tracing::trace!(%error, "web-search call could not form a canonical output item");
-                        ConvertError::InvalidTerminalResource
-                    })?
+                    let mut item =
+                        web_search_call_output_item_from_parts(&call_id, &arguments, status).map_err(|error| {
+                            tracing::trace!(%error, "web-search call could not form a canonical output item");
+                            ConvertError::InvalidTerminalResource
+                        })?;
+                    item["status"] = json!("in_progress");
+                    item
                 } else {
                     function_call_output_item_from_parts(&call_id, &name, "", "in_progress")
                 };
@@ -1965,11 +1978,11 @@ fn emit_event(
         return Err(ConvertError::EventLimit);
     }
     let start = out.len();
-    if let Err(error) = events::encode(event, emit.sequence_number, out) {
+    if let Err(error) = events::encode(event, emit.sequence_number, emit.include_obfuscation, out) {
         // Drop any partially written frame so a failed encode leaves `out`
         // byte-for-byte as it was before this call.
         out.truncate(start);
-        return Err(ConvertError::Serialize(error));
+        return Err(error);
     }
     if out.len().saturating_sub(start) > limits.max_emitted_sse_frame_bytes {
         // The complete encoded frame exceeds the emitted-frame ceiling. Roll it
@@ -1995,7 +2008,7 @@ fn is_done_sentinel(frame: &framing::Frame) -> bool {
 /// cost nothing.
 fn logprobs_byte_cost(logprobs: &Value) -> usize {
     match logprobs {
-        Value::Array(items) if !items.is_empty() => serde_json::to_vec(logprobs).map_or(0, |bytes| bytes.len()),
+        Value::Array(items) if !items.is_empty() => crate::json_body::serialized_len(logprobs).unwrap_or(0),
         _ => 0,
     }
 }
@@ -2083,20 +2096,7 @@ fn mark_failed(resource: &mut Value, message: &str) {
 /// ceiling; counting into a sink avoids buffering a second full copy alongside
 /// the one `emit_event` serializes.
 fn serialized_json_len(value: &Value) -> Result<usize, ConvertError> {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(buf.len());
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter(0);
-    serde_json::to_writer(&mut counter, value).map_err(ConvertError::Serialize)?;
-    Ok(counter.0)
+    crate::json_body::serialized_len(value).map_err(ConvertError::Serialize)
 }
 
 /// Return whether `reason` is a finish reason the converter can translate.
@@ -2135,19 +2135,38 @@ fn failure_message(error: &ConvertError) -> &'static str {
         | ConvertError::ToolCallMissingIndex
         | ConvertError::UnsupportedToolCallType => "upstream sent an invalid tool-call stream",
         ConvertError::LegacyFunctionCall => "upstream used unsupported legacy function calling",
-        ConvertError::BufferOverflow => "upstream stream exceeded the SSE buffer limit",
-        ConvertError::EventLimit => "upstream stream exceeded the event limit",
-        ConvertError::FrameSizeLimit => "upstream stream exceeded the per-event size limit",
-        ConvertError::FrameLimit => "upstream stream exceeded the frame limit",
-        ConvertError::ByteLimit => "upstream stream exceeded the response size limit",
-        ConvertError::ReasoningLimit => "upstream reasoning exceeded the size limit",
+        ConvertError::BufferOverflow => {
+            "upstream stream exceeded the SSE buffer limit. Ask your platform administrator to check the backend event sizes and increase the translation buffer limit if needed."
+        },
+        ConvertError::EventLimit => {
+            "upstream stream exceeded the event limit. Try lowering `max_output_tokens`, or ask your platform administrator to increase the streaming event limit."
+        },
+        ConvertError::FrameSizeLimit => {
+            "upstream stream exceeded the per-event size limit. Ask your platform administrator to increase the translation event size limit."
+        },
+        ConvertError::FrameLimit => {
+            "upstream stream exceeded the frame limit. Try lowering `max_output_tokens`, or ask your platform administrator to increase the streaming frame limit."
+        },
+        ConvertError::ByteLimit => {
+            "upstream stream exceeded the response size limit. Try lowering `max_output_tokens`, or ask your platform administrator to increase the translation response budget."
+        },
+        ConvertError::ReasoningLimit => {
+            "upstream reasoning exceeded the size limit. Reduce `reasoning.effort` if your model supports it, or ask your platform administrator to increase the reasoning size limit."
+        },
         ConvertError::MalformedReasoning => "upstream returned malformed reasoning content",
-        ConvertError::ToolArgumentLimit => "upstream tool-call arguments exceeded the size limit",
-        ConvertError::ToolCountLimit => "upstream stream exceeded the tool-call limit",
-        ConvertError::Timeout => "upstream stream exceeded the time limit",
+        ConvertError::ToolArgumentLimit => {
+            "upstream tool-call arguments exceeded the size limit. Request smaller tool arguments in `input`, or ask your platform administrator to increase the tool argument size limit."
+        },
+        ConvertError::ToolCountLimit => {
+            "upstream stream exceeded the tool-call limit. Request fewer tool calls in `input`, or ask your platform administrator to increase the streaming tool-call limit."
+        },
+        ConvertError::Timeout => {
+            "upstream stream exceeded the time limit. Try lowering `max_output_tokens`, or ask your platform administrator to increase the streaming timeout."
+        },
         ConvertError::MissingFinishReason => "upstream stream ended without a finish reason",
         ConvertError::UnknownFinishReason => "upstream stream used an unrecognized finish reason",
         ConvertError::IncompleteFrame => "upstream stream ended with an incomplete frame",
+        ConvertError::ObfuscationRandomness => "could not generate stream padding",
         ConvertError::Serialize(_) => "internal serialization error",
     }
 }

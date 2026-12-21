@@ -12,6 +12,7 @@
 //! [`SseFrameParser`]: crate::openai::sse::SseFrameParser
 
 pub(crate) mod config;
+mod lossy_feature;
 pub(crate) mod request;
 pub(crate) mod response;
 
@@ -198,7 +199,7 @@ impl HttpFilter for OpenaiChatCompletionsToVertexaiGeminiFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -208,7 +209,7 @@ impl HttpFilter for OpenaiChatCompletionsToVertexaiGeminiFilter {
     }
 
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn response_body_mode(&self) -> BodyMode {
@@ -233,10 +234,12 @@ impl HttpFilter for OpenaiChatCompletionsToVertexaiGeminiFilter {
         }
 
         let Some(bytes) = body.as_ref().filter(|b| !b.is_empty()) else {
-            return Ok(FilterAction::Reject(build_request_rejection("request body is empty")));
+            return Ok(FilterAction::Reject(build_request_rejection(
+                "Request body is empty. Send a Chat Completions JSON body with `model` and `messages`.",
+            )));
         };
 
-        match request::transform_request(bytes) {
+        match request::transform_request(bytes, &self.config.allow_lossy_features) {
             Ok(result) => {
                 debug!(
                     original_len = bytes.len(),
@@ -282,7 +285,7 @@ impl HttpFilter for OpenaiChatCompletionsToVertexaiGeminiFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -491,7 +494,7 @@ fn render_sse_frames(frames: &[crate::openai::sse::SseFrame], model: &str, state
 /// terminal response. Failed streams deliberately do not append `[DONE]`.
 fn append_stream_error_frame(output: &mut Vec<u8>) {
     let frame = wire::build_openai_error_body(
-        "upstream SSE stream ended with errors or was truncated",
+        "upstream SSE stream ended with errors or was truncated. Ask your platform administrator to check the Vertex Gemini streaming response and route requests to a compatible backend if needed.",
         "server_error",
         "server_error",
     );
@@ -538,7 +541,7 @@ fn translate_success_body(model: &str, body: &mut Option<Bytes>) -> Option<Rejec
         Err(msg) => {
             warn!(error = msg.as_str(), "failed to translate Gemini response");
             Some(build_server_error_rejection(
-                "upstream response could not be translated",
+                "upstream response could not be translated. Ask your platform administrator to check the Vertex Gemini response or route requests to a compatible backend.",
             ))
         },
     }
@@ -862,7 +865,7 @@ mod tests {
         let mut body = Some(Bytes::from(
             br#"{"error":{"message":"Model not found","status":"NOT_FOUND"}}"#.to_vec(),
         ));
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         assert!(matches!(action, FilterAction::Continue));
         let parsed: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
@@ -908,7 +911,7 @@ mod tests {
             }
         }"#;
         let mut body = Some(Bytes::from(gemini_response.to_vec()));
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         assert!(matches!(action, FilterAction::Continue));
         let parsed: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
@@ -932,7 +935,7 @@ mod tests {
         translated(&mut ctx, "gemini-2.0-flash", Some(ResponseTranslation::Success));
 
         let mut body = Some(Bytes::from_static(b"not json"));
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let FilterAction::Reject(rejection) = action else {
             panic!("expected Reject, got: {action:?}");
@@ -941,7 +944,10 @@ mod tests {
         let body_bytes = rejection.body.unwrap_or_default();
         let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
         assert_eq!(parsed["error"]["type"], "server_error");
-        assert_eq!(parsed["error"]["message"], "upstream response could not be translated");
+        assert_eq!(
+            parsed["error"]["message"],
+            "upstream response could not be translated. Ask your platform administrator to check the Vertex Gemini response or route requests to a compatible backend."
+        );
     }
 
     // --- on_response + on_response_body: SSE streaming ---
@@ -969,7 +975,7 @@ mod tests {
         // First SSE chunk with a complete Gemini frame.
         let sse_data = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}]}\n\n";
         let mut body = Some(Bytes::from(sse_data.to_vec()));
-        let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
         assert!(matches!(action, FilterAction::Continue));
         let output_bytes = body.unwrap();
@@ -996,10 +1002,10 @@ mod tests {
         let sse_data =
             b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}\n\n";
         let mut body = Some(Bytes::from(sse_data.to_vec()));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let mut body = Some(Bytes::new());
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
         let output_bytes = body.unwrap();
         let output = std::str::from_utf8(output_bytes.as_ref()).unwrap();
@@ -1023,11 +1029,11 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}]}\n\n",
         ));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         // Stream closes cleanly.
         let mut body = Some(Bytes::new());
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
 
         assert!(
@@ -1054,7 +1060,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             b"data: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"text\":\"Hi\"}]},\"finishReason\":\"STOP\"}]}\n\n",
         ));
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
 
         assert!(
@@ -1074,7 +1080,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}]}\n\ndata: [DONE]\n\n",
         ));
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
 
         assert!(output.contains(r#""error"#), "premature [DONE] must fail: {output}");
@@ -1096,13 +1102,13 @@ mod tests {
 
         // Chunk 1: invalid JSON frame — sets had_error.
         let mut body = Some(Bytes::from_static(b"data: not-json-at-all\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         // Chunk 2: valid frame — must be suppressed because had_error is sticky.
         let mut body = Some(Bytes::from_static(
             b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}]}\n\n",
         ));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let mid_output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
         assert!(
             !mid_output.contains("chat.completion.chunk"),
@@ -1111,7 +1117,7 @@ mod tests {
 
         // End the stream — error frame expected.
         let mut body = Some(Bytes::new());
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
         assert!(
             output.contains(r#""error"#),
@@ -1132,7 +1138,7 @@ mod tests {
         // translate the frame AND append [DONE].
         let sse_data = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"!\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}]}\n\n";
         let mut body = Some(Bytes::from(sse_data.to_vec()));
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
         let output_bytes = body.unwrap();
         let output = std::str::from_utf8(output_bytes.as_ref()).unwrap();
@@ -1156,7 +1162,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"!\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":1,\"totalTokenCount\":4}}\n\n",
         ));
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
         let payloads = parse_sse_json_payloads(output);
 
@@ -1190,7 +1196,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]},\"finishReason\":\"STOP\"}]}\n\n",
         ));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let first_output = std::str::from_utf8(body.as_ref().unwrap()).unwrap().to_owned();
         let first_payloads = parse_sse_json_payloads(&first_output);
         assert_eq!(
@@ -1207,7 +1213,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             b"data: {\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2,\"totalTokenCount\":7}}\n\n",
         ));
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         let second_output = std::str::from_utf8(body.as_ref().unwrap()).unwrap().to_owned();
         let second_payloads = parse_sse_json_payloads(&second_output);
 
@@ -1251,13 +1257,13 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             b"data: {\"responseId\":\"resp-s\",\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"get_weather\",\"args\":{}}}]}}]}\n\n",
         ));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let first = parse_sse_json_payloads(std::str::from_utf8(body.as_ref().unwrap()).unwrap());
 
         let mut body = Some(Bytes::from_static(
             b"data: {\"responseId\":\"resp-s\",\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"get_calendar\",\"args\":{}}}]}}]}\n\n",
         ));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let second = parse_sse_json_payloads(std::str::from_utf8(body.as_ref().unwrap()).unwrap());
 
         let weather = &first[0]["choices"][0]["delta"]["tool_calls"][0];
@@ -1280,13 +1286,13 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc-keep\",\"name\":\"search\"}}]}}]}\n\n",
         ));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let first = parse_sse_json_payloads(std::str::from_utf8(body.as_ref().unwrap()).unwrap());
 
         let mut body = Some(Bytes::from_static(
             b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc-keep\",\"args\":{\"q\":\"hi\"}}}]}}]}\n\n",
         ));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let second = parse_sse_json_payloads(std::str::from_utf8(body.as_ref().unwrap()).unwrap());
 
         assert_eq!(first[0]["choices"][0]["delta"]["tool_calls"][0]["id"], "fc-keep");
@@ -1316,7 +1322,7 @@ mod tests {
         let overflow = "x".repeat(100);
         let huge_frame = format!("data: {overflow}\n\n");
         let mut body = Some(Bytes::from(huge_frame));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         // Parser error was logged — no translated frames emitted this chunk.
         let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
@@ -1327,7 +1333,7 @@ mod tests {
 
         // End the stream.
         let mut body = Some(Bytes::new());
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
 
         assert!(
@@ -1348,11 +1354,11 @@ mod tests {
 
         // Valid SSE frame wrapping invalid JSON — transform_stream_chunk returns Err.
         let mut body = Some(Bytes::from_static(b"data: not-json-at-all\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         // Close the stream.
         let mut body = Some(Bytes::new());
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
 
         assert!(
@@ -1376,7 +1382,7 @@ mod tests {
         // Two SSE frames in one chunk: bad JSON first, then a valid candidate.
         let chunk = b"data: not-valid-json\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}],\"role\":\"model\"}}]}\n\n";
         let mut body = Some(Bytes::from(chunk.as_slice()));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let mid_output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
         assert!(
@@ -1386,7 +1392,7 @@ mod tests {
 
         // End the stream — must emit an error frame without a success sentinel.
         let mut body = Some(Bytes::new());
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
         assert!(output.contains(r#""error"#), "error frame expected, got: {output}");
         assert!(!output.contains("[DONE]"), "failed stream must not emit [DONE]");
@@ -1404,11 +1410,11 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}]}",
         ));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         // End the stream — parser still has bytes in its line buffer.
         let mut body = Some(Bytes::new());
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
 
         assert!(
@@ -1428,11 +1434,11 @@ mod tests {
 
         let sse_data = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}]}\n\n";
         let mut body = Some(Bytes::from(sse_data.to_vec()));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         // Close the stream cleanly.
         let mut body = Some(Bytes::new());
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
 
         assert!(
@@ -1453,7 +1459,7 @@ mod tests {
         // First chunk: valid frame.
         let sse_data = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}]}\n\n";
         let mut body = Some(Bytes::from(sse_data.to_vec()));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let first_output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
         assert!(
             first_output.contains("chat.completion.chunk"),
@@ -1464,11 +1470,11 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             b"data: {\"error\":{\"code\":429,\"message\":\"Quota exceeded\",\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n",
         ));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         // Close the stream.
         let mut body = Some(Bytes::new());
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
 
         assert!(
@@ -1490,7 +1496,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             b"data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\",\"blockReasonMessage\":\"prompt violates policy\"}}\n\n",
         ));
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
 
         assert!(

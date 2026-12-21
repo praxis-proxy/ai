@@ -61,9 +61,6 @@
                 "mode": "explicit"
               },
               "text": {
-                "format": {
-                  "type": "text"
-                },
                 "verbosity": "high"
               }
             }
@@ -226,8 +223,7 @@
               "object": "chat.completion",
               "usage": {
                 "completion_tokens": 1,
-                "prompt_tokens": 12,
-                "total_tokens": 13
+                "prompt_tokens": 12
               }
             }
           }
@@ -398,8 +394,7 @@
               "object": "chat.completion",
               "usage": {
                 "completion_tokens": 1,
-                "prompt_tokens": 28,
-                "total_tokens": 29
+                "prompt_tokens": 28
               }
             }
           }

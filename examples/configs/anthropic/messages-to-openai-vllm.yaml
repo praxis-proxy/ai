@@ -57,6 +57,14 @@
 # translated identically: sampling fields are kept, while `document` blocks and
 # non-empty citations are rejected with a 400.
 #
+# Images: this vLLM path is text-only. The cluster declares
+# `input_modalities: [text]`, so a request carrying an Anthropic image block in
+# message content is rejected with a 400 at the proxy and no `image_url`
+# reaches vLLM. For a vision-capable model, declare
+# `input_modalities: [text, image]` on its cluster. Images nested in
+# `tool_result` content are rejected whatever the cluster declares, because a
+# Chat Completions tool message cannot carry them.
+#
 # The gateway password is resolved from `GATEWAY_AUTH_PASSWORD` at pipeline
 # build time; set it (and `VLLM_API_KEY`) in the proxy's environment.
 #
@@ -111,9 +119,9 @@ filter_chains:
         #   - prompt_caching:    drop `cache_control` markers. Prompt and tool
         #     content are preserved; explicit cache breakpoints are not honored,
         #     so cost and latency may differ.
-        #   - extended_thinking: drop `thinking` and thinking-only
-        #     `context_management` edits. The translated response carries no
-        #     thinking blocks.
+        #   - extended_thinking removes thinking controls. Assistant reasoning
+        #     can be replayed independently. See the filter reference
+        #     for supported shapes.
         #   - mid_conversation_system: fold `system` messages that appear after
         #     the first non-system turn (Claude Code's environment block) into
         #     the single leading system message. Chat Completions permits them
@@ -177,6 +185,9 @@ filter_chains:
       - filter: load_balancer
         clusters:
           - name: "chat-completions-backend"
+            http:
+              # Text-only: image requests fail closed before reaching vLLM.
+              input_modalities: [text]
             endpoints:
               - "127.0.0.1:8000"
 

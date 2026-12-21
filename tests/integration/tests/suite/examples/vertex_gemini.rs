@@ -140,6 +140,43 @@ fn vertex_gemini_non_streaming_without_usage_is_schema_valid() {
 }
 
 #[test]
+fn vertex_gemini_non_streaming_maps_cached_content_tokens() {
+    let parsed = translate_non_streaming(
+        r#"{"candidates":[{"content":{"parts":[{"text":"Hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":80,"candidatesTokenCount":2,"totalTokenCount":102}}"#,
+    );
+
+    assert_chat_completion_response_schema(&parsed);
+    assert_eq!(
+        parsed["usage"]["prompt_tokens"], 100,
+        "cached tokens stay inside prompt_tokens"
+    );
+    assert_eq!(parsed["usage"]["total_tokens"], 102);
+    assert_eq!(
+        parsed["usage"]["prompt_tokens_details"]["cached_tokens"], 80,
+        "cachedContentTokenCount should become prompt_tokens_details.cached_tokens"
+    );
+}
+
+#[test]
+fn vertex_gemini_non_streaming_counts_thought_tokens_in_completion() {
+    let parsed = translate_non_streaming(
+        r#"{"candidates":[{"content":{"parts":[{"text":"Hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":80,"thoughtsTokenCount":200,"totalTokenCount":330}}"#,
+    );
+
+    assert_chat_completion_response_schema(&parsed);
+    assert_eq!(parsed["usage"]["prompt_tokens"], 50);
+    assert_eq!(
+        parsed["usage"]["completion_tokens"], 280,
+        "thoughtsTokenCount should count inside completion_tokens"
+    );
+    assert_eq!(parsed["usage"]["total_tokens"], 330);
+    assert_eq!(
+        parsed["usage"]["completion_tokens_details"]["reasoning_tokens"], 200,
+        "thoughtsTokenCount should become completion_tokens_details.reasoning_tokens"
+    );
+}
+
+#[test]
 fn vertex_gemini_non_streaming_logprobs_are_schema_valid() {
     let parsed = translate_non_streaming(
         r#"{
@@ -195,6 +232,57 @@ fn vertex_gemini_streaming_translates_sse_frames() {
         "translated stream should preserve the content text"
     );
     assert!(body.contains("[DONE]"), "stream should end with [DONE]");
+}
+
+#[test]
+fn vertex_gemini_streaming_finalizes_no_argument_tool_call() {
+    let response_body = concat!(
+        "data: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc-time\"}}]}}]}\n\n",
+        "data: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc-time\",\"name\":\"get_time\"}}]},\"finishReason\":\"STOP\"}]}\n\n",
+    );
+    let backend = Backend::fixed(response_body)
+        .header("content-type", "text/event-stream")
+        .start_with_shutdown();
+    let proxy_port = free_port();
+    let config = load_example_config(
+        "vertex/chat-completions-to-gemini.yaml",
+        proxy_port,
+        HashMap::from([("127.0.0.1:3000", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+    let request = serde_json::json!({
+        "model": "gemini-2.0-flash",
+        "messages": [{"role": "user", "content": "What time is it?"}],
+        "tools": [{"type": "function", "function": {"name": "get_time"}}],
+        "stream": true,
+    });
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", &request.to_string()));
+    let body = parse_body(&raw);
+
+    assert_eq!(parse_status(&raw), 200, "streaming translation should return 200");
+    assert!(body.contains("[DONE]"), "stream should end with [DONE]");
+    let chunks = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str::<serde_json::Value>(data).expect("chunk should be valid JSON"))
+        .collect::<Vec<_>>();
+    let first_call = &chunks[0]["choices"][0]["delta"]["tool_calls"][0];
+    assert_eq!(first_call["id"], "fc-time");
+    assert!(first_call.get("function").is_none());
+
+    let terminal = chunks
+        .iter()
+        .find(|chunk| chunk["choices"][0]["finish_reason"] == "tool_calls")
+        .expect("stream should finish with tool_calls");
+    let final_call = &terminal["choices"][0]["delta"]["tool_calls"][0];
+    assert_eq!(final_call["index"], 0);
+    assert_eq!(final_call["function"]["name"], "get_time");
+    assert!(
+        final_call.get("id").is_none(),
+        "continuation must not repeat the tool-call id"
+    );
+    assert_eq!(final_call["function"]["arguments"], "{}");
 }
 
 // -----------------------------------------------------------------------------
@@ -278,8 +366,8 @@ fn vertex_gemini_streaming_rejects_candidate_index_exceeding_requested_n() {
         "rejected stream must end with terminal error frame"
     );
     assert!(
-        body.contains("upstream SSE stream ended with errors or was truncated"),
-        "rejected stream error message must indicate terminal stream error"
+        body.contains("Ask your platform administrator to check the Vertex Gemini streaming response"),
+        "the terminal stream error must explain what the administrator should check"
     );
 
     drop(proxy);

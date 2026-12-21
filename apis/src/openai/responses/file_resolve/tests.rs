@@ -10,14 +10,16 @@ use std::{
 };
 
 use bytes::Bytes;
+use praxis_core::config::{FailureMode, FilterEntry};
+use praxis_filter::FilterRegistry;
 use secrecy::SecretString;
 use serde_json::json;
 
 use super::*;
 use crate::{
-    CalloutCredentials,
+    CalloutCredentials, RecordAiMetadata as _,
     openai::{
-        api_client::{ApiClient, ApiClientConfig},
+        api_client::{ApiBase, ApiClient, ApiClientConfig, tests::private_outbound},
         responses::state::ResponsesState,
     },
 };
@@ -27,33 +29,27 @@ use crate::{
 // -----------------------------------------------------------------------------
 
 #[test]
-fn from_config_with_valid_url_succeeds() {
-    let yaml: serde_yaml::Value =
-        serde_yaml::from_str("files_api_url: \"http://files-api:8321\"\nallow_pre_security_callout: true").unwrap();
-    let filter = FileResolveFilter::from_config(&yaml).unwrap();
-    assert_eq!(filter.name(), "openai_file_resolve", "filter name should match");
-}
-
-#[test]
-fn from_config_missing_url_rejected() {
-    let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
-    let result = FileResolveFilter::from_config(&yaml);
-    assert!(result.is_err(), "missing files_api_url should be rejected");
-}
-
-#[test]
-fn from_config_empty_url_rejected() {
-    let yaml: serde_yaml::Value = serde_yaml::from_str("files_api_url: ''").unwrap();
-    let result = FileResolveFilter::from_config(&yaml);
-    assert!(result.is_err(), "empty files_api_url should be rejected");
-}
-
-#[test]
-fn from_config_unknown_field_rejected() {
-    let yaml: serde_yaml::Value =
-        serde_yaml::from_str("files_api_url: \"http://files-api:8321\"\non_mising: reject").unwrap();
-    let result = FileResolveFilter::from_config(&yaml);
-    assert!(result.is_err(), "typo in config field should be rejected");
+fn config_rejects_bad_cluster_targets() {
+    for (yaml, expected) in [
+        ("{}", "cluster"),
+        ("files_api_url: http://files-api:8321", "was removed"),
+        ("cluster: ''", "cluster"),
+        ("cluster: files-api\npath: //files", "path must start"),
+        ("cluster: files-api\npath: /base/../files", "path must start"),
+        ("cluster: files-api\npath: /base/.%2e/files", "path must start"),
+        ("cluster: files-api\npath: relative", "path must start"),
+        ("cluster: files-api\npath: /base?x=y", "path must start"),
+        ("cluster: files-api\npath: /base#fragment", "path must start"),
+        ("cluster: files-api\npath: '/base with spaces'", "path must start"),
+        ("cluster: files-api\non_mising: reject", "on_mising"),
+    ] {
+        let config = serde_yaml::from_str(yaml).unwrap();
+        let error = build_test_filter("127.0.0.1:9", config).err().unwrap().to_string();
+        assert!(
+            error.contains("openai_file_resolve") && error.contains(expected),
+            "{error}"
+        );
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -63,8 +59,14 @@ fn from_config_unknown_field_rejected() {
 #[test]
 fn declares_dual_phase_body_access() {
     let filter = make_filter();
-    assert_eq!(filter.request_body_access(), BodyAccess::ReadWrite);
-    assert_eq!(filter.bound_upstream_request_body_access(), BodyAccess::ReadWrite);
+    assert_eq!(
+        filter.request_body_access(),
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
+    );
+    assert_eq!(
+        filter.bound_upstream_request_body_access(),
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
+    );
 }
 
 #[test]
@@ -232,14 +234,10 @@ fn reject_rewritten_body_too_large_returns_413() {
 
 #[tokio::test]
 async fn budgeted_file_resolve_rejects_before_file_callout() {
-    let config = serde_yaml::from_str(
-        "files_api_url: http://127.0.0.1:9\nallow_pre_security_callout: true\non_missing: continue\ntimeout_ms: 100",
-    )
-    .unwrap();
-    let filter = FileResolveFilter::from_config(&config).unwrap();
+    let filter = make_filter_at("127.0.0.1:9", "on_missing: continue\ntimeout_ms: 100");
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     ctx.extensions
         .insert(AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
     let raw = br#"{"model":"test","input":[{"type":"input_file","file_id":"file-1"}]}"#;
@@ -256,7 +254,7 @@ async fn budgeted_file_resolution_preserves_in_budget_request_and_history() {
     let filter = make_filter_with_outbound_for_url(&files_api_url);
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     ctx.extensions
         .insert(AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
     let request = json!({
@@ -293,7 +291,7 @@ async fn budgeted_plain_text_skips_file_resolution_without_changing_body() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     ctx.extensions
         .insert(AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
     let request = json!({"model":"test","input":"hello"});
@@ -317,7 +315,7 @@ async fn budgeted_text_message_array_skips_file_resolution() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     ctx.extensions
         .insert(AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
     let request = json!({"model":"test","input":[{"role":"user","content":[{"type":"input_text","text":"Hello"}]}]});
@@ -338,7 +336,7 @@ async fn budgeted_plain_text_needs_no_second_json_reserve() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     ctx.extensions
         .insert(AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
     let request = json!({"model":"test","input":"a".repeat(8192),"store":false});
@@ -372,7 +370,7 @@ async fn budgeted_restored_plain_history_skips_file_resolution() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     ctx.extensions
         .insert(AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
     let request = json!({"model":"test","input":"next","previous_response_id":"resp_prev"});
@@ -398,7 +396,7 @@ async fn budgeted_restored_file_with_exhausted_budget_rejects_before_callout() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     ctx.extensions
         .insert(AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
     let request = json!({"model":"test","input":"next","previous_response_id":"resp_prev"});
@@ -427,7 +425,7 @@ async fn skips_non_responses_request() {
         "/v1/chat/completions",
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
-    ctx.set_metadata("openai_responses_request.format", "openai_chat_completions");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_chat_completions");
     let mut body = Some(Bytes::from(r#"{"messages":[]}"#));
 
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
@@ -445,7 +443,7 @@ async fn skips_non_create_responses_endpoint() {
         "/v1/responses/compact",
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     let mut body = Some(Bytes::from(
         r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_file","file_id":"file-abc"}]}]}"#,
     ));
@@ -482,7 +480,7 @@ async fn releases_missing_body() {
         "/v1/responses",
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     let mut body: Option<Bytes> = None;
 
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
@@ -500,7 +498,7 @@ async fn releases_invalid_json() {
         "/v1/responses",
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     let mut body = Some(Bytes::from("not json"));
 
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
@@ -518,7 +516,7 @@ async fn continues_on_no_file_id() {
         "/v1/responses",
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     let original = r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}"#;
     let mut body = Some(Bytes::from(original));
 
@@ -552,7 +550,7 @@ async fn string_input_passes_through() {
         "/v1/responses",
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     let original = r#"{"input":"Hello, world!"}"#;
     let mut body = Some(Bytes::from(original));
 
@@ -645,23 +643,22 @@ async fn file_url_resolution_updates_responses_state_with_data_uri() {
 
     let origin = format!("http://{address}");
     let file_url = format!("{origin}/state.txt");
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"files_api_url: "http://127.0.0.1:1"
-allow_pre_security_callout: true
-file_url: resolve
+    let filter = make_filter_at(
+        "127.0.0.1:1",
+        &format!(
+            r#"file_url: resolve
 allowed_file_url_origins:
   - "{origin}"
 on_missing: reject
 timeout_ms: 2000"#
-    ))
-    .unwrap();
-    let filter = FileResolveFilter::from_config(&yaml).unwrap();
+        ),
+    );
     let req = Box::leak(Box::new(crate::test_utils::make_request(
         http::Method::POST,
         "/v1/responses",
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     let request_body = json!({
         "model": "gpt-4o",
         "input": [{
@@ -761,7 +758,7 @@ async fn resolves_history_when_current_input_has_no_file_id() {
         "/v1/responses",
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
 
     let request_body = json!({
         "input": [{
@@ -818,15 +815,16 @@ async fn resolves_history_when_current_input_has_no_file_id() {
 #[tokio::test]
 async fn missing_scoped_credential_rejects_before_file_id_dispatch() {
     let files_api_url = start_files_api_stub();
-    let filter = make_filter_with_outbound_from_yaml(&format!(
-        "files_api_url: \"{files_api_url}\"\nallow_pre_security_callout: true\nuser_credential: ogx_files\non_missing: continue"
-    ));
+    let filter = make_filter_at(
+        files_api_url.trim_start_matches("http://"),
+        "user_credential: ogx_files\non_missing: continue",
+    );
     let req = Box::leak(Box::new(crate::test_utils::make_request(
         http::Method::POST,
         "/v1/responses",
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     let request_body = json!({
         "input": [{
             "type": "message",
@@ -857,15 +855,16 @@ async fn missing_scoped_credential_rejects_before_file_id_dispatch() {
 #[tokio::test]
 async fn scoped_credential_arrives_on_file_id_metadata_and_content_requests() {
     let files_api_url = start_files_api_stub_requiring_auth("Bearer scoped-user-a");
-    let filter = make_filter_with_outbound_from_yaml(&format!(
-        "files_api_url: \"{files_api_url}\"\nallow_pre_security_callout: true\nuser_credential: ogx_files\non_missing: reject"
-    ));
+    let filter = make_filter_at(
+        files_api_url.trim_start_matches("http://"),
+        "user_credential: ogx_files\non_missing: reject",
+    );
     let req = Box::leak(Box::new(crate::test_utils::make_request(
         http::Method::POST,
         "/v1/responses",
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     let request_body = json!({
         "input": [{
             "type": "message",
@@ -906,16 +905,10 @@ async fn scoped_credential_arrives_on_file_id_metadata_and_content_requests() {
 #[tokio::test]
 async fn two_user_file_id_contexts_are_isolated() {
     let (files_api_url, requests) = start_recording_files_api_stub();
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        "files_api_url: \"{files_api_url}\"\nallow_pre_security_callout: true\nuser_credential: ogx_files\non_missing: reject"
-    ))
-    .unwrap();
-    let filter = FileResolveFilter::from_config_with_outbound(
-        &yaml,
-        &crate::subrequest::isolated_client(4),
-        owner_projecting_outbound_pipeline(),
-    )
-    .unwrap();
+    let filter = make_filter_at(
+        files_api_url.trim_start_matches("http://"),
+        "user_credential: ogx_files\non_missing: reject\noutbound_chain: project-owner",
+    );
 
     for suffix in ["a", "b"] {
         let req = Box::leak(Box::new(crate::test_utils::make_request(
@@ -923,7 +916,7 @@ async fn two_user_file_id_contexts_are_isolated() {
             "/v1/responses",
         )));
         let mut ctx = crate::test_utils::make_filter_context(req);
-        ctx.set_metadata("openai_responses_request.format", "openai_responses");
+        ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
         let request_body = json!({
             "input": [{
                 "type": "message",
@@ -1002,15 +995,16 @@ async fn scoped_file_id_credential_is_not_replayed_to_redirect_authority() {
         )
         .unwrap();
     });
-    let filter = make_filter_with_outbound_from_yaml(&format!(
-        "files_api_url: \"http://{source_address}\"\nallow_pre_security_callout: true\nuser_credential: ogx_files\non_missing: continue"
-    ));
+    let filter = make_filter_at(
+        &source_address.to_string(),
+        "user_credential: ogx_files\non_missing: continue",
+    );
     let req = Box::leak(Box::new(crate::test_utils::make_request(
         http::Method::POST,
         "/v1/responses",
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     let request_body = json!({
         "input": [{
             "type": "message",
@@ -1044,7 +1038,7 @@ async fn scoped_file_id_credential_is_not_replayed_to_redirect_authority() {
 #[tokio::test]
 async fn mirrored_history_has_independent_inline_budget() {
     let files_api_url = start_files_api_stub();
-    let client = make_client_for_url_with_max(&files_api_url, 16);
+    let client = make_client_with_max(16);
     let req = Box::leak(Box::new(crate::test_utils::make_request(
         http::Method::POST,
         "/v1/responses",
@@ -1060,7 +1054,8 @@ async fn mirrored_history_has_independent_inline_budget() {
     state.messages.push(history.clone());
     state.persisted_messages.push(history);
     ctx.extensions.insert(state);
-    let mut budget = client.resolution_budget(None);
+    let endpoint = files_api_url.trim_start_matches("http://").parse().unwrap();
+    let mut budget = client.resolution_budget(Some(private_outbound(endpoint, CalloutIdentity::for_test(None, None))));
 
     let request_headers = ctx.request.headers.clone();
     let resolver = HistoryResolver {
@@ -1093,15 +1088,16 @@ async fn rejects_resolved_history_when_rebuilt_body_exceeds_limit() {
     state.persisted_messages.insert(0, history);
     let unresolved_len = serialized_outbound_body_len(&state).unwrap();
 
-    let filter = make_filter_with_outbound_from_yaml(&format!(
-        "files_api_url: \"{files_api_url}\"\nallow_pre_security_callout: true\nmax_rewritten_body_bytes: {unresolved_len}"
-    ));
+    let filter = make_filter_at(
+        files_api_url.trim_start_matches("http://"),
+        &format!("max_rewritten_body_bytes: {unresolved_len}"),
+    );
     let req = Box::leak(Box::new(crate::test_utils::make_request(
         http::Method::POST,
         "/v1/responses",
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     ctx.extensions.insert(state);
     let mut body = Some(Bytes::from(serde_json::to_vec(&request_body).unwrap()));
 
@@ -1119,15 +1115,16 @@ async fn max_resolved_bytes_bounds_individual_content_independent_of_rewritten_l
     // The stub serves 7 bytes of content for file-history. A tiny
     // max_resolved_bytes must reject it even though the rewritten-body
     // limit is left at the 64 MiB ceiling: the two limits are decoupled.
-    let filter = make_filter_with_outbound_from_yaml(&format!(
-        "files_api_url: \"{files_api_url}\"\nallow_pre_security_callout: true\non_missing: reject\nmax_resolved_bytes: 1\nmax_rewritten_body_bytes: 67108864"
-    ));
+    let filter = make_filter_at(
+        files_api_url.trim_start_matches("http://"),
+        "on_missing: reject\nmax_resolved_bytes: 1\nmax_rewritten_body_bytes: 67108864",
+    );
     let req = Box::leak(Box::new(crate::test_utils::make_request(
         http::Method::POST,
         "/v1/responses",
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
 
     let request_body = json!({
         "input": [{
@@ -1152,15 +1149,16 @@ async fn max_resolved_bytes_default_allows_resolution() {
     // Same request as the decoupling reject test, but with a large
     // max_resolved_bytes: the content now fits and resolution succeeds,
     // proving the previous rejection was attributable to max_resolved_bytes.
-    let filter = make_filter_with_outbound_from_yaml(&format!(
-        "files_api_url: \"{files_api_url}\"\nallow_pre_security_callout: true\nmax_resolved_bytes: 67108864\nmax_rewritten_body_bytes: 67108864"
-    ));
+    let filter = make_filter_at(
+        files_api_url.trim_start_matches("http://"),
+        "max_resolved_bytes: 67108864\nmax_rewritten_body_bytes: 67108864",
+    );
     let req = Box::leak(Box::new(crate::test_utils::make_request(
         http::Method::POST,
         "/v1/responses",
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
 
     let request_body = json!({
         "input": [{
@@ -1191,17 +1189,13 @@ async fn max_resolved_bytes_default_allows_resolution() {
 
 #[tokio::test]
 async fn rejects_unresolvable_history_when_configured_to_reject() {
-    let yaml: serde_yaml::Value = serde_yaml::from_str(
-        "files_api_url: \"http://files-api:8321\"\nallow_pre_security_callout: true\non_missing: reject",
-    )
-    .unwrap();
-    let filter = FileResolveFilter::from_config(&yaml).unwrap();
+    let filter = make_filter_at("127.0.0.1:9", "on_missing: reject");
     let req = Box::leak(Box::new(crate::test_utils::make_request(
         http::Method::POST,
         "/v1/responses",
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
 
     let request_body = json!({"input": "continue"});
     let history = json!({
@@ -1302,76 +1296,75 @@ async fn sync_state_skipped_without_responses_state() {
 // -----------------------------------------------------------------------------
 
 fn make_filter() -> Box<dyn HttpFilter> {
-    make_filter_for_url("http://files-api:8321")
+    make_filter_at("127.0.0.1:9", "")
 }
 
-fn make_filter_for_url(files_api_url: &str) -> Box<dyn HttpFilter> {
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        "files_api_url: \"{files_api_url}\"\nallow_pre_security_callout: true"
+fn make_filter_with_outbound_for_url(url: &str) -> Box<dyn HttpFilter> {
+    make_filter_at(url.trim_start_matches("http://"), "")
+}
+
+fn make_filter_at(endpoint: &str, extra_yaml: &str) -> Box<dyn HttpFilter> {
+    let config = serde_yaml::from_str(&format!(
+        "cluster: files-api\nallow_pre_security_callout: true\n{extra_yaml}"
     ))
     .unwrap();
-    FileResolveFilter::from_config(&yaml).unwrap()
+    build_test_filter(endpoint, config).unwrap()
 }
 
-/// Build a minimal outbound pipeline that permits private upstreams, so
-/// `file_id` callouts through the chain path can reach a loopback stub the
-/// way the production `register_file_resolve` path does.
-///
-/// The configured Files API destination is staged through Praxis core, so the
-/// operator chain can be empty. SSRF policy (`allow_private_upstreams`) is what
-/// these resolution tests otherwise exercise.
-fn private_outbound_pipeline() -> Arc<FilterPipeline> {
-    let registry = praxis_filter::FilterRegistry::with_builtins();
-    let mut entries = [];
-    let mut pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
-    pipeline.set_allow_private_upstreams(true);
-    Arc::new(pipeline)
-}
-
-fn owner_projecting_outbound_pipeline() -> Arc<FilterPipeline> {
-    let mut registry = praxis_filter::FilterRegistry::with_builtins();
+fn build_test_filter(endpoint: &str, config: serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
+    let mut registry = FilterRegistry::with_builtins();
     praxis_filter::register_filters!(
         @register registry,
         http "project_state_owner_headers" => crate::ProjectStateOwnerHeadersFilter::from_config
     );
-    let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(
+    let owner_chain: Vec<FilterEntry> = serde_yaml::from_str(
         "- filter: project_state_owner_headers\n  tenant_header: x-tenant-id\n  subject_header: x-user-id\n",
     )
     .unwrap();
-    let mut pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
-    pipeline.set_allow_private_upstreams(true);
-    Arc::new(pipeline)
-}
-
-/// Build a filter whose `file_id` callouts traverse a private-upstream
-/// outbound chain, mirroring the production chain-binding path against a
-/// loopback Files API stub.
-fn make_filter_with_outbound_for_url(files_api_url: &str) -> Box<dyn HttpFilter> {
-    make_filter_with_outbound_from_yaml(&format!(
-        "files_api_url: \"{files_api_url}\"\nallow_pre_security_callout: true"
-    ))
-}
-
-/// Build a filter with a private-upstream outbound chain from arbitrary
-/// filter YAML.
-fn make_filter_with_outbound_from_yaml(yaml_str: &str) -> Box<dyn HttpFilter> {
-    let yaml: serde_yaml::Value = serde_yaml::from_str(yaml_str).unwrap();
-    let client = crate::subrequest::isolated_client(4);
-    FileResolveFilter::from_config_with_outbound(&yaml, &client, private_outbound_pipeline()).unwrap()
+    let chains = std::collections::HashMap::from([("project-owner", owner_chain.as_slice())]);
+    let cluster = serde_yaml::from_str(&format!("name: files-api\nendpoints: ['{endpoint}']")).unwrap();
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let capture = Arc::clone(&captured);
+    registry
+        .register_chain_binding(
+            "capture_file_resolver",
+            Arc::new(move |config, binding| {
+                let client = crate::subrequest::isolated_client(4);
+                *capture.lock().unwrap() = Some(FileResolveFilter::from_config_with_binding(config, binding, &client)?);
+                praxis_filter::builtins::TraceContextFilter::from_config(&serde_yaml::Value::Null)
+            }),
+        )
+        .unwrap();
+    let mut entries = vec![FilterEntry {
+        filter_type: "capture_file_resolver".to_owned(),
+        branch_chains: None,
+        conditions: Vec::new(),
+        name: None,
+        response_conditions: Vec::new(),
+        failure_mode: FailureMode::default(),
+        config,
+    }];
+    FilterPipeline::build_with_chains(
+        &mut entries,
+        &registry,
+        &chains,
+        &praxis_core::config::InsecureOptions::default(),
+        &[cluster],
+    )?;
+    Ok(captured.lock().unwrap().take().unwrap())
 }
 
 fn make_client() -> FilesApiClient {
-    make_client_for_url_with_max("http://test:9999", 64 * 1024 * 1024)
+    make_client_with_max(64 * 1024 * 1024)
 }
 
-fn make_client_for_url_with_max(files_api_url: &str, max_resolved_bytes: usize) -> FilesApiClient {
+fn make_client_with_max(max_resolved_bytes: usize) -> FilesApiClient {
     let api = ApiClient::new(ApiClientConfig {
-        api_base_url: files_api_url.to_owned(),
+        api_base: ApiBase::ClusterPath("/".to_owned()),
         client: crate::subrequest::isolated_client(4),
         timeout: Duration::from_secs(5),
         max_response_bytes: 1_048_576,
         forward_header_names: vec![],
-        address_policy: crate::callout_target::AddressPolicy::AllowPrivate,
     });
     FilesApiClient::new(
         api,
@@ -1552,7 +1545,7 @@ async fn file_url_resolved_to_data_uri() {
     });
 
     // Create FilesApiClient
-    let client = make_client_for_url_with_max("http://unused:9999", 64 * 1024 * 1024);
+    let client = make_client_with_max(64 * 1024 * 1024);
 
     // Create FileUrlResolver with allowed private origins (localhost)
     let localhost_origin = NormalizedOrigin::parse(&format!("http://127.0.0.1:{}", address.port())).unwrap();
@@ -1694,7 +1687,7 @@ async fn file_url_passthrough_when_no_resolver() {
     let original = body.clone();
 
     // Create FilesApiClient
-    let client = make_client_for_url_with_max("http://unused:9999", 64 * 1024 * 1024);
+    let client = make_client_with_max(64 * 1024 * 1024);
 
     // Call resolve_input without url_resolver (None)
     let count = resolve_input(&mut body, &client, OnMissing::Reject, &http::HeaderMap::new(), None)
@@ -1744,7 +1737,7 @@ async fn file_url_in_shorthand_message_resolved() {
         }]
     });
 
-    let client = make_client_for_url_with_max("http://unused:9999", 64 * 1024 * 1024);
+    let client = make_client_with_max(64 * 1024 * 1024);
 
     let localhost_origin = NormalizedOrigin::parse(&format!("http://127.0.0.1:{}", address.port())).unwrap();
     let resolver = FileUrlResolver {
@@ -1813,7 +1806,7 @@ async fn file_url_in_function_call_output_resolved() {
         }]
     });
 
-    let client = make_client_for_url_with_max("http://unused:9999", 64 * 1024 * 1024);
+    let client = make_client_with_max(64 * 1024 * 1024);
 
     let localhost_origin = NormalizedOrigin::parse(&format!("http://127.0.0.1:{}", address.port())).unwrap();
     let resolver = FileUrlResolver {
@@ -1860,7 +1853,7 @@ async fn file_url_blocked_is_not_swallowed_by_on_missing_continue() {
         }]
     });
 
-    let client = make_client_for_url_with_max("http://unused:9999", 64 * 1024 * 1024);
+    let client = make_client_with_max(64 * 1024 * 1024);
 
     let resolver = FileUrlResolver {
         allowed_private_origins: vec![],
@@ -1920,7 +1913,7 @@ async fn file_url_failed_is_not_swallowed_by_on_missing_continue() {
     });
     let original = body.clone();
 
-    let client = make_client_for_url_with_max("http://unused:9999", 64 * 1024 * 1024);
+    let client = make_client_with_max(64 * 1024 * 1024);
     // Default posture: file_url: resolve, on_missing: continue.
     let resolver = FileUrlResolver {
         allowed_private_origins: vec![NormalizedOrigin::parse(&format!("http://{address}")).unwrap()],
@@ -1985,7 +1978,7 @@ async fn file_url_too_large_is_not_swallowed_by_on_missing_continue() {
     });
     let original = body.clone();
 
-    let client = make_client_for_url_with_max("http://unused:9999", 64);
+    let client = make_client_with_max(64);
     let resolver = FileUrlResolver {
         allowed_private_origins: vec![NormalizedOrigin::parse(&format!("http://{address}")).unwrap()],
         client: crate::subrequest::isolated_client(4),
@@ -2117,7 +2110,7 @@ async fn object_input_file_url_resolved_to_data_uri() {
     });
 
     // Create FilesApiClient
-    let client = make_client_for_url_with_max("http://unused:9999", 64 * 1024 * 1024);
+    let client = make_client_with_max(64 * 1024 * 1024);
 
     // Create FileUrlResolver with allowed private origins (localhost)
     let localhost_origin = NormalizedOrigin::parse(&format!("http://127.0.0.1:{}", address.port())).unwrap();
@@ -2152,4 +2145,18 @@ async fn object_input_file_url_resolved_to_data_uri() {
     let base64_part = file_data.strip_prefix("data:text/plain;base64,").unwrap();
     let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, base64_part).unwrap();
     assert_eq!(decoded, b"Hello World", "data URI should contain the file content");
+}
+
+#[test]
+fn oversized_file_rewrite_does_not_allocate_serialized_output() {
+    let parsed = serde_json::json!({"input": "\u{0000}".repeat(1_048_576)});
+    let original = Bytes::from_static(b"original");
+    let mut body = Some(original.clone());
+    let allocations = allocation_counter::measure(|| {
+        assert!(
+            matches!(rewrite_body(&mut body, &parsed, 1024, "openai_file_resolve").unwrap(), Some(FilterAction::Reject(r)) if r.status == 413)
+        );
+    });
+    assert!(allocations.bytes_total < 16_384, "{allocations:?}");
+    assert_eq!(body.as_ref(), Some(&original));
 }

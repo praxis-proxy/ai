@@ -8,27 +8,31 @@
 # ]
 # ///
 """
-OpenAI SDK compatibility tests for the openai_conversations filter.
+OpenAI SDK compatibility tests for Conversations and Files downloads.
 
 Starts a Praxis proxy with a file-backed SQLite conversations store,
 then exercises the Conversations API using the official OpenAI Python
-SDK to verify wire-format compatibility.
+SDK to verify wire-format compatibility. Files downloads use a proxy fixture
+with a seeded file.
 
 Usage:
     cargo build -p praxis-ai-proxy --features full,openai-all,store-sqlite
     cargo build -p praxis-test-utils --example conversations_tenant_proxy \
         --features full,openai-all,store-sqlite
+    cargo build -p praxis-test-utils --example files_download_proxy \
+        --features openai-files
     PRAXIS_AI_BIN=target/debug/praxis-ai \
         uv run tests/integration/sdk/openai/test_openai_conversations.py -v
 
-Both builds explicitly opt into experimental OpenAI filters and `store-sqlite`.
-The default `full` feature includes neither.
+The Conversations builds opt into the experimental filters and `store-sqlite`.
 """
 
 import base64
 import http.server
 import json
 import os
+from pathlib import Path
+from typing import ClassVar
 import signal
 import socket
 import sqlite3
@@ -57,9 +61,9 @@ OWNER_HEADER = "x-authenticated-state-owner"
 PROXY_STARTUP_TIMEOUT = 30.0
 
 
-def _owner_assertion(subject: str) -> str:
+def _owner_assertion(subject: str, tenant: str = "sdk-tenant") -> str:
     payload = json.dumps(
-        ["sdk-tenant", "urn:praxis:sdk-test", subject], separators=(",", ":")
+        [tenant, "urn:praxis:sdk-test", subject], separators=(",", ":")
     ).encode()
     return "v1." + base64.urlsafe_b64encode(payload).decode().rstrip("=")
 
@@ -81,10 +85,39 @@ def _reasoning_effort(item) -> object:
 # ---------------------------------------------------------------------------
 
 
+class _ReservedPorts:
+    """Hold distinct local TCP ports until the caller is ready to bind them.
+
+    Sequential bind/close cycles can recycle the same port number, so a later
+    readiness listener may collide with the proxy listener and surface
+    ``missing_state_owner`` on ``/ready``. Keep the sockets open until
+    ``release()`` immediately before ``Popen``.
+    """
+
+    def __init__(self, count: int) -> None:
+        if count < 1:
+            raise ValueError("count must be >= 1")
+        self._sockets = [
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(count)
+        ]
+        for sock in self._sockets:
+            sock.bind(("127.0.0.1", 0))
+        self.ports = tuple(sock.getsockname()[1] for sock in self._sockets)
+
+    def release(self) -> None:
+        while self._sockets:
+            self._sockets.pop().close()
+
+
+def _free_ports(count: int) -> tuple[int, ...]:
+    reserved = _ReservedPorts(count)
+    ports = reserved.ports
+    reserved.release()
+    return ports
+
+
 def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    return _free_ports(1)[0]
 
 
 def _find_binary() -> str:
@@ -226,6 +259,57 @@ def _write_tenant_config(port: int, db_path: str) -> str:
     return path
 
 
+DECIMAL_CREATED_AT_CASES = (
+    (1_719_900_000, "resp_decimal_int"),
+    (1_719_900_000.0, "resp_decimal_float0"),
+    (1_719_900_000.5, "resp_decimal_frac"),
+)
+
+
+class _DecimalCreatedAtResponsesBackend(http.server.BaseHTTPRequestHandler):
+    """Native Responses backend emitting a fixed decimal ``created_at`` per case."""
+
+    protocol_version = "HTTP/1.1"
+    created_at_stamp: ClassVar[float | int] = 1_719_900_000
+    response_id: ClassVar[str] = "resp_decimal_int"
+
+    def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler API
+        content_length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(content_length)
+        body = json.dumps(
+            {
+                "id": type(self).response_id,
+                "object": "response",
+                "status": "completed",
+                "created_at": type(self).created_at_stamp,
+                "model": "gpt-4.1",
+                "tools": [],
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "stored"}],
+                    },
+                ],
+                "parallel_tool_calls": True,
+                "metadata": {},
+                "tool_choice": "auto",
+                "temperature": 1.0,
+                "top_p": 1.0,
+            },
+            separators=(",", ":"),
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+
+    def log_message(self, _format, *_args):
+        return
+
+
 class _ChunkedResponsesBackend(http.server.BaseHTTPRequestHandler):
     """Return a successful Responses JSON object in two HTTP chunks."""
 
@@ -252,10 +336,19 @@ class _ChunkedResponsesBackend(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler API
         content_length = int(self.headers.get("Content-Length", "0"))
-        self.rfile.read(content_length)
+        request = json.loads(self.rfile.read(content_length) or b"{}")
+        response_body = self.response_body
+        if self.path == "/v1/responses/resp_sdk_chunked/cancel":
+            response_body = json.dumps(
+                dict(json.loads(response_body), status="cancelled", background=True)
+            ).encode()
+        elif request.get("background"):
+            response_body = json.dumps(
+                dict(json.loads(response_body), status="queued", background=True)
+            ).encode()
 
-        split_at = len(self.response_body) // 2
-        chunks = (self.response_body[:split_at], self.response_body[split_at:])
+        split_at = len(response_body) // 2
+        chunks = (response_body[:split_at], response_body[split_at:])
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Transfer-Encoding", "chunked")
@@ -451,9 +544,12 @@ def _chunked_response_store_filters(db_path: str, port: int) -> tuple[dict, dict
     return conversations, response_store
 
 
-def _write_chunked_response_config(port: int, backend_port: int, db_path: str) -> str:
+def _write_chunked_response_config(
+    port: int, backend_port: int, db_path: str, *, work_stealing: bool = True
+) -> str:
     conversations_filter, response_store_filter = _chunked_response_store_filters(db_path, port)
     config = {
+        "runtime": {"work_stealing": work_stealing},
         "listeners": [
             {
                 "name": "responses-test",
@@ -477,7 +573,10 @@ def _write_chunked_response_config(port: int, backend_port: int, db_path: str) -
                     {
                         "filter": "router",
                         "routes": [
-                            {"path": "/v1/responses", "cluster": "responses-backend"}
+                            {
+                                "path_prefix": "/v1/responses",
+                                "cluster": "responses-backend",
+                            }
                         ],
                     },
                     {
@@ -577,11 +676,161 @@ def _wait_for_proxy(
     )
 
 
+@pytest.fixture
+def files_download_client(tmp_path):
+    """Start the Files example proxy with response policies and a controllable read failure."""
+    binary = os.environ.get(
+        "PRAXIS_FILES_TEST_BIN", "target/debug/examples/files_download_proxy"
+    )
+    if not os.path.isfile(binary):
+        if "PRAXIS_FILES_TEST_BIN" in os.environ:
+            pytest.fail(f"PRAXIS_FILES_TEST_BIN={binary!r} not found")
+        pytest.skip("build the files_download_proxy example with --features openai-files")
+
+    port = _free_port()
+    example = Path("examples/configs/openai/files/download.yaml").read_text()
+    access_log = tmp_path / "files-access.jsonl"
+    policies = f"""\
+      - filter: access_log
+        fields: [method, path, status, response_body_bytes]
+        sink:
+          type: file
+          path: {json.dumps(str(access_log))}
+      - filter: headers
+        response_conditions:
+          - when:
+              headers_present: [content-disposition]
+        response_set:
+          - name: x-test-download-policy
+            value: applied
+      - filter: test_download_body_policy
+        conditions:
+          - when:
+              headers:
+                x-test-mask-download: "true"
+"""
+    config_path = tmp_path / "download.yaml"
+    config_path.write_text(
+        example.replace("127.0.0.1:8080", f"127.0.0.1:{port}").replace(
+            "      - filter: openai_files\n", policies + "      - filter: openai_files\n"
+        )
+    )
+    fail_read_signal = tmp_path / "fail-read"
+    with subprocess.Popen(
+        [binary, str(config_path), str(fail_read_signal)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            _wait_for_proxy(port, proc)
+            with OpenAI(
+                api_key="not-needed",
+                base_url=f"http://127.0.0.1:{port}/v1",
+                default_headers={OWNER_HEADER: _owner_assertion("alice")},
+                max_retries=0,
+                timeout=10.0,
+            ) as client:
+                yield client, fail_read_signal, access_log
+        finally:
+            proc.kill()
+
+
+def test_files_download_streams_binary_for_the_authorized_tenant(files_download_client):
+    """Exercise the example's Files filter through the OpenAI streaming client."""
+    client, _, _ = files_download_client
+    headers = {"Authorization": openai.Omit()}
+    metadata = client.files.retrieve("file-download", extra_headers=headers)
+    assert metadata.id == "file-download"
+    assert metadata.bytes == 4
+    assert metadata.filename == "COM¹.report?.bin"
+    with client.files.with_streaming_response.content(
+        "file-download", extra_headers=headers
+    ) as response:
+        assert response.headers["content-type"] == "application/octet-stream"
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["content-disposition"] == (
+            "attachment; filename=\"_OM_.report_.bin\"; filename*=UTF-8''_OM%C2%B9.report_.bin"
+        )
+        assert b"".join(response.iter_bytes()) == b"a\x00\xffz"
+    with pytest.raises(NotFoundError) as foreign:
+        client.files.content(
+            "file-download",
+            extra_headers={
+                **headers,
+                OWNER_HEADER: _owner_assertion("alice", "other-tenant"),
+            },
+        )
+    with pytest.raises(NotFoundError) as missing:
+        client.files.content("file-missing", extra_headers=headers)
+    assert foreign.value.body["type"] == missing.value.body["type"] == "invalid_request_error"
+    assert "authorization" not in foreign.value.response.request.headers
+    assert foreign.value.response.headers.get("cache-control") == "no-store"
+    assert missing.value.response.headers.get("cache-control") == "no-store"
+    assert "content-disposition" not in missing.value.response.headers
+    assert "x-content-type-options" not in missing.value.response.headers
+
+
+def test_files_download_applies_response_policies_and_logs_access(files_download_client):
+    client, _, access_log = files_download_client
+    with client.files.with_streaming_response.content(
+        "file-download",
+        extra_headers={"Authorization": openai.Omit(), "x-test-mask-download": "true"},
+    ) as response:
+        assert response.headers["x-test-download-policy"] == "applied"
+        assert b"".join(response.iter_bytes()) == b"a\x00*z"
+
+    # The access log sink writes asynchronously after the streamed reply.
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        record, newline, _ = access_log.read_text().partition("\n")
+        if newline:
+            break
+        time.sleep(0.01)
+    else:
+        pytest.fail("no access log record for the streamed download")
+    entry = json.loads(record)
+    assert entry["method"] == "GET"
+    assert entry["path"] == "/v1/files/file-download/content"
+    assert entry["status"] == "200"
+    assert entry["response_body_bytes"] == "4"
+
+
+def test_files_download_delivers_first_chunk_before_read_failure(files_download_client):
+    client, fail_read_signal, _ = files_download_client
+    with client.files.with_streaming_response.content(
+        "file-download-fails", extra_headers={"Authorization": openai.Omit()}
+    ) as response:
+        # The SDK exposes the protocol error from its HTTP transport.
+        if isinstance(response.http_response, httpx.Response):
+            from httpx import RemoteProtocolError
+        else:
+            from httpx2 import RemoteProtocolError
+
+        first_chunk = b"a\x00"
+        chunks = response.iter_bytes(chunk_size=len(first_chunk))
+        # The source stays paused until the SDK receives the first chunk.
+        assert next(chunks) == first_chunk
+        fail_read_signal.touch()
+        with pytest.raises(RemoteProtocolError):
+            next(chunks)
+
+
 def _proxy_env(readiness_port: int) -> dict[str, str]:
     """Enable the store-readiness listener on a fixture-private port."""
     env = os.environ.copy()
     env["PRAXIS_STORE_READINESS_ADDR"] = f"127.0.0.1:{readiness_port}"
     return env
+
+
+def _is_store_readiness_payload(body: str) -> bool:
+    """True when the body matches the dedicated store readiness listener."""
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(payload, dict) and "store" in payload and "clusters_ready" in payload
 
 
 def _wait_for_store_ready(
@@ -592,6 +841,7 @@ def _wait_for_store_ready(
     """Wait until asynchronous store provisioning has completed."""
     deadline = time.monotonic() + timeout
     url = f"http://127.0.0.1:{readiness_port}/ready"
+    last_unexpected: str | None = None
     while time.monotonic() < deadline:
         if process.poll() is not None:
             stderr = process.stderr.read().strip() if process.stderr is not None else ""
@@ -599,8 +849,14 @@ def _wait_for_store_ready(
                 f"proxy exited with status {process.returncode} before becoming ready: {stderr}"
             )
         try:
-            response = httpx.get(url, timeout=0.5)
+            # trust_env=False so CI HTTP(S)_PROXY cannot divert loopback /ready
+            # probes onto an authenticated gateway (missing_state_owner 401).
+            response = httpx.get(url, timeout=0.5, trust_env=False)
         except httpx.HTTPError:
+            time.sleep(0.1)
+            continue
+        if not _is_store_readiness_payload(response.text):
+            last_unexpected = f"{response.status_code}: {response.text}"
             time.sleep(0.1)
             continue
         if response.status_code == 200:
@@ -610,9 +866,41 @@ def _wait_for_store_ready(
                 f"unexpected readiness response {response.status_code}: {response.text}"
             )
         time.sleep(0.1)
+    detail = f" (last response {last_unexpected})" if last_unexpected else ""
     raise TimeoutError(
         f"store did not become ready within {timeout}s "
-        f"(process status: {process.poll()})"
+        f"(process status: {process.poll()}){detail}"
+    )
+
+
+
+def test_free_ports_reserves_distinct_local_ports():
+    ports = _free_ports(3)
+    assert len(ports) == 3
+    assert len(set(ports)) == 3
+
+
+def test_reserved_ports_stay_held_until_release():
+    reserved = _ReservedPorts(2)
+    try:
+        assert len(set(reserved.ports)) == 2
+        other = _ReservedPorts(1)
+        try:
+            assert other.ports[0] not in reserved.ports
+        finally:
+            other.release()
+    finally:
+        reserved.release()
+
+
+def test_store_readiness_payload_rejects_filter_chain_errors():
+    assert _is_store_readiness_payload(
+        '{"status":"ready","store":"ready","clusters_ready":true}'
+    )
+    assert not _is_store_readiness_payload(
+        '{"type":"error","error":{"type":"authentication_error",'
+        '"code":"missing_state_owner",'
+        '"message":"trusted state owner assertion is required"}}'
     )
 
 
@@ -620,12 +908,13 @@ def _wait_for_store_ready(
 def praxis_proxy():
     """Start a Praxis proxy for the test session and tear it down after."""
     with tempfile.TemporaryDirectory() as db_dir:
-        port = _free_port()
-        readiness_port = _free_port()
+        reserved_ports = _ReservedPorts(2)
+        port, readiness_port = reserved_ports.ports
         db_path = os.path.join(db_dir, "conversations.db")
         config_path = _write_config(port, db_path)
         binary = _find_binary()
 
+        reserved_ports.release()
         proc = subprocess.Popen(
             [binary, "-c", config_path],
             stdout=subprocess.DEVNULL,
@@ -651,10 +940,11 @@ def praxis_proxy():
 def legacy_sqlite_record_clients():
     """Isolated SQLite store for tests that inject legacy database records."""
     with tempfile.TemporaryDirectory() as db_dir:
-        port = _free_port()
-        readiness_port = _free_port()
+        reserved_ports = _ReservedPorts(2)
+        port, readiness_port = reserved_ports.ports
         db_path = os.path.join(db_dir, "legacy.db")
         config_path = _write_config(port, db_path)
+        reserved_ports.release()
         proc = subprocess.Popen(
             [_find_binary(), "-c", config_path],
             stdout=subprocess.DEVNULL,
@@ -737,12 +1027,13 @@ def test_legacy_mcp_error_is_normalized_on_list_and_retrieve(legacy_sqlite_recor
 def classifier_missing_proxy():
     """Start Praxis with the Conversations dependency deliberately omitted."""
     with tempfile.TemporaryDirectory() as db_dir:
-        port = _free_port()
-        readiness_port = _free_port()
+        reserved_ports = _ReservedPorts(2)
+        port, readiness_port = reserved_ports.ports
         db_path = os.path.join(db_dir, "conversations.db")
         config_path = _write_config(port, db_path, include_operation_classifier=False)
         binary = _find_binary()
 
+        reserved_ports.release()
         proc = subprocess.Popen(
             [binary, "-c", config_path],
             stdout=subprocess.DEVNULL,
@@ -847,8 +1138,64 @@ def managed_state_client():
         os.unlink(config_path)
 
 
+@pytest.fixture(
+    params=DECIMAL_CREATED_AT_CASES,
+    ids=["integer", "integral_float", "fractional"],
+)
+def decimal_created_at_store(request):
+    """Start a scripted native backend and response-store proxy for one stamp."""
+    stamp, resp_id = request.param
+
+    class Backend(_DecimalCreatedAtResponsesBackend):
+        created_at_stamp = stamp
+        response_id = resp_id
+
+    backend = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Backend)
+    backend_thread = threading.Thread(target=backend.serve_forever, daemon=True)
+    backend_thread.start()
+
+    with tempfile.TemporaryDirectory() as db_dir:
+        reserved_ports = _ReservedPorts(2)
+        proxy_port, readiness_port = reserved_ports.ports
+        db_path = os.path.join(db_dir, "responses.db")
+        config_path = _write_chunked_response_config(
+            proxy_port, backend.server_port, db_path
+        )
+        binary = _find_binary()
+        reserved_ports.release()
+        proc = subprocess.Popen(
+            [binary, "-c", config_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_proxy_env(readiness_port),
+        )
+        try:
+            _wait_for_proxy(proxy_port, proc)
+            _wait_for_store_ready(readiness_port, proc)
+            client = OpenAI(
+                api_key="not-needed",
+                base_url=f"http://127.0.0.1:{proxy_port}/v1",
+                default_headers={OWNER_HEADER: _owner_assertion("alice")},
+                max_retries=0,
+                timeout=10.0,
+            )
+            yield client, stamp, resp_id
+        finally:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            os.unlink(config_path)
+            backend.shutdown()
+            backend.server_close()
+            backend_thread.join(timeout=5)
+
+
 @pytest.fixture
-def chunked_response_store():
+def chunked_response_store(request):
     """Start a composed response-store/Conversations proxy and chunked backend."""
     backend = http.server.ThreadingHTTPServer(
         ("127.0.0.1", 0), _ChunkedResponsesBackend
@@ -857,13 +1204,15 @@ def chunked_response_store():
     backend_thread.start()
 
     with tempfile.TemporaryDirectory() as db_dir:
-        proxy_port = _free_port()
-        readiness_port = _free_port()
+        reserved_ports = _ReservedPorts(2)
+        proxy_port, readiness_port = reserved_ports.ports
         db_path = os.path.join(db_dir, "responses.db")
         config_path = _write_chunked_response_config(
-            proxy_port, backend.server_port, db_path
+            proxy_port, backend.server_port, db_path,
+            work_stealing=getattr(request, "param", True),
         )
         binary = _find_binary()
+        reserved_ports.release()
         proc = subprocess.Popen(
             [binary, "-c", config_path],
             stdout=subprocess.DEVNULL,
@@ -895,6 +1244,18 @@ def chunked_response_store():
             backend_thread.join(timeout=5)
 
 
+def test_provider_owned_cancel_reaches_backend(chunked_response_store):
+    client, _, _ = chunked_response_store
+    response = client.responses.create(
+        model="gpt-4.1", input="hello", background=True, store=True
+    )
+    assert response.status == "queued"
+
+    cancelled = client.responses.cancel(response.id)
+    assert cancelled.id == response.id
+    assert cancelled.status == "cancelled"
+
+
 @pytest.fixture
 def chunked_response_client(chunked_response_store):
     """Return the SDK client from the composed response-store fixture."""
@@ -912,13 +1273,14 @@ def malformed_response_client():
     backend_thread.start()
 
     with tempfile.TemporaryDirectory() as db_dir:
-        proxy_port = _free_port()
-        readiness_port = _free_port()
+        reserved_ports = _ReservedPorts(2)
+        proxy_port, readiness_port = reserved_ports.ports
         db_path = os.path.join(db_dir, "append_back.db")
         config_path = _write_append_back_config(
             proxy_port, backend.server_port, db_path
         )
         binary = _find_binary()
+        reserved_ports.release()
         proc = subprocess.Popen(
             [binary, "-c", config_path],
             stdout=subprocess.DEVNULL,
@@ -966,11 +1328,12 @@ def tenant_praxis_proxy():
     """Start Praxis with deterministic test credentials mapped to tenants."""
     binary = _find_tenant_binary()
     with tempfile.TemporaryDirectory() as db_dir:
-        port = _free_port()
-        readiness_port = _free_port()
+        reserved_ports = _ReservedPorts(2)
+        port, readiness_port = reserved_ports.ports
         db_path = os.path.join(db_dir, "conversations.db")
         config_path = _write_tenant_config(port, db_path)
 
+        reserved_ports.release()
         proc = subprocess.Popen(
             [binary, "-c", config_path],
             stdout=subprocess.DEVNULL,
@@ -1178,9 +1541,11 @@ class TestOpenAIConversations:
                 proc.kill()
                 proc.wait()
 
+    @pytest.mark.parametrize("chunked_response_store", [True, False], indirect=True)
     def test_chunked_response_is_retrievable_with_composed_filters(
         self, chunked_response_client
     ):
+        """The response hook must finish the write on either runtime before returning."""
         response = chunked_response_client.responses.create(
             model="gpt-4.1",
             input="Hello",
@@ -1190,6 +1555,27 @@ class TestOpenAIConversations:
         retrieved = chunked_response_client.responses.retrieve(response.id)
         assert retrieved.id == response.id
         assert retrieved.status == "completed"
+        assert retrieved.output_text == "chunked"
+
+    def test_decimal_created_at_persists_and_retrieves_through_sdk(
+        self, decimal_created_at_store
+    ):
+        """Buffered store must persist finite JSON numbers in ``created_at`` (#2181)."""
+        client, stamp, response_id = decimal_created_at_store
+        response = client.responses.create(
+            model="gpt-4.1",
+            input="timestamp",
+            store=True,
+        )
+
+        assert response.status == "completed"
+        assert response.id == response_id
+        assert response.created_at == stamp
+
+        retrieved = client.responses.retrieve(response.id)
+        assert retrieved.id == response_id
+        assert retrieved.status == "completed"
+        assert retrieved.created_at == stamp
 
     @pytest.mark.skipif(
         DATABASE_URL.startswith("postgres"),
@@ -1278,6 +1664,97 @@ class TestOpenAIConversations:
 
         malformed_response_client.conversations.delete(conversation.id)
 
+    @staticmethod
+    def _set_stored_status(db_path, table, response_id, status):
+        """Overwrite the stored response object's status directly in SQLite.
+
+        Marks the record as a background response, which the OpenAI cancel
+        contract requires, alongside the requested status.
+        """
+        database = sqlite3.connect(db_path)
+        try:
+            row = database.execute(
+                f'SELECT response_object FROM "{table}" WHERE id = ?',
+                (response_id,),
+            ).fetchone()
+            assert row is not None, "the created response must be persisted"
+            stored = json.loads(row[0])
+            stored["background"] = True
+            stored["status"] = status
+            stored["_praxis_provenance"] = "gateway_managed"
+            database.execute(
+                f'UPDATE "{table}" SET response_object = ? WHERE id = ?',
+                (json.dumps(stored, separators=(",", ":")), response_id),
+            )
+            database.commit()
+        finally:
+            database.close()
+
+    @pytest.mark.skipif(
+        DATABASE_URL.startswith("postgres"),
+        reason="queued-status seeding rewrites the SQLite row directly",
+    )
+    def test_response_cancel_transitions_queued_to_cancelled(
+        self, chunked_response_store
+    ):
+        """Cancelling a queued response atomically transitions it."""
+        client, db_path, table = chunked_response_store
+        response = client.responses.create(model="gpt-4.1", input="Hello")
+        self._set_stored_status(db_path, table, response.id, "queued")
+
+        cancelled = client.responses.cancel(response.id)
+
+        assert cancelled.id == response.id
+        assert cancelled.status == "cancelled", (
+            "cancel must return the response object with status cancelled"
+        )
+        retrieved = client.responses.retrieve(response.id)
+        assert retrieved.status == "cancelled", (
+            "polling must observe the cancelled status"
+        )
+
+    @pytest.mark.skipif(
+        DATABASE_URL.startswith("postgres"),
+        reason="queued-status seeding rewrites the SQLite row directly",
+    )
+    def test_response_cancel_is_idempotent(self, chunked_response_store):
+        """Repeated cancellation returns the stored response unchanged."""
+        client, db_path, table = chunked_response_store
+        response = client.responses.create(model="gpt-4.1", input="Hello")
+        self._set_stored_status(db_path, table, response.id, "queued")
+
+        first = client.responses.cancel(response.id)
+        second = client.responses.cancel(response.id)
+
+        assert first.status == "cancelled"
+        assert second.status == "cancelled", (
+            "a second cancel must return the stored response, not an error"
+        )
+
+    def test_response_cancel_completed_returns_400(self, chunked_response_store):
+        """A terminal response can no longer be cancelled."""
+        client, _, _ = chunked_response_store
+        response = client.responses.create(model="gpt-4.1", input="Hello")
+        assert response.status == "completed"
+
+        with pytest.raises(BadRequestError) as exc_info:
+            client.responses.cancel(response.id)
+
+        assert exc_info.value.status_code == 400
+        message = exc_info.value.response.json()["error"]["message"]
+        assert "Cannot cancel a response with status of 'completed'" in message
+        retrieved = client.responses.retrieve(response.id)
+        assert retrieved.status == "completed", (
+            "a rejected cancel must not modify the stored response"
+        )
+
+    def test_response_cancel_unknown_id_returns_404(self, chunked_response_client):
+        """Cancelling a missing response is indistinguishable from no access."""
+        with pytest.raises(NotFoundError) as exc_info:
+            chunked_response_client.responses.cancel("resp_cancel_missing")
+
+        assert exc_info.value.status_code == 404
+
     def test_conversation_create_no_metadata(self, openai_client):
         conversation = openai_client.conversations.create()
 
@@ -1337,6 +1814,8 @@ class TestOpenAIConversations:
                 OWNER_HEADER: _owner_assertion("alice"),
                 "Connection": "Upgrade",
                 "Upgrade": "websocket",
+                "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+                "Sec-WebSocket-Version": "13",
             },
             timeout=10,
         )
@@ -1746,6 +2225,86 @@ class TestOpenAIConversations:
                 item.id,
                 conversation_id=conversation.id,
             )
+
+    def test_default_item_projection_keeps_required_keys(self, openai_client):
+        conversation = openai_client.conversations.create()
+        try:
+            created = openai_client.conversations.items.create(
+                conversation.id,
+                items=[
+                    {"type": "message", "role": "assistant", "content": "hello"},
+                    {
+                        "type": "code_interpreter_call",
+                        "id": "ci_fixture",
+                        "code": None,
+                        "status": "completed",
+                        "container_id": "cntr_fixture",
+                        "outputs": [{"type": "logs", "logs": "done"}],
+                    },
+                ],
+            )
+            listed = openai_client.conversations.items.list(conversation.id)
+            message = next(row for row in created.data if row.type == "message")
+            code = next(row for row in created.data if row.type == "code_interpreter_call")
+
+            for source_name, rows in (
+                ("create", created.data),
+                ("list", listed.data),
+            ):
+                source_message = next(row for row in rows if row.type == "message")
+                source_code = next(
+                    row for row in rows if row.type == "code_interpreter_call"
+                )
+                # exclude_unset keeps SDK defaults out so omitted wire keys fail.
+                message_json = source_message.model_dump(
+                    mode="json", exclude_unset=True
+                )
+                code_json = source_code.model_dump(mode="json", exclude_unset=True)
+                assert "logprobs" in message_json["content"][0], (
+                    f"{source_name} must keep the required logprobs key on the wire"
+                )
+                assert message_json["content"][0]["logprobs"] == [], (
+                    f"{source_name} must keep required empty logprobs"
+                )
+                assert "outputs" in code_json, (
+                    f"{source_name} must keep the required outputs key on the wire"
+                )
+                assert code_json["outputs"] is None, (
+                    f"{source_name} must keep required outputs as null when withheld"
+                )
+
+            retrieved_message = openai_client.conversations.items.retrieve(
+                message.id,
+                conversation_id=conversation.id,
+            )
+            retrieved_code = openai_client.conversations.items.retrieve(
+                code.id,
+                conversation_id=conversation.id,
+            )
+            retrieved_message_json = retrieved_message.model_dump(
+                mode="json", exclude_unset=True
+            )
+            retrieved_code_json = retrieved_code.model_dump(
+                mode="json", exclude_unset=True
+            )
+            assert "logprobs" in retrieved_message_json["content"][0]
+            assert retrieved_message_json["content"][0]["logprobs"] == []
+            assert "outputs" in retrieved_code_json
+            assert retrieved_code_json["outputs"] is None
+
+            included_code = openai_client.conversations.items.retrieve(
+                code.id,
+                conversation_id=conversation.id,
+                include=["code_interpreter_call.outputs"],
+            )
+            included_code_json = included_code.model_dump(
+                mode="json", exclude_unset=True
+            )
+            assert included_code_json["outputs"] == [
+                {"type": "logs", "logs": "done"}
+            ]
+        finally:
+            openai_client.conversations.delete(conversation.id)
 
     @pytest.mark.parametrize("initial_items", [True, False], ids=["create", "append"])
     @pytest.mark.parametrize("call_id", ["omitted", None, "call_preserved"])
@@ -2641,7 +3200,8 @@ def _run_conversation_proxy(tmp_path, translated, extra_request_filters=()):
     backend = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Backend)
     thread = threading.Thread(target=backend.serve_forever, daemon=True)
     thread.start()
-    port = _free_port()
+    reserved_ports = _ReservedPorts(2)
+    port, readiness_port = reserved_ports.ports
     conversations, store = _chunked_response_store_filters(
         str(tmp_path / "store.db"), port
     )
@@ -2702,7 +3262,7 @@ def _run_conversation_proxy(tmp_path, translated, extra_request_filters=()):
             }
         )
     )
-    readiness_port = _free_port()
+    reserved_ports.release()
     process = subprocess.Popen(
         [_find_binary(), "-c", str(config)],
         stdout=subprocess.DEVNULL,
@@ -3173,6 +3733,88 @@ def test_linked_output_after_a_later_call_block_stays_with_its_call(conversation
         assert input_items[4]["call_id"] == "call_second", "the second linked output must keep its call_id"
 
 
+def test_large_parallel_tool_call_history_translates_in_order(conversation_backend):
+    """A 1000-call parallel tool history must translate with every answer adjacent.
+
+    The calls are stored as one block of k adjacent function_call items and
+    the answers in reverse call order, so the translated lane must batch the
+    calls into a single assistant message and reorder all k tool answers
+    directly behind it in tool_calls order. This canonical parallel shape is
+    the worst case for the per-answer scan that used to run per translated
+    request, so it also covers the linear answer-pull planning end to end.
+    The native lane verifies passthrough only.
+    """
+    client, captured, _, translated = conversation_backend
+    k = 1000
+    # conversations.items.create accepts at most 20 items per request.
+    chunk = 20
+    call_items = [
+        {
+            "type": "function_call",
+            "call_id": f"call_{i}",
+            "name": "lookup",
+            "arguments": "{}",
+        }
+        for i in range(k)
+    ]
+    output_items = [
+        {
+            "type": "function_call_output",
+            "call_id": f"call_{i}",
+            "output": f"result_{i}",
+        }
+        for i in reversed(range(k))
+    ]
+    conversation = client.conversations.create()
+    for start in range(0, k, chunk):
+        client.conversations.items.create(
+            conversation.id, items=call_items[start:start + chunk]
+        )
+    for start in range(0, k, chunk):
+        client.conversations.items.create(
+            conversation.id, items=output_items[start:start + chunk]
+        )
+
+    response = client.responses.create(
+        model="test-model", conversation=conversation.id, input="final turn"
+    )
+    assert response.status == "completed", "a large tool history must not fail either lane"
+    assert len(captured) == 1, "the turn must reach the backend exactly once"
+    path, body = captured[0]
+    if translated:
+        assert path == "/v1/chat/completions", "translated lane must forward Chat Completions"
+        messages = body["messages"]
+        block_index = next(
+            i
+            for i, m in enumerate(messages)
+            if m.get("role") == "assistant" and m.get("tool_calls")
+        )
+        tool_calls = messages[block_index]["tool_calls"]
+        assert len(tool_calls) == k, "adjacent calls must batch into one assistant message"
+        assert [call["id"] for call in tool_calls] == [
+            f"call_{i}" for i in range(k)
+        ], "tool_calls must keep call order"
+        trailing = messages[block_index + 1 : block_index + 1 + k]
+        assert all(m.get("role") == "tool" for m in trailing), (
+            "nothing may sit between the block and its answers"
+        )
+        assert [m["tool_call_id"] for m in trailing] == [
+            f"call_{i}" for i in range(k)
+        ], "every answer must sit adjacent to its block in call order"
+        assert messages[block_index + 1 + k]["content"] == "final turn", (
+            "the turn input follows the repaired history"
+        )
+    else:
+        assert path == "/v1/responses", "native lane must forward Responses"
+        calls = [i for i in body["input"] if i.get("type") == "function_call"]
+        outputs = [
+            i for i in body["input"] if i.get("type") == "function_call_output"
+        ]
+        assert len(calls) == k and len(outputs) == k, (
+            "native passthrough must retain every stored item"
+        )
+
+
 def test_structured_mcp_failure_append_back(conversation_backend):
     """Failed native MCP items round-trip into stored conversation history."""
     client, _, output, translated = conversation_backend
@@ -3322,8 +3964,8 @@ def test_capturing_backend_records_both_request_framings(chunked):
 def ttl_proxy_client():
     """Start a proxy with short TTL for testing automatic purge (function-scoped to isolate)."""
     with tempfile.TemporaryDirectory() as db_dir:
-        port = _free_port()
-        readiness_port = _free_port()
+        reserved_ports = _ReservedPorts(2)
+        port, readiness_port = reserved_ports.ports
         db_path = os.path.join(db_dir, "ttl_test.db")
 
         # Build config with short TTL: 2s retention, 1s sweep interval
@@ -3358,6 +4000,7 @@ def ttl_proxy_client():
             json.dump(config, f)
 
         binary = _find_binary()
+        reserved_ports.release()
         proc = subprocess.Popen(
             [binary, "-c", config_path],
             stdout=subprocess.DEVNULL,
@@ -3420,15 +4063,19 @@ if __name__ == "__main__":
 @pytest.fixture(scope="module")
 def rate_limited_conversation_clients(request):
     with tempfile.TemporaryDirectory() as db_dir:
-        port, control_port, readiness_port = _free_port(), _free_port(), _free_port()
+        reserved_ports = _ReservedPorts(3)
+        port, control_port, readiness_port = reserved_ports.ports
         path = _write_config(port, os.path.join(db_dir, "rate_limited.db"))
         with open(path) as config_file:
             config = json.load(config_file)
         control_chain = json.loads(json.dumps(config["filter_chains"][0]))
         control_chain["name"] = "control"
-        config["filter_chains"][0]["filters"][-1]["rate_limit"] = {
-            "mode": "global", "rate": getattr(request, "param", 0.000001), "burst": 1,
-        }
+        rate_limit = {"mode": "global", "rate": getattr(request, "param", 0.000001), "burst": 1}
+        # The recovery test uses explicit Core scope. The contract matrix
+        # exercises older configurations that omit it.
+        if hasattr(request, "param"):
+            rate_limit["scope"] = "local"
+        config["filter_chains"][0]["filters"][-1]["rate_limit"] = rate_limit
         config["filter_chains"].append(control_chain)
         config["listeners"].append({
             "name": "control", "address": f"127.0.0.1:{control_port}",
@@ -3436,6 +4083,7 @@ def rate_limited_conversation_clients(request):
         })
         with open(path, "w") as config_file:
             json.dump(config, config_file)
+        reserved_ports.release()
         proc = subprocess.Popen(
             [_find_binary(), "-c", path], stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, text=True, env=_proxy_env(readiness_port),

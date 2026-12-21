@@ -12,10 +12,11 @@ use serde_json::{Value, json};
 
 use super::{super::budget::SimpleBudget, collect_output_items};
 #[cfg(feature = "openai-mcp-tools")]
-use crate::openai::responses::mcp_admission::ConnectorToolPolicy;
+use crate::mcp_core::admission::ConnectorToolPolicy;
 #[cfg(feature = "openai-mcp-tools")]
 use crate::openai::responses::state::DeferredMcpConnector;
 use crate::{
+    RecordAiMetadata as _,
     openai::responses::state::{
         DispatchFailure, FileSearchAssignment, McpApprovalState, ResponsesState, SynthesisKind,
     },
@@ -650,8 +651,8 @@ async fn budgeted_loop_rejects_compact_without_earlier_handler() {
     );
 }
 
-#[test]
-fn budgeted_buffered_output_rejects_before_json_parse() {
+#[tokio::test]
+async fn budgeted_buffered_output_rejects_before_json_parse() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -664,10 +665,10 @@ fn budgeted_buffered_output_rejects_before_json_parse() {
         }))
         .unwrap(),
     ));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 502));
     assert_eq!(ctx.filter_results["openai_agentic_loop"].get("action"), Some("done"));
-    assert_eq!(ctx.get_metadata("responses.skip_persist"), Some("true"));
+    assert_eq!(ctx.filter_metadata.get("responses.skip_persist"), Some("true"));
 }
 
 #[test]
@@ -695,17 +696,17 @@ fn streaming_round_boundary_overflow_emits_terminal_sse_error() {
         "a committed stream cannot be rejected; the terminal error rides the stream"
     );
     assert_eq!(
-        ctx.get_metadata("responses.stream_error_code"),
+        ctx.filter_metadata.get("responses.stream_error_code"),
         Some("server_error"),
         "stream exhaustion must be reported as a server_error"
     );
     assert_eq!(
-        ctx.get_metadata("responses.stream_error_message"),
+        ctx.filter_metadata.get("responses.stream_error_message"),
         Some("The request exceeds a processing limit set by the platform administrator."),
         "the terminal error must use the sanitized client-facing message"
     );
     assert_eq!(
-        ctx.get_metadata("responses.skip_persist"),
+        ctx.filter_metadata.get("responses.skip_persist"),
         Some("true"),
         "an exhausted stream must not persist a successful response"
     );
@@ -739,12 +740,12 @@ fn buffered_round_boundary_overflow_rejects_with_json_502() {
         "buffered round exhaustion must reject with HTTP 502"
     );
     assert_eq!(
-        ctx.get_metadata("responses.stream_error_code"),
+        ctx.filter_metadata.get("responses.stream_error_code"),
         None,
         "a buffered rejection must not set streaming error metadata"
     );
     assert_eq!(
-        ctx.get_metadata("responses.skip_persist"),
+        ctx.filter_metadata.get("responses.skip_persist"),
         Some("true"),
         "an exhausted buffered response must not be persisted as successful"
     );
@@ -794,8 +795,8 @@ fn preparse_filter_reserves_against_existing_responses_state() {
     assert!(!policy.reserve_body_projection(&mut ctx, raw, 0));
 }
 
-#[test]
-fn budgeted_typed_model_output_preserves_response() {
+#[tokio::test]
+async fn budgeted_typed_model_output_preserves_response() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -811,7 +812,7 @@ fn budgeted_typed_model_output_preserves_response() {
         }))
         .unwrap(),
     ));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(ctx.filter_results["openai_agentic_loop"].get("action"), Some("done"));
     let response: Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
@@ -819,8 +820,8 @@ fn budgeted_typed_model_output_preserves_response() {
     assert_eq!(response["output"][1]["result"], "YQ==");
 }
 
-#[test]
-fn budgeted_plain_buffered_response_succeeds() {
+#[tokio::test]
+async fn budgeted_plain_buffered_response_succeeds() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -830,15 +831,15 @@ fn budgeted_plain_buffered_response_succeeds() {
     let mut body = Some(Bytes::from(serde_json::to_vec(&json!({
         "object":"response", "status":"completed", "output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]
     })).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(ctx.filter_results["openai_agentic_loop"].get("action"), Some("done"));
     let response: Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
     assert_eq!(response["output"][0]["content"][0]["text"], "hello");
 }
 
-#[test]
-fn budgeted_reasoning_and_refusal_response_succeeds() {
+#[tokio::test]
+async fn budgeted_reasoning_and_refusal_response_succeeds() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -855,7 +856,7 @@ fn budgeted_reasoning_and_refusal_response_succeeds() {
         .unwrap(),
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "reasoning and refusal are valid plain output"
@@ -1033,13 +1034,13 @@ async fn streamed_mcp_approval_completion_restores_reentry_response_template() {
     );
 }
 
-#[test]
-fn passthrough_without_state_on_response_body() {
+#[tokio::test]
+async fn passthrough_without_state_on_response_body() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert!(
         ctx.filter_results.is_empty(),
@@ -1087,7 +1088,7 @@ async fn on_request_allows_typed_streaming_with_logical_stream() {
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
     ctx.set_subrequest_response_mode(SubRequestResponseMode::Streaming);
-    ctx.set_metadata("responses.logical_stream", "true");
+    ctx.record_ai_metadata("responses.logical_stream", "true");
 
     let action = filter.on_request(&mut ctx).await.unwrap();
 
@@ -1097,7 +1098,7 @@ async fn on_request_allows_typed_streaming_with_logical_stream() {
     );
     // The marker is consumed so a stale "true" cannot satisfy a later IRR step
     // whose own filters did not re-publish it.
-    assert_eq!(ctx.get_metadata("responses.logical_stream"), Some("false"));
+    assert_eq!(ctx.filter_metadata.get("responses.logical_stream"), Some("false"));
 }
 
 #[tokio::test]
@@ -1138,7 +1139,7 @@ async fn selected_adapter_accepts_deferred_streaming_with_logical_stream() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
-    ctx.set_metadata("responses.logical_stream", "true");
+    ctx.record_ai_metadata("responses.logical_stream", "true");
 
     assert!(matches!(
         filter.on_request(&mut ctx).await.unwrap(),
@@ -1150,7 +1151,7 @@ async fn selected_adapter_accepts_deferred_streaming_with_logical_stream() {
         super::enforce_agentic_stream_guard(&mut ctx).is_none(),
         "an armed logical stream should satisfy the deferred guard"
     );
-    assert_eq!(ctx.get_metadata("responses.logical_stream"), Some("false"));
+    assert_eq!(ctx.filter_metadata.get("responses.logical_stream"), Some("false"));
 }
 
 // -----------------------------------------------------------------------------
@@ -1467,8 +1468,8 @@ async fn streaming_request_preserves_state() {
     );
 }
 
-#[test]
-fn incomplete_stream_does_not_dispatch_accumulated_tool_call() {
+#[tokio::test]
+async fn incomplete_stream_does_not_dispatch_accumulated_tool_call() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -1493,10 +1494,10 @@ fn incomplete_stream_does_not_dispatch_accumulated_tool_call() {
             "content": [{"type": "output_text", "text": "partial"}]
         }]
     });
-    ctx.set_metadata("responses.stream_completion", "terminal");
+    ctx.record_ai_metadata("responses.stream_completion", "terminal");
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "a terminal incomplete stream must yield Continue so the committed SSE stream is forwarded"
@@ -1521,8 +1522,8 @@ fn incomplete_stream_does_not_dispatch_accumulated_tool_call() {
     );
 }
 
-#[test]
-fn failed_stream_does_not_dispatch_accumulated_tool_call() {
+#[tokio::test]
+async fn failed_stream_does_not_dispatch_accumulated_tool_call() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -1546,10 +1547,10 @@ fn failed_stream_does_not_dispatch_accumulated_tool_call() {
             "content": [{"type": "output_text", "text": "before failure"}]
         }]
     });
-    ctx.set_metadata("responses.stream_completion", "terminal");
+    ctx.record_ai_metadata("responses.stream_completion", "terminal");
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "a terminal failed stream must yield Continue so the committed SSE stream is forwarded"
@@ -1566,8 +1567,8 @@ fn failed_stream_does_not_dispatch_accumulated_tool_call() {
     );
 }
 
-#[test]
-fn streamed_web_search_call_is_available_to_dispatch_filter() {
+#[tokio::test]
+async fn streamed_web_search_call_is_available_to_dispatch_filter() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -1588,10 +1589,10 @@ fn streamed_web_search_call_is_available_to_dispatch_filter() {
             "action": {"type": "search", "query": "Praxis"}
         }]
     });
-    ctx.set_metadata("responses.stream_completion", "terminal");
+    ctx.record_ai_metadata("responses.stream_completion", "terminal");
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "a streamed web_search_call round must yield Continue while it loops for dispatch"
@@ -1614,8 +1615,8 @@ fn streamed_web_search_call_is_available_to_dispatch_filter() {
     );
 }
 
-#[test]
-fn multiple_streamed_client_function_calls_end_done() {
+#[tokio::test]
+async fn multiple_streamed_client_function_calls_end_done() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -1629,10 +1630,10 @@ fn multiple_streamed_client_function_calls_end_done() {
         {"type": "function_call", "call_id": "call_1", "name": "first", "status": "completed"},
         {"type": "function_call", "call_id": "call_2", "name": "second", "status": "completed"}
     ]});
-    ctx.set_metadata("responses.stream_completion", "terminal");
+    ctx.record_ai_metadata("responses.stream_completion", "terminal");
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "a streamed round of client calls completes like any other stream"
@@ -1645,12 +1646,12 @@ fn multiple_streamed_client_function_calls_end_done() {
         ctx.extensions.get::<ResponsesState>().unwrap().tool_calls.len() == 2,
         "both client calls must remain visible for the client to execute"
     );
-    assert_eq!(ctx.get_metadata("responses.stream_error_code"), None);
+    assert_eq!(ctx.filter_metadata.get("responses.stream_error_code"), None);
 }
 
 #[cfg(feature = "openai-mcp-tools")]
-#[test]
-fn mixed_streamed_function_call_ownership_fails_before_dispatch() {
+#[tokio::test]
+async fn mixed_streamed_function_call_ownership_fails_before_dispatch() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -1668,11 +1669,11 @@ fn mixed_streamed_function_call_ownership_fails_before_dispatch() {
         {"type": "function_call", "call_id": "call_1", "name": "server__lookup", "status": "completed"},
         {"type": "function_call", "call_id": "call_2", "name": "client", "status": "completed"}
     ]});
-    ctx.set_metadata("responses.stream_completion", "terminal");
+    ctx.record_ai_metadata("responses.stream_completion", "terminal");
     ctx.extensions.insert(state);
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(
         matches!(action, FilterAction::Continue),
@@ -1683,11 +1684,14 @@ fn mixed_streamed_function_call_ownership_fails_before_dispatch() {
         body.is_none(),
         "a streamed SSE error must not serialize JSON onto the committed stream"
     );
-    assert_eq!(ctx.get_metadata("responses.stream_error_code"), Some("server_error"));
+    assert_eq!(
+        ctx.filter_metadata.get("responses.stream_error_code"),
+        Some("server_error")
+    );
 }
 
-#[test]
-fn streaming_iteration_limit_ends_with_sse_error() {
+#[tokio::test]
+async fn streaming_iteration_limit_ends_with_sse_error() {
     let yaml: serde_yaml::Value = serde_yaml::from_str("max_infer_iters: 1").unwrap();
     let filter = super::AgenticLoopFilter::from_config(&yaml).unwrap();
     let req = make_request(Method::POST, "/v1/responses");
@@ -1708,17 +1712,17 @@ fn streaming_iteration_limit_ends_with_sse_error() {
         {"type": "function_call", "call_id": "call_limit", "name": "server__lookup", "status": "completed"},
         {"type": "tool_search_call", "id": "tsc_limit", "status": "completed"}
     ]});
-    ctx.set_metadata("responses.stream_completion", "terminal");
+    ctx.record_ai_metadata("responses.stream_completion", "terminal");
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "an exhausted streamed loop must yield Continue after selecting the terminal SSE error"
     );
     assert_action(&ctx, "done");
     assert_eq!(
-        ctx.get_metadata("responses.stream_error_code"),
+        ctx.filter_metadata.get("responses.stream_error_code"),
         Some("server_error"),
         "an exhausted committed stream must end with an SSE error"
     );
@@ -1740,8 +1744,8 @@ fn streaming_iteration_limit_ends_with_sse_error() {
 // on_response_body: No Tool Calls → Done
 // -----------------------------------------------------------------------------
 
-#[test]
-fn no_tool_calls_sets_done() {
+#[tokio::test]
+async fn no_tool_calls_sets_done() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -1749,13 +1753,13 @@ fn no_tool_calls_sets_done() {
     let state = make_state_with_tool_calls(vec![]);
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_action(&ctx, "done");
 }
 
-#[test]
-fn state_survives_done_path() {
+#[tokio::test]
+async fn state_survives_done_path() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -1763,7 +1767,7 @@ fn state_survives_done_path() {
     let state = make_state_with_tool_calls(vec![]);
     ctx.extensions.insert(state);
 
-    drop(filter.on_response_body(&mut ctx, &mut None, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut None, true).await.unwrap());
 
     let state = ctx.extensions.get::<ResponsesState>();
     assert!(
@@ -1772,8 +1776,8 @@ fn state_survives_done_path() {
     );
 }
 
-#[test]
-fn buffered_terminal_rewrite_clears_stale_representation_headers() {
+#[tokio::test]
+async fn buffered_terminal_rewrite_clears_stale_representation_headers() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut response = crate::test_utils::make_response();
@@ -1797,7 +1801,7 @@ fn buffered_terminal_rewrite_clears_stale_representation_headers() {
     });
     let mut body = Some(Bytes::from(response_body.to_string()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(
         matches!(action, FilterAction::Continue),
@@ -1823,8 +1827,8 @@ fn buffered_terminal_rewrite_clears_stale_representation_headers() {
     }
 }
 
-#[test]
-fn buffered_parse_failure_preserves_body_and_representation_headers() {
+#[tokio::test]
+async fn buffered_parse_failure_preserves_body_and_representation_headers() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut response = crate::test_utils::make_response();
@@ -1843,7 +1847,7 @@ fn buffered_parse_failure_preserves_body_and_representation_headers() {
     let original = Bytes::from_static(b"opaque upstream bytes");
     let mut body = Some(original.clone());
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(
         matches!(action, FilterAction::Continue),
@@ -1870,8 +1874,8 @@ fn buffered_parse_failure_preserves_body_and_representation_headers() {
     }
 }
 
-#[test]
-fn non_end_of_stream_passes_through() {
+#[tokio::test]
+async fn non_end_of_stream_passes_through() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -1883,7 +1887,7 @@ fn non_end_of_stream_passes_through() {
     })]);
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, false).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert!(
         ctx.filter_results.is_empty(),
@@ -1896,8 +1900,8 @@ fn non_end_of_stream_passes_through() {
 // -----------------------------------------------------------------------------
 
 #[cfg(feature = "openai-mcp-tools")]
-#[test]
-fn tool_calls_set_loop() {
+#[tokio::test]
+async fn tool_calls_set_loop() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -1905,7 +1909,7 @@ fn tool_calls_set_loop() {
     let state = make_state_with_mcp_tool_calls(vec![mcp_tool_call("call_1")]);
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_action(&ctx, "loop");
 
@@ -1914,8 +1918,8 @@ fn tool_calls_set_loop() {
 }
 
 #[cfg(feature = "openai-mcp-tools")]
-#[test]
-fn any_dispatchable_call_type_sets_loop() {
+#[tokio::test]
+async fn any_dispatchable_call_type_sets_loop() {
     // An MCP `function_call`, a hosted `web_search_call`, and a hosted
     // `file_search_call` each resolve to a local dispatcher, so any one of them
     // must signal `loop`. Client (non-MCP) `function_call`s are covered by the
@@ -1945,13 +1949,13 @@ fn any_dispatchable_call_type_sets_loop() {
         let mut ctx = make_filter_context(&req);
         ctx.extensions.insert(state);
 
-        drop(filter.on_response_body(&mut ctx, &mut None, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut None, true).await.unwrap());
         assert_action(&ctx, "loop");
     }
 }
 
-#[test]
-fn completed_file_search_call_sets_done() {
+#[tokio::test]
+async fn completed_file_search_call_sets_done() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -1965,7 +1969,7 @@ fn completed_file_search_call_sets_done() {
     });
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_action(&ctx, "done");
@@ -1977,8 +1981,8 @@ fn completed_file_search_call_sets_done() {
 // -----------------------------------------------------------------------------
 
 #[cfg(feature = "openai-mcp-tools")]
-#[test]
-fn default_config_has_max_infer_iters_ten() {
+#[tokio::test]
+async fn default_config_has_max_infer_iters_ten() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -1987,7 +1991,7 @@ fn default_config_has_max_infer_iters_ten() {
     state.iteration = 9;
     ctx.extensions.insert(state);
 
-    drop(filter.on_response_body(&mut ctx, &mut None, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut None, true).await.unwrap());
     assert_action(&ctx, "loop");
 
     let mut state = ctx.extensions.remove::<ResponsesState>().unwrap();
@@ -1995,7 +1999,7 @@ fn default_config_has_max_infer_iters_ten() {
     state.response_object["output"] = json!([mcp_tool_call("call_2")]);
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(
         matches!(&action, FilterAction::Reject(r) if r.status == 508),
         "iteration 10 at default limit should produce 508 rejection"
@@ -2007,8 +2011,8 @@ fn default_config_has_max_infer_iters_ten() {
 // -----------------------------------------------------------------------------
 
 #[cfg(feature = "openai-mcp-tools")]
-#[test]
-fn max_infer_iters_one_allows_exactly_one_loop() {
+#[tokio::test]
+async fn max_infer_iters_one_allows_exactly_one_loop() {
     let yaml: serde_yaml::Value = serde_yaml::from_str("max_infer_iters: 1").unwrap();
     let filter = super::AgenticLoopFilter::from_config(&yaml).unwrap();
     let req = make_request(Method::POST, "/v1/responses");
@@ -2017,7 +2021,7 @@ fn max_infer_iters_one_allows_exactly_one_loop() {
     let state = make_state_with_mcp_tool_calls(vec![mcp_tool_call("call_1")]);
     ctx.extensions.insert(state);
 
-    drop(filter.on_response_body(&mut ctx, &mut None, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut None, true).await.unwrap());
     assert_action(&ctx, "loop");
 
     let mut state = ctx.extensions.remove::<ResponsesState>().unwrap();
@@ -2026,7 +2030,7 @@ fn max_infer_iters_one_allows_exactly_one_loop() {
     state.response_object["output"] = json!([mcp_tool_call("call_2")]);
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(
         matches!(&action, FilterAction::Reject(r) if r.status == 508),
         "second round at iteration limit should produce 508 rejection"
@@ -2034,8 +2038,8 @@ fn max_infer_iters_one_allows_exactly_one_loop() {
 }
 
 #[cfg(feature = "openai-mcp-tools")]
-#[test]
-fn iteration_limit_returns_508_error() {
+#[tokio::test]
+async fn iteration_limit_returns_508_error() {
     let yaml: serde_yaml::Value = serde_yaml::from_str("max_infer_iters: 2").unwrap();
     let filter = super::AgenticLoopFilter::from_config(&yaml).unwrap();
     let req = make_request(Method::POST, "/v1/responses");
@@ -2045,7 +2049,7 @@ fn iteration_limit_returns_508_error() {
     state.iteration = 2;
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(
         matches!(&action, FilterAction::Reject(r) if r.status == 508),
         "iteration limit should produce a 508 rejection"
@@ -2061,8 +2065,8 @@ fn iteration_limit_returns_508_error() {
 // on_response_body: Multiple Function Calls
 // -----------------------------------------------------------------------------
 
-#[test]
-fn multiple_client_function_calls_are_preserved() {
+#[tokio::test]
+async fn multiple_client_function_calls_are_preserved() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2094,7 +2098,7 @@ fn multiple_client_function_calls_are_preserved() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(&action, FilterAction::Continue),
         "multiple client function calls should be returned without rejection"
@@ -2106,8 +2110,8 @@ fn multiple_client_function_calls_are_preserved() {
 }
 
 #[cfg(feature = "openai-mcp-tools")]
-#[test]
-fn mixed_buffered_function_call_ownership_returns_upstream_error() {
+#[tokio::test]
+async fn mixed_buffered_function_call_ownership_returns_upstream_error() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2128,7 +2132,7 @@ fn mixed_buffered_function_call_ownership_returns_upstream_error() {
     });
     let mut body = Some(Bytes::from(response.to_string()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     let FilterAction::Reject(rejection) = action else {
         panic!("mixed ownership must fail before server-side dispatch");
@@ -2141,8 +2145,8 @@ fn mixed_buffered_function_call_ownership_returns_upstream_error() {
 }
 
 #[cfg(feature = "openai-mcp-tools")]
-#[test]
-fn mixed_buffered_custom_and_mcp_calls_return_upstream_error() {
+#[tokio::test]
+async fn mixed_buffered_custom_and_mcp_calls_return_upstream_error() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2163,7 +2167,7 @@ fn mixed_buffered_custom_and_mcp_calls_return_upstream_error() {
     });
     let mut body = Some(Bytes::from(response.to_string()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     let FilterAction::Reject(rejection) = action else {
         panic!("mixed custom/MCP ownership must fail before server-side dispatch");
@@ -2260,8 +2264,8 @@ fn hosted_tool_search_alone_is_not_mixed_ownership() {
     );
 }
 
-#[test]
-fn mixed_ownership_incomplete_response_is_preserved() {
+#[tokio::test]
+async fn mixed_ownership_incomplete_response_is_preserved() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2283,11 +2287,11 @@ fn mixed_ownership_incomplete_response_is_preserved() {
     });
     let mut body = Some(Bytes::from(response.to_string()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_action(&ctx, "done");
-    assert_eq!(ctx.get_metadata("responses.status"), Some("incomplete"));
+    assert_eq!(ctx.filter_metadata.get("responses.status"), Some("incomplete"));
     let returned: Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
     assert_eq!(returned["status"], "incomplete");
     assert_eq!(returned["incomplete_details"]["reason"], "max_output_tokens");
@@ -2297,8 +2301,8 @@ fn mixed_ownership_incomplete_response_is_preserved() {
 // on_response_body: Reasoning Items
 // -----------------------------------------------------------------------------
 
-#[test]
-fn reasoning_items_preserved_in_messages() {
+#[tokio::test]
+async fn reasoning_items_preserved_in_messages() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2327,7 +2331,7 @@ fn reasoning_items_preserved_in_messages() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "single function call with reasoning should continue"
@@ -2365,8 +2369,8 @@ fn reasoning_items_preserved_in_messages() {
 // on_response_body: Finish Reason Length
 // -----------------------------------------------------------------------------
 
-#[test]
-fn finish_reason_length_exits_as_incomplete() {
+#[tokio::test]
+async fn finish_reason_length_exits_as_incomplete() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2382,10 +2386,10 @@ fn finish_reason_length_exits_as_incomplete() {
     });
     ctx.extensions.insert(state);
 
-    drop(filter.on_response_body(&mut ctx, &mut None, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut None, true).await.unwrap());
     assert_action(&ctx, "done");
 
-    let status = ctx.get_metadata("responses.status");
+    let status = ctx.filter_metadata.get("responses.status");
     assert_eq!(
         status,
         Some("incomplete"),
@@ -2393,8 +2397,8 @@ fn finish_reason_length_exits_as_incomplete() {
     );
 }
 
-#[test]
-fn finish_reason_length_passes_body_unchanged() {
+#[tokio::test]
+async fn finish_reason_length_passes_body_unchanged() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2419,14 +2423,14 @@ fn finish_reason_length_passes_body_unchanged() {
     let original_bytes = serde_json::to_vec(&response_body).unwrap();
     let mut body = Some(Bytes::from(original_bytes.clone()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "model-owned incomplete should continue, not reject"
     );
     assert_action(&ctx, "done");
 
-    let status = ctx.get_metadata("responses.status");
+    let status = ctx.filter_metadata.get("responses.status");
     assert_eq!(
         status,
         Some("incomplete"),
@@ -2439,8 +2443,8 @@ fn finish_reason_length_passes_body_unchanged() {
 // -----------------------------------------------------------------------------
 
 #[cfg(feature = "openai-mcp-tools")]
-#[test]
-fn iteration_incremented_on_loop() {
+#[tokio::test]
+async fn iteration_incremented_on_loop() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2448,7 +2452,7 @@ fn iteration_incremented_on_loop() {
     let state = make_state_with_mcp_tool_calls(vec![mcp_tool_call("call_1")]);
     ctx.extensions.insert(state);
 
-    drop(filter.on_response_body(&mut ctx, &mut None, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut None, true).await.unwrap());
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.iteration, 1, "iteration should increment from 0 to 1");
@@ -2458,8 +2462,8 @@ fn iteration_incremented_on_loop() {
 // on_response_body: Filter Results Schema
 // -----------------------------------------------------------------------------
 
-#[test]
-fn filter_results_schema_for_irr_consumers() {
+#[tokio::test]
+async fn filter_results_schema_for_irr_consumers() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2471,7 +2475,7 @@ fn filter_results_schema_for_irr_consumers() {
     })]);
     ctx.extensions.insert(state);
 
-    drop(filter.on_response_body(&mut ctx, &mut None, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut None, true).await.unwrap());
 
     let results = ctx
         .filter_results
@@ -2515,8 +2519,8 @@ fn buffered_output_moves_into_canonical_owner_without_copying_payload() {
     );
 }
 
-#[test]
-fn extracts_tool_calls_from_non_streaming_body() {
+#[tokio::test]
+async fn extracts_tool_calls_from_non_streaming_body() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2540,7 +2544,7 @@ fn extracts_tool_calls_from_non_streaming_body() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
     // The call is extracted regardless of ownership; being client-owned it ends
     // the loop as `done` rather than looping (issue #1046 §3.4).
     assert_action(&ctx, "done");
@@ -2554,8 +2558,8 @@ fn extracts_tool_calls_from_non_streaming_body() {
     );
 }
 
-#[test]
-fn appends_function_calls_to_messages() {
+#[tokio::test]
+async fn appends_function_calls_to_messages() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2579,7 +2583,7 @@ fn appends_function_calls_to_messages() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.messages.len(), 2, "original input + function_call");
@@ -2591,8 +2595,8 @@ fn appends_function_calls_to_messages() {
     );
 }
 
-#[test]
-fn appends_provider_compaction_to_replay_state() {
+#[tokio::test]
+async fn appends_provider_compaction_to_replay_state() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2609,7 +2613,7 @@ fn appends_provider_compaction_to_replay_state() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.messages[1]["type"], "compaction");
@@ -2620,8 +2624,8 @@ fn appends_provider_compaction_to_replay_state() {
     );
 }
 
-#[test]
-fn skips_extraction_when_body_is_none() {
+#[tokio::test]
+async fn skips_extraction_when_body_is_none() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2629,7 +2633,7 @@ fn skips_extraction_when_body_is_none() {
     let state = make_state_with_tool_calls(vec![]);
     ctx.extensions.insert(state);
 
-    drop(filter.on_response_body(&mut ctx, &mut None, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut None, true).await.unwrap());
     assert_action(&ctx, "done");
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
@@ -2637,8 +2641,8 @@ fn skips_extraction_when_body_is_none() {
     assert_eq!(state.messages.len(), 1, "only the original normalized input");
 }
 
-#[test]
-fn ignores_non_completed_function_calls() {
+#[tokio::test]
+async fn ignores_non_completed_function_calls() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2666,15 +2670,15 @@ fn ignores_non_completed_function_calls() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
     assert_action(&ctx, "done");
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert!(state.tool_calls.is_empty(), "non-completed calls should be ignored");
 }
 
-#[test]
-fn stores_response_object_from_body() {
+#[tokio::test]
+async fn stores_response_object_from_body() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2690,15 +2694,15 @@ fn stores_response_object_from_body() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.response_object["id"], "resp_1");
     assert_eq!(state.response_object["status"], "completed");
 }
 
-#[test]
-fn parse_failure_clears_stale_state() {
+#[tokio::test]
+async fn parse_failure_clears_stale_state() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2713,7 +2717,7 @@ fn parse_failure_clears_stale_state() {
 
     let invalid: &[u8] = b"not valid json";
     let mut body = Some(Bytes::from(invalid));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert!(
@@ -2729,8 +2733,8 @@ fn parse_failure_clears_stale_state() {
 // -----------------------------------------------------------------------------
 
 #[cfg(feature = "openai-mcp-tools")]
-#[test]
-fn accumulates_usage_across_rounds() {
+#[tokio::test]
+async fn accumulates_usage_across_rounds() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2753,7 +2757,7 @@ fn accumulates_usage_across_rounds() {
         "usage": {"input_tokens": 100, "output_tokens": 50}
     });
     let mut body1 = Some(Bytes::from(serde_json::to_vec(&round1).unwrap()));
-    drop(filter.on_response_body(&mut ctx, &mut body1, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, true).await.unwrap());
     assert_action(&ctx, "loop");
 
     let mut state = ctx.extensions.remove::<ResponsesState>().unwrap();
@@ -2771,7 +2775,7 @@ fn accumulates_usage_across_rounds() {
         "usage": {"input_tokens": 200, "output_tokens": 75}
     });
     let mut body2 = Some(Bytes::from(serde_json::to_vec(&round2).unwrap()));
-    drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
     assert_action(&ctx, "done");
 
     let terminal: Value = serde_json::from_slice(body2.as_ref().unwrap()).unwrap();
@@ -2826,8 +2830,8 @@ fn example_config_agentic_loop_parses() {
 // on_response_body: web_search_call Extraction
 // -----------------------------------------------------------------------------
 
-#[test]
-fn web_search_call_extracted_to_web_search_calls_not_tool_calls() {
+#[tokio::test]
+async fn web_search_call_extracted_to_web_search_calls_not_tool_calls() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2849,7 +2853,7 @@ fn web_search_call_extracted_to_web_search_calls_not_tool_calls() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert!(
@@ -2864,8 +2868,8 @@ fn web_search_call_extracted_to_web_search_calls_not_tool_calls() {
     assert_eq!(state.selected_web_search_calls()[0]["id"], "ws_1");
 }
 
-#[test]
-fn web_search_call_triggers_loop() {
+#[tokio::test]
+async fn web_search_call_triggers_loop() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2878,13 +2882,13 @@ fn web_search_call_triggers_loop() {
     }]});
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_action(&ctx, "loop");
 }
 
-#[test]
-fn web_search_call_alone_increments_iteration() {
+#[tokio::test]
+async fn web_search_call_alone_increments_iteration() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2897,14 +2901,14 @@ fn web_search_call_alone_increments_iteration() {
     }]});
     ctx.extensions.insert(state);
 
-    drop(filter.on_response_body(&mut ctx, &mut None, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut None, true).await.unwrap());
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.iteration, 1, "iteration should increment from 0 to 1");
 }
 
-#[test]
-fn mixed_client_function_and_web_search_calls_fail_before_dispatch() {
+#[tokio::test]
+async fn mixed_client_function_and_web_search_calls_fail_before_dispatch() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2934,15 +2938,15 @@ fn mixed_client_function_and_web_search_calls_fail_before_dispatch() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(&action, FilterAction::Reject(rejection) if rejection.status == 502),
         "mixed client/server ownership must fail before web-search side effects"
     );
 }
 
-#[test]
-fn mixed_client_function_and_tool_search_calls_fail_before_dispatch() {
+#[tokio::test]
+async fn mixed_client_function_and_tool_search_calls_fail_before_dispatch() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2971,15 +2975,15 @@ fn mixed_client_function_and_tool_search_calls_fail_before_dispatch() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(&action, FilterAction::Reject(rejection) if rejection.status == 502),
         "mixed client function_call and hosted tool_search_call must fail before deferred discovery"
     );
 }
 
-#[test]
-fn mixed_client_function_and_pending_file_search_fail_before_dispatch() {
+#[tokio::test]
+async fn mixed_client_function_and_pending_file_search_fail_before_dispatch() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -2996,15 +3000,15 @@ fn mixed_client_function_and_pending_file_search_fail_before_dispatch() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(&action, FilterAction::Reject(rejection) if rejection.status == 502),
         "mixed client/file-search ownership must fail before local side effects"
     );
 }
 
-#[test]
-fn web_search_call_subject_to_iteration_limit() {
+#[tokio::test]
+async fn web_search_call_subject_to_iteration_limit() {
     let yaml: serde_yaml::Value = serde_yaml::from_str("max_infer_iters: 2").unwrap();
     let filter = super::AgenticLoopFilter::from_config(&yaml).unwrap();
     let req = make_request(Method::POST, "/v1/responses");
@@ -3019,7 +3023,7 @@ fn web_search_call_subject_to_iteration_limit() {
     state.iteration = 2;
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(
         matches!(&action, FilterAction::Reject(r) if r.status == 508),
         "web_search_call at iteration limit should produce 508 rejection"
@@ -3052,8 +3056,8 @@ async fn web_search_calls_cleared_on_prepare() {
     );
 }
 
-#[test]
-fn web_search_call_excluded_from_messages_but_persisted() {
+#[tokio::test]
+async fn web_search_call_excluded_from_messages_but_persisted() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -3075,7 +3079,7 @@ fn web_search_call_excluded_from_messages_but_persisted() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
 
@@ -3117,8 +3121,8 @@ fn web_search_call_excluded_from_messages_but_persisted() {
 }
 
 #[cfg(feature = "openai-mcp-tools")]
-#[test]
-fn tool_search_call_queued_for_deferred_discovery() {
+#[tokio::test]
+async fn tool_search_call_queued_for_deferred_discovery() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -3140,7 +3144,7 @@ fn tool_search_call_queued_for_deferred_discovery() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "tool_search_call should continue so dispatch can loop"
@@ -3165,8 +3169,8 @@ fn tool_search_call_queued_for_deferred_discovery() {
     );
 }
 
-#[test]
-fn client_executed_tool_search_call_is_returned_without_deferred_discovery() {
+#[tokio::test]
+async fn client_executed_tool_search_call_is_returned_without_deferred_discovery() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -3188,7 +3192,7 @@ fn client_executed_tool_search_call_is_returned_without_deferred_discovery() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "a client-owned search must not reject the round"
@@ -3225,8 +3229,8 @@ fn client_executed_tool_search_call_is_returned_without_deferred_discovery() {
     );
 }
 
-#[test]
-fn hosted_tool_search_does_not_loop_when_max_tool_calls_is_exhausted() {
+#[tokio::test]
+async fn hosted_tool_search_does_not_loop_when_max_tool_calls_is_exhausted() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -3248,7 +3252,7 @@ fn hosted_tool_search_does_not_loop_when_max_tool_calls_is_exhausted() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_action(&ctx, "done");
 
@@ -3268,8 +3272,8 @@ fn hosted_tool_search_does_not_loop_when_max_tool_calls_is_exhausted() {
     );
 }
 
-#[test]
-fn incomplete_tool_search_call_is_not_queued_for_deferred_discovery() {
+#[tokio::test]
+async fn incomplete_tool_search_call_is_not_queued_for_deferred_discovery() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -3290,7 +3294,7 @@ fn incomplete_tool_search_call_is_not_queued_for_deferred_discovery() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "an in-progress search must not reject the round"
@@ -3313,8 +3317,8 @@ fn incomplete_tool_search_call_is_not_queued_for_deferred_discovery() {
 }
 
 #[cfg(feature = "openai-mcp-tools")]
-#[test]
-fn streamed_tool_search_call_is_queued_for_deferred_discovery() {
+#[tokio::test]
+async fn streamed_tool_search_call_is_queued_for_deferred_discovery() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -3335,10 +3339,10 @@ fn streamed_tool_search_call_is_queued_for_deferred_discovery() {
             "status": "completed"
         }]
     });
-    ctx.set_metadata("responses.stream_completion", "terminal");
+    ctx.record_ai_metadata("responses.stream_completion", "terminal");
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "a streamed tool_search_call round must yield Continue while it loops for discovery"
@@ -3348,7 +3352,7 @@ fn streamed_tool_search_call_is_queued_for_deferred_discovery() {
     assert_eq!(
         state.tool_search_calls.len(),
         1,
-        "streamed tool_search_call must be visible to openai_mcp_dispatch"
+        "streamed tool_search_call must be visible to openai_mcp_connector"
     );
     assert!(
         !state
@@ -3360,8 +3364,8 @@ fn streamed_tool_search_call_is_queued_for_deferred_discovery() {
     );
 }
 
-#[test]
-fn streamed_client_executed_tool_search_call_is_returned_without_deferred_discovery() {
+#[tokio::test]
+async fn streamed_client_executed_tool_search_call_is_returned_without_deferred_discovery() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -3382,10 +3386,10 @@ fn streamed_client_executed_tool_search_call_is_returned_without_deferred_discov
             "execution": "client"
         }]
     });
-    ctx.set_metadata("responses.stream_completion", "terminal");
+    ctx.record_ai_metadata("responses.stream_completion", "terminal");
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_action(&ctx, "done");
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
@@ -3416,8 +3420,8 @@ fn streamed_client_executed_tool_search_call_is_returned_without_deferred_discov
     );
 }
 
-#[test]
-fn streamed_incomplete_tool_search_call_is_not_queued() {
+#[tokio::test]
+async fn streamed_incomplete_tool_search_call_is_not_queued() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -3437,10 +3441,10 @@ fn streamed_incomplete_tool_search_call_is_not_queued() {
             "status": "incomplete"
         }]
     });
-    ctx.set_metadata("responses.stream_completion", "terminal");
+    ctx.record_ai_metadata("responses.stream_completion", "terminal");
     ctx.extensions.insert(state);
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_action(&ctx, "done");
     assert!(
@@ -3453,8 +3457,8 @@ fn streamed_incomplete_tool_search_call_is_not_queued() {
     );
 }
 
-#[test]
-fn web_search_call_does_not_count_as_function_call_for_limit() {
+#[tokio::test]
+async fn web_search_call_does_not_count_as_function_call_for_limit() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -3482,7 +3486,7 @@ fn web_search_call_does_not_count_as_function_call_for_limit() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "multiple web_search_calls should not trigger the one-function-call limit"
@@ -3494,8 +3498,8 @@ fn web_search_call_does_not_count_as_function_call_for_limit() {
     assert!(state.tool_calls.is_empty());
 }
 
-#[test]
-fn status_less_function_call_is_collected() {
+#[tokio::test]
+async fn status_less_function_call_is_collected() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -3519,7 +3523,7 @@ fn status_less_function_call_is_collected() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     let results = ctx.filter_results.get("openai_agentic_loop").unwrap();
@@ -3536,8 +3540,8 @@ fn status_less_function_call_is_collected() {
     );
 }
 
-#[test]
-fn status_null_function_call_is_collected() {
+#[tokio::test]
+async fn status_null_function_call_is_collected() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -3562,7 +3566,7 @@ fn status_null_function_call_is_collected() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     let results = ctx.filter_results.get("openai_agentic_loop").unwrap();
@@ -3579,8 +3583,8 @@ fn status_null_function_call_is_collected() {
     );
 }
 
-#[test]
-fn malformed_function_call_status_is_ignored() {
+#[tokio::test]
+async fn malformed_function_call_status_is_ignored() {
     let malformed_statuses = vec![
         json!(123),
         json!({}),
@@ -3614,7 +3618,7 @@ fn malformed_function_call_status_is_ignored() {
         });
         let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
         let state = ctx.extensions.get::<ResponsesState>().unwrap();
         assert!(
@@ -3634,8 +3638,8 @@ fn malformed_function_call_status_is_ignored() {
 /// ordering while each dispatcher's target is recorded against the correct
 /// absolute index. Proves model output ordering survives all three dispatchers.
 #[cfg(feature = "openai-mcp-tools")]
-#[test]
-fn model_output_ordering_survives_all_three_dispatchers() {
+#[tokio::test]
+async fn model_output_ordering_survives_all_three_dispatchers() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -3672,7 +3676,7 @@ fn model_output_ordering_survives_all_three_dispatchers() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "a round with dispatchable calls continues into request re-entry"
@@ -3805,8 +3809,8 @@ fn appends_streamed_provider_compaction_to_replay_state() {
 /// id-less output item before accumulation, so the public response never ships an
 /// item without an id. A private `function_call(name=file_search)` that arrives
 /// without an id keeps a durable identity derived from its `call_id`.
-#[test]
-fn owner_assigns_ids_to_id_less_output_items() {
+#[tokio::test]
+async fn owner_assigns_ids_to_id_less_output_items() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
@@ -3839,7 +3843,7 @@ fn owner_assigns_ids_to_id_less_output_items() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
 
-    let _action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let _action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
 
     assert_eq!(state.accumulated_output.len(), 3);
@@ -3972,7 +3976,7 @@ async fn dispatch_failure_streaming_emits_sse_error_frame() {
     );
     assert_eq!(ctx.filter_results["openai_agentic_loop"].get("action"), Some("done"));
     assert_eq!(
-        ctx.get_metadata("responses.skip_persist"),
+        ctx.filter_metadata.get("responses.skip_persist"),
         Some("true"),
         "the failed streamed round must not be persisted"
     );
@@ -4000,7 +4004,7 @@ async fn dispatch_failure_before_stream_commit_preserves_http_error_status() {
     assert_eq!(response.status, 502);
     let body: Value = serde_json::from_slice(response.body.as_ref().unwrap()).unwrap();
     assert_eq!(body["error"]["message"], "vector store search failed");
-    assert_eq!(ctx.get_metadata("responses.skip_persist"), Some("true"));
+    assert_eq!(ctx.filter_metadata.get("responses.skip_persist"), Some("true"));
 }
 
 /// A locally-detected security-context failure preempts a generic dispatch failure:
@@ -4078,7 +4082,7 @@ fn pending_deferred_connector() -> DeferredMcpConnector {
 #[cfg(feature = "openai-mcp-tools")]
 #[test]
 fn denied_mcp_call_is_dispatchable_and_server_owned() {
-    use crate::openai::responses::mcp_admission::{
+    use crate::mcp_core::admission::{
         McpAdmissionDecisions, McpAdmissionMode, McpAdmissionPolicy, McpDenyReason, McpToolVerdict,
     };
 

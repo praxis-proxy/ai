@@ -23,14 +23,14 @@ http = { workspace = true }
 praxis-filter = { workspace = true }
 prost-types = { workspace = true }
 prost = { workspace = true }
-prost-wkt-types = { workspace = true }
+prost-wkt-types = { workspace = true, features = ["vendored-protox"] }
 tonic-prost = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sync_wrapper = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
@@ -46,3 +46,4 @@ tonic-prost-build = { workspace = true }
 [dev-dependencies]
 praxis-core = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+tracing-subscriber = { workspace = true }

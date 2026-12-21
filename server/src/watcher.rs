@@ -151,12 +151,35 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: &WatcherParams) {
     }
 }
 
+/// Read and parse the candidate configuration.
+fn read_candidate(config_path: &PathBuf) -> Option<Config> {
+    let content = match std::fs::read_to_string(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            error!(
+                path = %config_path.display(),
+                error = %e,
+                "failed to read config file for reload"
+            );
+            return None;
+        },
+    };
+
+    match Config::from_yaml(&content) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            error!(
+                path = %config_path.display(),
+                error = %e,
+                "config reload failed: invalid config"
+            );
+            None
+        },
+    }
+}
+
 /// Read the config file, parse it, and attempt a reload.
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "orchestration function"
-)]
+#[expect(clippy::too_many_arguments, reason = "orchestration function")]
 fn handle_reload(
     config_path: &PathBuf,
     current_config: &mut Config,
@@ -169,28 +192,8 @@ fn handle_reload(
     store_reload: &crate::StoreReloadHandle,
     health_slot: &crate::SharedHealthRegistry,
 ) {
-    let content = match std::fs::read_to_string(config_path) {
-        Ok(c) => c,
-        Err(e) => {
-            error!(
-                path = %config_path.display(),
-                error = %e,
-                "failed to read config file for reload"
-            );
-            return;
-        },
-    };
-
-    let new_config = match Config::from_yaml(&content) {
-        Ok(c) => c,
-        Err(e) => {
-            error!(
-                path = %config_path.display(),
-                error = %e,
-                "config reload failed: invalid config"
-            );
-            return;
-        },
+    let Some(new_config) = read_candidate(config_path) else {
+        return;
     };
 
     match reload_pipelines(
@@ -349,6 +352,83 @@ mod tests {
         shutdown.cancel();
         let result = handle.join();
         assert!(result.is_ok(), "watcher thread should exit cleanly on cancel");
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[tokio::test]
+    async fn reload_enables_endpoint_picker_without_work_stealing() {
+        const STARTUP: &str = r#"
+runtime:
+  work_stealing: false
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: static_response
+        status: 200
+"#;
+        const ENABLES_ENDPOINT_PICKER: &str = r#"
+runtime:
+  work_stealing: false
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: ext_proc
+        target: "http://127.0.0.1:50051"
+        endpoint_picker_protocol: true
+        processing_mode:
+          request_body_mode: full_duplex_streamed
+          response_header_mode: send
+          response_body_mode: full_duplex_streamed
+      - filter: static_response
+        status: 200
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("praxis.yaml");
+        std::fs::write(&config_path, ENABLES_ENDPOINT_PICKER).unwrap();
+
+        let startup = Config::from_yaml(STARTUP).unwrap();
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let kv_stores = praxis_core::kv::KvStoreRegistry::new();
+        let pipelines = crate::pipelines::resolve_pipelines(
+            &startup,
+            &registry,
+            &Arc::new(std::collections::HashMap::new()),
+            &kv_stores,
+            &empty_inflight_registry(),
+            &client,
+        )
+        .unwrap();
+        let old_ptr = Arc::as_ptr(&pipelines.get("web").unwrap().load());
+        let mut current_config = startup.clone();
+
+        handle_reload(
+            &config_path,
+            &mut current_config,
+            &registry,
+            &pipelines,
+            &Arc::new(Mutex::new(CancellationToken::new())),
+            &kv_stores,
+            &empty_inflight_registry(),
+            &client,
+            &crate::StoreReloadHandle::default(),
+            &crate::SharedHealthRegistry::default(),
+        );
+
+        assert_ne!(
+            Arc::as_ptr(&pipelines.get("web").unwrap().load()),
+            old_ptr,
+            "reload should install the endpoint picker pipeline"
+        );
+        assert_eq!(current_config.filter_chains[0].filters[0].filter_type, "ext_proc");
     }
 
     #[test]

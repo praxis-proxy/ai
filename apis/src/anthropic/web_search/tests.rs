@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    CalloutCredentials,
+    CalloutCredentials, RecordAiMetadata as _,
     callout_identity::CalloutIdentity,
     test_utils::{make_filter_context, make_request, make_response},
     web_search::config::MAX_SEARCH_QUERY_BYTES,
@@ -273,6 +273,35 @@ async fn streaming_request_is_accepted_and_selects_streaming_transport() {
     );
 }
 
+#[tokio::test]
+async fn initial_request_over_max_body_bytes_is_rejected_before_processing() {
+    let filter = test_filter_with_max_body_bytes(1024);
+    let request = make_request(Method::POST, "/v1/messages");
+    let mut ctx = make_filter_context(&request);
+    let mut body = Some(Bytes::from(
+        json!({
+            "model": "test",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "x".repeat(4096)}]
+        })
+        .to_string(),
+    ));
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+    let FilterAction::Reject(rejection) = action else {
+        panic!("an oversized initial request must be rejected, got {action:?}");
+    };
+    assert_eq!(rejection.status, 413);
+    assert!(
+        rejection
+            .body
+            .as_ref()
+            .is_some_and(|body| { String::from_utf8_lossy(body).contains("invalid_request_error") }),
+        "the rejection must use the Anthropic invalid-request envelope"
+    );
+}
+
 #[test]
 fn always_declares_streaming_capability() {
     // The transport is chosen per request, so the filter always advertises the
@@ -290,7 +319,10 @@ fn always_uses_incremental_response_body() {
     // non-streaming request instead selects the buffered subrequest transport per
     // request, which accumulates each round's response.
     let filter = test_filter();
-    assert_eq!(filter.response_body_access(), BodyAccess::ReadWrite);
+    assert_eq!(
+        filter.response_body_access(),
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
+    );
     assert!(
         matches!(filter.response_body_mode(), BodyMode::Stream),
         "the response body must be delivered incrementally"
@@ -358,7 +390,7 @@ async fn sole_web_search_tool_use_signals_loop() {
         "tool_use",
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(result_action(&ctx).as_deref(), Some("loop"));
@@ -377,7 +409,7 @@ async fn vllm_end_turn_web_search_signals_loop() {
         br#"{"id":"chatcmpl-8594675bd3b17d40","type":"message","role":"assistant","content":[{"type":"tool_use","id":"chatcmpl-tool-8cb8901f3f024ffe","name":"WebSearch","input":{"query":"potato"}}],"model":"RedHatAI/Qwen3-Coder-Next-NVFP4","stop_reason":"end_turn","usage":{"input_tokens":293,"output_tokens":23}}"#,
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(result_action(&ctx).as_deref(), Some("loop"));
@@ -404,7 +436,7 @@ async fn non_success_web_search_message_signals_done_unchanged() {
     );
     let mut body = Some(original.clone());
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(result_action(&ctx).as_deref(), Some("done"));
@@ -425,7 +457,7 @@ async fn managed_query_at_utf8_byte_limit_signals_loop() {
         "tool_use",
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(result_action(&ctx).as_deref(), Some("loop"));
@@ -444,7 +476,7 @@ async fn escaped_managed_query_signals_loop_with_decoded_text() {
         "tool_use",
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(result_action(&ctx).as_deref(), Some("loop"));
@@ -468,7 +500,7 @@ async fn managed_query_over_utf8_byte_limit_is_rejected() {
         "tool_use",
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     let FilterAction::Reject(rejection) = action else {
         panic!("expected rejection");
@@ -493,7 +525,7 @@ async fn client_owned_and_mixed_tools_signal_done() {
         let original = message_response(content, "tool_use");
         let mut body = Some(original.clone());
 
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         assert!(matches!(action, FilterAction::Continue));
         assert_eq!(result_action(&ctx).as_deref(), Some("done"));
@@ -511,7 +543,7 @@ async fn managed_call_without_query_is_rejected() {
         "tool_use",
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     let FilterAction::Reject(rejection) = action else {
         panic!("expected rejection");
@@ -530,7 +562,7 @@ async fn managed_call_with_empty_id_is_rejected() {
         "tool_use",
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     let FilterAction::Reject(rejection) = action else {
         panic!("expected rejection");
@@ -548,7 +580,7 @@ async fn managed_call_with_whitespace_only_query_is_rejected() {
         "tool_use",
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     let FilterAction::Reject(rejection) = action else {
         panic!("expected rejection");
@@ -564,7 +596,7 @@ async fn final_text_signals_done_without_mutating_body() {
     let original = message_response(json!([{"type":"text","text":"Potatoes grow underground."}]), "end_turn");
     let mut body = Some(original.clone());
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(result_action(&ctx).as_deref(), Some("done"));
@@ -579,7 +611,7 @@ async fn non_message_error_body_signals_done() {
     let original = Bytes::from_static(br#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#);
     let mut body = Some(original.clone());
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(result_action(&ctx).as_deref(), Some("done"));
@@ -610,7 +642,7 @@ async fn buffered_response_over_max_body_bytes_is_rejected() {
         "the response must exceed max_body_bytes"
     );
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     let FilterAction::Reject(rejection) = action else {
         panic!("an oversized buffered response must be rejected, got {action:?}");
@@ -641,9 +673,9 @@ async fn buffered_response_rejected_from_recorded_raw_size_after_translation_shr
         body.as_ref().unwrap().len() < 1024,
         "the observed (translated) body must be under max_body_bytes",
     );
-    ctx.set_metadata(RESPONSE_RAW_BYTES_KEY, "8192");
+    ctx.record_ai_metadata(RESPONSE_RAW_BYTES_KEY, "8192");
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     let FilterAction::Reject(rejection) = action else {
         panic!("an oversized raw round must be rejected despite the shrunk body, got {action:?}");
@@ -668,7 +700,7 @@ async fn buffered_response_rejected_when_translation_expands_body_over_limit() {
     let request = make_request(Method::POST, "/v1/messages");
     let mut ctx = initialized_context(&request).await;
     // The raw upstream round was small; only the translated body is oversized.
-    ctx.set_metadata(RESPONSE_RAW_BYTES_KEY, "512");
+    ctx.record_ai_metadata(RESPONSE_RAW_BYTES_KEY, "512");
     let mut body = Some(message_response(
         json!([{"type":"text","text":"x".repeat(4096)}]),
         "end_turn",
@@ -678,7 +710,7 @@ async fn buffered_response_rejected_when_translation_expands_body_over_limit() {
         "the observed (expanded) body must exceed max_body_bytes",
     );
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     let FilterAction::Reject(rejection) = action else {
         panic!("an expanded oversized body must be rejected despite the small raw size, got {action:?}");
@@ -700,7 +732,7 @@ async fn non_end_of_stream_is_noop() {
     let mut ctx = initialized_context(&request).await;
     let mut body = Some(message_response(json!([]), "end_turn"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert!(ctx.filter_results.is_empty());
@@ -768,6 +800,43 @@ async fn pending_search_executes_and_appends_tool_result() {
             .to_ascii_lowercase()
             .contains("x-api-key: test-key")
     );
+}
+
+#[test]
+fn reentry_normalizes_tool_choice_without_dropping_parallel_setting() {
+    let cases = [
+        (
+            json!({"type":"tool","name":"WebSearch","disable_parallel_tool_use":true}),
+            json!({"type":"auto","disable_parallel_tool_use":true}),
+        ),
+        (
+            json!({"type":"auto","disable_parallel_tool_use":true}),
+            json!({"type":"auto","disable_parallel_tool_use":true}),
+        ),
+        (
+            json!({"type":"any","disable_parallel_tool_use":false}),
+            json!({"type":"auto","disable_parallel_tool_use":false}),
+        ),
+        (json!("any"), json!({"type":"auto"})),
+        (Value::Null, json!({"type":"auto"})),
+    ];
+
+    for (tool_choice, expected) in cases {
+        let mut rebuilt = base_request();
+        rebuilt["tool_choice"] = tool_choice;
+
+        for _ in 0..2 {
+            append_search_turns(
+                &mut rebuilt,
+                assistant_content("potato"),
+                pending_search("potato"),
+                &SearchOutcome::Results(Vec::new()),
+            )
+            .unwrap();
+
+            assert_eq!(rebuilt["tool_choice"], expected);
+        }
+    }
 }
 
 #[tokio::test]
@@ -905,14 +974,14 @@ async fn run_response_header<'a>(filter: &dyn HttpFilter, ctx: &mut HttpFilterCo
 }
 
 /// Feed one response chunk and return the forwarded client-visible bytes.
-fn feed_chunk(
+async fn feed_chunk(
     filter: &dyn HttpFilter,
     ctx: &mut HttpFilterContext<'_>,
     chunk: Bytes,
     end_of_stream: bool,
 ) -> Option<Bytes> {
     let mut body = Some(chunk);
-    let action = filter.on_response_body(ctx, &mut body, end_of_stream).unwrap();
+    let action = filter.on_response_body(ctx, &mut body, end_of_stream).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "streaming forwarding continues the pipeline"
@@ -920,8 +989,8 @@ fn feed_chunk(
     body
 }
 
-#[test]
-fn streaming_forwards_message_start_and_suppresses_search_before_end_of_stream() {
+#[tokio::test]
+async fn streaming_forwards_message_start_and_suppresses_search_before_end_of_stream() {
     let filter = test_filter();
     let request = make_request(Method::POST, "/v1/messages");
     let mut ctx = streaming_response_context(&request);
@@ -929,7 +998,7 @@ fn streaming_forwards_message_start_and_suppresses_search_before_end_of_stream()
     let mut chunk = sse_message_start("msg_1").to_vec();
     chunk.extend_from_slice(&sse_web_search_block(0, "toolu_ws", "potato"));
 
-    let forwarded = feed_chunk(&*filter, &mut ctx, Bytes::from(chunk), false);
+    let forwarded = feed_chunk(&*filter, &mut ctx, Bytes::from(chunk), false).await;
 
     let forwarded = String::from_utf8(forwarded.expect("message_start reaches the client").to_vec()).unwrap();
     assert!(
@@ -950,24 +1019,25 @@ fn streaming_forwards_message_start_and_suppresses_search_before_end_of_stream()
     );
 }
 
-#[test]
-fn streaming_text_answer_emits_terminal_and_signals_done() {
+#[tokio::test]
+async fn streaming_text_answer_emits_terminal_and_signals_done() {
     let filter = test_filter();
     let request = make_request(Method::POST, "/v1/messages");
     let mut ctx = streaming_response_context(&request);
 
-    feed_chunk(&*filter, &mut ctx, sse_message_start("msg_1"), false);
+    feed_chunk(&*filter, &mut ctx, sse_message_start("msg_1"), false).await;
     let mid = feed_chunk(
         &*filter,
         &mut ctx,
         sse_text_block(0, "Potatoes grow underground."),
         false,
-    );
+    )
+    .await;
     // The round's `message_delta` is captured pre-terminal; only `message_stop`
     // arrives at end_of_stream, so a plain echo could not carry the terminal
     // `message_delta` the client-visible lifecycle requires.
-    feed_chunk(&*filter, &mut ctx, sse_message_delta("end_turn", 7), false);
-    let terminal = feed_chunk(&*filter, &mut ctx, sse_message_stop(), true);
+    feed_chunk(&*filter, &mut ctx, sse_message_delta("end_turn", 7), false).await;
+    let terminal = feed_chunk(&*filter, &mut ctx, sse_message_stop(), true).await;
 
     let mid = String::from_utf8(mid.expect("text is forwarded incrementally").to_vec()).unwrap();
     assert!(
@@ -994,15 +1064,15 @@ fn streaming_text_answer_emits_terminal_and_signals_done() {
     );
 }
 
-#[test]
-fn streaming_managed_web_search_suppresses_block_and_signals_loop() {
+#[tokio::test]
+async fn streaming_managed_web_search_suppresses_block_and_signals_loop() {
     let filter = test_filter();
     let request = make_request(Method::POST, "/v1/messages");
     let mut ctx = streaming_response_context(&request);
 
-    feed_chunk(&*filter, &mut ctx, sse_message_start("msg_1"), false);
-    let suppressed = feed_chunk(&*filter, &mut ctx, sse_web_search_block(0, "toolu_ws", "potato"), false);
-    let terminal = feed_chunk(&*filter, &mut ctx, sse_terminal("tool_use", 5), true);
+    feed_chunk(&*filter, &mut ctx, sse_message_start("msg_1"), false).await;
+    let suppressed = feed_chunk(&*filter, &mut ctx, sse_web_search_block(0, "toolu_ws", "potato"), false).await;
+    let terminal = feed_chunk(&*filter, &mut ctx, sse_terminal("tool_use", 5), true).await;
 
     assert!(
         suppressed.is_none(),
@@ -1016,19 +1086,19 @@ fn streaming_managed_web_search_suppresses_block_and_signals_loop() {
     );
 }
 
-#[test]
-fn streaming_fails_closed_on_malformed_frame() {
+#[tokio::test]
+async fn streaming_fails_closed_on_malformed_frame() {
     let filter = test_filter();
     let request = make_request(Method::POST, "/v1/messages");
     let mut ctx = streaming_response_context(&request);
 
-    feed_chunk(&*filter, &mut ctx, sse_message_start("msg_1"), false);
+    feed_chunk(&*filter, &mut ctx, sse_message_start("msg_1"), false).await;
     // A `content_block_start` without an index is malformed.
     let malformed = sse_event(
         "content_block_start",
         &json!({"type": "content_block_start", "content_block": {"type": "text"}}),
     );
-    let out = feed_chunk(&*filter, &mut ctx, malformed, false);
+    let out = feed_chunk(&*filter, &mut ctx, malformed, false).await;
 
     let out = String::from_utf8(out.expect("a terminal error event is emitted").to_vec()).unwrap();
     assert!(
@@ -1046,7 +1116,7 @@ fn streaming_fails_closed_on_malformed_frame() {
     );
 
     // No raw bytes leak after the failure.
-    let after = feed_chunk(&*filter, &mut ctx, sse_text_block(0, "late"), true);
+    let after = feed_chunk(&*filter, &mut ctx, sse_text_block(0, "late"), true).await;
     assert!(after.is_none(), "no bytes are forwarded after the stream fails closed");
 }
 
@@ -1061,7 +1131,7 @@ async fn streaming_passes_through_non_success_upstream() {
     let original = Bytes::from_static(br#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#);
 
     let mut body = Some(original.clone());
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
@@ -1110,7 +1180,7 @@ async fn streaming_declines_content_encoded_response() {
     let original = Bytes::from_static(&[0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]);
 
     let mut body = Some(original.clone());
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
@@ -1137,7 +1207,7 @@ async fn streaming_fails_closed_on_later_round_non_success() {
 
     let mut ok = make_response();
     run_response_header(&*filter, &mut ctx, &mut ok).await;
-    let started = feed_chunk(&*filter, &mut ctx, sse_message_start("msg_1"), false);
+    let started = feed_chunk(&*filter, &mut ctx, sse_message_start("msg_1"), false).await;
     assert!(
         String::from_utf8(started.expect("message_start reaches the client").to_vec())
             .unwrap()
@@ -1150,7 +1220,7 @@ async fn streaming_fails_closed_on_later_round_non_success() {
     run_response_header(&*filter, &mut ctx, &mut response).await;
     let raw = Bytes::from_static(br#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#);
 
-    let out = feed_chunk(&*filter, &mut ctx, raw, true);
+    let out = feed_chunk(&*filter, &mut ctx, raw, true).await;
 
     let out = String::from_utf8(out.expect("a terminal error event is emitted").to_vec()).unwrap();
     assert!(
@@ -1183,7 +1253,7 @@ async fn streaming_fails_closed_on_later_round_content_encoded() {
 
     let mut ok = make_response();
     run_response_header(&*filter, &mut ctx, &mut ok).await;
-    feed_chunk(&*filter, &mut ctx, sse_message_start("msg_1"), false);
+    feed_chunk(&*filter, &mut ctx, sse_message_start("msg_1"), false).await;
 
     let mut response = make_response();
     response
@@ -1192,7 +1262,7 @@ async fn streaming_fails_closed_on_later_round_content_encoded() {
     run_response_header(&*filter, &mut ctx, &mut response).await;
     let compressed = Bytes::from_static(&[0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]);
 
-    let out = feed_chunk(&*filter, &mut ctx, compressed, true);
+    let out = feed_chunk(&*filter, &mut ctx, compressed, true).await;
 
     let out = String::from_utf8(out.expect("a terminal error event is emitted").to_vec()).unwrap();
     assert!(
@@ -1295,7 +1365,7 @@ async fn buffered_round_classifies_from_status_ignoring_marker() {
     let mut body = Some(Bytes::from_static(
         br#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#,
     ));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
@@ -1364,8 +1434,8 @@ fn handle_stream_termination_emits_terminal_error_and_signals_done() {
     );
 }
 
-#[test]
-fn buffered_round_still_classifies() {
+#[tokio::test]
+async fn buffered_round_still_classifies() {
     // A non-streaming (buffered) round keeps the buffered classify behavior: mode
     // stays Buffered, and a full JSON body is classified at end_of_stream.
     let filter = test_filter();
@@ -1377,7 +1447,7 @@ fn buffered_round_still_classifies() {
     );
     let mut body = Some(original.clone());
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
@@ -1388,16 +1458,16 @@ fn buffered_round_still_classifies() {
     assert_eq!(body, Some(original), "the buffered body is classified, not rewritten");
 }
 
-#[test]
-fn streaming_reassembles_fragmented_message_start() {
+#[tokio::test]
+async fn streaming_reassembles_fragmented_message_start() {
     let filter = test_filter();
     let request = make_request(Method::POST, "/v1/messages");
     let mut ctx = streaming_response_context(&request);
     let full = sse_message_start("msg_frag");
     let split = full.len() / 2;
 
-    let first = feed_chunk(&*filter, &mut ctx, full.slice(..split), false);
-    let second = feed_chunk(&*filter, &mut ctx, full.slice(split..), false);
+    let first = feed_chunk(&*filter, &mut ctx, full.slice(..split), false).await;
+    let second = feed_chunk(&*filter, &mut ctx, full.slice(split..), false).await;
 
     assert!(first.is_none(), "an incomplete event is buffered, not forwarded");
     let second = String::from_utf8(second.expect("the completed event is forwarded").to_vec()).unwrap();
@@ -1411,23 +1481,23 @@ fn streaming_reassembles_fragmented_message_start() {
     );
 }
 
-#[test]
-fn streaming_forwards_multiline_data_delta() {
+#[tokio::test]
+async fn streaming_forwards_multiline_data_delta() {
     let filter = test_filter();
     let request = make_request(Method::POST, "/v1/messages");
     let mut ctx = streaming_response_context(&request);
 
-    feed_chunk(&*filter, &mut ctx, sse_message_start("msg_1"), false);
+    feed_chunk(&*filter, &mut ctx, sse_message_start("msg_1"), false).await;
     let start = Bytes::from(
         "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
     );
-    feed_chunk(&*filter, &mut ctx, start, false);
+    feed_chunk(&*filter, &mut ctx, start, false).await;
     // SSE-spec multiline `data:` lines join with a newline; the resulting JSON
     // is still a valid content_block_delta and must be forwarded, not dropped.
     let multiline = Bytes::from(
         "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\ndata: \"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
     );
-    let forwarded = feed_chunk(&*filter, &mut ctx, multiline, false);
+    let forwarded = feed_chunk(&*filter, &mut ctx, multiline, false).await;
     let forwarded = String::from_utf8(forwarded.expect("multiline delta reaches the client").to_vec()).unwrap();
     assert!(
         forwarded.contains("event: content_block_delta"),
@@ -1447,20 +1517,20 @@ fn streaming_forwards_multiline_data_delta() {
     );
 }
 
-#[test]
-fn streaming_remaps_text_index_after_suppressed_search() {
+#[tokio::test]
+async fn streaming_remaps_text_index_after_suppressed_search() {
     let filter = test_filter();
     let request = make_request(Method::POST, "/v1/messages");
     let mut ctx = streaming_response_context(&request);
 
-    feed_chunk(&*filter, &mut ctx, sse_message_start("msg_1"), false);
-    let suppressed = feed_chunk(&*filter, &mut ctx, sse_web_search_block(0, "toolu_ws", "potato"), false);
+    feed_chunk(&*filter, &mut ctx, sse_message_start("msg_1"), false).await;
+    let suppressed = feed_chunk(&*filter, &mut ctx, sse_web_search_block(0, "toolu_ws", "potato"), false).await;
     assert!(
         suppressed.is_none(),
         "the managed WebSearch tool_use block is fully suppressed"
     );
 
-    let forwarded = feed_chunk(&*filter, &mut ctx, sse_text_block(1, "Searching..."), false);
+    let forwarded = feed_chunk(&*filter, &mut ctx, sse_text_block(1, "Searching..."), false).await;
     let forwarded = String::from_utf8(forwarded.expect("text after search is forwarded").to_vec()).unwrap();
     assert!(
         forwarded.contains("event: content_block_start"),

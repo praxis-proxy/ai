@@ -11,13 +11,21 @@
 pub(crate) mod api_client;
 pub(crate) mod chat_completions;
 pub(crate) mod conversations;
-#[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
+pub(crate) mod decisions;
+#[cfg(any(
+    feature = "openai-conversations",
+    feature = "openai-files",
+    feature = "openai-vector-stores"
+))]
 pub(crate) mod error;
+pub(crate) mod error_envelope;
 pub(crate) mod error_response_formatter;
-pub(crate) mod files;
+pub mod files;
 #[cfg(feature = "store")]
 pub(crate) mod include;
 mod operation;
+#[cfg(any(feature = "store", feature = "openai-files"))]
+pub(crate) mod query;
 pub(crate) mod responses;
 pub(crate) mod sse;
 #[expect(clippy::allow_attributes, reason = "dead_code expect unfulfilled on module")]
@@ -40,6 +48,7 @@ pub use conversations::{
 };
 #[cfg(feature = "openai-conversations")]
 pub use conversations::{OpenaiConversationsFilter, implementation_openapi_json as conversations_openapi_json};
+pub use decisions::routes::{DecisionsOperation, DecisionsOperationSpec, operation_specs as decisions_operation_specs};
 #[cfg(feature = "openai-files")]
 pub use files::implementation_openapi_json as files_openapi_json;
 pub use files::routes::{FilesOperation, FilesOperationSpec, operation_specs as files_operation_specs};
@@ -52,6 +61,8 @@ pub use responses::AgenticLoopFilter;
 pub use responses::CompactFilter;
 #[cfg(feature = "openai-file-resolve-filter")]
 pub use responses::FileResolveFilter;
+#[cfg(feature = "openai-mcp-tools")]
+pub use responses::McpConnectorFilter;
 #[cfg(feature = "openai-responses-openapi")]
 pub use responses::implementation_openapi_json as responses_openapi_json;
 /// Hidden entry points used by the workspace's Responses initialization benchmark.
@@ -65,8 +76,6 @@ pub use responses::{
     responses_proxy::ResponsesProxyFilter, responses_to_chat_completions::ResponsesToChatCompletionsFilter,
     stream_events::StreamEventsFilter,
 };
-#[cfg(feature = "openai-mcp-tools")]
-pub use responses::{McpDispatchFilter, McpToolResolveFilter};
 pub use responses::{
     ModelRewriteFilter, ToolParseFilter,
     routes::{
@@ -76,9 +85,8 @@ pub use responses::{
 };
 #[cfg(feature = "store")]
 pub use responses::{RehydrateFilter, ResponseStoreFilter};
+#[cfg(feature = "openai-vector-stores")]
+pub use vector_stores::implementation_openapi_json as vector_stores_openapi_json;
 pub use vector_stores::routes::{
     VectorStoresOperation, VectorStoresOperationSpec, operation_specs as vector_stores_operation_specs,
 };
-
-#[cfg(feature = "openai-mcp-tools")]
-pub use crate::mcp_client::McpStreamingSelectorFilter;

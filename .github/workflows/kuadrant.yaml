@@ -17,7 +17,8 @@ on:
       - "examples/configs/openai/responses/mcp-kuadrant-gateway.yaml"
       - "examples/configs/openai/responses/full-flow-agentic.yaml"
       - "apis/src/openai/responses/mcp_tool_resolve/**"
-      - "apis/src/openai/responses/mcp_dispatch/**"
+      - "apis/src/openai/responses/mcp_connector/**"
+      - "apis/src/mcp_core/**"
       - "apis/src/mcp_client/**"
       - "apis/src/callout_credentials.rs"
       - "apis/src/callout_identity.rs"
@@ -84,7 +85,8 @@ jobs:
             'examples/configs/openai/responses/mcp-kuadrant-gateway.yaml' \
             'examples/configs/openai/responses/full-flow-agentic.yaml' \
             'apis/src/openai/responses/mcp_tool_resolve/' \
-            'apis/src/openai/responses/mcp_dispatch/' \
+            'apis/src/openai/responses/mcp_connector/' \
+            'apis/src/mcp_core/' \
             'apis/src/mcp_client/' \
             'apis/src/callout_credentials.rs' \
             'apis/src/callout_identity.rs' \
@@ -121,10 +123,10 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@2a0d28ddd3690ed73347ddbe59d08dac02f604ce # v0.5.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Pre-pull gateway images
         run: |

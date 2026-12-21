@@ -5,13 +5,41 @@
 
 use std::future::Future;
 
+use praxis_ai_apis::RecordAiMetadata as _;
 use praxis_filter::{FilterAction, HttpFilter};
 
+#[cfg(feature = "token-quota-filter")]
+use super::shared_quota_cost;
+#[cfg(feature = "token-quota-filter")]
+use super::weights::{UsageCounts, weighted_cost};
 use super::{ExchangeHolds, TokenRateLimitFilter};
+#[cfg(feature = "token-quota-filter")]
+use crate::token_quota::{TokenQuotaDecision, TokenQuotaResultStatus};
 use crate::token_usage::{
     META_TOKEN_CACHE_READ, META_TOKEN_CACHE_WRITE, META_TOKEN_INPUT, META_TOKEN_OUTPUT, META_TOKEN_REASONING,
     META_TOKEN_STATUS, META_TOKEN_TOTAL, TOKEN_STATUS_OVERFLOW,
 };
+#[cfg(feature = "token-quota-filter")]
+pub(crate) fn legacy_weighted_cost_parity_fixture() -> Option<u64> {
+    let usage = UsageCounts {
+        input: Some(100),
+        output: Some(50),
+        total: Some(150),
+        cache_read: Some(10),
+        cache_write: Some(5),
+        reasoning: Some(10),
+        ..UsageCounts::default()
+    };
+    let weights = super::TokenWeights {
+        input: 1.0,
+        output: 1.0,
+        cached_input: 0.1,
+        cache_write: 2.4,
+        reasoning: 1.0,
+    };
+
+    weighted_cost(usage, weights)
+}
 
 /// A filter context with a filter ID, as in a pipeline, so the holds the
 /// filter keeps in `filter_state` survive from admission to settlement.
@@ -1012,10 +1040,10 @@ async fn reconcile_releases_unused_tokens_on_overestimate() {
     let mut ctx = filter_context(&req);
 
     drop(filter.on_request(&mut ctx).await.unwrap()); // reserves 50, 50 left
-    ctx.set_metadata(META_TOKEN_TOTAL, "30"); // actual usage was only 30
+    ctx.record_ai_metadata(META_TOKEN_TOTAL, "30"); // actual usage was only 30
 
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // Reserved 50, actual 30 -> release 20 back -> 70 should now remain.
     // A next 50-token request should succeed (70 >= 50, leaving 20)...
@@ -1044,10 +1072,10 @@ async fn reconcile_draws_more_tokens_on_underestimate_and_can_starve_next_reques
     let mut ctx = filter_context(&req);
 
     drop(filter.on_request(&mut ctx).await.unwrap()); // reserves 50, 50 left
-    ctx.set_metadata(META_TOKEN_TOTAL, "90"); // actual usage exceeded the estimate
+    ctx.record_ai_metadata(META_TOKEN_TOTAL, "90"); // actual usage exceeded the estimate
 
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // Reserved 50, actual 90 -> the window now holds 90 of 100 -> only 10 left.
     let mut next_ctx = filter_context(&req);
@@ -1070,7 +1098,7 @@ async fn reconcile_charges_the_estimate_without_token_total_metadata() {
     // No token.total metadata set (e.g. token_count filter not configured upstream).
 
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // Settled at the estimate (50 of 100 used): a second 50-token request
     // should still fit exactly...
@@ -1099,10 +1127,10 @@ async fn does_not_reconcile_before_end_of_stream() {
     let mut ctx = filter_context(&req);
 
     drop(filter.on_request(&mut ctx).await.unwrap());
-    ctx.set_metadata(META_TOKEN_TOTAL, "5");
+    ctx.record_ai_metadata(META_TOKEN_TOTAL, "5");
 
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     // Reconciliation must not have run yet: 50 tokens are still an active
     // reservation (not settled down to actual=5), so a fresh 50-token
@@ -1136,7 +1164,7 @@ async fn reconcile_is_a_noop_without_prior_admission_metadata() {
     let mut ctx = filter_context(&req);
     // Deliberately skip `on_request` -- `ctx` holds no reservation.
     let mut body = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     // The full 100-token budget must still be there for a real request --
@@ -1162,11 +1190,11 @@ async fn missing_reservation_id_skips_reconciliation() {
         "the first 400-token request fits"
     );
     ctx.get_filter_state_mut::<ExchangeHolds>().unwrap().reservation = None;
-    ctx.set_metadata(META_TOKEN_TOTAL, "200");
+    ctx.record_ai_metadata(META_TOKEN_TOTAL, "200");
     let mut body = None;
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             FilterAction::Continue
         ),
         "a skipped settlement still lets the response through"
@@ -1203,11 +1231,11 @@ async fn two_instances_in_one_pipeline_each_settle_their_own_reservation() {
             "instance {id}: the first 400-token request fits"
         );
     }
-    ctx.set_metadata(META_TOKEN_TOTAL, "200");
+    ctx.record_ai_metadata(META_TOKEN_TOTAL, "200");
     for (id, filter) in filters.iter().enumerate().rev() {
         ctx.current_filter_id = Some(id);
         let mut body = None;
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
     }
 
     for (id, filter) in filters.iter().enumerate() {
@@ -1328,6 +1356,7 @@ fn debug_format_lists_configured_rule_names() {
         epoch: std::time::Instant::now(),
         valkey_clock: false,
         hierarchy: None,
+        reconciliation_source: super::ReconciliationSource::LegacyWeights,
         on_failure: super::config::BackendOnFailure::Closed,
     };
     let debug = format!("{filter:?}");
@@ -1498,9 +1527,12 @@ async fn reconciliation_settles_against_the_same_rule_that_admitted_the_request(
     // Reconcile the *first* reservation down to actual usage of 10
     // (refunding 30): if this credited the wrong rule, or no-op'd, beta's
     // bucket would still be stuck at 20 and stay denied below.
-    first_ctx.set_metadata(META_TOKEN_TOTAL, "10");
+    first_ctx
+        .filter_metadata
+        .insert(META_TOKEN_TOTAL, "10")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let mut body = None;
-    drop(filter.on_response_body(&mut first_ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut first_ctx, &mut body, true).await.unwrap());
 
     // 20 + 30 refund = 50 available, enough for one more 40-token request.
     assert!(
@@ -2006,14 +2038,14 @@ async fn valkey_worker_reconciles_usage_off_the_response_path() {
     let mut body = Some(bytes::Bytes::from_static(br#"{"max_tokens":50}"#));
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
-    ctx.set_metadata(META_TOKEN_TOTAL, "10"); // actual usage far below the 50-token estimate
+    ctx.record_ai_metadata(META_TOKEN_TOTAL, "10"); // actual usage far below the 50-token estimate
 
     // Reconciliation for a Valkey backend is enqueued onto a background
     // worker rather than awaited inline (the response must not be held
     // up on a network round-trip that has no bearing on this request's
     // own admission) -- so the freed budget becomes visible asynchronously.
     let mut body = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     // 10 (settled) + 85 should just fit under capacity=100 only once the
@@ -2078,7 +2110,7 @@ async fn valkey_failure_open_forwards_once_without_a_reservation_handle() {
     assert_eq!(fail_open(&ctx), Some("bypassed"));
 
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
     assert!(
         fail_open(&ctx).is_none(),
         "fail-open marker must not leak across exchanges"
@@ -2247,10 +2279,10 @@ async fn valkey_token_bucket_worker_reconciles_usage_off_the_response_path() {
     let mut body = Some(bytes::Bytes::from_static(br#"{"max_tokens":50}"#));
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
-    ctx.set_metadata(META_TOKEN_TOTAL, "10"); // actual usage far below the 50-token estimate
+    ctx.record_ai_metadata(META_TOKEN_TOTAL, "10"); // actual usage far below the 50-token estimate
 
     let mut body = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     // 10 (settled) + 85 should just fit under capacity=100 only once the
@@ -2485,7 +2517,7 @@ async fn max_tokens_strategy_extracts_from_body_and_reserves() {
     );
     assert!(holds_reservation(&ctx), "reservation should be made in on_request_body");
 
-    let estimate_meta = ctx.get_metadata("token_rate_limit.estimate").unwrap();
+    let estimate_meta = ctx.filter_metadata.get("token_rate_limit.estimate").unwrap();
     assert_eq!(
         estimate_meta, "500",
         "estimate metadata should reflect extracted max_tokens"
@@ -2530,7 +2562,7 @@ async fn max_tokens_strategy_prefers_max_tokens_over_max_completion_tokens() {
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
-        ctx.get_metadata("token_rate_limit.estimate").unwrap(),
+        ctx.filter_metadata.get("token_rate_limit.estimate").unwrap(),
         "300",
         "max_tokens should take priority over max_completion_tokens"
     );
@@ -2550,7 +2582,7 @@ async fn max_tokens_strategy_falls_back_to_max_completion_tokens() {
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
-        ctx.get_metadata("token_rate_limit.estimate").unwrap(),
+        ctx.filter_metadata.get("token_rate_limit.estimate").unwrap(),
         "250",
         "should fall back to max_completion_tokens when max_tokens is absent"
     );
@@ -2571,7 +2603,7 @@ async fn max_tokens_strategy_uses_fallback_when_body_has_no_tokens_field() {
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
-        ctx.get_metadata("token_rate_limit.estimate").unwrap(),
+        ctx.filter_metadata.get("token_rate_limit.estimate").unwrap(),
         "42",
         "should fall back to fallback_estimate when body has no max_tokens"
     );
@@ -2614,7 +2646,7 @@ async fn max_tokens_strategy_applies_multiplier() {
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
-        ctx.get_metadata("token_rate_limit.estimate").unwrap(),
+        ctx.filter_metadata.get("token_rate_limit.estimate").unwrap(),
         "150",
         "100 * 1.5 = 150"
     );
@@ -2681,7 +2713,7 @@ async fn model_scaled_strategy_applies_per_model_multiplier() {
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
-        ctx.get_metadata("token_rate_limit.estimate").unwrap(),
+        ctx.filter_metadata.get("token_rate_limit.estimate").unwrap(),
         "200",
         "100 * 2.0 (gpt-4 multiplier) = 200"
     );
@@ -2702,7 +2734,7 @@ async fn model_scaled_strategy_uses_default_multiplier_for_unknown_model() {
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
-        ctx.get_metadata("token_rate_limit.estimate").unwrap(),
+        ctx.filter_metadata.get("token_rate_limit.estimate").unwrap(),
         "150",
         "100 * 1.5 (default multiplier for unknown model) = 150"
     );
@@ -2727,7 +2759,7 @@ async fn model_scaled_strategy_reads_model_from_x_model_header_fallback() {
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
-        ctx.get_metadata("token_rate_limit.estimate").unwrap(),
+        ctx.filter_metadata.get("token_rate_limit.estimate").unwrap(),
         "300",
         "100 * 3.0 (gpt-4 via x-model header) = 300"
     );
@@ -2747,10 +2779,10 @@ async fn body_dependent_reconciliation_uses_meta_estimate() {
     let mut body = Some(bytes::Bytes::from(r#"{"max_tokens": 500}"#));
     drop(filter.on_request_body(&mut ctx, &mut body, true).await.unwrap());
 
-    ctx.set_metadata(META_TOKEN_TOTAL, "200");
+    ctx.record_ai_metadata(META_TOKEN_TOTAL, "200");
 
     let mut resp_body = None;
-    drop(filter.on_response_body(&mut ctx, &mut resp_body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut resp_body, true).await.unwrap());
 
     // Reserved 500 via body, actual 200 -> refund 300 -> 800 remaining.
     // A second 500-token request body should be admitted (800 >= 500).
@@ -2799,7 +2831,10 @@ fn request_body_access_is_read_only_for_body_dependent_strategy() {
         "algorithm: sliding_window\nwindow: 1h\ncapacity: 1000\nestimation:\n  strategy: max_tokens\n  fallback_estimate: 100",
     );
     let filter = TokenRateLimitFilter::from_config(&yaml).unwrap();
-    assert_eq!(filter.request_body_access(), praxis_filter::BodyAccess::ReadOnly);
+    assert_eq!(
+        filter.request_body_access(),
+        praxis_filter::BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
+    );
 }
 
 #[test]
@@ -2842,7 +2877,7 @@ async fn empty_body_uses_fallback_estimate() {
         "empty body should fall back to fallback_estimate=75 and admit"
     );
     assert_eq!(
-        ctx.get_metadata("token_rate_limit.estimate").unwrap(),
+        ctx.filter_metadata.get("token_rate_limit.estimate").unwrap(),
         "75",
         "estimate should be the fallback when body is absent"
     );
@@ -2859,7 +2894,7 @@ async fn mixed_rules_fixed_strategy_ignores_body_when_filter_buffers() {
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
-        ctx.get_metadata("token_rate_limit.estimate").unwrap(),
+        ctx.filter_metadata.get("token_rate_limit.estimate").unwrap(),
         "200",
         "fixed-strategy rule must use its constant (200), not the body's max_tokens"
     );
@@ -2876,7 +2911,7 @@ async fn mixed_rules_body_dependent_strategy_extracts_from_body() {
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
-        ctx.get_metadata("token_rate_limit.estimate").unwrap(),
+        ctx.filter_metadata.get("token_rate_limit.estimate").unwrap(),
         "300",
         "body-dependent rule must use extracted max_tokens (300)"
     );
@@ -2924,7 +2959,7 @@ async fn input_plus_max_tokens_defaults_to_zero_input_when_content_length_absent
     assert!(matches!(action, FilterAction::Continue));
     // input = ceil(0 / 4.0) = 0, output = 400, total = 400
     assert_eq!(
-        ctx.get_metadata("token_rate_limit.estimate").unwrap(),
+        ctx.filter_metadata.get("token_rate_limit.estimate").unwrap(),
         "400",
         "missing Content-Length should default input to 0, estimate = 0 + max_tokens"
     );
@@ -2946,7 +2981,7 @@ async fn model_scaled_outer_multiplier_composes_with_per_model_multiplier() {
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
-        ctx.get_metadata("token_rate_limit.estimate").unwrap(),
+        ctx.filter_metadata.get("token_rate_limit.estimate").unwrap(),
         "300",
         "gpt-4 with outer multiplier 1.5 × model multiplier 2.0 = 3.0 × 100 = 300"
     );
@@ -2956,10 +2991,45 @@ async fn model_scaled_outer_multiplier_composes_with_per_model_multiplier() {
 // M4 token-type weights
 // -----------------------------------------------------------------------------
 
+#[test]
+fn shared_quota_source_rejects_legacy_weight_configuration() {
+    for (top_level, rule) in [
+        (
+            "use_token_quota: true\ndefault_weights:\n  cached_input: 0.1",
+            "algorithm: sliding_window\nwindow: 1h\ncapacity: 100\nreserved_tokens: 50",
+        ),
+        (
+            "use_token_quota: true",
+            "algorithm: sliding_window\nwindow: 1h\ncapacity: 100\nreserved_tokens: 50\nweights:\n  reasoning: 0.9",
+        ),
+    ] {
+        let error = TokenRateLimitFilter::from_config(&single_rule_yaml_with(top_level, rule))
+            .err()
+            .expect("two quota sources must be rejected");
+        assert!(error.to_string().contains("cannot be combined"), "{error}");
+    }
+}
+
+#[cfg(feature = "token-quota-filter")]
+#[test]
+fn shared_quota_decision_is_the_authoritative_reconciliation_value() {
+    let decision = TokenQuotaDecision {
+        status: TokenQuotaResultStatus::Evaluated,
+        value: Some(29),
+    };
+    assert_eq!(shared_quota_cost(decision), Some(29));
+
+    let missing = TokenQuotaDecision {
+        status: TokenQuotaResultStatus::MissingUsage,
+        value: Some(110),
+    };
+    assert_eq!(shared_quota_cost(missing), None);
+}
+
 fn set_typed_usage(ctx: &mut praxis_filter::HttpFilterContext<'_>, input: u64, output: u64, total: u64) {
-    ctx.set_metadata(META_TOKEN_INPUT, input.to_string());
-    ctx.set_metadata(META_TOKEN_OUTPUT, output.to_string());
-    ctx.set_metadata(META_TOKEN_TOTAL, total.to_string());
+    ctx.record_ai_metadata(META_TOKEN_INPUT, input.to_string());
+    ctx.record_ai_metadata(META_TOKEN_OUTPUT, output.to_string());
+    ctx.record_ai_metadata(META_TOKEN_TOTAL, total.to_string());
 }
 
 #[tokio::test]
@@ -2977,9 +3047,9 @@ async fn weighted_cache_hit_refunds_more_than_token_total() {
     drop(filter.on_request(&mut ctx).await.unwrap());
 
     set_typed_usage(&mut ctx, 100, 10, 110);
-    ctx.set_metadata(META_TOKEN_CACHE_READ, "90");
+    ctx.record_ai_metadata(META_TOKEN_CACHE_READ, "90");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let mut next_ctx = filter_context(&req);
     assert!(
@@ -2999,9 +3069,9 @@ async fn unweighted_total_of_the_same_cached_request_would_starve_the_window() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
     let mut ctx = filter_context(&req);
     drop(filter.on_request(&mut ctx).await.unwrap());
-    ctx.set_metadata(META_TOKEN_TOTAL, "110");
+    ctx.record_ai_metadata(META_TOKEN_TOTAL, "110");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let mut next_ctx = filter_context(&req);
     assert!(
@@ -3043,9 +3113,12 @@ async fn per_rule_weight_overlay_is_isolated_from_filter_defaults() {
     let mut cheap_ctx = filter_context(&cheap_req);
     drop(filter.on_request(&mut cheap_ctx).await.unwrap());
     set_typed_usage(&mut cheap_ctx, 100, 10, 110);
-    cheap_ctx.set_metadata(META_TOKEN_CACHE_READ, "90");
+    cheap_ctx
+        .filter_metadata
+        .insert(META_TOKEN_CACHE_READ, "90")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let mut body = None;
-    drop(filter.on_response_body(&mut cheap_ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut cheap_ctx, &mut body, true).await.unwrap());
 
     let mut cheap_next = filter_context(&cheap_req);
     assert!(
@@ -3064,8 +3137,11 @@ async fn per_rule_weight_overlay_is_isolated_from_filter_defaults() {
     let mut full_ctx = filter_context(&full_req);
     drop(filter.on_request(&mut full_ctx).await.unwrap());
     set_typed_usage(&mut full_ctx, 100, 10, 110);
-    full_ctx.set_metadata(META_TOKEN_CACHE_READ, "90");
-    drop(filter.on_response_body(&mut full_ctx, &mut body, true).unwrap());
+    full_ctx
+        .filter_metadata
+        .insert(META_TOKEN_CACHE_READ, "90")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    drop(filter.on_response_body(&mut full_ctx, &mut body, true).await.unwrap());
     let mut full_next = filter_context(&full_req);
     assert!(
         matches!(
@@ -3089,9 +3165,9 @@ async fn google_additive_reasoning_does_not_drop_visible_output() {
     let mut ctx = filter_context(&req);
     drop(filter.on_request(&mut ctx).await.unwrap());
     set_typed_usage(&mut ctx, 50, 80, 330);
-    ctx.set_metadata(META_TOKEN_REASONING, "200");
+    ctx.record_ai_metadata(META_TOKEN_REASONING, "200");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // 400 - 310 = 90 remaining. A 50-token reserve fits; a third does not.
     let mut next_ctx = filter_context(&req);
@@ -3123,9 +3199,9 @@ async fn openai_nested_reasoning_is_not_double_counted() {
     let mut ctx = filter_context(&req);
     drop(filter.on_request(&mut ctx).await.unwrap());
     set_typed_usage(&mut ctx, 120, 800, 920);
-    ctx.set_metadata(META_TOKEN_REASONING, "640");
+    ctx.record_ai_metadata(META_TOKEN_REASONING, "640");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let mut next_ctx = filter_context(&req);
     assert!(
@@ -3142,9 +3218,9 @@ async fn overflow_status_keeps_the_reservation_estimate() {
     let mut ctx = filter_context(&req);
     drop(filter.on_request(&mut ctx).await.unwrap());
     set_typed_usage(&mut ctx, 10, 10, 20);
-    ctx.set_metadata(META_TOKEN_STATUS, TOKEN_STATUS_OVERFLOW);
+    ctx.record_ai_metadata(META_TOKEN_STATUS, TOKEN_STATUS_OVERFLOW);
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // Settled at the 50-token estimate, not the 20 typed cost: 50 of 100 used,
     // a second 50 fits exactly, a third does not.
@@ -3175,7 +3251,7 @@ async fn large_finite_weight_does_not_settle_at_zero() {
     drop(filter.on_request(&mut ctx).await.unwrap());
     set_typed_usage(&mut ctx, 2, 0, 2);
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let mut next_ctx = filter_context(&req);
     assert!(
@@ -3197,10 +3273,10 @@ async fn anthropic_cache_write_weight_is_applied() {
     let mut ctx = filter_context(&req);
     drop(filter.on_request(&mut ctx).await.unwrap());
     set_typed_usage(&mut ctx, 6050, 100, 6150);
-    ctx.set_metadata(META_TOKEN_CACHE_READ, "5000");
-    ctx.set_metadata(META_TOKEN_CACHE_WRITE, "1000");
+    ctx.record_ai_metadata(META_TOKEN_CACHE_READ, "5000");
+    ctx.record_ai_metadata(META_TOKEN_CACHE_WRITE, "1000");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // 2000 - 1900 = 100 left. 50 fits, second 50 after that would also fit
     // (100 >= 50, then 50 left), third would fail. Two more 50s then deny.
@@ -3234,7 +3310,7 @@ async fn bedrock_cache_hidden_in_total_is_not_dropped() {
     drop(filter.on_request(&mut ctx).await.unwrap());
     set_typed_usage(&mut ctx, 9, 214, 1289);
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let mut next_ctx = filter_context(&req);
     assert!(
@@ -3258,9 +3334,9 @@ async fn bedrock_normalized_cache_breakdown_applies_cached_input_weight() {
     let mut ctx = filter_context(&req);
     drop(filter.on_request(&mut ctx).await.unwrap());
     set_typed_usage(&mut ctx, 1075, 214, 1289);
-    ctx.set_metadata(META_TOKEN_CACHE_READ, "1066");
+    ctx.record_ai_metadata(META_TOKEN_CACHE_READ, "1066");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let mut second = filter_context(&req);
     assert!(
@@ -3285,9 +3361,9 @@ async fn token_bucket_applies_the_same_weighted_cost() {
     let mut ctx = filter_context(&req);
     drop(filter.on_request(&mut ctx).await.unwrap());
     set_typed_usage(&mut ctx, 100, 10, 110);
-    ctx.set_metadata(META_TOKEN_CACHE_READ, "90");
+    ctx.record_ai_metadata(META_TOKEN_CACHE_READ, "90");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // Bucket started at 100, reserved 50, credited back 21 (50-29) → 71.
     // Next 50 fits.
@@ -3914,37 +3990,18 @@ struct CapturedRecord {
 
 /// A `tracing` capture whose storage is private to one test thread.
 ///
-/// The subscriber is installed once for the test binary, while this value is
-/// selected through a thread-local sink. Tracing callsite interest is cached
-/// process-wide, so installing a scoped subscriber per test can race with
-/// another test and cause an event to be permanently skipped.
+/// Installed through [`crate::test_utils::capture_thread_tracing`], which
+/// explains why tests must not use a scoped subscriber.
 #[derive(Debug, Clone, Default)]
 struct TracingCapture {
     events: std::sync::Arc<std::sync::Mutex<Vec<CapturedRecord>>>,
     spans: std::sync::Arc<std::sync::Mutex<Vec<(u64, CapturedRecord)>>>,
 }
 
-thread_local! {
-    static ACTIVE_CAPTURE: std::cell::RefCell<Option<TracingCapture>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Process-wide always-interested layer; per-test routing happens through
-/// [`ACTIVE_CAPTURE`] rather than through a scoped dispatcher.
-#[derive(Debug, Default)]
-struct GlobalTracingCapture;
-
 impl TracingCapture {
     /// Select this capture for the current test thread.
-    fn install(&self) -> TracingCaptureGuard {
-        use tracing_subscriber::layer::SubscriberExt as _;
-        static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        INSTALLED.get_or_init(|| {
-            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(GlobalTracingCapture))
-                .expect("token-rate-limit tracing capture must own the test subscriber");
-        });
-        ACTIVE_CAPTURE.with(|active| TracingCaptureGuard {
-            previous: active.replace(Some(self.clone())),
-        })
+    fn install(&self) -> crate::test_utils::ThreadTracingGuard {
+        crate::test_utils::capture_thread_tracing(std::sync::Arc::new(self.clone()))
     }
 
     /// Every event recorded so far, oldest first.
@@ -3961,19 +4018,6 @@ impl TracingCapture {
             .iter()
             .map(|(_, record)| record.clone())
             .collect()
-    }
-}
-
-/// Restores any prior capture when a test exits, including by unwinding.
-struct TracingCaptureGuard {
-    previous: Option<TracingCapture>,
-}
-
-impl Drop for TracingCaptureGuard {
-    fn drop(&mut self) {
-        ACTIVE_CAPTURE.with(|active| {
-            drop(active.replace(self.previous.take()));
-        });
     }
 }
 
@@ -4003,35 +4047,25 @@ impl tracing::field::Visit for FieldText {
     }
 }
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for GlobalTracingCapture {
-    fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
-        tracing::subscriber::Interest::always()
-    }
-
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TracingCapture {
     fn on_new_span(
         &self,
         attrs: &tracing::span::Attributes<'_>,
         id: &tracing::span::Id,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        ACTIVE_CAPTURE.with(|active| {
-            let active = active.borrow();
-            let Some(capture) = active.as_ref() else {
-                return;
-            };
-            let mut fields = FieldText::default();
-            attrs.record(&mut fields);
-            let metadata = attrs.metadata();
-            capture.spans.lock().expect("capture lock").push((
-                id.into_u64(),
-                CapturedRecord {
-                    name: metadata.name(),
-                    target: metadata.target().to_owned(),
-                    level: *metadata.level(),
-                    fields: fields.0,
-                },
-            ));
-        });
+        let mut fields = FieldText::default();
+        attrs.record(&mut fields);
+        let metadata = attrs.metadata();
+        self.spans.lock().expect("capture lock").push((
+            id.into_u64(),
+            CapturedRecord {
+                name: metadata.name(),
+                target: metadata.target().to_owned(),
+                level: *metadata.level(),
+                fields: fields.0,
+            },
+        ));
     }
 
     fn on_record(
@@ -4040,35 +4074,23 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for GlobalTracingCaptu
         values: &tracing::span::Record<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        ACTIVE_CAPTURE.with(|active| {
-            let active = active.borrow();
-            let Some(capture) = active.as_ref() else {
-                return;
-            };
-            let mut fields = FieldText::default();
-            values.record(&mut fields);
-            let mut spans = capture.spans.lock().expect("capture lock");
-            if let Some((_, record)) = spans.iter_mut().find(|(span_id, _)| *span_id == id.into_u64()) {
-                record.fields.extend(fields.0);
-            }
-        });
+        let mut fields = FieldText::default();
+        values.record(&mut fields);
+        let mut spans = self.spans.lock().expect("capture lock");
+        if let Some((_, record)) = spans.iter_mut().find(|(span_id, _)| *span_id == id.into_u64()) {
+            record.fields.extend(fields.0);
+        }
     }
 
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-        ACTIVE_CAPTURE.with(|active| {
-            let active = active.borrow();
-            let Some(capture) = active.as_ref() else {
-                return;
-            };
-            let mut fields = FieldText::default();
-            event.record(&mut fields);
-            let metadata = event.metadata();
-            capture.events.lock().expect("capture lock").push(CapturedRecord {
-                name: "event",
-                target: metadata.target().to_owned(),
-                level: *metadata.level(),
-                fields: fields.0,
-            });
+        let mut fields = FieldText::default();
+        event.record(&mut fields);
+        let metadata = event.metadata();
+        self.events.lock().expect("capture lock").push(CapturedRecord {
+            name: "event",
+            target: metadata.target().to_owned(),
+            level: *metadata.level(),
+            fields: fields.0,
         });
     }
 }
@@ -4150,9 +4172,12 @@ async fn admit_deny_and_settle(filter: &dyn HttpFilter) {
         matches!(filter.on_request(&mut denied).await.unwrap(), FilterAction::Reject(_)),
         "the second 60-token request exceeds the 40 tokens left"
     );
-    admitted.set_metadata(META_TOKEN_TOTAL, "40");
+    admitted
+        .filter_metadata
+        .insert(META_TOKEN_TOTAL, "40")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let mut body = None;
-    drop(filter.on_response_body(&mut admitted, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut admitted, &mut body, true).await.unwrap());
 }
 
 #[test]
@@ -4389,9 +4414,9 @@ async fn the_decision_span_records_the_admission_and_the_actual_cost() {
     let mut ctx = filter_context(&req);
 
     drop(filter.on_request(&mut ctx).await.unwrap());
-    ctx.set_metadata(META_TOKEN_TOTAL, "40");
+    ctx.record_ai_metadata(META_TOKEN_TOTAL, "40");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let span = token_rate_limit_span(&capture);
     assert_eq!(field(&span, "token_rate_limit.rule"), Some("default"));
@@ -4687,7 +4712,7 @@ async fn soft_over_quota_sets_llm_d_priority_class_sheddable() {
 }
 
 #[tokio::test]
-async fn soft_over_quota_strips_client_priority_class() {
+async fn quota_outcomes_strip_client_priority_class() {
     let yaml = priority_class_soft_yaml();
     let filter = TokenRateLimitFilter::from_config(&yaml).unwrap();
     let req = make_request_with_header(PRIORITY_CLASS_HEADER, "sheddable");
@@ -4708,6 +4733,74 @@ async fn soft_over_quota_strips_client_priority_class() {
         header_value(&first_ctx, PRIORITY_CLASS_HEADER),
         Some("critical"),
         "inside quota replaces a client-supplied sheddable with critical"
+    );
+
+    let mut second_ctx = filter_context(&req);
+    assert!(
+        matches!(
+            filter.on_request(&mut second_ctx).await.unwrap(),
+            FilterAction::Continue
+        ),
+        "soft enforcement must forward an over-quota request"
+    );
+    assert!(
+        second_ctx
+            .request_headers_to_remove
+            .iter()
+            .any(|name| name.as_str() == PRIORITY_CLASS_HEADER),
+        "a client-supplied priority class must be stripped while over quota"
+    );
+    assert_eq!(
+        header_value(&second_ctx, PRIORITY_CLASS_HEADER),
+        Some("sheddable"),
+        "over quota replaces a client-supplied priority class with sheddable"
+    );
+}
+
+#[tokio::test]
+async fn matching_rule_strips_within_quota_headers_configured_by_other_rules() {
+    let yaml = parse_filter_yaml(
+        "rules:\n\
+         \x20 - name: alpha\n\
+         \x20   match:\n\
+         \x20     headers:\n\
+         \x20       x-app-id: alpha\n\
+         \x20   algorithm: sliding_window\n\
+         \x20   window: 1h\n\
+         \x20   capacity: 100\n\
+         \x20   reserved_tokens: 10\n\
+         \x20 - name: beta\n\
+         \x20   match:\n\
+         \x20     headers:\n\
+         \x20       x-app-id: beta\n\
+         \x20   algorithm: sliding_window\n\
+         \x20   window: 1h\n\
+         \x20   capacity: 100\n\
+         \x20   reserved_tokens: 10\n\
+         \x20   within_quota:\n\
+         \x20     headers:\n\
+         \x20       x-llm-d-inference-priority-class: critical\n",
+    )
+    .unwrap();
+    let filter = TokenRateLimitFilter::from_config(&yaml).unwrap();
+    let mut req = make_request_with_header("x-app-id", "alpha");
+    req.headers.insert(PRIORITY_CLASS_HEADER, "spoofed".parse().unwrap());
+
+    let mut ctx = filter_context(&req);
+    assert!(
+        matches!(filter.on_request(&mut ctx).await.unwrap(), FilterAction::Continue),
+        "the matching rule must continue"
+    );
+    assert!(
+        ctx.request_headers_to_remove
+            .iter()
+            .any(|name| name.as_str() == PRIORITY_CLASS_HEADER),
+        "all within-quota header names must be stripped regardless of which rule matches"
+    );
+    assert_eq!(
+        header_value(&ctx, PRIORITY_CLASS_HEADER),
+        None,
+        "a rule without a within-quota value must not forward the client value"
     );
 }
 
@@ -4760,13 +4853,17 @@ async fn soft_enforcement_strips_spoofed_headers_when_estimate_is_unavailable() 
          \x20   enforcement: soft\n\
          \x20   estimation:\n\
          \x20     strategy: max_tokens\n\
+         \x20   within_quota:\n\
+         \x20     headers:\n\
+         \x20       X-Within-Quota: admitted\n\
          \x20   over_quota:\n\
          \x20     headers:\n\
          \x20       X-Over-Quota: \"true\"\n",
     )
     .unwrap();
     let filter = TokenRateLimitFilter::from_config(&yaml).unwrap();
-    let req = make_request_with_header("x-over-quota", "spoofed");
+    let mut req = make_request_with_header("x-over-quota", "spoofed");
+    req.headers.insert("x-within-quota", "spoofed".parse().unwrap());
     let mut ctx = filter_context(&req);
     drop(filter.on_request(&mut ctx).await.unwrap());
 
@@ -4782,6 +4879,12 @@ async fn soft_enforcement_strips_spoofed_headers_when_estimate_is_unavailable() 
             .iter()
             .any(|name| name.as_str() == "x-over-quota"),
         "missing-estimate Continue must still strip spoofable over_quota headers"
+    );
+    assert!(
+        ctx.request_headers_to_remove
+            .iter()
+            .any(|name| name.as_str() == "x-within-quota"),
+        "missing-estimate Continue must still strip spoofable within_quota headers"
     );
 }
 

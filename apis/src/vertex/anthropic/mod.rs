@@ -215,7 +215,8 @@ impl AnthropicMessagesToVertexaiAnthropicFilter {
         // target earlier in the chain, the client sent that public id, so it
         // is the one responses must carry back.
         let user_model = ctx
-            .get_metadata(MODEL_PROVIDER_CLIENT_MODEL_METADATA)
+            .filter_metadata
+            .get(MODEL_PROVIDER_CLIENT_MODEL_METADATA)
             .map_or(transformed.target_model, str::to_owned);
         debug!(
             model = %user_model,
@@ -240,7 +241,7 @@ impl HttpFilter for AnthropicMessagesToVertexaiAnthropicFilter {
     }
 
     fn selected_upstream_request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -250,7 +251,7 @@ impl HttpFilter for AnthropicMessagesToVertexaiAnthropicFilter {
     }
 
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn response_body_mode(&self) -> BodyMode {
@@ -323,7 +324,7 @@ impl HttpFilter for AnthropicMessagesToVertexaiAnthropicFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -452,7 +453,7 @@ fn encoded_response_rejection(ctx: &HttpFilterContext<'_>) -> Option<Rejection> 
     Some(error_rejection(
         status,
         ErrorType::from_status(status),
-        "Vertex AI returned a content-encoded response that cannot be translated",
+        "Vertex AI returned a content-encoded response that cannot be translated. Ask your platform administrator to configure the upstream connection to return unencoded responses.",
     ))
 }
 
@@ -521,7 +522,10 @@ mod tests {
     use praxis_filter::Request;
 
     use super::*;
-    use crate::test_utils::{make_filter_context, make_request, make_response};
+    use crate::{
+        RecordAiMetadata as _,
+        test_utils::{make_filter_context, make_request, make_response},
+    };
 
     fn filter(yaml: &str) -> Box<dyn HttpFilter> {
         let config: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
@@ -616,7 +620,10 @@ mod tests {
     fn body_translation_waits_for_upstream_selection() {
         let filter = filter("project: demo");
         assert_eq!(filter.request_body_access(), BodyAccess::None);
-        assert_eq!(filter.selected_upstream_request_body_access(), BodyAccess::ReadWrite);
+        assert_eq!(
+            filter.selected_upstream_request_body_access(),
+            BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
+        );
     }
 
     #[tokio::test]
@@ -987,7 +994,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             br#"{"error":{"code":429,"message":"Quota exceeded.","status":"RESOURCE_EXHAUSTED"}}"#,
         ));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         let translated: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
         assert_eq!(translated["type"], "error");
         assert_eq!(translated["error"]["type"], "rate_limit_error");
@@ -1019,6 +1026,12 @@ mod tests {
         assert_eq!(body["type"], "error");
         assert_eq!(body["error"]["type"], "api_error");
         assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("configure the upstream connection to return unencoded")
+        );
+        assert!(
             exchange(&ctx).unwrap().response.is_none(),
             "no body transform may run on an encoded response"
         );
@@ -1047,6 +1060,12 @@ mod tests {
         assert_eq!(rejection.status, 502);
         let body: serde_json::Value = serde_json::from_slice(rejection.body.as_ref().unwrap().as_ref()).unwrap();
         assert_eq!(body["error"]["type"], "api_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("configure the upstream connection to return unencoded")
+        );
         assert!(
             exchange(&ctx).unwrap().response.is_none(),
             "no SSE parser may be armed for an encoded stream"
@@ -1113,7 +1132,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             br#"{"id":"msg_vrtx_1","type":"message","model":"claude-sonnet-4-5-20250929"}"#,
         ));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         let out: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
         assert_eq!(out["model"], "claude-sonnet-4-5");
     }
@@ -1135,7 +1154,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             br#"{"id":"msg_vrtx_1","type":"message","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":2}}"#,
         ));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         let out: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
         assert_eq!(out["model"], "claude-sonnet-4-5");
         assert_eq!(out["usage"]["input_tokens"], 2, "metering payload preserved");
@@ -1147,7 +1166,7 @@ mod tests {
         let request = make_request(Method::POST, "/v1/messages");
         let mut ctx = filter_context(&request);
         // model_to_provider mapped a public alias before upstream selection.
-        ctx.set_metadata(MODEL_PROVIDER_CLIENT_MODEL_METADATA, "public-claude");
+        ctx.record_ai_metadata(MODEL_PROVIDER_CLIENT_MODEL_METADATA, "public-claude");
 
         run_request_body(filter.as_ref(), &mut ctx, messages_body(r#""max_tokens":8"#))
             .await
@@ -1169,7 +1188,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             br#"{"id":"msg_vrtx_2","type":"message","model":"claude-sonnet-4-5-20250929"}"#,
         ));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         let out: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
         assert_eq!(
             out["model"], "public-claude",
@@ -1206,7 +1225,7 @@ mod tests {
         let (chunk1, chunk2) = event.split_at(split);
 
         let mut body1 = Some(Bytes::copy_from_slice(chunk1));
-        filter.on_response_body(&mut ctx, &mut body1, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap();
         let emitted1 = body1.unwrap();
         assert!(
             emitted1.is_empty(),
@@ -1214,7 +1233,7 @@ mod tests {
         );
 
         let mut body2 = Some(Bytes::copy_from_slice(chunk2));
-        filter.on_response_body(&mut ctx, &mut body2, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap();
         let emitted2 = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
             emitted2.contains("\"model\":\"public-claude\""),
@@ -1239,7 +1258,7 @@ mod tests {
         filter.on_response(&mut ctx).await.unwrap();
         let valid = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
         let mut body = Some(Bytes::from(format!("{valid}data: {}\n\n", "x".repeat(128))));
-        filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
         let output = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert!(
             output.starts_with(valid) && output.contains("event: error\ndata: "),
@@ -1247,7 +1266,7 @@ mod tests {
         );
         assert!(output.contains("api_error"));
         let mut later = Some(Bytes::from_static(b"event: message_stop\ndata: {}\n\n"));
-        filter.on_response_body(&mut ctx, &mut later, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut later, true).await.unwrap();
         assert!(
             later.unwrap().is_empty(),
             "a failed stream must not end with a success event"

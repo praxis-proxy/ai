@@ -51,7 +51,7 @@
             "kind": "json",
             "value": {
               "error": {
-                "message": "`inference_geo` is not supported when translating Anthropic Messages to Chat Completions",
+                "message": "`inference_geo` is not supported when translating Anthropic Messages to Chat Completions. Omit it from the request.",
                 "type": "invalid_request_error"
               },
               "request_id": null,
@@ -116,7 +116,72 @@
             "kind": "json",
             "value": {
               "error": {
-                "message": "`n` is not supported when translating Anthropic Messages to Chat Completions",
+                "message": "`n` is not supported when translating Anthropic Messages to Chat Completions. Omit it from the request.",
+                "type": "invalid_request_error"
+              },
+              "request_id": null,
+              "type": "error"
+            }
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "",
+          "path": "",
+          "headers": {},
+          "body": {
+            "kind": "empty"
+          }
+        },
+        "response": {
+          "status": 0,
+          "headers": {},
+          "body": {
+            "kind": "empty"
+          }
+        }
+      }
+    },
+    {
+      "name": "safeguards",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/messages",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "max_tokens": 64,
+              "messages": [
+                {
+                  "content": "What is 2+2? Reply with just the number.",
+                  "role": "user"
+                }
+              ],
+              "model": "synthetic-unrepresentable-parameters-model",
+              "safeguards": {},
+              "stream": false
+            }
+          }
+        },
+        "response": {
+          "status": 400,
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "error": {
+                "message": "server-side classifier review (the `safeguards` field and the `dangerous-tool-use-2026-09-03` anthropic-beta value) is not supported by the selected backend, which cannot return `safeguard_results`. Send the request without `safeguards` and `dangerous-tool-use-2026-09-03`. In Claude Code, set CLAUDE_CODE_AUTO_MODE_SERVER=0 so auto mode classifies actions with its own model requests. capability_rejected: beta_header:dangerous-tool-use-2026-09-03",
                 "type": "invalid_request_error"
               },
               "request_id": null,
@@ -185,7 +250,7 @@
               "type": "error",
               "error": {
                 "type": "invalid_request_error",
-                "message": "`thinking` cannot be translated to Chat Completions"
+                "message": "`thinking` cannot be translated to Chat Completions. Omit it from the request."
               },
               "request_id": null
             }

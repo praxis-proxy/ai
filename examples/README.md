@@ -40,8 +40,10 @@ for how these are authored and regenerated.
 | [ai-inference-body-based-routing.yaml](configs/ai-inference-body-based-routing.yaml) | Routes LLM API requests to different backends based on the `model` field in the JSON request body |
 | [aws-sigv4.yaml](configs/aws-sigv4.yaml) | Signs outbound requests to an AWS service (Bedrock, in this example) using Signature Version 4. Credentials are static, sourced from environment variables — see the module docs on Sigv4SignFilter for the planned OIDC/default-credential-chain follow-up |
 | [azure-ad.yaml](configs/azure-ad.yaml) | Acquires an Entra ID bearer token via the client-credentials grant and injects "Authorization: Bearer <token>" on every proxied request to Azure OpenAI |
+| [complexity-policy.yaml](configs/complexity-policy.yaml) | Map trusted complexity evidence to a residency-permitted published model |
 | [credential-injection.yaml](configs/credential-injection.yaml) | Injects per-cluster API credentials into upstream requests and strips client-provided credentials to prevent forwarding |
 | [external-metering-file-key.yaml](configs/external-metering-file-key.yaml) | Same pre-request balance check and post-response usage reporting as external-metering.yaml, but the internal bearer credential used to authenticate the metering callouts is read from a file rather than embedded in the config or image |
+| [external-metering-model-policy.yaml](configs/external-metering-model-policy.yaml) | Same preflight as external-metering.yaml, with model-policy enforcement enabled: the entitlement response's `modelAllowed` verdict decides whether the tenant may use the requested public model, independently of budget |
 | [external-metering.yaml](configs/external-metering.yaml) | Pre-request balance check and post-response token usage reporting against an external metering service |
 | [file-descriptor-limits.yaml](configs/file-descriptor-limits.yaml) | Size and protect the descriptor budget of a metered gateway: pin the process limit, shed requests with 503 before descriptors run out, cap concurrent requests and metering callouts, and close idle keep-alive clients and pooled upstream connections so they cannot pin descriptors |
 | [gcp-adc.yaml](configs/gcp-adc.yaml) | Acquires an OAuth2 access token from the GCE/GKE metadata server or a service-account key file and injects "Authorization: Bearer <token>" on every proxied request to Vertex AI |
@@ -55,19 +57,26 @@ for how these are authored and regenerated.
 | [intelligent-route-projected-credentials.yaml](configs/intelligent-route-projected-credentials.yaml) | Starts with an empty credential table and injects a provider credential that is resolved on demand from a projected Kubernetes Secret mount |
 | [json-rpc-routing.yaml](configs/json-rpc-routing.yaml) | Routes JSON-RPC 2.0 requests to different backends based on the "method" field in the JSON request body |
 | [lakera-guard.yaml](configs/lakera-guard.yaml) | Screens every request body through Lakera Guard for content moderation before forwarding to the upstream |
-| [llmd-ext-proc-routing.yaml](configs/llmd-ext-proc-routing.yaml) | A real llm-d EPP or test processor returns the trusted x-gateway-destination-endpoint header |
+| [llmd-ext-proc-routing.yaml](configs/llmd-ext-proc-routing.yaml) | A real llm-d EPP or test processor returns the selected endpoint in the trusted x-gateway-destination-endpoint header and envoy.lb metadata |
 | [llmisvc-model-provider-resolver.yaml](configs/llmisvc-model-provider-resolver.yaml) | Rewrites publisher-ID body `model` values to the short model name for LLMISvc / KServe routing; the routing header (default `X-Model`) is left unchanged so routing can still use the publisher ID |
+| [mcp-broker-human-approval.yaml](configs/mcp-broker-human-approval.yaml) | Holds a sensitive MCP tool behind the session broker until a person approves it out of band |
 | [mcp-classifier-routing.yaml](configs/mcp-classifier-routing.yaml) | Routes MCP requests by body-derived method and tool name |
+| [mcp-session-broker.yaml](configs/mcp-session-broker.yaml) | MCP broker for stateful backends with runtime tool discovery |
 | [mcp-stateless-broker.yaml](configs/mcp-stateless-broker.yaml) | Configurable stateless MCP broker using the final MCP 2026-07-28 stateless profile |
+| [model-catalog.yaml](configs/model-catalog.yaml) | Serve GET /v1/models from the proxy in the OpenAI or Anthropic format, built from what the upstream clusters serve and filtered by the caller |
+| [model-selection-guardrails.yaml](configs/model-selection-guardrails.yaml) | Screen inference requests after selecting the public model |
+| [model-selection.yaml](configs/model-selection.yaml) | Run with small and reasoning-large OpenAI-compatible backends on 3000/3001. A reasoning prompt with model: small still routes to small |
 | [model-to-header-routing.yaml](configs/model-to-header-routing.yaml) | Routes LLM API requests to different backends based on the "model" field in the JSON request body |
 | [model-to-header-trust-existing.yaml](configs/model-to-header-trust-existing.yaml) | Routes on a model header that a trusted hop in front of Praxis has already set, skipping the filter entirely when the header is present |
 | [model-to-provider.yaml](configs/model-to-provider.yaml) | Map a stable public model ID to an existing upstream cluster and target model |
+| [multimodal-routing.yaml](configs/multimodal-routing.yaml) | The existing protocol request filter derives a proxy-owned modality fact from structured message content |
 | [nemo-guardrails-response.yaml](configs/nemo-guardrails-response.yaml) | Evaluates upstream responses against a NeMo Guardrails service |
 | [nemo-guardrails-service-account.yaml](configs/nemo-guardrails-service-account.yaml) | Sends the pod's service account token on Praxis's calls to NeMo, so kube-rbac-proxy can decide whether Praxis is allowed to call |
 | [nemo-guardrails.yaml](configs/nemo-guardrails.yaml) | Evaluates incoming requests against a NeMo Guardrails service |
 | [openai-selected-provider-legacy-fixture.yaml](configs/openai-selected-provider-legacy-fixture.yaml) | Controlled inference-fixture replay for OpenAI Chat Completions to an Anthropic Messages provider |
 | [openai-selected-provider-legacy-translation.yaml](configs/openai-selected-provider-legacy-translation.yaml) | OpenAI Chat Completions clients reach the overlay-selected Anthropic Messages or OpenAI-compatible provider and receive translated Anthropic JSON/SSE or unchanged OpenAI-compatible responses. `intelligent_route` binds the trusted provider profile to each request before response and SSE processing |
 | [openai-selected-provider-version-fixture.yaml](configs/openai-selected-provider-version-fixture.yaml) | Controlled inference-fixture replay for OpenAI Chat Completions to an Anthropic Messages provider |
+| [policy-model-authorization.yaml](configs/policy-model-authorization.yaml) | The Praxis Policy Engine (`policy` filter) authorizes OpenAI and Anthropic inference requests by their top-level `model` before `model_to_provider` rewrites it |
 | [project-state-owner-headers.yaml](configs/project-state-owner-headers.yaml) | Demonstrates the production boundary used when an external authenticator injects separate tenant and subject headers. `state_owner` consumes those assertions into an immutable internal owner and strips the inbound copies. `project_state_owner_headers` then recreates destination-specific headers from that normalized context |
 | [prompt-enrichment.yaml](configs/prompt-enrichment.yaml) | Injects system messages into OpenAI-compatible chat completion requests before forwarding to the upstream provider |
 | [provider-route.yaml](configs/provider-route.yaml) | This listener requires downstream mTLS. `peer_identity_trust` authenticates and authorizes the edge gateway before AI-owned x-ai-routing-* fields can influence provider-local routing |
@@ -75,6 +84,7 @@ for how these are authored and regenerated.
 | [time-to-first-token.yaml](configs/time-to-first-token.yaml) | Measures the elapsed time from request receipt to the first non-empty SSE body chunk and records a praxis_ai_ttft_seconds Prometheus histogram labeled by model |
 | [token-ceiling.yaml](configs/token-ceiling.yaml) | Place token_ceiling after any request translation or prompt enrichment so it evaluates the final provider-bound JSON body |
 | [token-counting.yaml](configs/token-counting.yaml) | Extracts token usage from AI inference responses (streaming and non-streaming) and makes counts available to downstream filters via filter metadata as token.input, token.output, and token.total |
+| [token-quota.yaml](configs/token-quota.yaml) | PPE evaluates a weighted quota over the final normalized token usage snapshot. `token_count` supplies trusted usage; the policy document selects the quota plugin and formula; downstream filters consume PPE output |
 | [token-rate-limit-header-keys.yaml](configs/token-rate-limit-header-keys.yaml) | Extends token-rate-limit.yaml with M5 header dimensions (ai#123 / ai#129): each distinct `x-tenant-id` value gets its own token budget under the same catch-all rule |
 | [token-rate-limit-hierarchy.yaml](configs/token-rate-limit-hierarchy.yaml) | Optional org, then team, then user budgets on one token_rate_limit admission (ai#125) |
 | [token-rate-limit-ip-keys.yaml](configs/token-rate-limit-ip-keys.yaml) | Honor X-Forwarded-For for the IP budget only when a trusted proxy sanitizes it and direct access is blocked; otherwise omit `header` to key on the TCP peer |
@@ -93,9 +103,13 @@ for how these are authored and regenerated.
 | File | Description |
 | ------ | ------------- |
 | [full-flow-agentic.yaml](configs/anthropic/full-flow-agentic.yaml) | A single Anthropic Messages gateway that runs the server-owned web-search loop through Praxis core's iterative_request_router (IRR), serves BOTH streaming and buffered clients from one pipeline, and adapts to BOTH backend wire formats from one config |
+| [mcp-broker-chain.yaml](configs/anthropic/mcp-broker-chain.yaml) | Runs an Anthropic Messages `mcp_servers` entry through the `mcp` broker |
+| [mcp-connector.yaml](configs/anthropic/mcp-connector.yaml) | Anthropic's MCP connector (`mcp_servers` plus `mcp_toolset` tools, beta `mcp-client-2025-11-20`) is normally run by Anthropic's servers, so a vLLM or Chat Completions backend cannot honor it. `anthropic_mcp_connector` runs it inside Praxis instead, for both backend wire formats from one config |
+| [mcp-request-named-servers.yaml](configs/anthropic/mcp-request-named-servers.yaml) | Lets a Messages request name its own MCP servers in `mcp_servers[]` |
 | [messages-native-vllm.yaml](configs/anthropic/messages-native-vllm.yaml) | Routes native Anthropic Messages API traffic (`/v1/messages` and `/v1/messages/count_tokens`) to a vLLM backend that natively serves the Anthropic Messages API, WITHOUT any request or response body translation |
 | [messages-protocol.yaml](configs/anthropic/messages-protocol.yaml) | Routes Anthropic Messages API requests to a native `/v1/messages` backend |
 | [messages-to-openai-degrade-fixture.yaml](configs/anthropic/messages-to-openai-degrade-fixture.yaml) | Fixture-only variant of `messages-to-openai.yaml` that opts prompt caching, extended thinking, and mid-conversation system instructions into approved degradation |
+| [messages-to-openai-text-only-fixture.yaml](configs/anthropic/messages-to-openai-text-only-fixture.yaml) | Fixture-only variant of `messages-to-openai.yaml` whose selected cluster is text-only |
 | [messages-to-openai-vllm.yaml](configs/anthropic/messages-to-openai-vllm.yaml) | Translates native Anthropic Messages API traffic into OpenAI Chat Completions for a vLLM backend that serves `/v1/chat/completions`, with the same three-boundary credential isolation as the native passthrough config |
 | [messages-to-openai.yaml](configs/anthropic/messages-to-openai.yaml) | Transforms Anthropic Messages API requests and responses for Chat Completions-compatible inference backends |
 | [request-validate.yaml](configs/anthropic/request-validate.yaml) | Rejects empty, malformed, or non-object JSON request bodies |
@@ -108,6 +122,7 @@ for how these are authored and regenerated.
 
 | File | Description |
 | ------ | ------------- |
+| [chat-completions-preserve-content-filter.yaml](configs/azure/chat-completions-preserve-content-filter.yaml) | Proxies standard Chat Completions requests to an Azure OpenAI deployment and forwards Azure content-filter metadata to clients. `preserve_content_filter_metadata: true` keeps `prompt_filter_results` and per-choice `content_filter_results`, `content_filter_offsets`, and `content_filter_raw` in JSON and streaming responses |
 | [chat-completions-to-openai-fixture.yaml](configs/azure/chat-completions-to-openai-fixture.yaml) | Proxies Chat Completions requests to a local Azure replay backend at 127.0.0.1:3000 |
 | [chat-completions-to-openai.yaml](configs/azure/chat-completions-to-openai.yaml) | Proxies standard Chat Completions requests to an Azure OpenAI deployment |
 
@@ -130,7 +145,9 @@ for how these are authored and regenerated.
 | ------ | ------------- |
 | [conversations-postgres-mtls.yaml](configs/openai/conversations/conversations-postgres-mtls.yaml) | Local /v1/conversations endpoints backed by PostgreSQL over a TLS-verified connection that authenticates with a client certificate instead of a password |
 | [conversations.yaml](configs/openai/conversations/conversations.yaml) | Local /v1/conversations endpoints for conversation lifecycle, backed by the ConversationItemStore |
+| [decisions.yaml](configs/openai/decisions.yaml) | Routes OpenAI Decisions API traffic (`POST /v1/decisions`) to a dedicated backend |
 | [embeddings-routing.yaml](configs/openai/embeddings/embeddings-routing.yaml) | Routes OpenAI Embeddings API requests to a dedicated Embeddings API backend |
+| [download.yaml](configs/openai/files/download.yaml) | Streams a seeded binary file through the Files filter with a trusted owner assertion |
 | [operation-classifier.yaml](configs/openai/operation-classifier.yaml) | Identifies supported AI operations from the request head — method, normalized path, and protocol headers — and publishes the result so a pipeline can branch on a proxy-owned fact instead of a path prefix |
 | [prompts-routing.yaml](configs/openai/prompts/prompts-routing.yaml) | Routes OpenAI Prompts API requests to a dedicated Prompts API backend |
 | [agentic-loop-deferred-mcp-fixture.yaml](configs/openai/responses/agentic-loop-deferred-mcp-fixture.yaml) | Minimal agentic-loop pipeline that sanitizes deferred MCP connectors on the first inference round. `defer_loading: true` skips `tools/list`, so replay never opens an independent MCP callout |
@@ -154,13 +171,15 @@ for how these are authored and regenerated.
 | [full-flow-agentic.yaml](configs/openai/responses/full-flow-agentic.yaml) | Runs the complete Responses API pipeline through an agentic iterative_request_router that executes hosted file_search, web_search, and MCP tool calls in a model-tool-model loop, persisting both buffered and streaming (`stream: true`) responses |
 | [http-passthrough.yaml](configs/openai/responses/http-passthrough.yaml) | The strict-HTTP acceptance test for pinned Codex CLI for GitHub issue #870 drives the proxy over `POST /v1/responses` and any other Responses API paths the client may probe |
 | [irr-terminal-streaming.yaml](configs/openai/responses/irr-terminal-streaming.yaml) | Demonstrates a single-step iterative_request_router pipeline that exposes a native OpenAI Responses SSE body incrementally. `openai_responses_proxy` always advertises the streaming capability and selects Praxis's typed streaming transport automatically for an effective `"stream": true` request; there is no operator opt-in |
-| [mcp-approval-floor.yaml](configs/openai/responses/mcp-approval-floor.yaml) | Demonstrates the openai_mcp_dispatch operator approval floor on a complete persisted agentic Responses pipeline |
-| [mcp-dispatch.yaml](configs/openai/responses/mcp-dispatch.yaml) | Demonstrates the `openai_mcp_dispatch` filter configuration |
+| [mcp-approval-floor.yaml](configs/openai/responses/mcp-approval-floor.yaml) | Demonstrates the openai_mcp_connector operator approval floor on a complete persisted agentic Responses pipeline |
+| [mcp-broker-chain.yaml](configs/openai/responses/mcp-broker-chain.yaml) | Serves a Responses `mcp` tool through the `mcp` broker |
+| [mcp-dispatch.yaml](configs/openai/responses/mcp-dispatch.yaml) | Demonstrates discovery and execution timeout configuration for `openai_mcp_connector` inside an inference step |
 | [mcp-kuadrant-gateway.yaml](configs/openai/responses/mcp-kuadrant-gateway.yaml) | This is the reference config for the issue #1673 acceptance: per-user MCP tool authorization enforced by a real Kuadrant MCP Gateway (discovery filtering + per-call authorization), proven end-to-end through the Responses agentic loop |
-| [mcp-outbound-chain.yaml](configs/openai/responses/mcp-outbound-chain.yaml) | Demonstrates binding an operator `outbound_chain` onto the outbound MCP callout made by `openai_mcp_tool_resolve` (the `tools/list` discovery request) |
+| [mcp-outbound-chain.yaml](configs/openai/responses/mcp-outbound-chain.yaml) | Demonstrates binding an operator `outbound_chain` onto the outbound MCP callout made by `openai_mcp_connector` (the `tools/list` discovery request) |
+| [mcp-request-named-servers.yaml](configs/openai/responses/mcp-request-named-servers.yaml) | Lets a Responses request name its own MCP server with `server_url` |
 | [mcp-streaming.yaml](configs/openai/responses/mcp-streaming.yaml) | Demonstrates MCP tool calls over the filtered-subrequest transport with SSE streaming support |
-| [mcp-tool-admission.yaml](configs/openai/responses/mcp-tool-admission.yaml) | Demonstrates operator-owned metadata admission and read-only enforcement for the `openai_mcp_tool_resolve` filter (issue #1724) |
-| [mcp-tool-resolve.yaml](configs/openai/responses/mcp-tool-resolve.yaml) | Demonstrates the `openai_mcp_tool_resolve` filter, which resolves MCP tool entries in the Responses API `tools` array into concrete tool definitions by calling `tools/list` on each upstream MCP server |
+| [mcp-tool-admission.yaml](configs/openai/responses/mcp-tool-admission.yaml) | Demonstrates operator-owned metadata admission and read-only enforcement for the `openai_mcp_connector` filter (issue #1724) |
+| [mcp-tool-resolve.yaml](configs/openai/responses/mcp-tool-resolve.yaml) | Demonstrates the `openai_mcp_connector` filter, which resolves MCP tool entries in the Responses API `tools` array into concrete tool definitions by calling `tools/list` on each upstream MCP server |
 | [model-rewrite.yaml](configs/openai/responses/model-rewrite.yaml) | Rewrites or injects the top-level `model` field in Responses API and Chat Completions request bodies before forwarding to the inference backend |
 | [rehydrate-fixture.yaml](configs/openai/responses/rehydrate-fixture.yaml) | Minimal native OpenAI Responses pipeline that stores a first turn, rehydrates a stored `previous_response_id` into the outbound `input` history, and proxies to a native /v1/responses backend |
 | [rehydrate.yaml](configs/openai/responses/rehydrate.yaml) | Validates `previous_response_id` by fetching the stored response, confirming its status is completed, and promoting the ID to filter metadata |

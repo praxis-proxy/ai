@@ -33,11 +33,15 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use dashmap::DashMap;
 use http::{HeaderName, HeaderValue};
-use praxis_filter::{FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection, parse_filter_config};
+use praxis_ai_apis::RecordAiMetadata as _;
+use praxis_filter::{
+    CredentialRequirement, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection, RouteDecision,
+    RouteDecisionPublisher, parse_filter_config,
+};
 use serde::Deserialize;
 
 use super::{
-    descriptor::{self, AdmissionState, CandidateConfig, CapabilityKind, RouteCandidate},
+    descriptor::{self, AdmissionState, CandidateConfig, CapabilityKind, INTELLIGENT_ROUTE, RouteCandidate},
     metadata::{
         OVERLAY_REVISION_HEADER, PROVIDER_HOP_REQUEST_ID_HEADER, ROUTE_ADMISSION_STATE, ROUTE_API_FORMAT,
         ROUTE_CANDIDATE_COUNT, ROUTE_CLUSTER, ROUTE_KIND, ROUTE_LOCAL_SITE, ROUTE_NAME, ROUTE_OUTCOME,
@@ -430,6 +434,12 @@ enum AffinityOutcome<'a> {
 /// `admission_state=none` is never eligible. `existing_only` is eligible only
 /// through an already-bound session affinity entry.
 ///
+/// **Route decision:** a selection also publishes a typed decision: the
+/// cluster, the candidate's stable ID, the credential it needs and the
+/// overlay revision. A `policy` filter placed after this one can bind that
+/// credential. A preserved cluster publishes nothing; a management path
+/// publishes a decision that needs no credential.
+///
 /// **Metadata:** every request leaves `intelligent_route.outcome` in the
 /// in-process filter metadata: `routed`, `reused`, `no_candidate`, `invalid`,
 /// `skipped`, `management`, or `preserved`. When a capability lookup happened,
@@ -577,8 +587,11 @@ pub struct IntelligentRouteFilter {
     model_header: HeaderName,
     /// Management/discovery path prefixes that bypass model resolution.
     skip_paths: Vec<Arc<str>>,
-    /// Cluster that serves skipped management paths (None = leave untouched).
-    management_cluster: Option<Arc<str>>,
+    /// Decision for skipped management paths (None = leave the cluster
+    /// untouched).
+    management_decision: Option<RouteDecision>,
+    /// Publishes the selected candidate's decision.
+    publisher: RouteDecisionPublisher,
     /// Watcher handle for overlay hot reload (None in static mode).
     _reload_handle: Option<OverlayReloadHandle>,
     /// In-memory session affinity (None when disabled).
@@ -594,6 +607,26 @@ pub struct IntelligentRouteFilter {
 }
 
 impl IntelligentRouteFilter {
+    /// Resolve one capability and retain the policy's verified pool binding.
+    fn route_lookup(&self, ctx: &mut HttpFilterContext<'_>, snap: &RouteSnapshot) -> Result<FilterAction, FilterError> {
+        let (kind, name) = match extract_lookup(ctx, &self.model_header) {
+            Lookup::Route { kind, name } => (kind, name),
+            Lookup::Skip => {
+                record_outcome(ctx, DecisionOutcome::Skipped, None);
+                return Ok(FilterAction::Continue);
+            },
+            Lookup::Invalid => {
+                record_outcome(ctx, DecisionOutcome::Invalid, None);
+                return Ok(FilterAction::Reject(Rejection::status(400)));
+            },
+        };
+
+        let action = self.select_and_route(ctx, snap, kind, &name)?;
+        #[cfg(feature = "complexity-policy")]
+        crate::inference::complexity_policy::mark_route_binding(ctx, &action);
+        Ok(action)
+    }
+
     /// Create an intelligent route filter from parsed YAML config.
     ///
     /// In **overlay mode** (`overlay_file` set), reads the overlay file,
@@ -615,7 +648,7 @@ impl IntelligentRouteFilter {
         let mut cfg: IntelligentRouteConfig = parse_filter_config("intelligent_route", config)?;
         let model_header = descriptor::validate_model_header(&cfg.model_header)?;
         let skip_paths = validate_skip_paths(&cfg.skip_paths)?;
-        let management_cluster = validate_management_cluster(cfg.management_cluster.as_deref(), &skip_paths)?;
+        let management_decision = management_decision(cfg.management_cluster.as_deref(), &skip_paths)?;
         let allowed_clusters = validate_clusters(cfg.clusters.take())?;
         let static_mode = cfg.candidates.is_some();
         let snapshot_gauge = Arc::new(metrics::SnapshotOwner::new());
@@ -623,7 +656,7 @@ impl IntelligentRouteFilter {
         let reported_clusters = reported_clusters(
             allowed_clusters.as_deref(),
             static_mode.then(|| snapshot.load()),
-            management_cluster.as_deref(),
+            management_decision.as_ref().map(RouteDecision::cluster),
         );
         let session_affinity = build_session_affinity(cfg.session_affinity)?;
         let provider_hop_clusters = validate_provider_hop_clusters(cfg.provider_hop_clusters)?;
@@ -631,7 +664,8 @@ impl IntelligentRouteFilter {
         Ok(Box::new(Self {
             model_header,
             skip_paths,
-            management_cluster,
+            management_decision,
+            publisher: RouteDecisionPublisher::new(),
             _reload_handle: reload_handle,
             provider_hop_clusters,
             session_affinity,
@@ -653,26 +687,29 @@ impl IntelligentRouteFilter {
     /// one is configured. A cluster already chosen by an earlier filter is
     /// preserved (never overwritten), matching the non-management path. Returns
     /// `None` for non-management paths, which continue to model resolution.
-    fn try_management_skip(&self, ctx: &mut HttpFilterContext<'_>) -> Option<FilterAction> {
+    ///
+    /// The management cluster is published as a decision that needs no
+    /// credential.
+    fn try_management_skip(&self, ctx: &mut HttpFilterContext<'_>) -> Result<Option<FilterAction>, FilterError> {
         let path = ctx.rewritten_path.as_deref().unwrap_or_else(|| ctx.request.uri.path());
         if !path_is_management(path, &self.skip_paths) {
-            return None;
+            return Ok(None);
         }
         if ctx.cluster.is_some() {
             tracing::debug!(path = %path, "intelligent_route: management path but cluster already set; preserving");
-            return Some(FilterAction::Continue);
+            return Ok(Some(FilterAction::Continue));
         }
-        if let Some(cluster) = &self.management_cluster {
-            ctx.cluster = Some(Arc::clone(cluster));
+        if let Some(decision) = &self.management_decision {
             tracing::debug!(
                 path = %path,
-                cluster = %cluster,
+                cluster = decision.cluster(),
                 "intelligent_route: management path; routing to management_cluster"
             );
+            self.publisher.publish(ctx, decision.clone())?;
         } else {
             tracing::debug!(path = %path, "intelligent_route: management path; skipping model resolution");
         }
-        Some(FilterAction::Continue)
+        Ok(Some(FilterAction::Continue))
     }
 
     /// Core routing path: session affinity lookup, admission filtering,
@@ -685,7 +722,7 @@ impl IntelligentRouteFilter {
         kind: CapabilityKind,
         name: &str,
     ) -> Result<FilterAction, FilterError> {
-        ctx.set_metadata(ROUTE_CANDIDATE_COUNT, candidate_count(snap, kind, name).to_string());
+        ctx.record_ai_metadata(ROUTE_CANDIDATE_COUNT, candidate_count(snap, kind, name).to_string());
         let session_key = self.session_affinity.as_ref().and_then(|a| extract_session_key(a, ctx));
         let outcome = resolve_affinity(
             self.session_affinity.as_ref(),
@@ -695,6 +732,7 @@ impl IntelligentRouteFilter {
             name,
         );
         if let AffinityOutcome::Reused(c) = outcome {
+            self.publisher.publish(ctx, c.decision.clone())?;
             record_outcome(ctx, DecisionOutcome::Reused, Some(kind));
             metrics::record_session_event(SessionEvent::Reused);
             return apply_reused(
@@ -714,6 +752,7 @@ impl IntelligentRouteFilter {
             record_outcome(ctx, DecisionOutcome::NoCandidate, Some(kind));
             return Ok(FilterAction::Reject(Rejection::status(404)));
         };
+        self.publisher.publish(ctx, c.decision.clone())?;
         record_outcome(ctx, DecisionOutcome::Routed, Some(kind));
         metrics::record_selected(c, snap.selection_mode);
         apply_route(
@@ -922,15 +961,15 @@ fn validate_provider_hop_clusters(clusters: Vec<String>) -> Result<BTreeSet<Stri
     Ok(validated)
 }
 
-/// Validate the optional management-path cluster.
+/// Build the decision for the optional management-path cluster.
 ///
 /// A `management_cluster` routes skipped paths to a backend directly, so it is
 /// only meaningful alongside a non-empty `skip_paths`. The cluster name is
 /// validated like any other cluster reference.
-fn validate_management_cluster(
+fn management_decision(
     management_cluster: Option<&str>,
     skip_paths: &[Arc<str>],
-) -> Result<Option<Arc<str>>, FilterError> {
+) -> Result<Option<RouteDecision>, FilterError> {
     let Some(cluster) = management_cluster else {
         return Ok(None);
     };
@@ -938,7 +977,14 @@ fn validate_management_cluster(
     if skip_paths.is_empty() {
         return Err("intelligent_route: management_cluster requires a non-empty skip_paths".into());
     }
-    Ok(Some(Arc::from(cluster)))
+    RouteDecision::new(
+        INTELLIGENT_ROUTE,
+        cluster,
+        "management",
+        CredentialRequirement::NotRequired,
+    )
+    .map(Some)
+    .map_err(|error| format!("intelligent_route: management_cluster: {error}").into())
 }
 
 /// Validate, normalize, and deduplicate the management-path skip prefixes.
@@ -1013,6 +1059,10 @@ impl HttpFilter for IntelligentRouteFilter {
         "intelligent_route"
     }
 
+    fn route_decision_publisher(&self) -> Option<&RouteDecisionPublisher> {
+        Some(&self.publisher)
+    }
+
     /// `intelligent_route` selects `ctx.cluster` from configured candidates.
     ///
     /// Returning `true` here tells the Praxis pipeline validator that this
@@ -1036,6 +1086,15 @@ impl HttpFilter for IntelligentRouteFilter {
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         self.claim_snapshot_gauge();
+        // A policy-validated public model cannot use another publication revision
+        // or bypass this router through an earlier cluster / management shortcut.
+        let snap = self.snapshot.load();
+        #[cfg(feature = "complexity-policy")]
+        if let Err(rejection) =
+            crate::inference::complexity_policy::validate_route_binding(ctx, &snap, &self.model_header)
+        {
+            return Ok(FilterAction::Reject(rejection));
+        }
         // Client-supplied routing protocol context is never allowed to survive an
         // edge routing decision.
         ctx.request_headers_to_remove
@@ -1046,7 +1105,7 @@ impl HttpFilter for IntelligentRouteFilter {
             .push(HeaderName::from_static(OVERLAY_REVISION_HEADER));
 
         // Management and discovery endpoints bypass model resolution entirely.
-        if let Some(action) = self.try_management_skip(ctx) {
+        if let Some(action) = self.try_management_skip(ctx)? {
             record_outcome(ctx, DecisionOutcome::Management, None);
             return Ok(action);
         }
@@ -1057,26 +1116,11 @@ impl HttpFilter for IntelligentRouteFilter {
             return Ok(FilterAction::Continue);
         }
 
-        let snap = self.snapshot.load();
-        let lookup = extract_lookup(ctx, &self.model_header);
-
-        let (kind, name) = match lookup {
-            Lookup::Route { kind, name } => (kind, name),
-            Lookup::Skip => {
-                record_outcome(ctx, DecisionOutcome::Skipped, None);
-                return Ok(FilterAction::Continue);
-            },
-            Lookup::Invalid => {
-                record_outcome(ctx, DecisionOutcome::Invalid, None);
-                return Ok(FilterAction::Reject(Rejection::status(400)));
-            },
-        };
-
-        self.select_and_route(ctx, &snap, kind, &name)
+        self.route_lookup(ctx, &snap)
     }
 }
 
-/// Apply a reused (session-affinity-bound) candidate.
+/// Record a published, session-affinity-bound candidate.
 #[expect(
     clippy::too_many_arguments,
     reason = "route application requires immutable snapshot context"
@@ -1089,19 +1133,18 @@ fn apply_reused(
     semantic_revision: Option<&Arc<str>>,
     mode: PickerPolicy,
 ) -> Result<FilterAction, FilterError> {
-    ctx.cluster = Some(Arc::clone(&candidate.cluster));
     record_route_decision(ctx, local_site, candidate, semantic_revision);
     write_provider_context(ctx, candidate, provider_hop_clusters, semantic_revision)?;
     #[cfg(feature = "opentelemetry")]
     crate::opentelemetry::record_routing_selection(candidate, local_site, semantic_revision);
     record_selection_metadata(ctx, candidate.selection_group, mode);
-    ctx.set_metadata("intelligent_route.session.bound", "true");
-    ctx.set_metadata("intelligent_route.session.reused", "true");
-    ctx.set_metadata("intelligent_route.session.failover", "false");
+    ctx.record_ai_metadata("intelligent_route.session.bound", "true");
+    ctx.record_ai_metadata("intelligent_route.session.reused", "true");
+    ctx.record_ai_metadata("intelligent_route.session.failover", "false");
     Ok(FilterAction::Continue)
 }
 
-/// Set cluster and record route decision metadata.
+/// Record the metadata of a published candidate.
 #[expect(
     clippy::too_many_arguments,
     reason = "route application requires immutable snapshot context"
@@ -1115,7 +1158,6 @@ fn apply_route(
     selection_group: Option<u32>,
     mode: PickerPolicy,
 ) -> Result<(), FilterError> {
-    ctx.cluster = Some(Arc::clone(&candidate.cluster));
     record_route_decision(ctx, local_site, candidate, semantic_revision);
     write_provider_context(ctx, candidate, provider_hop_clusters, semantic_revision)?;
     #[cfg(feature = "opentelemetry")]
@@ -1140,9 +1182,9 @@ fn record_session(
             SessionEvent::Bound
         });
     }
-    ctx.set_metadata("intelligent_route.session.bound", if bound { "true" } else { "false" });
-    ctx.set_metadata("intelligent_route.session.reused", "false");
-    ctx.set_metadata(
+    ctx.record_ai_metadata("intelligent_route.session.bound", if bound { "true" } else { "false" });
+    ctx.record_ai_metadata("intelligent_route.session.reused", "false");
+    ctx.record_ai_metadata(
         "intelligent_route.session.failover",
         if failover { "true" } else { "false" },
     );
@@ -1174,7 +1216,7 @@ enum Lookup {
 /// filter dispatches to MCP tool lookup.  Otherwise it falls back to the
 /// configured model header.
 fn extract_lookup(ctx: &HttpFilterContext<'_>, model_header: &HeaderName) -> Lookup {
-    if let Some(mcp_method) = ctx.get_metadata("mcp.method") {
+    if let Some(mcp_method) = ctx.filter_metadata.get("mcp.method") {
         return extract_mcp_lookup(ctx, mcp_method);
     }
     extract_model_lookup(ctx, model_header)
@@ -1193,7 +1235,7 @@ fn extract_mcp_lookup(ctx: &HttpFilterContext<'_>, method: &str) -> Lookup {
         );
         return Lookup::Skip;
     }
-    let Some(name) = ctx.get_metadata("mcp.name") else {
+    let Some(name) = ctx.filter_metadata.get("mcp.name") else {
         tracing::debug!("intelligent_route: tools/call without mcp.name; rejecting");
         return Lookup::Invalid;
     };
@@ -1371,7 +1413,7 @@ fn evict_expired(affinity: &SessionAffinity) {
 /// Written on every path, including rejections, so access logs and
 /// dashboards see the same vocabulary.
 fn record_outcome(ctx: &mut HttpFilterContext<'_>, outcome: DecisionOutcome, kind: Option<CapabilityKind>) {
-    ctx.set_metadata(ROUTE_OUTCOME, outcome.as_str());
+    ctx.record_ai_metadata(ROUTE_OUTCOME, outcome.as_str());
     metrics::record_decision(outcome, kind);
 }
 
@@ -1401,8 +1443,8 @@ fn candidate_count(snap: &RouteSnapshot, kind: CapabilityKind, name: &str) -> us
 /// Record bounded request metadata without changing forwarding headers.
 fn record_selection_metadata(ctx: &mut HttpFilterContext<'_>, group: Option<u32>, mode: PickerPolicy) {
     if let Some(group) = group {
-        ctx.set_metadata(ROUTE_SELECTION_GROUP, group.to_string());
-        ctx.set_metadata(ROUTE_SELECTION_MODE, mode.as_str());
+        ctx.record_ai_metadata(ROUTE_SELECTION_GROUP, group.to_string());
+        ctx.record_ai_metadata(ROUTE_SELECTION_MODE, mode.as_str());
     }
 }
 
@@ -1413,7 +1455,7 @@ fn record_selection_metadata(ctx: &mut HttpFilterContext<'_>, group: Option<u32>
 /// Write bounded route-decision metadata on successful selection.
 ///
 /// Keys use `intelligent_route.` namespace. All values are bounded by the
-/// existing `set_metadata` limits.  No HTTP forwarding headers are
+/// existing `FilterMetadata::insert` limits.  No HTTP forwarding headers are
 /// written by this function.
 fn record_route_decision(
     ctx: &mut HttpFilterContext<'_>,
@@ -1421,26 +1463,26 @@ fn record_route_decision(
     candidate: &RouteCandidate,
     semantic_revision: Option<&Arc<str>>,
 ) {
-    ctx.set_metadata(ROUTE_ADMISSION_STATE, candidate.admission_state.as_str());
-    ctx.set_metadata(ROUTE_CLUSTER, &*candidate.cluster);
-    ctx.set_metadata(ROUTE_KIND, candidate.kind.as_str());
-    ctx.set_metadata(ROUTE_LOCAL_SITE, &**local_site);
-    ctx.set_metadata(ROUTE_NAME, &*candidate.name);
-    ctx.set_metadata(ROUTE_SITE, &*candidate.site);
-    ctx.set_metadata(ROUTE_STABLE_ID, &*candidate.stable_id);
+    ctx.record_ai_metadata(ROUTE_ADMISSION_STATE, candidate.admission_state.as_str());
+    ctx.record_ai_metadata(ROUTE_CLUSTER, &*candidate.cluster);
+    ctx.record_ai_metadata(ROUTE_KIND, candidate.kind.as_str());
+    ctx.record_ai_metadata(ROUTE_LOCAL_SITE, &**local_site);
+    ctx.record_ai_metadata(ROUTE_NAME, &*candidate.name);
+    ctx.record_ai_metadata(ROUTE_SITE, &*candidate.site);
+    ctx.record_ai_metadata(ROUTE_STABLE_ID, &*candidate.stable_id);
     if let Some(profile) = &candidate.provider_profile {
-        ctx.set_metadata(ROUTE_API_FORMAT, profile.api_format.as_str());
-        ctx.set_metadata(ROUTE_PATH, profile.path.as_ref());
-        ctx.set_metadata(ROUTE_TARGET_MODEL, profile.target_model.as_ref());
+        ctx.record_ai_metadata(ROUTE_API_FORMAT, profile.api_format.as_str());
+        ctx.record_ai_metadata(ROUTE_PATH, profile.path.as_ref());
+        ctx.record_ai_metadata(ROUTE_TARGET_MODEL, profile.target_model.as_ref());
     }
     if let Some(revision) = semantic_revision {
-        ctx.set_metadata(ROUTE_OVERLAY_REVISION, revision.as_ref());
+        ctx.record_ai_metadata(ROUTE_OVERLAY_REVISION, revision.as_ref());
     }
     if let Some(rank) = candidate.rank {
-        ctx.set_metadata(ROUTE_RANK, rank.to_string());
+        ctx.record_ai_metadata(ROUTE_RANK, rank.to_string());
     }
     if let Some(tier) = &candidate.selection_tier {
-        ctx.set_metadata(ROUTE_SELECTION_TIER, &**tier);
+        ctx.record_ai_metadata(ROUTE_SELECTION_TIER, &**tier);
     }
     set_credential_metadata(ctx, candidate.credential.as_ref());
 }
@@ -1494,7 +1536,7 @@ fn write_provider_context(
         ctx.request_headers_to_set
             .push((HeaderName::from_static(OVERLAY_REVISION_HEADER), rev_value));
     }
-    ctx.set_metadata(ROUTE_PROVIDER_HOP_REQUEST_ID, hop_request_id);
+    ctx.record_ai_metadata(ROUTE_PROVIDER_HOP_REQUEST_ID, hop_request_id);
     Ok(())
 }
 
@@ -1961,6 +2003,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn without_an_upstream_binding_a_management_path_publishes_a_keyless_decision() {
+        let filter = parse(
+            "local_site: site-a\nmanagement_cluster: management-api\nskip_paths: [/v1/models]\ncandidates:\n  - kind: inference_model\n    name: llama\n    site: site-a\n    cluster: inf\n",
+        )
+        .unwrap();
+        let request = crate::test_utils::make_request(Method::GET, "/v1/models");
+        let mut ctx = crate::test_utils::make_filter_context(&request);
+
+        let _action = filter.on_request(&mut ctx).await.unwrap();
+
+        let decision = ctx.route_decision().expect("a decision");
+        assert_eq!(decision.cluster(), "management-api");
+        assert_eq!(decision.credential(), &CredentialRequirement::NotRequired);
+        assert_eq!(ctx.cluster.as_deref(), Some("management-api"));
+    }
+
+    #[tokio::test]
+    async fn the_published_decision_matches_the_legacy_keys() {
+        let filter = parse(
+            "local_site: site-a\ncandidates:\n  - kind: inference_model\n    name: llama\n    site: site-a\n    cluster: keyed\n    credential:\n      strategy: apikey\n      secretRef: { name: provider-token, namespace: grid-system, key: token }\n  - kind: inference_model\n    name: granite\n    site: site-a\n    cluster: keyless\n",
+        )
+        .unwrap();
+        for model in ["llama", "granite"] {
+            let mut request = crate::test_utils::make_request(Method::POST, "/chat");
+            request.headers.insert("X-Model", HeaderValue::from_static(model));
+            let mut ctx = crate::test_utils::make_filter_context(&request);
+
+            let _action = filter.on_request(&mut ctx).await.unwrap();
+
+            let decision = ctx.route_decision().expect("a decision").clone();
+            assert_eq!(decision.router(), "intelligent_route");
+            assert_eq!(
+                Some(decision.cluster()),
+                ctx.filter_metadata.get(ROUTE_CLUSTER),
+                "{model}"
+            );
+            assert_eq!(Some(decision.cluster()), ctx.cluster.as_deref(), "{model}");
+            assert_eq!(
+                Some(decision.candidate()),
+                ctx.filter_metadata.get(ROUTE_STABLE_ID),
+                "{model}"
+            );
+            crate::test_utils::assert_decision_matches_legacy_credential(&ctx);
+        }
+    }
+
+    #[tokio::test]
     async fn management_cluster_does_not_capture_inference_paths() {
         // The management cluster only applies to skipped paths; a real
         // inference request still resolves to its model's cluster.
@@ -2133,8 +2222,8 @@ mod tests {
         ]);
         let req = crate::test_utils::make_request(Method::POST, "/mcp");
         let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.set_metadata("mcp.method", "tools/call");
-        ctx.set_metadata("mcp.name", "weather");
+        ctx.record_ai_metadata("mcp.method", "tools/call");
+        ctx.record_ai_metadata("mcp.name", "weather");
 
         let action = f.on_request(&mut ctx).await.unwrap();
         assert!(matches!(action, FilterAction::Continue), "valid MCP tool should route");
@@ -2143,8 +2232,8 @@ mod tests {
             Some("grid-site-c"),
             "cluster should be mcp_tool cluster"
         );
-        assert_eq!(ctx.get_metadata("intelligent_route.kind"), Some("mcp_tool"));
-        assert_eq!(ctx.get_metadata("intelligent_route.name"), Some("weather"));
+        assert_eq!(ctx.filter_metadata.get("intelligent_route.kind"), Some("mcp_tool"));
+        assert_eq!(ctx.filter_metadata.get("intelligent_route.name"), Some("weather"));
     }
 
     #[tokio::test]
@@ -2156,8 +2245,8 @@ mod tests {
         let mut req = crate::test_utils::make_request(Method::POST, "/mcp");
         req.headers.insert("X-Model", HeaderValue::from_static("llama"));
         let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.set_metadata("mcp.method", "tools/call");
-        ctx.set_metadata("mcp.name", "weather");
+        ctx.record_ai_metadata("mcp.method", "tools/call");
+        ctx.record_ai_metadata("mcp.name", "weather");
 
         let _unused = f.on_request(&mut ctx).await.unwrap();
         assert_eq!(
@@ -2173,7 +2262,7 @@ mod tests {
         let mut req = crate::test_utils::make_request(Method::POST, "/mcp");
         req.headers.insert("X-Model", HeaderValue::from_static("llama"));
         let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.set_metadata("mcp.method", "initialize");
+        ctx.record_ai_metadata("mcp.method", "initialize");
 
         let action = f.on_request(&mut ctx).await.unwrap();
         assert!(
@@ -2189,7 +2278,7 @@ mod tests {
         let f = make_filter(&[("mcp_tool", "weather", "site-c", "c")]);
         let req = crate::test_utils::make_request(Method::POST, "/mcp");
         let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.set_metadata("mcp.method", "tools/call");
+        ctx.record_ai_metadata("mcp.method", "tools/call");
         // mcp.name not set
 
         let action = f.on_request(&mut ctx).await.unwrap();
@@ -2205,8 +2294,8 @@ mod tests {
         let f = make_filter(&[("mcp_tool", "weather", "site-c", "c")]);
         let req = crate::test_utils::make_request(Method::POST, "/mcp");
         let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.set_metadata("mcp.method", "tools/call");
-        ctx.set_metadata("mcp.name", "");
+        ctx.record_ai_metadata("mcp.method", "tools/call");
+        ctx.record_ai_metadata("mcp.name", "");
 
         let action = f.on_request(&mut ctx).await.unwrap();
         assert!(
@@ -2221,8 +2310,8 @@ mod tests {
         let f = make_filter(&[("mcp_tool", "weather", "site-c", "c")]);
         let req = crate::test_utils::make_request(Method::POST, "/mcp");
         let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.set_metadata("mcp.method", "tools/call");
-        ctx.set_metadata("mcp.name", "unknown-tool");
+        ctx.record_ai_metadata("mcp.method", "tools/call");
+        ctx.record_ai_metadata("mcp.name", "unknown-tool");
 
         let action = f.on_request(&mut ctx).await.unwrap();
         assert!(
@@ -2238,8 +2327,8 @@ mod tests {
         let f = make_filter(&[("inference_model", "llama", "site-a", "inf")]);
         let req = crate::test_utils::make_request(Method::POST, "/mcp");
         let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.set_metadata("mcp.method", "tools/call");
-        ctx.set_metadata("mcp.name", "llama");
+        ctx.record_ai_metadata("mcp.method", "tools/call");
+        ctx.record_ai_metadata("mcp.name", "llama");
 
         let action = f.on_request(&mut ctx).await.unwrap();
         assert!(
@@ -2256,8 +2345,8 @@ mod tests {
         ]);
         let req = crate::test_utils::make_request(Method::POST, "/mcp");
         let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.set_metadata("mcp.method", "tools/call");
-        ctx.set_metadata("mcp.name", "weather");
+        ctx.record_ai_metadata("mcp.method", "tools/call");
+        ctx.record_ai_metadata("mcp.name", "weather");
 
         let _unused = f.on_request(&mut ctx).await.unwrap();
         assert_eq!(
@@ -2392,11 +2481,14 @@ mod tests {
         let mut ctx = crate::test_utils::make_filter_context(&req);
 
         let _unused = f.on_request(&mut ctx).await.unwrap();
-        assert_eq!(ctx.get_metadata("intelligent_route.cluster"), Some("remote-inf"));
-        assert_eq!(ctx.get_metadata("intelligent_route.kind"), Some("inference_model"));
-        assert_eq!(ctx.get_metadata("intelligent_route.name"), Some("llama"));
-        assert_eq!(ctx.get_metadata("intelligent_route.site"), Some("site-b"));
-        assert_eq!(ctx.get_metadata("intelligent_route.local_site"), Some("site-a"));
+        assert_eq!(ctx.filter_metadata.get("intelligent_route.cluster"), Some("remote-inf"));
+        assert_eq!(
+            ctx.filter_metadata.get("intelligent_route.kind"),
+            Some("inference_model")
+        );
+        assert_eq!(ctx.filter_metadata.get("intelligent_route.name"), Some("llama"));
+        assert_eq!(ctx.filter_metadata.get("intelligent_route.site"), Some("site-b"));
+        assert_eq!(ctx.filter_metadata.get("intelligent_route.local_site"), Some("site-a"));
     }
 
     #[tokio::test]
@@ -2407,8 +2499,8 @@ mod tests {
         let mut ctx = crate::test_utils::make_filter_context(&req);
 
         let _unused = f.on_request(&mut ctx).await.unwrap();
-        assert_eq!(ctx.get_metadata("intelligent_route.cluster"), Some("local-inf"));
-        assert_eq!(ctx.get_metadata("intelligent_route.local_site"), Some("site-a"));
+        assert_eq!(ctx.filter_metadata.get("intelligent_route.cluster"), Some("local-inf"));
+        assert_eq!(ctx.filter_metadata.get("intelligent_route.local_site"), Some("site-a"));
     }
 
     #[tokio::test]
@@ -2419,8 +2511,8 @@ mod tests {
         let mut ctx = crate::test_utils::make_filter_context(&req);
 
         let _unused = f.on_request(&mut ctx).await.unwrap();
-        assert_eq!(ctx.get_metadata("intelligent_route.cluster"), Some("remote-gw"));
-        assert_eq!(ctx.get_metadata("intelligent_route.site"), Some("site-b"));
+        assert_eq!(ctx.filter_metadata.get("intelligent_route.cluster"), Some("remote-gw"));
+        assert_eq!(ctx.filter_metadata.get("intelligent_route.site"), Some("site-b"));
     }
 
     #[tokio::test]
@@ -2465,7 +2557,7 @@ mod tests {
         let action = f.on_request(&mut ctx).await.unwrap();
         assert!(matches!(action, FilterAction::Continue));
         assert!(
-            ctx.get_metadata("intelligent_route.kind").is_none(),
+            ctx.filter_metadata.get("intelligent_route.kind").is_none(),
             "preserved cluster path should not write route metadata"
         );
     }
@@ -2483,6 +2575,25 @@ mod tests {
         .unwrap();
         let yaml = format!("overlay_file: {}\nreload:\n  enabled: false\n", path.display());
         assert!(parse(&yaml).is_ok(), "overlay_file config should parse");
+    }
+
+    #[test]
+    fn a_startup_overlay_with_an_unusable_secret_name_fails_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing-config.json");
+        let overlay = |name: &str| {
+            format!(
+                r#"{{"local_site":"a","candidates":[{{"kind":"inference_model","name":"m","site":"s","cluster":"c","credential":{{"strategy":"bearer_token","secretRef":{{"name":"{name}","namespace":"n","key":"k"}}}}}}]}}"#
+            )
+        };
+        let yaml = format!("overlay_file: {}\nreload:\n  enabled: false\n", path.display());
+
+        std::fs::write(&path, overlay("openai-provider")).unwrap();
+        assert!(parse(&yaml).is_ok(), "a Kubernetes name loads");
+
+        std::fs::write(&path, overlay("OpenAI_Provider")).unwrap();
+        let err = parse_err(&yaml);
+        assert!(err.to_string().contains("secretRef"), "{err}");
     }
 
     #[test]
@@ -2538,7 +2649,8 @@ mod tests {
             model_header: HeaderName::from_static("x-model"),
             _reload_handle: None,
             skip_paths: Vec::new(),
-            management_cluster: None,
+            management_decision: None,
+            publisher: RouteDecisionPublisher::new(),
             provider_hop_clusters: BTreeSet::new(),
             session_affinity: None,
             snapshot: Arc::clone(&shared),
@@ -2694,7 +2806,8 @@ mod tests {
             model_header: HeaderName::from_static("x-model"),
             _reload_handle: None,
             skip_paths: Vec::new(),
-            management_cluster: None,
+            management_decision: None,
+            publisher: RouteDecisionPublisher::new(),
             provider_hop_clusters: BTreeSet::new(),
             session_affinity: None,
             snapshot: Arc::clone(&shared),
@@ -2795,7 +2908,10 @@ mod tests {
             Some("c-b"),
             "affinity-enabled request without a key must skip existing_only"
         );
-        assert_eq!(ctx.get_metadata("intelligent_route.session.bound"), Some("false"));
+        assert_eq!(
+            ctx.filter_metadata.get("intelligent_route.session.bound"),
+            Some("false")
+        );
     }
 
     #[tokio::test]
@@ -2824,9 +2940,15 @@ mod tests {
             Some("c-drain"),
             "existing session reuses bound candidate"
         );
-        assert_eq!(ctx.get_metadata("intelligent_route.session.bound"), Some("true"));
-        assert_eq!(ctx.get_metadata("intelligent_route.session.reused"), Some("true"));
-        assert_eq!(ctx.get_metadata("intelligent_route.session.failover"), Some("false"));
+        assert_eq!(ctx.filter_metadata.get("intelligent_route.session.bound"), Some("true"));
+        assert_eq!(
+            ctx.filter_metadata.get("intelligent_route.session.reused"),
+            Some("true")
+        );
+        assert_eq!(
+            ctx.filter_metadata.get("intelligent_route.session.failover"),
+            Some("false")
+        );
     }
 
     #[tokio::test]
@@ -2858,9 +2980,15 @@ mod tests {
             Some("c-new"),
             "failover must choose a new_and_existing candidate, not another existing_only candidate"
         );
-        assert_eq!(ctx.get_metadata("intelligent_route.session.bound"), Some("true"));
-        assert_eq!(ctx.get_metadata("intelligent_route.session.reused"), Some("false"));
-        assert_eq!(ctx.get_metadata("intelligent_route.session.failover"), Some("true"));
+        assert_eq!(ctx.filter_metadata.get("intelligent_route.session.bound"), Some("true"));
+        assert_eq!(
+            ctx.filter_metadata.get("intelligent_route.session.reused"),
+            Some("false")
+        );
+        assert_eq!(
+            ctx.filter_metadata.get("intelligent_route.session.failover"),
+            Some("true")
+        );
     }
 
     #[tokio::test]
@@ -2893,8 +3021,11 @@ mod tests {
         let mut ctx = crate::test_utils::make_filter_context(&req);
         let _unused = filter.on_request(&mut ctx).await.unwrap();
         assert_eq!(ctx.cluster.as_deref(), Some("c-a"));
-        assert_eq!(ctx.get_metadata("intelligent_route.session.bound"), Some("true"));
-        assert_eq!(ctx.get_metadata("intelligent_route.session.reused"), Some("false"));
+        assert_eq!(ctx.filter_metadata.get("intelligent_route.session.bound"), Some("true"));
+        assert_eq!(
+            ctx.filter_metadata.get("intelligent_route.session.reused"),
+            Some("false")
+        );
         assert!(
             filter
                 .session_affinity
@@ -2927,7 +3058,10 @@ mod tests {
         let mut ctx = crate::test_utils::make_filter_context(&req);
         let _unused = filter.on_request(&mut ctx).await.unwrap();
         assert_eq!(ctx.cluster.as_deref(), Some("c-a"));
-        assert_eq!(ctx.get_metadata("intelligent_route.session.reused"), Some("true"));
+        assert_eq!(
+            ctx.filter_metadata.get("intelligent_route.session.reused"),
+            Some("true")
+        );
     }
 
     #[tokio::test]
@@ -2971,8 +3105,11 @@ mod tests {
         let mut ctx = crate::test_utils::make_filter_context(&req);
         let _unused = filter.on_request(&mut ctx).await.unwrap();
         assert_eq!(ctx.cluster.as_deref(), Some("c-a"));
-        assert_eq!(ctx.get_metadata("intelligent_route.session.bound"), Some("true"));
-        assert_eq!(ctx.get_metadata("intelligent_route.session.reused"), Some("false"));
+        assert_eq!(ctx.filter_metadata.get("intelligent_route.session.bound"), Some("true"));
+        assert_eq!(
+            ctx.filter_metadata.get("intelligent_route.session.reused"),
+            Some("false")
+        );
     }
 
     #[tokio::test]
@@ -2998,7 +3135,10 @@ mod tests {
         let mut ctx2 = crate::test_utils::make_filter_context(&req2);
         let _unused = filter.on_request(&mut ctx2).await.unwrap();
         assert_eq!(ctx2.cluster.as_deref(), Some("c-a"));
-        assert_eq!(ctx2.get_metadata("intelligent_route.session.reused"), Some("true"));
+        assert_eq!(
+            ctx2.filter_metadata.get("intelligent_route.session.reused"),
+            Some("true")
+        );
     }
 
     #[tokio::test]
@@ -3030,8 +3170,14 @@ mod tests {
             Some("c-b"),
             "should fail over to remaining candidate"
         );
-        assert_eq!(ctx.get_metadata("intelligent_route.session.reused"), Some("false"));
-        assert_eq!(ctx.get_metadata("intelligent_route.session.failover"), Some("true"));
+        assert_eq!(
+            ctx.filter_metadata.get("intelligent_route.session.reused"),
+            Some("false")
+        );
+        assert_eq!(
+            ctx.filter_metadata.get("intelligent_route.session.failover"),
+            Some("true")
+        );
     }
 
     #[tokio::test]
@@ -3049,7 +3195,10 @@ mod tests {
             filter.session_affinity.as_ref().unwrap().bindings.is_empty(),
             "no session key means no binding stored"
         );
-        assert_eq!(ctx.get_metadata("intelligent_route.session.bound"), Some("false"));
+        assert_eq!(
+            ctx.filter_metadata.get("intelligent_route.session.bound"),
+            Some("false")
+        );
     }
 
     #[tokio::test]
@@ -3170,9 +3319,9 @@ mod tests {
         req.headers.insert("X-Model", HeaderValue::from_static("llama"));
         let mut ctx = crate::test_utils::make_filter_context(&req);
         let _unused = f.on_request(&mut ctx).await.unwrap();
-        assert!(ctx.get_metadata("intelligent_route.stable_id").is_some());
+        assert!(ctx.filter_metadata.get("intelligent_route.stable_id").is_some());
         assert_eq!(
-            ctx.get_metadata("intelligent_route.admission_state"),
+            ctx.filter_metadata.get("intelligent_route.admission_state"),
             Some("new_and_existing")
         );
     }
@@ -3201,13 +3350,13 @@ mod tests {
 
             assert!(matches!(action, FilterAction::Continue));
             assert_eq!(ctx.cluster.as_deref(), Some("a"));
-            assert_eq!(ctx.get_metadata("intelligent_route.selection_group"), Some("0"));
+            assert_eq!(ctx.filter_metadata.get("intelligent_route.selection_group"), Some("0"));
             assert_eq!(
-                ctx.get_metadata("intelligent_route.selection_mode"),
+                ctx.filter_metadata.get("intelligent_route.selection_mode"),
                 Some("round_robin")
             );
             assert_eq!(
-                ctx.get_metadata("intelligent_route.session.reused"),
+                ctx.filter_metadata.get("intelligent_route.session.reused"),
                 Some(expected_reused)
             );
         }
@@ -3267,7 +3416,10 @@ mod tests {
             filter.session_affinity.as_ref().unwrap().bindings.is_empty(),
             "oversized cookie value must not be stored as a session key"
         );
-        assert_eq!(ctx.get_metadata("intelligent_route.session.bound"), Some("false"));
+        assert_eq!(
+            ctx.filter_metadata.get("intelligent_route.session.bound"),
+            Some("false")
+        );
     }
 
     // ---- Provider-hop context ----
@@ -3435,7 +3587,8 @@ mod tests {
             model_header: HeaderName::from_static("x-model"),
             _reload_handle: None,
             skip_paths: Vec::new(),
-            management_cluster: None,
+            management_decision: None,
+            publisher: RouteDecisionPublisher::new(),
             provider_hop_clusters: BTreeSet::from(["provider-gateway".to_owned()]),
             session_affinity: Some(make_test_affinity()),
             snapshot,
@@ -3468,7 +3621,7 @@ mod tests {
             pending_header(&second_ctx, PROVIDER_HOP_REQUEST_ID_HEADER)
         );
         assert_eq!(
-            second_ctx.get_metadata("intelligent_route.session.reused"),
+            second_ctx.filter_metadata.get("intelligent_route.session.reused"),
             Some("true")
         );
     }
@@ -3501,7 +3654,7 @@ mod tests {
             "affinity must preserve the selected cluster when overlay weights change"
         );
         assert_eq!(
-            second_ctx.get_metadata("intelligent_route.session.reused"),
+            second_ctx.filter_metadata.get("intelligent_route.session.reused"),
             Some("true"),
             "the existing affinity binding must be reused"
         );
@@ -3523,12 +3676,12 @@ mod tests {
         );
         assert!(first_ctx.cluster.is_some(), "initial route selects a provider");
         assert_eq!(
-            first_ctx.get_metadata("intelligent_route.session.bound"),
+            first_ctx.filter_metadata.get("intelligent_route.session.bound"),
             Some("true"),
             "the initial route must create an affinity binding"
         );
         assert_eq!(
-            first_ctx.get_metadata("intelligent_route.session.reused"),
+            first_ctx.filter_metadata.get("intelligent_route.session.reused"),
             Some("false"),
             "the initial route must not report a reused binding"
         );
@@ -3629,7 +3782,8 @@ mod tests {
             model_header: HeaderName::from_static("x-model"),
             _reload_handle: None,
             skip_paths: Vec::new(),
-            management_cluster: None,
+            management_decision: None,
+            publisher: RouteDecisionPublisher::new(),
             provider_hop_clusters: BTreeSet::from(["cluster-a".to_owned()]),
             session_affinity: None,
             snapshot: shared,
@@ -3753,9 +3907,9 @@ mod tests {
 
         let action = f.on_request(&mut ctx).await.unwrap();
         assert!(matches!(action, FilterAction::Continue));
-        assert_eq!(ctx.get_metadata(ROUTE_OUTCOME), Some("routed"));
+        assert_eq!(ctx.filter_metadata.get(ROUTE_OUTCOME), Some("routed"));
         assert_eq!(
-            ctx.get_metadata(ROUTE_CANDIDATE_COUNT),
+            ctx.filter_metadata.get(ROUTE_CANDIDATE_COUNT),
             Some("2"),
             "candidate_count counts every candidate for the looked-up capability"
         );
@@ -3770,8 +3924,8 @@ mod tests {
 
         let action = f.on_request(&mut ctx).await.unwrap();
         assert!(matches!(action, FilterAction::Reject(r) if r.status == 404));
-        assert_eq!(ctx.get_metadata(ROUTE_OUTCOME), Some("no_candidate"));
-        assert_eq!(ctx.get_metadata(ROUTE_CANDIDATE_COUNT), Some("0"));
+        assert_eq!(ctx.filter_metadata.get(ROUTE_OUTCOME), Some("no_candidate"));
+        assert_eq!(ctx.filter_metadata.get(ROUTE_CANDIDATE_COUNT), Some("0"));
         assert_no_route_metadata(&ctx);
     }
 
@@ -3784,9 +3938,9 @@ mod tests {
 
         let action = f.on_request(&mut ctx).await.unwrap();
         assert!(matches!(action, FilterAction::Reject(r) if r.status == 400));
-        assert_eq!(ctx.get_metadata(ROUTE_OUTCOME), Some("invalid"));
+        assert_eq!(ctx.filter_metadata.get(ROUTE_OUTCOME), Some("invalid"));
         assert!(
-            ctx.get_metadata(ROUTE_CANDIDATE_COUNT).is_none(),
+            ctx.filter_metadata.get(ROUTE_CANDIDATE_COUNT).is_none(),
             "no lookup happened, so no candidate count is defined"
         );
     }
@@ -3798,7 +3952,7 @@ mod tests {
         let mut ctx = crate::test_utils::make_filter_context(&req);
 
         let _unused = f.on_request(&mut ctx).await.unwrap();
-        assert_eq!(ctx.get_metadata(ROUTE_OUTCOME), Some("skipped"));
+        assert_eq!(ctx.filter_metadata.get(ROUTE_OUTCOME), Some("skipped"));
     }
 
     #[tokio::test]
@@ -3808,7 +3962,7 @@ mod tests {
         let mut ctx = crate::test_utils::make_filter_context(&req);
 
         let _unused = f.on_request(&mut ctx).await.unwrap();
-        assert_eq!(ctx.get_metadata(ROUTE_OUTCOME), Some("management"));
+        assert_eq!(ctx.filter_metadata.get(ROUTE_OUTCOME), Some("management"));
     }
 
     #[tokio::test]
@@ -3821,7 +3975,7 @@ mod tests {
 
         let _unused = f.on_request(&mut ctx).await.unwrap();
         assert_eq!(ctx.cluster.as_deref(), Some("earlier"));
-        assert_eq!(ctx.get_metadata(ROUTE_OUTCOME), Some("preserved"));
+        assert_eq!(ctx.filter_metadata.get(ROUTE_OUTCOME), Some("preserved"));
     }
 
     #[tokio::test]
@@ -3837,11 +3991,11 @@ mod tests {
 
         let mut first = crate::test_utils::make_filter_context(&req);
         let _unused = f.on_request(&mut first).await.unwrap();
-        assert_eq!(first.get_metadata(ROUTE_OUTCOME), Some("routed"));
+        assert_eq!(first.filter_metadata.get(ROUTE_OUTCOME), Some("routed"));
 
         let mut second = crate::test_utils::make_filter_context(&req);
         let _unused = f.on_request(&mut second).await.unwrap();
-        assert_eq!(second.get_metadata(ROUTE_OUTCOME), Some("reused"));
+        assert_eq!(second.filter_metadata.get(ROUTE_OUTCOME), Some("reused"));
     }
 
     // ---- Metrics ----
@@ -3964,8 +4118,11 @@ mod tests {
         let _unused = f.on_request(&mut ctx).await.unwrap();
 
         assert_eq!(ctx.cluster.as_deref(), Some("inf-b"));
-        assert_eq!(ctx.get_metadata("intelligent_route.session.failover"), Some("false"));
-        assert_eq!(ctx.get_metadata("intelligent_route.session.bound"), Some("true"));
+        assert_eq!(
+            ctx.filter_metadata.get("intelligent_route.session.failover"),
+            Some("false")
+        );
+        assert_eq!(ctx.filter_metadata.get("intelligent_route.session.bound"), Some("true"));
     }
 
     #[test]
@@ -4034,7 +4191,8 @@ mod tests {
                 model_header: HeaderName::from_static("x-model"),
                 _reload_handle: None,
                 skip_paths: Vec::new(),
-                management_cluster: None,
+                management_decision: None,
+                publisher: RouteDecisionPublisher::new(),
                 provider_hop_clusters: BTreeSet::new(),
                 session_affinity: None,
                 snapshot: Arc::new(ArcSwap::from_pointee(make_snapshot("inf-a"))),
@@ -4119,7 +4277,9 @@ mod tests {
             let mut ctx = crate::test_utils::make_filter_context(&req);
             let _unused = filter.on_request(&mut ctx).await.unwrap();
             (
-                ctx.get_metadata("intelligent_route.session.bound").map(str::to_owned),
+                ctx.filter_metadata
+                    .get("intelligent_route.session.bound")
+                    .map(str::to_owned),
                 ctx.cluster.as_deref().map(str::to_owned),
             )
         });
@@ -4346,7 +4506,7 @@ mod tests {
             "intelligent_route.site",
             "intelligent_route.stable_id",
         ] {
-            assert!(ctx.get_metadata(key).is_none(), "{key} should be absent");
+            assert!(ctx.filter_metadata.get(key).is_none(), "{key} should be absent");
         }
     }
 
@@ -4494,7 +4654,8 @@ mod tests {
             model_header: HeaderName::from_static("x-model"),
             _reload_handle: None,
             skip_paths: Vec::new(),
-            management_cluster: None,
+            management_decision: None,
+            publisher: RouteDecisionPublisher::new(),
             provider_hop_clusters: BTreeSet::new(),
             session_affinity,
             snapshot,
@@ -4510,6 +4671,7 @@ mod tests {
                 admission_state: AdmissionState::from_overlay_str(admission_str).unwrap(),
                 cluster: Arc::from(*cluster),
                 credential: None,
+                decision: descriptor::uncredentialed_decision(cluster, cluster),
                 fresh: true,
                 kind: CapabilityKind::InferenceModel,
                 name: Arc::from("llama"),

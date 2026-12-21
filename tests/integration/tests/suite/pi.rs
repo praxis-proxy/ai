@@ -64,7 +64,8 @@ use super::{
     live_vllm::resolve_ip_binary,
     opencode::{
         CHAT_PATH, EXAMPLE_CONFIG, GUIDE, GUIDE_PI_HEADING, assert_requests_carry_injected_credential, fenced_blocks,
-        fixture_path, gateway_config, gateway_credential, gateway_password, header_value, pin_value_in, repo_root,
+        fixture_path, gateway_config, gateway_credential, gateway_password, header_value, pin_array_in, pin_value_in,
+        repo_root,
     },
 };
 
@@ -909,33 +910,15 @@ fn models_json_is_schema_key_safe() {
     );
 }
 
-/// Read one string array from the pin manifest, which may span several lines.
-///
-/// Line-oriented like `pin_value_in`: this crate has no `toml` dependency.
-fn pin_array(key: &str) -> Vec<String> {
-    let manifest = std::fs::read_to_string(fixture_path(PIN_MANIFEST)).expect("pin manifest should be readable");
-    let needle = format!("{key} = [");
-    let (_, body) = manifest
-        .split_once(&needle)
-        .unwrap_or_else(|| panic!("pin manifest should declare {key}"));
-    let (items, _) = body.split_once(']').expect("a pin array should close with ]");
-    items
-        .split(',')
-        .map(|item| item.trim().trim_matches('"'))
-        .filter(|item| !item.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
 #[test]
 fn schema_allowlists_match_the_manifest() {
     assert_eq!(
-        pin_array("provider_keys"),
+        pin_array_in(PIN_MANIFEST, "provider_keys"),
         PROVIDER_KEYS,
         "PROVIDER_KEYS must mirror [pi.provider] provider_keys"
     );
     assert_eq!(
-        pin_array("model_keys"),
+        pin_array_in(PIN_MANIFEST, "model_keys"),
         MODEL_KEYS,
         "MODEL_KEYS must mirror [pi.provider] model_keys"
     );
@@ -1135,7 +1118,7 @@ fn pi_lane_is_wired_in_ci() {
         &format!("PI_VERSION: \"{PI_PINNED_VERSION}\""),
         "fixtures/pi-cli/",
         // `pi::` alone also matches `examples::vllm_agentic_api::`.
-        "pi:: -- --skip examples::",
+        r#""$suite_bin" pi:: --skip examples::"#,
     ] {
         assert!(
             yaml.contains(needle),

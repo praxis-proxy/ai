@@ -14,6 +14,7 @@ use super::{
     *,
 };
 use crate::{
+    RecordAiMetadata as _,
     json_body::MAX_JSON_BODY_BYTES,
     test_utils::{make_filter_context, make_request},
 };
@@ -267,7 +268,7 @@ fn raw_base64(text: &str) -> String {
 }
 
 fn set_responses_metadata(ctx: &mut HttpFilterContext<'_>) {
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
 }
 
 #[test]
@@ -362,8 +363,14 @@ fn from_config_zero_max_content_bytes_rejected() {
 #[test]
 fn declares_dual_phase_body_access() {
     let filter = make_filter();
-    assert_eq!(filter.request_body_access(), BodyAccess::ReadWrite);
-    assert_eq!(filter.bound_upstream_request_body_access(), BodyAccess::ReadWrite);
+    assert_eq!(
+        filter.request_body_access(),
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
+    );
+    assert_eq!(
+        filter.bound_upstream_request_body_access(),
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
+    );
 }
 
 #[test]
@@ -818,6 +825,52 @@ async fn function_call_output_input_file_extracted() {
         parts[0]["text"].as_str().unwrap().contains("tool output"),
         "extracted tool output should contain original content"
     );
+}
+
+#[test]
+fn extraction_preserves_prompt_cache_breakpoints_in_input_and_history() {
+    for from_history in [false, true] {
+        for breakpoint in [
+            Some(serde_json::json!({"mode": "explicit", "ttl": "30m"})),
+            Some(serde_json::json!({"mode": "explicit", "ttl": "12h"})),
+            Some(serde_json::Value::Null),
+            None,
+        ] {
+            let mut part = serde_json::json!({
+                "type": "input_file", "filename": "result.txt", "file_data": text_file_data("tool output")
+            });
+            let mut expected = serde_json::json!({"type": "input_text", "text": "[Source: result.txt]\ntool output"});
+            if let Some(breakpoint) = breakpoint {
+                // Separate expected metadata remains available after the input owner is rewritten.
+                part["prompt_cache_breakpoint"] = breakpoint.clone();
+                expected["prompt_cache_breakpoint"] = breakpoint;
+            }
+            let mut messages = MessageHistory::from(vec![serde_json::json!({
+                "type": "function_call_output", "call_id": "call_123", "output": [part]
+            })]);
+            let original = messages.clone();
+            let mut budget = ExtractionBudget::new(&make_filter().config);
+
+            if from_history {
+                extract_history(&mut messages, 1, &mut budget).unwrap();
+            } else {
+                assert_eq!(
+                    extract_item_parts(messages.get_mut(0).unwrap(), &mut budget).unwrap(),
+                    1
+                );
+            }
+
+            assert_eq!(
+                messages[0]["output"],
+                serde_json::json!([expected]),
+                "history={from_history}"
+            );
+            assert_eq!(
+                original[0]["output"][0]["type"], "input_file",
+                "shared source history is unchanged"
+            );
+        }
+    }
 }
 
 #[tokio::test]

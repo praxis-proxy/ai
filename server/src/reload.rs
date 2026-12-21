@@ -363,13 +363,14 @@ fn detect_tls_toggles(old: &Config, new: &Config) {
 }
 
 /// Detect changes to listener settings the HTTP handler captures once at
-/// startup: connection limits and downstream timeouts.
+/// startup: protocol negotiation, connection limits and downstream timeouts.
 fn detect_listener_setting_changes(old: &Config, new: &Config) {
     for new_l in &new.listeners {
         let Some(old_l) = old.listeners.iter().find(|l| l.name == new_l.name) else {
             continue;
         };
         for (field, changed) in [
+            ("http1_only", old_l.http1_only != new_l.http1_only),
             ("max_connections", old_l.max_connections != new_l.max_connections),
             (
                 "downstream_keepalive_timeout_ms",
@@ -535,15 +536,15 @@ mod tests {
         let client = test_client();
         praxis_ai_filters::register_ai_filters(&mut registry, Some(&client));
         let original = live.get("web").unwrap().load_full();
-        for cap in [1024, 4096] {
+        for (request_cap, cap) in [(2048, 1024), (1024, 1024), (2048, 4096)] {
             let mut config = old_config.clone();
             config.body_limits.max_buffer_bytes = cap.try_into().unwrap();
-            config.body_limits.max_request_bytes = Some(2048);
+            config.body_limits.max_request_bytes = Some(request_cap);
             config.body_limits.max_response_bytes = None;
             config.insecure_options.allow_unbounded_body = true;
             config.filter_chains[0].filters =
                 serde_yaml::from_str("- filter: model_to_header\n- filter: static_response\n  status: 200").unwrap();
-            reload_pipelines(
+            let result = reload_pipelines(
                 &config,
                 &old_config,
                 &registry,
@@ -554,14 +555,23 @@ mod tests {
                 &client,
                 &crate::StoreReloadHandle::default(),
                 &crate::SharedHealthRegistry::default(),
-            )
-            .unwrap();
+            );
+            if request_cap > cap {
+                let error = result.expect_err("reload must reject incompatible buffered limits");
+                assert!(
+                    error.to_string().contains("exceeds body_limits.max_buffer_bytes"),
+                    "{error}"
+                );
+                assert!(Arc::ptr_eq(&live.get("web").unwrap().load_full(), &original));
+                continue;
+            }
+            result.unwrap();
             let current = live.get("web").unwrap().load();
             assert_eq!(current.buffer_cap(), cap, "reload must apply the new buffer cap");
             assert_eq!(
                 current.body_capabilities().request_body_mode,
                 praxis_filter::BodyMode::StreamBuffer {
-                    max_bytes: Some(cap.min(2048))
+                    max_bytes: Some(request_cap)
                 },
                 "reload must retain the independent request limit"
             );
@@ -1007,6 +1017,17 @@ filter_chains:
         let new = config_with_circuit_breaker(Some(5));
         let warnings = capture_warnings(|| detect_subrequest_circuit_breaker_change(&old, &new));
         assert_eq!(warnings.len(), 1, "changed threshold should produce one warning");
+    }
+
+    #[test]
+    fn changing_http1_only_warns_in_both_directions() {
+        let default = config_with_listener_line("");
+        let http1 = config_with_listener_line("    http1_only: true\n");
+        for (old, new) in [(&default, &http1), (&http1, &default)] {
+            let warnings = capture_warnings(|| detect_listener_setting_changes(old, new));
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("requires restart"));
+        }
     }
 
     #[test]

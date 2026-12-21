@@ -3,8 +3,8 @@
 
 //! Provider-selected OpenAI Chat Completions to Anthropic Messages conversion.
 //!
-//! The filter consumes only the trusted profile written by
-//! `intelligent_route` after selecting a candidate. It never infers provider
+//! The filter consumes only the trusted profile and route decision that
+//! `intelligent_route` writes after selecting a candidate. It never infers provider
 //! format from the client model or a client header. The selected profile is
 //! copied into request-scoped metadata before body processing and is the only
 //! source used again by response conversion.
@@ -17,13 +17,18 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
 use praxis_filter::{
-    BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection,
-    SelectedUpstreamBodyOutcome, parse_filter_config,
+    BodyAccess, BodyMode, CredentialReference, CredentialRequirement, CredentialStrategy, FilterAction, FilterError,
+    HttpFilter, HttpFilterContext, KubernetesSecretReference, Rejection, RouteDecision, SelectedUpstreamBodyOutcome,
+    parse_filter_config,
 };
 pub(crate) use response::{map_stop_reason, total_input_tokens};
+use tracing::warn;
 
 use self::config::OpenaiChatCompletionsToAnthropicConfig;
+use crate::{RecordAiMetadata as _, openai::error_envelope::build_error_body};
 
+/// Client guidance for an unavailable or inconsistent selected provider profile.
+const PROVIDER_PROFILE_GUIDANCE: &str = "The selected provider is unavailable for translation. Ask your platform administrator to check the model route and its provider settings.";
 /// Registered filter identifier.
 const FILTER_NAME: &str = "openai_chat_completions_to_anthropic";
 /// Trusted request outcome written by `intelligent_route`.
@@ -40,14 +45,6 @@ const ROUTE_PATH: &str = "intelligent_route.path";
 const ROUTE_TARGET_MODEL: &str = "intelligent_route.target_model";
 /// Selected `ExternalModel`'s client-visible name.
 const ROUTE_NAME: &str = "intelligent_route.name";
-/// Selected credential strategy.
-const CREDENTIAL_STRATEGY: &str = "intelligent_route.credential.strategy";
-/// Selected credential Secret name.
-const CREDENTIAL_NAME: &str = "intelligent_route.credential.name";
-/// Selected credential Secret namespace.
-const CREDENTIAL_NAMESPACE: &str = "intelligent_route.credential.namespace";
-/// Selected credential Secret key.
-const CREDENTIAL_KEY: &str = "intelligent_route.credential.key";
 /// Prefix for the request-bound profile fields.
 pub(super) const BOUND_PREFIX: &str = "openai_chat_completions_to_anthropic.bound.";
 /// Request's selected streaming flag.
@@ -78,14 +75,17 @@ struct SelectedProfile {
     target_model: String,
     /// Client-visible `ExternalModel` name.
     candidate_name: String,
-    /// Selected Secret injection strategy.
-    credential_strategy: Option<String>,
-    /// Selected Secret name.
-    credential_name: Option<String>,
-    /// Selected Secret namespace.
-    credential_namespace: Option<String>,
-    /// Selected Secret key.
-    credential_key: Option<String>,
+    /// Credential the provider needs, if any.
+    credential: Option<SelectedCredential>,
+}
+
+/// Credential reference selected with the provider candidate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SelectedCredential {
+    /// Secret entry holding the credential.
+    reference: KubernetesSecretReference,
+    /// How the provider expects the credential to be written.
+    strategy: &'static str,
 }
 
 /// Bounded response bytes retained for one JSON response on one request.
@@ -100,7 +100,8 @@ struct BufferedJsonResponse {
 /// through with their configured path and model.
 ///
 /// The trusted profile is emitted by `intelligent_route`, never inferred from
-/// a request header or model name. The selected Secret is injected later by
+/// a request header or model name. An Anthropic candidate needs an `apikey`
+/// credential, which a later filter sets: `policy`, or the deprecated
 /// `credential_inject`.
 ///
 /// For Anthropic candidates, non-streaming JSON response chunks are retained in
@@ -126,14 +127,14 @@ struct BufferedJsonResponse {
 /// `document` blocks or user text citations that `2026-10-21` rejects.
 ///
 /// Anthropic candidates have the caller's `authorization` and `x-api-key`
-/// removed; `credential_inject` installs the selected provider credential.
+/// removed, so the later filter's provider credential is the only one sent.
 ///
 /// The compatibility contract defaults an omitted token limit to 4096 and
-/// ignores `user`, `n`, `seed`,
-/// and `parallel_tool_calls` after validating their types. Ignoring `n` does
-/// not produce multiple completions; ignoring `seed` does not make generation
-/// deterministic; and ignoring `parallel_tool_calls` does not constrain the
-/// provider's tool scheduling. Other unsupported fields fail with HTTP 400.
+/// ignores `user` and `seed` after validating their types. An omitted or `null`
+/// `stop` sets no `stop_sequences`. Anthropic Messages returns a single choice.
+/// Requests for `n > 1` receive HTTP 400 unless `allow_lossy_features` includes
+/// `multiple_choices`. With tools, `parallel_tool_calls: false` limits the
+/// provider to one tool call per turn.
 pub struct OpenaiChatCompletionsToAnthropicFilter {
     /// Filter body-processing limits.
     config: OpenaiChatCompletionsToAnthropicConfig,
@@ -156,12 +157,12 @@ impl OpenaiChatCompletionsToAnthropicFilter {
     fn bind_profile(ctx: &mut HttpFilterContext<'_>, profile: &SelectedProfile) -> Result<(), FilterError> {
         for (key, value) in profile_metadata(profile) {
             let bound_key = format!("{BOUND_PREFIX}{key}");
-            if let Some(previous) = ctx.get_metadata(&bound_key)
+            if let Some(previous) = ctx.filter_metadata.get(&bound_key)
                 && previous != value
             {
                 return Err(format!("{FILTER_NAME}: selected provider profile changed during the request").into());
             }
-            ctx.set_metadata(&bound_key, value);
+            ctx.record_ai_metadata(&bound_key, value);
         }
         Ok(())
     }
@@ -170,15 +171,13 @@ impl OpenaiChatCompletionsToAnthropicFilter {
     fn profile_matches_bound(ctx: &HttpFilterContext<'_>, profile: &SelectedProfile) -> bool {
         profile_metadata(profile).into_iter().all(|(key, value)| {
             let bound_key = format!("{BOUND_PREFIX}{key}");
-            ctx.get_metadata(&bound_key) == Some(value)
+            ctx.filter_metadata.get(&bound_key) == Some(value)
         })
     }
 
     /// Build an OpenAI-compatible error response for a failed translation.
     fn openai_error_rejection(status: u16, code: &str, message: &str) -> Rejection {
-        let body = serde_json::json!({"error":{"message":message,"type":code,"code":code}});
-        let bytes = serde_json::to_vec(&body)
-            .unwrap_or_else(|_| b"{\"error\":{\"message\":\"translation failed\",\"type\":\"server_error\"}}".to_vec());
+        let bytes = build_error_body(message, code, code);
         Rejection::status(status)
             .with_header("content-type", "application/json")
             .with_body(bytes)
@@ -226,7 +225,7 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
 
     /// Defer request-body mutation until `intelligent_route` has selected a provider.
     fn selected_upstream_request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     /// Buffer a complete request within the configured cap before JSON translation.
@@ -238,7 +237,7 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
 
     /// Allow translation of complete Anthropic JSON responses.
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     /// Receive response chunks while retaining JSON only in this filter's bounded request state.
@@ -251,18 +250,20 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
         let profile = match selected_profile(ctx) {
             Ok(profile) => profile,
             Err(error) => {
+                warn!(%error, "selected provider profile unavailable for translation");
                 return Ok(FilterAction::Reject(Self::openai_error_rejection(
                     503,
                     "provider_profile_unavailable",
-                    &error,
+                    PROVIDER_PROFILE_GUIDANCE,
                 )));
             },
         };
         if let Err(error) = Self::bind_profile(ctx, &profile) {
+            warn!(%error, "selected provider profile changed before binding");
             return Ok(FilterAction::Reject(Self::openai_error_rejection(
                 503,
                 "provider_profile_changed",
-                &error.to_string(),
+                PROVIDER_PROFILE_GUIDANCE,
             )));
         }
         self.set_path_and_headers(ctx, &profile);
@@ -278,10 +279,11 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
         let profile = match selected_profile(ctx) {
             Ok(profile) => profile,
             Err(error) => {
+                warn!(%error, "selected provider profile unavailable for translation");
                 return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
                     503,
                     "provider_profile_unavailable",
-                    &error,
+                    PROVIDER_PROFILE_GUIDANCE,
                 )));
             },
         };
@@ -289,21 +291,21 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
             return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
                 503,
                 "provider_profile_changed",
-                "selected provider profile changed before request translation",
+                PROVIDER_PROFILE_GUIDANCE,
             )));
         }
         let Some(bytes) = body.as_ref().filter(|bytes| !bytes.is_empty()) else {
             return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
                 400,
                 "invalid_request_error",
-                "Chat Completions request body is empty",
+                "Chat Completions request body is empty. Send a JSON body with `model` and `messages`.",
             )));
         };
         if bytes.len() > self.config.request_limit() {
             return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
                 413,
                 "request_too_large",
-                "Chat Completions request body exceeds a size limit set by the platform administrator.",
+                "Chat Completions request body exceeds a size limit set by the platform administrator. Shorten `messages` or remove large attachments or unused `tools`. If you need to send the full request, ask your platform administrator to increase the translation request size limit.",
             )));
         }
         let client_model = match request::client_model(bytes) {
@@ -320,7 +322,7 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
             return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
                 400,
                 "invalid_request_error",
-                "request model does not match the selected ExternalModel candidate",
+                "The requested `model` does not match the model selected by the gateway. Ask your platform administrator to correct the route for the requested model.",
             )));
         }
         if profile.api_format == "openai-chat" {
@@ -336,26 +338,27 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
             }
             return Ok(SelectedUpstreamBodyOutcome::Continue);
         }
-        let (translated, request) = match request::translate_request(bytes, &profile.target_model) {
-            Ok(result) => result,
-            Err(error) => {
-                return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
-                    400,
-                    "invalid_request_error",
-                    &error,
-                )));
-            },
-        };
-        ctx.set_metadata(REQUEST_STREAM, request.stream.to_string());
-        ctx.set_metadata(CLIENT_MODEL, request.client_model);
-        ctx.set_metadata(INCLUDE_USAGE, request.include_usage.to_string());
+        let (translated, request) =
+            match request::translate_request(bytes, &profile.target_model, &self.config.allow_lossy_features) {
+                Ok(result) => result,
+                Err(error) => {
+                    return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
+                        400,
+                        "invalid_request_error",
+                        &error,
+                    )));
+                },
+            };
+        ctx.record_ai_metadata(REQUEST_STREAM, request.stream.to_string());
+        ctx.record_ai_metadata(CLIENT_MODEL, request.client_model);
+        ctx.record_ai_metadata(INCLUDE_USAGE, request.include_usage.to_string());
         *body = Some(Bytes::from(translated));
         Ok(SelectedUpstreamBodyOutcome::Continue)
     }
 
     /// Arm JSON response conversion only for a successful Anthropic Messages response.
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        if ctx.get_metadata(&format!("{BOUND_PREFIX}api_format")) != Some("messages") {
+        if ctx.filter_metadata.get(&format!("{BOUND_PREFIX}api_format")) != Some("messages") {
             return Ok(FilterAction::Continue);
         }
         let Some(response) = ctx.response_header.as_ref() else {
@@ -369,27 +372,27 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
             .and_then(|value| value.to_str().ok())
             .is_some_and(crate::is_event_stream_content_type);
         if success && is_event_stream {
-            if ctx.get_metadata(REQUEST_STREAM) == Some("true") {
+            if ctx.filter_metadata.get(REQUEST_STREAM) == Some("true") {
                 return Ok(FilterAction::Continue);
             }
             return Ok(FilterAction::Reject(Self::openai_error_rejection(
                 502,
                 "server_error",
-                "Anthropic provider streamed a response for a non-streaming request",
+                "Anthropic provider streamed a response for a non-streaming request. Ask your platform administrator to route requests to a backend that honors `stream`.",
             )));
         }
-        if success && ctx.get_metadata(REQUEST_STREAM) == Some("true") {
+        if success && ctx.filter_metadata.get(REQUEST_STREAM) == Some("true") {
             return Ok(FilterAction::Reject(Self::openai_error_rejection(
                 502,
                 "server_error",
-                "Anthropic provider returned a non-streaming response for a streaming request",
+                "Anthropic provider returned a non-streaming response for a streaming request. Set `stream` to false if you can use a buffered response, or ask your platform administrator to route requests to a backend that supports streaming.",
             )));
         }
         if response.headers.contains_key(http::header::CONTENT_ENCODING) {
             return Ok(FilterAction::Reject(Self::openai_error_rejection(
                 502,
                 "server_error",
-                "compressed Anthropic responses cannot be translated",
+                "Compressed Anthropic responses cannot be translated. Ask your platform administrator to configure the upstream connection to return unencoded responses.",
             )));
         }
         if let Some(response) = &mut ctx.response_header {
@@ -400,20 +403,20 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
                 .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
             ctx.response_headers_modified = true;
         }
-        ctx.set_metadata(RESPONSE_ARMED, "true");
-        ctx.set_metadata(RESPONSE_ERROR, (!success).to_string());
-        ctx.set_metadata(RESPONSE_STATUS, status.to_string());
+        ctx.record_ai_metadata(RESPONSE_ARMED, "true");
+        ctx.record_ai_metadata(RESPONSE_ERROR, (!success).to_string());
+        ctx.record_ai_metadata(RESPONSE_STATUS, status.to_string());
         Ok(FilterAction::Continue)
     }
 
     /// Bound and collect response chunks, then convert the complete JSON document at end of stream.
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
-        if ctx.get_metadata(RESPONSE_ARMED) != Some("true") {
+        if ctx.filter_metadata.get(RESPONSE_ARMED) != Some("true") {
             return Ok(FilterAction::Continue);
         }
 
@@ -426,7 +429,7 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
             return Ok(FilterAction::Reject(Self::openai_error_rejection(
                 502,
                 "provider_response_too_large",
-                "Anthropic provider response exceeds a size limit set by the platform administrator.",
+                "Anthropic provider response exceeds a size limit set by the platform administrator. Try lowering `max_completion_tokens` or `max_tokens`. If the error persists, ask your platform administrator to increase the translation response size limit.",
             )));
         }
 
@@ -449,21 +452,26 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
             .remove_filter_state::<BufferedJsonResponse>()
             .ok_or("Anthropic JSON response buffer state disappeared at end of stream")?;
         let raw = buffered.bytes.as_slice();
-        let translated = if ctx.get_metadata(RESPONSE_ERROR) == Some("true") {
+        let translated = if ctx.filter_metadata.get(RESPONSE_ERROR) == Some("true") {
             let status = ctx
-                .get_metadata(RESPONSE_STATUS)
+                .filter_metadata
+                .get(RESPONSE_STATUS)
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(502);
             response::translate_error(raw, status)
         } else {
-            let client_model = ctx.get_metadata(CLIENT_MODEL).unwrap_or("unknown");
+            let client_model = ctx.filter_metadata.get(CLIENT_MODEL).unwrap_or("unknown");
             match response::translate_response(raw, client_model) {
-                Ok(bytes) => bytes,
+                Ok(translated) => translated,
                 Err(error) => {
+                    warn!(
+                        error_category = error.category(),
+                        "Anthropic provider response translation failed"
+                    );
                     return Ok(FilterAction::Reject(Self::openai_error_rejection(
                         502,
                         "server_error",
-                        &error,
+                        "The Anthropic provider response could not be translated. Ask your platform administrator to check the upstream response format or route requests to a compatible backend.",
                     )));
                 },
             }
@@ -475,7 +483,7 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
 
 /// Resolve and validate the trusted selected candidate metadata for this request.
 fn selected_profile(ctx: &HttpFilterContext<'_>) -> Result<SelectedProfile, String> {
-    if !matches!(ctx.get_metadata(ROUTE_OUTCOME), Some("routed" | "reused")) {
+    if !matches!(ctx.filter_metadata.get(ROUTE_OUTCOME), Some("routed" | "reused")) {
         return Err("intelligent_route did not make a request-scoped provider selection".to_owned());
     }
     let stable_id = required_metadata(ctx, ROUTE_STABLE_ID)?;
@@ -486,7 +494,7 @@ fn selected_profile(ctx: &HttpFilterContext<'_>) -> Result<SelectedProfile, Stri
     let candidate_name = required_metadata(ctx, ROUTE_NAME)?;
     validate_profile_fields(&api_format, &revision, &path, &target_model)?;
     let credential = selected_credential(ctx);
-    validate_profile_credential(&api_format, &credential)?;
+    validate_profile_credential(&api_format, credential.as_ref())?;
     Ok(SelectedProfile {
         stable_id,
         revision,
@@ -494,10 +502,7 @@ fn selected_profile(ctx: &HttpFilterContext<'_>) -> Result<SelectedProfile, Stri
         path,
         target_model,
         candidate_name,
-        credential_strategy: credential.strategy,
-        credential_name: credential.name,
-        credential_namespace: credential.namespace,
-        credential_key: credential.key,
+        credential,
     })
 }
 
@@ -529,47 +534,39 @@ fn validate_profile_fields(api_format: &str, revision: &str, path: &str, target_
     Ok(())
 }
 
-#[derive(Default)]
-/// Secret reference selected with the provider candidate.
-struct SelectedCredential {
-    /// Credential injection strategy.
-    strategy: Option<String>,
-    /// Kubernetes Secret name.
-    name: Option<String>,
-    /// Kubernetes Secret namespace.
-    namespace: Option<String>,
-    /// Kubernetes Secret key.
-    key: Option<String>,
-}
-
-/// Read the selected Secret reference from trusted routing metadata.
-fn selected_credential(ctx: &HttpFilterContext<'_>) -> SelectedCredential {
-    SelectedCredential {
-        strategy: ctx.get_metadata(CREDENTIAL_STRATEGY).map(str::to_owned),
-        name: ctx.get_metadata(CREDENTIAL_NAME).map(str::to_owned),
-        namespace: ctx.get_metadata(CREDENTIAL_NAMESPACE).map(str::to_owned),
-        key: ctx.get_metadata(CREDENTIAL_KEY).map(str::to_owned),
-    }
+/// Read the selected Secret reference from the router's published decision.
+fn selected_credential(ctx: &HttpFilterContext<'_>) -> Option<SelectedCredential> {
+    let CredentialRequirement::Required {
+        reference: CredentialReference::KubernetesSecret(reference),
+        strategy,
+        ..
+    } = ctx.route_decision().map(RouteDecision::credential)?
+    else {
+        return None;
+    };
+    let strategy = match strategy {
+        CredentialStrategy::ApiKey => "apikey",
+        CredentialStrategy::Bearer => "bearer_token",
+        _ => "unsupported",
+    };
+    Some(SelectedCredential {
+        reference: reference.clone(),
+        strategy,
+    })
 }
 
 /// Require the Anthropic credential reference needed for Messages authentication.
-fn validate_profile_credential(api_format: &str, credential: &SelectedCredential) -> Result<(), String> {
-    if api_format == "messages" {
-        if credential.strategy.as_deref() != Some("apikey") {
-            return Err("selected Anthropic provider has no supported API-key credential strategy".to_owned());
-        }
-        for value in [&credential.name, &credential.namespace, &credential.key] {
-            if value.as_deref().is_none_or(str::is_empty) {
-                return Err("selected Anthropic provider has an incomplete credential reference".to_owned());
-            }
-        }
+fn validate_profile_credential(api_format: &str, credential: Option<&SelectedCredential>) -> Result<(), String> {
+    if api_format == "messages" && credential.is_none_or(|credential| credential.strategy != "apikey") {
+        return Err("selected Anthropic provider has no supported API-key credential strategy".to_owned());
     }
     Ok(())
 }
 
 /// Read a required non-empty field from trusted routing metadata.
 fn required_metadata(ctx: &HttpFilterContext<'_>, key: &str) -> Result<String, String> {
-    ctx.get_metadata(key)
+    ctx.filter_metadata
+        .get(key)
         .map(str::to_owned)
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| format!("selected provider profile is missing {key}"))
@@ -577,6 +574,8 @@ fn required_metadata(ctx: &HttpFilterContext<'_>, key: &str) -> Result<String, S
 
 /// Return the profile fields stored under the immutable request-bound prefix.
 fn profile_metadata(profile: &SelectedProfile) -> [(&'static str, &str); 10] {
+    let credential = profile.credential.as_ref();
+    let reference = credential.map(|credential| &credential.reference);
     [
         ("stable_id", profile.stable_id.as_str()),
         ("revision", profile.revision.as_str()),
@@ -586,14 +585,14 @@ fn profile_metadata(profile: &SelectedProfile) -> [(&'static str, &str); 10] {
         ("candidate_name", profile.candidate_name.as_str()),
         (
             "credential_strategy",
-            profile.credential_strategy.as_deref().unwrap_or(""),
+            credential.map_or("", |credential| credential.strategy),
         ),
-        ("credential_name", profile.credential_name.as_deref().unwrap_or("")),
+        ("credential_name", reference.map_or("", KubernetesSecretReference::name)),
         (
             "credential_namespace",
-            profile.credential_namespace.as_deref().unwrap_or(""),
+            reference.map_or("", KubernetesSecretReference::namespace),
         ),
-        ("credential_key", profile.credential_key.as_deref().unwrap_or("")),
+        ("credential_key", reference.map_or("", KubernetesSecretReference::key)),
     ]
 }
 

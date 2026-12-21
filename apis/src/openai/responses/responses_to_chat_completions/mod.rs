@@ -47,12 +47,17 @@ use super::{
     state::ResponsesState,
 };
 use crate::{
+    RecordAiMetadata as _,
     classifier::is_responses_create,
     json_body::MAX_JSON_BODY_BYTES,
-    openai::translation::{
-        chat_completions::{ResponseContext, chat_response_to_response_resource, responses_state_to_chat_request},
-        reasoning::{ReasoningOptions, validate_requested_reasoning},
+    openai::{
+        responses::routes::{self as responses_routes, ResponsesOperation},
+        translation::{
+            chat_completions::{ResponseContext, chat_response_to_response_resource, responses_state_to_chat_request},
+            reasoning::{ReasoningOptions, validate_requested_reasoning},
+        },
     },
+    operation::Transport,
 };
 
 /// Conservative allowance for the owned Chat request tree and its serialized body.
@@ -60,11 +65,9 @@ const CHAT_REQUEST_SOURCE_MULTIPLIER: usize = 8;
 /// Map, message, and serializer capacity needed even for a short text input.
 const CHAT_REQUEST_FIXED_RESERVE: usize = 4_096;
 /// Request-phase admission error before any translated body is built.
-const CHAT_REQUEST_OVERFLOW: &str =
-    "Chat request translation exceeds a processing limit set by the platform administrator.";
+const CHAT_REQUEST_OVERFLOW: &str = "Chat request translation exceeds a processing limit set by the platform administrator. Shorten `input` or remove unused `tools`. If you need to send the full request, ask your platform administrator to increase the request translation budget.";
 /// Response-phase admission error before a buffered Chat body is parsed.
-const CHAT_RESPONSE_OVERFLOW: &str =
-    "Chat response translation exceeds a processing limit set by the platform administrator.";
+const CHAT_RESPONSE_OVERFLOW: &str = "Chat response translation exceeds a processing limit. Try lowering `max_output_tokens`, shortening `input` or `instructions`, or removing unused `tools`. If it persists, ask your platform administrator to increase the response translation budget.";
 /// Reserve client-owned request fields cloned into opening and terminal snapshots.
 const CHAT_STREAM_ECHO_MULTIPLIER: usize = 16;
 /// Part of that reserve covers encoded opening and terminal snapshots in flight.
@@ -129,9 +132,25 @@ struct ChatStreamOutputHandoff(usize);
 /// Streaming Chat Completions SSE responses are translated incrementally into
 /// Responses SSE events by an internal state machine that reuses the finite
 /// translation builders for the terminal snapshot.
+/// A token or content-filter limit preserves the response's `incomplete`
+/// status even when search arguments are unfinished. The interrupted search
+/// item has status `failed` and no action, and is never dispatched.
+///
+/// Only `createResponse` has a Chat Completions translation. Any other
+/// Responses HTTP operation that reaches this filter (compact, count input
+/// tokens, cancel, get, delete, list input items) is rejected with a 400
+/// naming the operation rather than forwarded to the Chat backend. An
+/// operation an earlier filter answers first (for example
+/// `openai_responses_store` serving the cancel, get, delete, and
+/// list-input-items operations where configured) never reaches this guard.
+/// WebSocket upgrades never reach it.
 ///
 /// Configure `path_rewrite` after this filter when the upstream endpoint must
 /// change from `/v1/responses` to `/v1/chat/completions`.
+///
+/// Function tools omit null `description` and `parameters` fields from the
+/// outgoing Chat definition. Supplied strings and parameter objects, including
+/// empty values and nulls inside a parameter schema, are preserved.
 ///
 /// Requests using `previous_response_id` require
 /// `openai_responses_store` and `openai_responses_rehydrate` earlier in the
@@ -252,10 +271,7 @@ impl ResponsesToChatCompletionsFilter {
             Ok(value) => value,
             Err(outcome) => return Ok(Err(outcome)),
         };
-        let stream = translated
-            .get("stream")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
+        let stream = translated.get("stream") == Some(&serde_json::Value::Bool(true));
         if !reserve_chat_request_wire(ctx, &translated) {
             return Ok(Err(chat_request_budget_rejection()));
         }
@@ -267,9 +283,14 @@ impl ResponsesToChatCompletionsFilter {
                 max_bytes = self.config.max_rewritten_body_bytes,
                 "translated request body exceeds maximum size"
             );
-            return Ok(Err(SelectedUpstreamBodyOutcome::Reject(
-                rewritten_body_too_large_rejection(serialized.len(), self.config.max_rewritten_body_bytes),
-            )));
+            let rejection = rewritten_body_too_large_rejection(
+                serialized.len(),
+                self.config.max_rewritten_body_bytes,
+                Some(
+                    "Shorten `input` or remove unused `tools`. If you need to send the full request, ask your platform administrator to increase the translated request size limit.",
+                ),
+            );
+            return Ok(Err(SelectedUpstreamBodyOutcome::Reject(rejection)));
         }
         Ok(Ok((serialized, stream)))
     }
@@ -300,7 +321,7 @@ impl ResponsesToChatCompletionsFilter {
     ) -> Result<FilterAction, FilterError> {
         if !reserve_finite_chat_response(ctx, body.as_deref().unwrap_or_default()) {
             *body = None;
-            ctx.set_metadata("responses.skip_persist", "true");
+            ctx.record_ai_metadata("responses.skip_persist", "true");
             return Ok(FilterAction::Reject(responses_error_rejection(
                 502,
                 "server_error",
@@ -362,14 +383,14 @@ impl ResponsesToChatCompletionsFilter {
             return Ok(FilterAction::Reject(responses_error_rejection(
                 502,
                 "server_error",
-                "upstream provider returned an unsupported response representation",
+                "upstream provider returned an unsupported response representation. Ask your platform administrator to check the backend response status, content type, and encoding.",
             )));
         }
         let Some((response_id, created_at)) = stream_identity(ctx) else {
             return Ok(FilterAction::Reject(missing_pipeline_state()));
         };
         let Some(output_allowance) = reserve_chat_stream_snapshots(ctx) else {
-            ctx.set_metadata("responses.skip_persist", "true");
+            ctx.record_ai_metadata("responses.skip_persist", "true");
             return Ok(FilterAction::Reject(responses_error_rejection(
                 502,
                 "server_error",
@@ -401,6 +422,13 @@ impl ResponsesToChatCompletionsFilter {
             created_at,
             self.config.stream_limits(),
             self.config.reasoning,
+        );
+        converter.set_include_obfuscation(
+            ctx.extensions
+                .get::<ResponsesState>()
+                .and_then(|state| state.request_body.pointer("/stream_options/include_obfuscation"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
         );
         converter.budget_output_allowance = output_allowance;
         resume_stream(ctx, Box::new(converter));
@@ -642,9 +670,9 @@ fn chat_stream_budget_error(ctx: &mut HttpFilterContext<'_>, body: &mut Option<B
     if let Some(exchange) = ctx.get_filter_state_mut::<Exchange>() {
         exchange.response = Some(ResponseTranslation::StreamBudgetFailed);
     }
-    ctx.set_metadata("responses.stream_error_code", "server_error");
-    ctx.set_metadata("responses.stream_error_message", CHAT_RESPONSE_OVERFLOW);
-    ctx.set_metadata("responses.skip_persist", "true");
+    ctx.record_ai_metadata("responses.stream_error_code", "server_error");
+    ctx.record_ai_metadata("responses.stream_error_message", CHAT_RESPONSE_OVERFLOW);
+    ctx.record_ai_metadata("responses.skip_persist", "true");
     super::fs_arm_stream_stop(ctx);
     FilterAction::Continue
 }
@@ -745,7 +773,7 @@ impl HttpFilter for ResponsesToChatCompletionsFilter {
     }
 
     fn selected_upstream_request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -762,7 +790,7 @@ impl HttpFilter for ResponsesToChatCompletionsFilter {
     }
 
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn may_select_streaming_subrequest_response(&self) -> bool {
@@ -822,7 +850,7 @@ impl HttpFilter for ResponsesToChatCompletionsFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -903,9 +931,9 @@ fn select_terminal_response_mode(ctx: &mut HttpFilterContext<'_>, stream: bool) 
 /// untouched, or fail closed.
 fn request_disposition(ctx: &HttpFilterContext<'_>) -> Option<SelectedUpstreamBodyOutcome> {
     if !is_responses_create(&ctx.request.method, ctx.request.uri.path()) {
-        return Some(SelectedUpstreamBodyOutcome::Continue);
+        return Some(reject_untranslatable_operation(ctx));
     }
-    match ctx.get_metadata("openai_responses_request.format") {
+    match ctx.filter_metadata.get("openai_responses_request.format") {
         Some("openai_responses") => None,
         Some(format) => {
             trace!(
@@ -1001,7 +1029,7 @@ fn ensure_previous_response_rehydrated(state: &ResponsesState) -> Result<(), Sel
 
 /// Return the client stream preference captured by the classifier.
 fn request_is_streaming(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.get_metadata("openai_responses_request.stream").map_or_else(
+    ctx.filter_metadata.get("openai_responses_request.stream").map_or_else(
         || {
             ctx.extensions
                 .get::<ResponsesState>()
@@ -1061,7 +1089,7 @@ fn finite_response_transform(ctx: &HttpFilterContext<'_>) -> Result<Option<Finit
             return Err(FilterAction::Reject(responses_error_rejection(
                 502,
                 "server_error",
-                "upstream provider returned an unsupported response representation",
+                "upstream provider returned an unsupported response representation. Ask your platform administrator to check the backend response status, content type, and encoding.",
             )));
         }
         return Ok(Some(FiniteResponse::Success));
@@ -1111,7 +1139,8 @@ fn record_stream_reasoning_replay(ctx: &mut HttpFilterContext<'_>, converter: &m
 fn stream_identity(ctx: &HttpFilterContext<'_>) -> Option<(String, u64)> {
     let state = ctx.extensions.get::<ResponsesState>();
     let response_id = ctx
-        .get_metadata("responses.response_id")
+        .filter_metadata
+        .get("responses.response_id")
         .map(str::to_owned)
         .or_else(|| state.and_then(|state| state.response_id.clone()))?;
     let created_at = recorded_created_at(ctx).or_else(|| state.and_then(|state| state.response_created_at))?;
@@ -1148,7 +1177,8 @@ fn translate_success_response(
         .get::<ResponsesState>()
         .ok_or_else(|| -> FilterError { "openai_responses_to_chat_completions: missing Responses state".into() })?;
     let response_id = ctx
-        .get_metadata("responses.response_id")
+        .filter_metadata
+        .get("responses.response_id")
         .or(state.response_id.as_deref())
         .ok_or_else(|| -> FilterError { "openai_responses_to_chat_completions: missing response id".into() })?;
     let created_at = recorded_created_at(ctx)
@@ -1191,7 +1221,7 @@ fn sse_for_non_streaming_rejection() -> FilterAction {
     FilterAction::Reject(responses_error_rejection(
         502,
         "server_error",
-        "upstream provider returned a streaming response for a non-streaming request",
+        "upstream provider returned a streaming response for a non-streaming request. Ask your platform administrator to route requests to a backend that honors `stream`.",
     ))
 }
 
@@ -1200,7 +1230,7 @@ fn non_sse_success_for_streaming_rejection() -> FilterAction {
     FilterAction::Reject(responses_error_rejection(
         502,
         "server_error",
-        "upstream provider returned a non-streaming success response for a streaming request",
+        "upstream provider returned a non-streaming success response for a streaming request. Set `stream` to false if you can use a buffered response, or ask your platform administrator to route requests to a backend that supports streaming.",
     ))
 }
 
@@ -1209,11 +1239,67 @@ fn non_ok_sse_rejection() -> FilterAction {
     FilterAction::Reject(responses_error_rejection(
         502,
         "server_error",
-        "upstream provider returned an error event stream",
+        "upstream provider returned an error event stream. Ask your platform administrator to check why the backend returned an SSE response for an HTTP error.",
     ))
+}
+
+/// Reject a non-create Responses HTTP operation, or pass through traffic
+/// that is not a Responses operation at all.
+///
+/// Matches the route registry under `Transport::Http` so the guard does not
+/// depend on `ai_operation` being in the pipeline. WebSocket upgrades never
+/// reach this point; how the surrounding pipeline keeps them away (native
+/// WebSocket route, `iterative_request_router` body requirement, or exact-path
+/// router) is config-specific and documented in the filter's pipeline notes.
+fn reject_untranslatable_operation(ctx: &HttpFilterContext<'_>) -> SelectedUpstreamBodyOutcome {
+    if let Some(matched) =
+        responses_routes::match_route(ctx.request.method.as_str(), ctx.request.uri.path(), Transport::Http)
+        && matched.spec.operation != ResponsesOperation::CreateResponse
+    {
+        debug!(
+            operation_id = matched.spec.operation_id(),
+            "rejecting Responses operation with no Chat Completions translation"
+        );
+        return SelectedUpstreamBodyOutcome::Reject(untranslatable_rejection(matched.spec.operation));
+    }
+    // No registry match under `Transport::Http` (e.g. a plain `GET /v1/responses`,
+    // which is registered only as the WebSocket handshake) passes through
+    // unchanged, as does non-Responses traffic.
+    SelectedUpstreamBodyOutcome::Continue
+}
+
+/// Client-facing label for a rejected Responses operation.
+fn client_facing_operation_label(operation: ResponsesOperation) -> &'static str {
+    match operation {
+        ResponsesOperation::CompactConversation => "compact",
+        ResponsesOperation::CountInputTokens => "count input tokens",
+        ResponsesOperation::CancelResponse => "cancel",
+        ResponsesOperation::GetResponse => "get response",
+        ResponsesOperation::DeleteResponse => "delete response",
+        ResponsesOperation::ListInputItems => "list input items",
+        ResponsesOperation::CreateResponse | ResponsesOperation::CreateResponseWebSocket => "create response",
+    }
+}
+
+/// Build the rejection for an untranslatable Responses operation.
+fn untranslatable_rejection(operation: ResponsesOperation) -> Rejection {
+    let label = client_facing_operation_label(operation);
+    responses_error_rejection(
+        400,
+        "invalid_request_error",
+        &format!(
+            "The '{label}' operation is not supported on this route. \
+             Ask your administrator to configure a native Responses endpoint \
+             for this operation.",
+        ),
+    )
 }
 
 /// Build the fail-closed [`Rejection`] for missing classifier or validator state.
 fn missing_pipeline_state() -> Rejection {
-    responses_error_rejection(500, "server_error", "request pipeline state is unavailable")
+    responses_error_rejection(
+        500,
+        "server_error",
+        "Request pipeline state is unavailable. Ask your platform administrator to check that the route prepares the Responses request and resolves any referenced history before translation.",
+    )
 }

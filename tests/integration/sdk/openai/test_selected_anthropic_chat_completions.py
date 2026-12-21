@@ -188,7 +188,7 @@ def protocol_client(request):
         yield sdk, version
 
 
-def _versioned_client(version, protocol_version=None, protocol_first=True):
+def _versioned_client(version, protocol_version=None, protocol_first=True, *, allow_lossy_features=()):
     """Run a translated route with an optional native protocol filter."""
     proxy_port, backend_port = _ports(2)
     backend = ThreadingHTTPServer(("127.0.0.1", backend_port), _Handler)
@@ -200,6 +200,8 @@ def _versioned_client(version, protocol_version=None, protocol_first=True):
         filters = settings["filter_chains"][0]["filters"]
         translator = next(f for f in filters if f["filter"] == "openai_chat_completions_to_anthropic")
         translator["api_version"] = version
+        if allow_lossy_features:
+            translator["allow_lossy_features"] = list(allow_lossy_features)
         if protocol_version is not None:
             protocol = {"filter": "anthropic_messages_protocol", "default_version": protocol_version}
             position = filters.index(translator) + (0 if protocol_first else 1)
@@ -342,6 +344,37 @@ def test_anthropic_backend_wire_headers(client: OpenAI, api_version) -> None:
     )
 
 
+@pytest.fixture(scope="module")
+def single_choice_fallback_client(api_version):
+    yield from _versioned_client(api_version, allow_lossy_features=("multiple_choices",))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_multiple_choices_rejected_before_provider_contact(client: OpenAI, stream: bool) -> None:
+    STATE.script(200, "application/json", _message(
+        [{"type": "text", "text": "one"}], {"input_tokens": 1, "output_tokens": 1},
+    ))
+    with pytest.raises(APIStatusError) as caught:
+        client.chat.completions.create(model=MODEL, messages=[{"role": "user", "content": "hi"}], n=2, stream=stream)
+    assert caught.value.status_code == 400
+    assert "administrator" in caught.value.message
+    assert STATE.requests == []
+
+
+def test_multiple_choices_opt_in_returns_one_choice(single_choice_fallback_client: OpenAI) -> None:
+    STATE.script(200, "application/json", _message(
+        [{"type": "text", "text": "single choice"}], {"input_tokens": 1, "output_tokens": 1},
+    ))
+    response = single_choice_fallback_client.chat.completions.create(
+        model=MODEL, messages=[{"role": "user", "content": "hi"}], n=2,
+    )
+    choice, = response.choices
+    assert choice.message.content == "single choice"
+    (path, _, upstream), = STATE.requests
+    assert path == "/v1/messages"
+    assert "n" not in upstream
+
+
 def test_legacy_omitted_tokens_and_ignored_openai_options(client: OpenAI) -> None:
     STATE.script(200, "application/json", _message(
         [{"type": "text", "text": "compatibility"}], {"input_tokens": 1, "output_tokens": 1},
@@ -350,12 +383,12 @@ def test_legacy_omitted_tokens_and_ignored_openai_options(client: OpenAI) -> Non
         model=MODEL,
         messages=[{"role": "user", "content": "hello"}],
         user="customer-42",
-        n=2,
+        n=1,
         seed=17,
         parallel_tool_calls=True,
     )
     assert response.choices[0].message.content == "compatibility", "accepted compatibility options must preserve the translated response"
-    assert len(response.choices) == 1, "ignored n does not request multiple completions from Anthropic"
+    assert len(response.choices) == 1, "n=1 requests one completion"
     _, _headers, upstream = STATE.requests[-1]
     assert upstream["max_tokens"] == 4096, "omitted token limits must use the compatibility default"
     assert upstream["model"] == "claude-fixture-model", "the selected provider model must replace the client model"
@@ -398,8 +431,23 @@ def test_assistant_image_is_rejected_before_provider_contact(client: OpenAI) -> 
             max_tokens=16,
         )
     assert caught.value.status_code == 400, "unsupported or malformed images must return a client error"
-    assert "supported only in user messages" in str(caught.value), "assistant image rejection must explain the supported role"
+    assert "Move the image to a user message or replace it with text" in caught.value.response.json()["error"]["message"]
     assert not STATE.requests, "unsupported image roles must be rejected before provider contact"
+
+
+def test_unsupported_message_role_gets_role_guidance(client: OpenAI) -> None:
+    with pytest.raises(APIStatusError) as caught:
+        client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "function", "name": "lookup", "content": "hello"}],
+            max_tokens=16,
+        )
+    assert caught.value.status_code == 400
+    error = caught.value.response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert "unsupported Chat Completions message role" in error["message"]
+    assert "Use `system`, `developer`, `user`, `assistant`, or `tool`." in error["message"]
+    assert not STATE.requests, "unsupported roles must be rejected before provider contact"
 
 
 def test_malformed_image_is_rejected_before_provider_contact(client: OpenAI) -> None:
@@ -492,6 +540,33 @@ def test_failover_example_supports_explicit_stream_modes(failover_client: OpenAI
     assert STATE.requests[0][2]["stream"] is stream, "primary must receive the SDK stream selection"
 
 
+@pytest.mark.parametrize(("selection", "expected"), [
+    ({}, {"type": "auto", "disable_parallel_tool_use": True}),
+    ({"tool_choice": "auto"}, {"type": "auto", "disable_parallel_tool_use": True}),
+    ({"tool_choice": "required"}, {"type": "any", "disable_parallel_tool_use": True}),
+    ({"tool_choice": {"type": "function", "function": {"name": "weather"}}},
+     {"type": "tool", "name": "weather", "disable_parallel_tool_use": True}),
+    ({"tool_choice": "none"}, {"type": "none"}),
+])
+def test_sequential_tool_selection(client: OpenAI, selection, expected) -> None:
+    if expected["type"] in ("any", "tool"):
+        content = [{"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {}}]
+        stop_reason = "tool_use"
+    else:
+        content = [{"type": "text", "text": "sunny"}]
+        stop_reason = "end_turn"
+    STATE.script(200, "application/json", _message(content, {"input_tokens": 4, "output_tokens": 2}, stop_reason))
+    client.chat.completions.create(
+        model=MODEL, messages=[{"role": "user", "content": "weather?"}],
+        tools=[{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}],
+        parallel_tool_calls=False, **selection,
+    )
+    path, _headers, body = STATE.requests[-1]
+    assert path == "/v1/messages"
+    assert body["tool_choice"] == expected
+    assert "parallel_tool_calls" not in body
+
+
 def test_tool_call_and_result_round_trip(client: OpenAI) -> None:
     STATE.script(200, "application/json", _message(
         [{"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {"city": "Oslo"}}],
@@ -523,7 +598,9 @@ def test_provider_error_preserves_status(client: OpenAI, status: int) -> None:
         client.chat.completions.create(model=MODEL, messages=[{"role": "user", "content": "hi"}], max_tokens=16)
     assert caught.value.status_code == status, "provider HTTP status must survive translation"
     body = caught.value.response.json()
-    assert body["error"]["code"] == status, "OpenAI error code must retain provider status"
+    assert body["error"]["code"] == ("rate_limit_exceeded" if status == 429 else "internal_error"), \
+        "OpenAI error code must be the shared table's string code"
+    assert body["error"]["param"] is None, "the shared envelope carries a null param"
     assert body["error"]["type"] == ("rate_limit_error" if status == 429 else "server_error"), "OpenAI error type must match provider status"
 
 
@@ -565,7 +642,8 @@ def test_sampling_rejection_comes_from_upstream(client: OpenAI, api_version, str
         )
     assert exc.value.status_code == 400
     assert exc.value.response.json()["error"] == {
-        "code": 400, "type": "invalid_request_error", "message": "fixture backend rejected sampling",
+        "code": "invalid_request", "type": "invalid_request_error",
+        "message": "fixture backend rejected sampling", "param": None,
     }
     assert len(STATE.requests) == 1, "sampling must reach the backend before rejection"
     _, headers, body = STATE.requests[0]

@@ -4,7 +4,7 @@
 //! Functional tests for the mcp-approval-floor example config.
 //!
 //! The example ships the operator approval floor
-//! (`openai_mcp_dispatch.minimum_approval: always`) on a complete persisted
+//! (`openai_mcp_connector.minimum_approval: always`) on a complete persisted
 //! agentic Responses pipeline, so these drive the real approval exchange the
 //! example promises: a client that submits `"require_approval": "never"` still
 //! gets an `mcp_approval_request` and runs zero `tools/call` until it approves,
@@ -36,7 +36,8 @@ fn load_floor_config(proxy_port: u16, model_port: u16, db_url: &str) -> praxis_c
         proxy_port,
         &HashMap::from([("127.0.0.1:3001", model_port)]),
     ));
-    praxis_core::config::Config::from_yaml(&patched).expect("parse mcp-approval-floor config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("parse mcp-approval-floor config")
 }
 
 /// The MCP tool fixture shared by the approval round-trip tests.

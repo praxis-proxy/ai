@@ -59,7 +59,10 @@ async fn budgeted_buffered_text_translates_with_shared_request_reservation() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let mut state = ResponsesState::from_request_body(json!({"model":"m","input":"hello","store":false}));
     state.messages = vec![json!({"role":"user","content":"hello"})].into();
     state.simple_budget = SimpleBudget::new_with_store(1_048_576, 2_000, false);
@@ -82,7 +85,10 @@ async fn budgeted_chat_preserves_high_cardinality_forwarded_parameters() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let extra = (0..100)
         .map(|index| (format!("key_{index}"), json!({})))
         .collect::<serde_json::Map<_, _>>();
@@ -110,7 +116,10 @@ async fn budgeted_chat_request_overflow_rejects_before_dispatch() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let mut state = ResponsesState::from_request_body(json!({"model":"m","input":"hello","store":false}));
     state.messages = vec![json!({"role":"user","content":"hello"})].into();
     state.simple_budget = SimpleBudget::new_with_store(4_096, 100, false);
@@ -127,12 +136,19 @@ async fn budgeted_chat_request_overflow_rejects_before_dispatch() {
         panic!("translation must reject when its own request tree cannot be reserved");
     };
     assert_eq!(rejection.status, 413);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Shorten `input` or remove unused `tools`")
+    );
     assert_eq!(body.as_deref(), Some(original.as_ref()));
     assert!(context.get_filter_state::<Exchange>().is_none());
 }
 
-#[test]
-fn budgeted_chat_response_overflow_rejects_before_json_parse() {
+#[tokio::test]
+async fn budgeted_chat_response_overflow_rejects_before_json_parse() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
@@ -143,18 +159,25 @@ fn budgeted_chat_response_overflow_rejects_before_json_parse() {
     context.extensions.insert(state);
     let mut body = Some(Bytes::from(vec![b'x'; 5_000]));
 
-    let action = filter.on_response_body(&mut context, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
 
     let FilterAction::Reject(rejection) = action else {
         panic!("response must reject before parsing a body that exceeds its budget");
     };
     assert_eq!(rejection.status, 502);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Try lowering `max_output_tokens`")
+    );
     assert!(body.is_none());
-    assert_eq!(context.get_metadata("responses.skip_persist"), Some("true"));
+    assert_eq!(context.filter_metadata.get("responses.skip_persist"), Some("true"));
 }
 
-#[test]
-fn budgeted_finite_echo_reservation_counts_moved_out_input() {
+#[tokio::test]
+async fn budgeted_finite_echo_reservation_counts_moved_out_input() {
     // #1618 moved `input` out of `request_body`; the finite echo reservation must
     // still count it, or a large input echo slips through unreserved. A tiny-param
     // request with a large input and headroom that fits the params echo but not the
@@ -182,7 +205,7 @@ fn budgeted_finite_echo_reservation_counts_moved_out_input() {
         br#"{"id":"c","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
     ));
 
-    let action = filter.on_response_body(&mut context, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
 
     let FilterAction::Reject(rejection) = action else {
         panic!("the finite echo reservation must count the moved-out input and reject");
@@ -198,8 +221,14 @@ async fn budgeted_chat_stream_rejects_partial_frame_before_retaining_it() {
         let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
         let mut context = filter_context(&request);
         arm(&mut context);
-        context.set_metadata("openai_responses_format.stream", "true");
-        context.set_metadata("responses.response_id", "resp_stream_budget");
+        context
+            .filter_metadata
+            .insert("openai_responses_format.stream", "true")
+            .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+        context
+            .filter_metadata
+            .insert("responses.response_id", "resp_stream_budget")
+            .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
         record_created_at(&mut context, 1_700_000_000);
         let mut state = ResponsesState::from_request_body(json!({
             "model": "m",
@@ -225,25 +254,35 @@ async fn budgeted_chat_stream_rejects_partial_frame_before_retaining_it() {
         }
         let mut first_byte = Some(Bytes::from_static(b":"));
         assert!(matches!(
-            filter.on_response_body(&mut context, &mut first_byte, false).unwrap(),
+            filter
+                .on_response_body(&mut context, &mut first_byte, false)
+                .await
+                .unwrap(),
             FilterAction::Continue
         ));
         let mut first_comment_end = Some(Bytes::from_static(b" ping\n\n"));
         assert!(matches!(
             filter
                 .on_response_body(&mut context, &mut first_comment_end, false)
+                .await
                 .unwrap(),
             FilterAction::Continue
         ));
         let frame = b"data: {\"id\":\"chatcmpl_budget\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}";
         let mut split_line = Some(Bytes::copy_from_slice(frame));
         assert!(matches!(
-            filter.on_response_body(&mut context, &mut split_line, false).unwrap(),
+            filter
+                .on_response_body(&mut context, &mut split_line, false)
+                .await
+                .unwrap(),
             FilterAction::Continue
         ));
         let mut frame_end = Some(Bytes::from_static(b"\n\n"));
         assert!(matches!(
-            filter.on_response_body(&mut context, &mut frame_end, false).unwrap(),
+            filter
+                .on_response_body(&mut context, &mut frame_end, false)
+                .await
+                .unwrap(),
             FilterAction::Continue
         ));
         // Comments produce no semantic output. Their transient framing charge
@@ -251,32 +290,35 @@ async fn budgeted_chat_stream_rejects_partial_frame_before_retaining_it() {
         for _ in 0..200 {
             let mut keepalive = Some(Bytes::from_static(b": ping\n\n"));
             assert!(matches!(
-                filter.on_response_body(&mut context, &mut keepalive, false).unwrap(),
+                filter
+                    .on_response_body(&mut context, &mut keepalive, false)
+                    .await
+                    .unwrap(),
                 FilterAction::Continue
             ));
         }
         let mut body = Some(Bytes::from(vec![b'x'; 256 * 1024]));
 
-        let action = filter.on_response_body(&mut context, &mut body, false).unwrap();
+        let action = filter.on_response_body(&mut context, &mut body, false).await.unwrap();
 
         assert!(body.is_none(), "the provider frame must not reach the client");
         assert!(matches!(action, FilterAction::Continue));
         assert_eq!(
-            context.get_metadata("responses.stream_error_code"),
+            context.filter_metadata.get("responses.stream_error_code"),
             Some("server_error")
         );
         assert_eq!(
-            context.get_metadata("responses.stream_error_message"),
+            context.filter_metadata.get("responses.stream_error_message"),
             Some(super::CHAT_RESPONSE_OVERFLOW)
         );
-        assert_eq!(context.get_metadata("responses.skip_persist"), Some("true"));
+        assert_eq!(context.filter_metadata.get("responses.skip_persist"), Some("true"));
         assert_eq!(
             context.filter_results["openai_agentic_loop"].get("action"),
             Some("done")
         );
         let mut later = Some(Bytes::from_static(b"data: [DONE]\n\n"));
         assert!(matches!(
-            filter.on_response_body(&mut context, &mut later, true).unwrap(),
+            filter.on_response_body(&mut context, &mut later, true).await.unwrap(),
             FilterAction::Continue
         ));
         assert!(later.is_none(), "the failed stream must suppress later callbacks");
@@ -289,8 +331,14 @@ async fn budgeted_chat_stream_closes_after_many_small_deltas() {
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
     arm(&mut context);
-    context.set_metadata("openai_responses_format.stream", "true");
-    context.set_metadata("responses.response_id", "resp_many_deltas");
+    context
+        .filter_metadata
+        .insert("openai_responses_format.stream", "true")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("responses.response_id", "resp_many_deltas")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     record_created_at(&mut context, 1_700_000_000);
     let mut state = ResponsesState::from_request_body(json!({
         "model": "m", "input": "hello", "stream": true, "store": false
@@ -313,15 +361,21 @@ async fn budgeted_chat_stream_closes_after_many_small_deltas() {
     // should not reserve 32 times that empty capacity again.
     let mut comment = Some(Bytes::from(format!(":{}\n\n", "x".repeat(12_000))));
     assert!(matches!(
-        filter.on_response_body(&mut context, &mut comment, false).unwrap(),
+        filter
+            .on_response_body(&mut context, &mut comment, false)
+            .await
+            .unwrap(),
         FilterAction::Continue
     ));
     let mut keepalive = Some(Bytes::from_static(b": ping\n\n"));
     assert!(matches!(
-        filter.on_response_body(&mut context, &mut keepalive, false).unwrap(),
+        filter
+            .on_response_body(&mut context, &mut keepalive, false)
+            .await
+            .unwrap(),
         FilterAction::Continue
     ));
-    assert_eq!(context.get_metadata("responses.stream_error_code"), None);
+    assert_eq!(context.filter_metadata.get("responses.stream_error_code"), None);
 
     let frame = format!(
         "data: {{\"id\":\"chatcmpl_many\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n",
@@ -330,26 +384,26 @@ async fn budgeted_chat_stream_closes_after_many_small_deltas() {
     for _ in 0..100 {
         let mut body = Some(Bytes::copy_from_slice(frame.as_bytes()));
         assert!(matches!(
-            filter.on_response_body(&mut context, &mut body, false).unwrap(),
+            filter.on_response_body(&mut context, &mut body, false).await.unwrap(),
             FilterAction::Continue
         ));
-        assert_ne!(context.get_metadata("responses.skip_persist"), Some("true"));
+        assert_ne!(context.filter_metadata.get("responses.skip_persist"), Some("true"));
     }
     let mut finish = Some(Bytes::from_static(
         b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
     ));
     assert!(matches!(
-        filter.on_response_body(&mut context, &mut finish, false).unwrap(),
+        filter.on_response_body(&mut context, &mut finish, false).await.unwrap(),
         FilterAction::Continue
     ));
     let mut done = Some(Bytes::from_static(b"data: [DONE]\n\n"));
     assert!(matches!(
-        filter.on_response_body(&mut context, &mut done, false).unwrap(),
+        filter.on_response_body(&mut context, &mut done, false).await.unwrap(),
         FilterAction::Continue
     ));
     let translated = String::from_utf8(done.unwrap().to_vec()).unwrap();
     assert!(translated.contains("event: response.completed\n"), "{translated}");
-    assert_eq!(context.get_metadata("responses.stream_error_code"), None);
+    assert_eq!(context.filter_metadata.get("responses.stream_error_code"), None);
 }
 
 #[tokio::test]
@@ -381,7 +435,10 @@ fn default_config_parses() {
 
     assert_eq!(filter.name(), "openai_responses_to_chat_completions");
     assert_eq!(filter.request_body_access(), BodyAccess::None);
-    assert_eq!(filter.selected_upstream_request_body_access(), BodyAccess::ReadWrite);
+    assert_eq!(
+        filter.selected_upstream_request_body_access(),
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
+    );
     assert!(
         matches!(
             filter.request_body_mode(),
@@ -416,9 +473,9 @@ async fn request_headers_wait_for_successful_classification() {
 }
 
 #[tokio::test]
-async fn non_create_request_continues_without_rewriting_or_arming() {
+async fn non_responses_traffic_continues_without_rewriting_or_arming() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
-    let request = crate::test_utils::make_request(http::Method::GET, "/v1/responses");
+    let request = crate::test_utils::make_request(http::Method::GET, "/v1/models");
     let mut context = filter_context(&request);
     let original = Bytes::from_static(br#"{"model":"gpt-4.1-mini","input":"hello"}"#);
     let mut body = Some(original.clone());
@@ -430,7 +487,7 @@ async fn non_create_request_continues_without_rewriting_or_arming() {
 
     assert!(
         matches!(action, SelectedUpstreamBodyOutcome::Continue),
-        "a non-create request must pass through unchanged"
+        "a non-Responses request must pass through unchanged"
     );
     assert_eq!(body.as_deref(), Some(original.as_ref()));
     assert!(
@@ -441,6 +498,208 @@ async fn non_create_request_continues_without_rewriting_or_arming() {
         recorded_created_at(&context).is_none(),
         "non-create request must not set created_at"
     );
+}
+
+#[tokio::test]
+async fn compact_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses/compact");
+    let mut context = filter_context(&request);
+    let mut body = Some(Bytes::from_static(br#"{"previous_response_id":"resp_abc"}"#));
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("compact on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("compact"),
+        "error must name the operation"
+    );
+    assert!(
+        context.get_filter_state::<Exchange>().is_none(),
+        "rejected request must not arm response processing"
+    );
+}
+
+#[tokio::test]
+async fn count_input_tokens_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses/input_tokens");
+    let mut context = filter_context(&request);
+    let mut body = Some(Bytes::from_static(br#"{"model":"gpt-4.1","input":"hello"}"#));
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("count input tokens on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("count input tokens"),
+        "error must name the operation"
+    );
+}
+
+#[tokio::test]
+async fn cancel_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses/resp_1/cancel");
+    let mut context = filter_context(&request);
+    // Cancel carries no body (registry `RequestBody::None`); the guard must
+    // still fire when the selected-upstream hook runs with `body = None`.
+    let mut body: Option<Bytes> = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("cancel on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("cancel"),
+        "error must name the operation"
+    );
+    assert!(
+        context.get_filter_state::<Exchange>().is_none(),
+        "rejected request must not arm response processing"
+    );
+}
+
+#[tokio::test]
+async fn get_response_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::GET, "/v1/responses/resp_1");
+    let mut context = filter_context(&request);
+    let mut body: Option<Bytes> = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("get response on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("get response"),
+        "error must name the operation"
+    );
+}
+
+#[tokio::test]
+async fn delete_response_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::DELETE, "/v1/responses/resp_1");
+    let mut context = filter_context(&request);
+    let mut body: Option<Bytes> = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("delete response on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("delete response"),
+        "error must name the operation"
+    );
+}
+
+#[tokio::test]
+async fn list_input_items_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::GET, "/v1/responses/resp_1/input_items");
+    let mut context = filter_context(&request);
+    let mut body: Option<Bytes> = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("list input items on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("list input items"),
+        "error must name the operation"
+    );
+}
+
+#[tokio::test]
+async fn plain_get_responses_continues_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    // `GET /v1/responses` (no id) matches only the WebSocket handshake route,
+    // which the guard deliberately ignores by matching under `Transport::Http`.
+    // It must pass through rather than be rejected as an HTTP operation.
+    let request = crate::test_utils::make_request(http::Method::GET, "/v1/responses");
+    let mut context = filter_context(&request);
+    let mut body: Option<Bytes> = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(action, SelectedUpstreamBodyOutcome::Continue),
+        "plain GET /v1/responses must pass through the translator unchanged"
+    );
+    assert!(
+        context.get_filter_state::<Exchange>().is_none(),
+        "passthrough request must not arm response processing"
+    );
+}
+
+#[tokio::test]
+async fn chat_completions_traffic_continues_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+    let mut context = filter_context(&request);
+    let original = Bytes::from_static(br#"{"model":"gpt-4.1","messages":[{"role":"user","content":"hi"}]}"#);
+    let mut body = Some(original.clone());
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(action, SelectedUpstreamBodyOutcome::Continue),
+        "Chat Completions traffic must pass through the translator unchanged"
+    );
+    assert_eq!(body.as_deref(), Some(original.as_ref()));
 }
 
 #[test]
@@ -597,7 +856,10 @@ fn response_body_access_is_read_write() {
     let yaml = serde_yaml::from_str("{}").unwrap();
     let filter = ResponsesToChatCompletionsFilter::from_config(&yaml).unwrap();
 
-    assert_eq!(filter.response_body_access(), BodyAccess::ReadWrite);
+    assert_eq!(
+        filter.response_body_access(),
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
+    );
 }
 
 #[tokio::test]
@@ -605,7 +867,10 @@ async fn classified_non_responses_request_continues_without_rewriting() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_chat_completions");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_chat_completions")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let mut body = Some(Bytes::from_static(br#"{"messages":[]}"#));
 
     let action = filter
@@ -639,7 +904,10 @@ async fn classified_responses_create_without_state_fails_closed() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let mut body = Some(Bytes::from_static(br#"{"model":"m","input":"hello"}"#));
 
     let action = filter
@@ -746,8 +1014,14 @@ async fn unresolved_previous_response_id_fails_closed() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
-    context.set_metadata("openai_responses_request.stream", "false");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("openai_responses_request.stream", "false")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     context.extensions.insert(ResponsesState::from_request_body(json!({
         "model": "gpt-4.1-mini",
         "input": "current input",
@@ -769,7 +1043,12 @@ async fn unresolved_previous_response_id_fails_closed() {
     assert_eq!(rejection.status, 500);
     let parsed: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
     assert_eq!(parsed["error"]["code"], "server_error");
-    assert_eq!(parsed["error"]["message"], "request pipeline state is unavailable");
+    assert!(
+        parsed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Ask your platform administrator to check that the route")
+    );
     assert_eq!(body.as_deref(), Some(original.as_ref()));
     assert!(
         context.get_filter_state::<Exchange>().is_none(),
@@ -786,8 +1065,14 @@ async fn unresolved_streaming_previous_response_id_fails_closed_with_json_error(
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
-    context.set_metadata("openai_responses_request.stream", "true");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("openai_responses_request.stream", "true")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     context.extensions.insert(ResponsesState::from_request_body(json!({
         "model": "gpt-4.1-mini",
         "input": "current input",
@@ -815,7 +1100,12 @@ async fn unresolved_streaming_previous_response_id_fails_closed_with_json_error(
     );
     let parsed: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
     assert_eq!(parsed["error"]["code"], "server_error");
-    assert_eq!(parsed["error"]["message"], "request pipeline state is unavailable");
+    assert!(
+        parsed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Ask your platform administrator to check that the route")
+    );
     assert_eq!(body.as_deref(), Some(original.as_ref()));
     assert!(
         context.get_filter_state::<Exchange>().is_none(),
@@ -832,8 +1122,14 @@ async fn streaming_responses_create_without_state_uses_json_error() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
-    context.set_metadata("openai_responses_request.stream", "true");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("openai_responses_request.stream", "true")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let mut body = Some(Bytes::from_static(br#"{"model":"m","input":"hello","stream":true}"#));
 
     let action = filter
@@ -852,7 +1148,12 @@ async fn streaming_responses_create_without_state_uses_json_error() {
     );
     let parsed: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
     assert_eq!(parsed["error"]["code"], "server_error");
-    assert_eq!(parsed["error"]["message"], "request pipeline state is unavailable");
+    assert!(
+        parsed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Ask your platform administrator to check that the route")
+    );
 }
 
 fn assert_server_error(action: SelectedUpstreamBodyOutcome) {
@@ -871,8 +1172,14 @@ async fn canonical_state_is_translated_and_arms_response() {
     let fixed_time = FixedTimeSource::new(Duration::from_secs(1_700_000_000));
     let mut context = filter_context(&request);
     context.time_source = &fixed_time;
-    context.set_metadata("openai_responses_request.format", "openai_responses");
-    context.set_metadata("openai_responses_request.stream", "false");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("openai_responses_request.stream", "false")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let request_body = json!({
         "model": "gpt-4.1-mini",
         "input": "current input",
@@ -940,7 +1247,10 @@ async fn selected_subrequest_mode(config_yaml: &str, request_body: serde_json::V
     let filter = ResponsesToChatCompletionsFilter::from_config(&config).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     context
         .extensions
         .insert(ResponsesState::from_request_body(request_body.clone()));
@@ -1005,7 +1315,7 @@ async fn malformed_responses_input_is_rejected_before_request_translation() {
         (
             "scalar input",
             json!({"model": "m", "input": 42}),
-            "unsupported Responses input type for Chat Completions translation: number",
+            "unsupported Responses input type for Chat Completions translation: number. Send `input` as a string or array of input items.",
         ),
         (
             "non-object input item",
@@ -1023,7 +1333,10 @@ async fn malformed_responses_input_is_rejected_before_request_translation() {
         let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
         let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
         let mut context = filter_context(&request);
-        context.set_metadata("openai_responses_request.format", "openai_responses");
+        context
+            .filter_metadata
+            .insert("openai_responses_request.format", "openai_responses")
+            .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
         context
             .extensions
             .insert(ResponsesState::from_request_body(request_body.clone()));
@@ -1059,8 +1372,14 @@ async fn rehydrated_previous_response_id_translates_full_history() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
-    context.set_metadata("openai_responses_request.stream", "false");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("openai_responses_request.stream", "false")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let request_body = json!({
         "model": "gpt-4.1-mini",
         "input": "current input",
@@ -1115,7 +1434,10 @@ async fn translated_request_over_configured_limit_is_rejected() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&yaml).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let request_body = json!({
         "model": "gpt-4.1-mini",
         "input": "x".repeat(1024),
@@ -1137,6 +1459,12 @@ async fn translated_request_over_configured_limit_is_rejected() {
     assert_eq!(rejection.status, 413);
     let parsed: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
     assert_eq!(parsed["error"]["code"], "invalid_request_error");
+    let message = parsed["error"]["message"].as_str().unwrap();
+    assert!(message.contains("exceeds maximum (1024 bytes)"), "{message}");
+    assert!(
+        message.contains("Shorten `input` or remove unused `tools`"),
+        "{message}"
+    );
     assert!(
         context.get_filter_state::<Exchange>().is_none(),
         "oversized request must not arm response processing"
@@ -1152,7 +1480,10 @@ async fn web_search_translation_preserves_canonical_hosted_tool_state() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let request_body = json!({
         "model": "gpt-4.1-mini",
         "input": "hello",
@@ -1198,7 +1529,10 @@ async fn lowered_request_body_tools_translate_over_canonical_rich_tools() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let mut state = ResponsesState::from_request_body(json!({
         "model": "gpt-4.1-mini",
         "input": "hello",
@@ -1242,7 +1576,10 @@ async fn lowered_request_body_tool_choice_translates_over_canonical() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let mut state = ResponsesState::from_request_body(json!({
         "model": "gpt-4.1-mini",
         "input": "hello",
@@ -1281,7 +1618,10 @@ async fn non_compat_state_translation_is_golden_unchanged() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     context.extensions.insert(ResponsesState::from_request_body(json!({
         "model": "gpt-4.1-mini",
         "input": "hello",
@@ -1325,7 +1665,10 @@ async fn null_tool_choice_translates_as_absent() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     context.extensions.insert(ResponsesState::from_request_body(json!({
         "model": "gpt-4.1-mini",
         "input": "hello",
@@ -1365,8 +1708,14 @@ async fn streaming_translation_error_uses_responses_json_error() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
-    context.set_metadata("openai_responses_request.stream", "true");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("openai_responses_request.stream", "true")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     context.extensions.insert(ResponsesState::from_request_body(json!({
         "model": "gpt-4.1-mini",
         "input": "hello",
@@ -1408,7 +1757,7 @@ fn assert_responses_json_translation_error(rejection: &praxis_filter::Rejection)
     assert_eq!(parsed["error"]["code"], "invalid_request_error");
     assert_eq!(
         parsed["error"]["message"],
-        "unsupported Responses tool type for Chat Completions translation: code_interpreter"
+        "unsupported Responses tool type for Chat Completions translation: code_interpreter. Remove the unsupported entry from `tools` or use an endpoint that supports it."
     );
     assert!(
         parsed["error"]["param"].is_null(),
@@ -1422,9 +1771,18 @@ async fn successful_sse_response_installs_stream_converter() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&yaml).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
-    context.set_metadata("openai_responses_request.stream", "true");
-    context.set_metadata("responses.response_id", "resp_stream");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("openai_responses_request.stream", "true")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("responses.response_id", "resp_stream")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     context.extensions.insert(ResponsesState::from_request_body(json!({
         "model": "gpt-4.1-mini",
         "input": "hello",
@@ -1478,7 +1836,10 @@ async fn streaming_success_without_response_id_fails_closed() {
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
     arm(&mut context);
-    context.set_metadata("openai_responses_request.stream", "true");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.stream", "true")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     record_created_at(&mut context, 1_700_000_000);
     let response = Box::leak(Box::new(crate::test_utils::make_response()));
     response.headers.insert(
@@ -1502,7 +1863,10 @@ async fn non_sse_success_for_streaming_request_is_rejected() {
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
     arm(&mut context);
-    context.set_metadata("openai_responses_request.stream", "true");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.stream", "true")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let response = Box::leak(Box::new(crate::test_utils::make_response()));
     response.headers.insert(
         http::header::CONTENT_TYPE,
@@ -1533,9 +1897,15 @@ async fn streaming_content_encoded_response_is_rejected() {
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
     arm(&mut context);
-    context.set_metadata("openai_responses_request.stream", "true");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.stream", "true")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     record_created_at(&mut context, 1_700_000_000);
-    context.set_metadata("responses.response_id", "resp_stream");
+    context
+        .filter_metadata
+        .insert("responses.response_id", "resp_stream")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let response = Box::leak(Box::new(crate::test_utils::make_response()));
     response.headers.insert(
         http::header::CONTENT_TYPE,
@@ -1780,7 +2150,10 @@ async fn finite_json_error_for_streaming_request_upgrades_to_buffer() {
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
     arm(&mut context);
-    context.set_metadata("openai_responses_request.stream", "true");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.stream", "true")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let response = Box::leak(Box::new(crate::test_utils::make_response()));
     response.status = StatusCode::BAD_REQUEST;
     response.headers.insert(
@@ -1837,9 +2210,18 @@ async fn non_streaming_chat_response_becomes_response_resource() {
     let fixed_time = FixedTimeSource::new(Duration::from_secs(1_700_000_000));
     let mut context = filter_context(&request);
     context.time_source = &fixed_time;
-    context.set_metadata("openai_responses_request.format", "openai_responses");
-    context.set_metadata("openai_responses_request.stream", "false");
-    context.set_metadata("responses.response_id", "resp_test_123");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("openai_responses_request.stream", "false")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("responses.response_id", "resp_test_123")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let request_value = json!({
         "model": "gpt-4.1-mini",
         "input": "hello",
@@ -1893,7 +2275,10 @@ async fn non_streaming_chat_response_becomes_response_resource() {
         br#"{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-4.1-mini","choices":[{"index":0,"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(
         matches!(body_action, FilterAction::Continue),
@@ -1918,9 +2303,18 @@ async fn non_streaming_response_echoes_array_input_moved_out_of_request_body() {
     let fixed_time = FixedTimeSource::new(Duration::from_secs(1_700_000_000));
     let mut context = filter_context(&request);
     context.time_source = &fixed_time;
-    context.set_metadata("openai_responses_request.format", "openai_responses");
-    context.set_metadata("openai_responses_request.stream", "false");
-    context.set_metadata("responses.response_id", "resp_echo_input");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("openai_responses_request.stream", "false")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("responses.response_id", "resp_echo_input")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let input = json!([{"role": "user", "content": [{"type": "input_text", "text": "What is 2+2?"}]}]);
     let request_value = json!({"model": "gpt-4.1-mini", "input": input, "stream": false});
     let state = ResponsesState::from_request_body(request_value);
@@ -1954,7 +2348,10 @@ async fn non_streaming_response_echoes_array_input_moved_out_of_request_body() {
         br#"{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-4.1-mini","choices":[{"index":0,"message":{"role":"assistant","content":"4"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(matches!(body_action, FilterAction::Continue));
     let translated: serde_json::Value = serde_json::from_slice(response_body.as_deref().unwrap()).unwrap();
@@ -2004,7 +2401,10 @@ async fn chat_file_search_function_call_becomes_responses_function_call() {
         br#"{"id":"chatcmpl_search","object":"chat.completion","model":"chat-only-model","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_search","type":"function","function":{"name":"file_search","arguments":"{\"query\":\"Q4 revenue\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(matches!(body_action, FilterAction::Continue));
     let translated: serde_json::Value = serde_json::from_slice(response_body.as_deref().unwrap()).unwrap();
@@ -2073,7 +2473,10 @@ async fn buffered_file_search_echo_uses_hosted_tools_after_backend_lowering() {
         br#"{"id":"chatcmpl_search","object":"chat.completion","model":"chat-only-model","choices":[{"index":0,"message":{"role":"assistant","content":"Revenue was strong."},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(matches!(body_action, FilterAction::Continue));
     let translated: serde_json::Value = serde_json::from_slice(response_body.as_deref().unwrap()).unwrap();
@@ -2101,7 +2504,10 @@ async fn malformed_success_aborts_after_headers_are_sent() {
     let mut context = filter_context(&request);
     arm(&mut context);
     record_created_at(&mut context, 1_700_000_000);
-    context.set_metadata("responses.response_id", "resp_test_123");
+    context
+        .filter_metadata
+        .insert("responses.response_id", "resp_test_123")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     context.extensions.insert(ResponsesState::from_request_body(json!({
         "model": "gpt-4.1-mini",
         "input": "hello"
@@ -2119,7 +2525,10 @@ async fn malformed_success_aborts_after_headers_are_sent() {
     context.response_header = None;
     let mut body = Some(Bytes::from_static(b"not-json"));
 
-    let error = filter.on_response_body(&mut context, &mut body, true).unwrap_err();
+    let error = filter
+        .on_response_body(&mut context, &mut body, true)
+        .await
+        .unwrap_err();
 
     assert!(
         error.to_string().contains("invalid Chat Completions response"),
@@ -2136,7 +2545,10 @@ async fn malformed_success_shape_aborts_after_headers_are_sent() {
     let mut context = filter_context(&request);
     arm(&mut context);
     record_created_at(&mut context, 1_700_000_000);
-    context.set_metadata("responses.response_id", "resp_test_123");
+    context
+        .filter_metadata
+        .insert("responses.response_id", "resp_test_123")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     context.extensions.insert(ResponsesState::from_request_body(json!({
         "model": "gpt-4.1-mini",
         "input": "hello"
@@ -2155,7 +2567,10 @@ async fn malformed_success_shape_aborts_after_headers_are_sent() {
     let original = Bytes::from_static(b"{}");
     let mut body = Some(original.clone());
 
-    let error = filter.on_response_body(&mut context, &mut body, true).unwrap_err();
+    let error = filter
+        .on_response_body(&mut context, &mut body, true)
+        .await
+        .unwrap_err();
 
     assert!(error.to_string().contains("choices must be an array"));
     assert_eq!(body.as_deref(), Some(original.as_ref()));
@@ -2169,7 +2584,10 @@ async fn multiple_choice_success_aborts_after_headers_are_sent() {
     let mut context = filter_context(&request);
     arm(&mut context);
     record_created_at(&mut context, 1_700_000_000);
-    context.set_metadata("responses.response_id", "resp_test_123");
+    context
+        .filter_metadata
+        .insert("responses.response_id", "resp_test_123")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     context.extensions.insert(ResponsesState::from_request_body(json!({
         "model": "gpt-4.1-mini",
         "input": "hello"
@@ -2192,7 +2610,10 @@ async fn multiple_choice_success_aborts_after_headers_are_sent() {
     );
     let mut body = Some(original.clone());
 
-    let error = filter.on_response_body(&mut context, &mut body, true).unwrap_err();
+    let error = filter
+        .on_response_body(&mut context, &mut body, true)
+        .await
+        .unwrap_err();
 
     assert!(
         error.to_string().contains("choices must contain exactly one choice"),
@@ -2249,7 +2670,7 @@ async fn finite_provider_error_uses_captured_status_without_mutable_headers() {
         br#"{"error":{"code":"rate_limit_exceeded","message":"slow down"}}"#,
     ));
 
-    let action = filter.on_response_body(&mut context, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
 
     assert!(
         matches!(action, FilterAction::Continue),
@@ -2285,7 +2706,7 @@ async fn finite_provider_error_without_a_code_takes_it_from_the_captured_status(
     context.response_header = None;
     let mut body = Some(Bytes::from_static(br#"{"error":{"message":"slow down"}}"#));
 
-    let action = filter.on_response_body(&mut context, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     let parsed: serde_json::Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
@@ -2327,7 +2748,7 @@ async fn expanded_provider_error_falls_back_within_configured_limit() {
     );
     let mut body = Some(Bytes::from(provider_body));
 
-    let action = filter.on_response_body(&mut context, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
 
     assert!(
         matches!(action, FilterAction::Continue),
@@ -2349,7 +2770,10 @@ async fn oversized_translated_success_aborts_after_headers_are_sent() {
     let mut context = filter_context(&request);
     arm(&mut context);
     record_created_at(&mut context, 1_700_000_000);
-    context.set_metadata("responses.response_id", "resp_test_123");
+    context
+        .filter_metadata
+        .insert("responses.response_id", "resp_test_123")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     context.extensions.insert(ResponsesState::from_request_body(json!({
         "model": "gpt-4.1-mini",
         "input": "hello"
@@ -2377,7 +2801,10 @@ async fn oversized_translated_success_aborts_after_headers_are_sent() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&provider_body).unwrap()));
 
-    let error = filter.on_response_body(&mut context, &mut body, true).unwrap_err();
+    let error = filter
+        .on_response_body(&mut context, &mut body, true)
+        .await
+        .unwrap_err();
 
     assert!(
         error.to_string().contains("translated response exceeds maximum size"),
@@ -2391,9 +2818,18 @@ async fn successful_sse_chunks_translate_to_responses_events() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&yaml).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
-    context.set_metadata("openai_responses_request.stream", "true");
-    context.set_metadata("responses.response_id", "resp_stream");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("openai_responses_request.stream", "true")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("responses.response_id", "resp_stream")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let mut state = ResponsesState::from_request_body(json!({
         "model": "gpt-4.1-mini",
         "input": "hello",
@@ -2445,7 +2881,10 @@ async fn successful_sse_chunks_translate_to_responses_events() {
     let mut emitted = Vec::new();
     for (chunk, end_of_stream) in chunks {
         let mut body = Some(Bytes::copy_from_slice(chunk));
-        let action = filter.on_response_body(&mut context, &mut body, end_of_stream).unwrap();
+        let action = filter
+            .on_response_body(&mut context, &mut body, end_of_stream)
+            .await
+            .unwrap();
         assert!(
             matches!(action, FilterAction::Continue),
             "each translated stream chunk should continue"
@@ -2597,7 +3036,10 @@ async fn reasoning_summary_auto_request_is_accepted_as_best_effort() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&yaml).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     context.extensions.insert(ResponsesState::from_request_body(json!({
         "model": "deepseek-r1",
         "input": "hello",
@@ -2624,7 +3066,10 @@ async fn reasoning_summary_explicit_value_is_rejected_for_dialect_without_safe_s
     let filter = ResponsesToChatCompletionsFilter::from_config(&yaml).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
-    context.set_metadata("openai_responses_request.format", "openai_responses");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     context.extensions.insert(ResponsesState::from_request_body(json!({
         "model": "deepseek-r1",
         "input": "hello",
@@ -2659,9 +3104,18 @@ async fn vllm_reasoning_content_is_extracted_end_to_end() {
     let fixed_time = FixedTimeSource::new(Duration::from_secs(1_700_000_000));
     let mut context = filter_context(&request);
     context.time_source = &fixed_time;
-    context.set_metadata("openai_responses_request.format", "openai_responses");
-    context.set_metadata("openai_responses_request.stream", "false");
-    context.set_metadata("responses.response_id", "resp_reasoning_1");
+    context
+        .filter_metadata
+        .insert("openai_responses_request.format", "openai_responses")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("openai_responses_request.stream", "false")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    context
+        .filter_metadata
+        .insert("responses.response_id", "resp_reasoning_1")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let request_value = json!({
         "model": "deepseek-r1",
         "input": "hello",
@@ -2696,7 +3150,10 @@ async fn vllm_reasoning_content_is_extracted_end_to_end() {
         br#"{"id":"chatcmpl_1","object":"chat.completion","model":"deepseek-r1","choices":[{"index":0,"message":{"role":"assistant","content":"The answer is 4.","reasoning":"2 plus 2 is 4.","reasoning_content":null},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":8,"total_tokens":18,"completion_tokens_details":{"reasoning_tokens":5}}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(matches!(body_action, FilterAction::Continue));
     let translated: serde_json::Value = serde_json::from_slice(response_body.as_deref().unwrap()).unwrap();
@@ -2721,7 +3178,10 @@ async fn default_dialect_leaves_reasoning_content_unextracted() {
     context.time_source = &fixed_time;
     arm(&mut context);
     record_created_at(&mut context, 1_700_000_000);
-    context.set_metadata("responses.response_id", "resp_plain_1");
+    context
+        .filter_metadata
+        .insert("responses.response_id", "resp_plain_1")
+        .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     context.extensions.insert(ResponsesState::from_request_body(json!({
         "model": "deepseek-r1",
         "input": "hello"
@@ -2741,7 +3201,10 @@ async fn default_dialect_leaves_reasoning_content_unextracted() {
         br#"{"id":"chatcmpl_1","object":"chat.completion","model":"deepseek-r1","choices":[{"index":0,"message":{"role":"assistant","content":"answer","reasoning_content":"hidden"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(matches!(body_action, FilterAction::Continue));
     let translated: serde_json::Value = serde_json::from_slice(response_body.as_deref().unwrap()).unwrap();
@@ -2834,7 +3297,10 @@ async fn access_programs_is_rejected_before_chat_translation() {
         let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
         let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
         let mut context = filter_context(&request);
-        context.set_metadata("openai_responses_request.format", "openai_responses");
+        context
+            .filter_metadata
+            .insert("openai_responses_request.format", "openai_responses")
+            .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
         let request_body = json!({"model": "m", "input": "hello", "access_programs": selection});
         let mut body = Some(Bytes::from(serde_json::to_vec(&request_body).unwrap()));
         context

@@ -219,6 +219,7 @@ fn selected_anthropic_sse_is_converted_incrementally_to_openai_sse() {
     );
 }
 
+#[cfg(feature = "policy-engine")]
 #[test]
 fn selected_anthropic_version_example_preserves_sampling_and_backend_errors() {
     let backend = StatefulCapturingBackend::new(vec![
@@ -227,8 +228,9 @@ fn selected_anthropic_version_example_preserves_sampling_and_backend_errors() {
     ]).start_with_shutdown();
     let example = example_config_path("openai-selected-provider-version-fixture.yaml");
     let overlay = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/inference/routing/openai-to-anthropic.json");
-    let yaml = std::fs::read_to_string(&example)
-        .expect("read version-aware example")
+    let policy_dir = tempfile::tempdir().expect("policy directory");
+    let yaml = std::fs::read_to_string(&example).expect("read version-aware example");
+    let yaml = super::with_fixture_credential_policy(&yaml, policy_dir.path())
         .replace("0.0.0.0:8080", &format!("127.0.0.1:{}", free_port()))
         .replace("127.0.0.1:8001", &format!("127.0.0.1:{}", backend.port()))
         .replace(
@@ -272,11 +274,22 @@ fn selected_anthropic_version_example_preserves_sampling_and_backend_errors() {
                 .contains("anthropic-version: 2026-10-21"),
             "configured version must override caller and native default"
         );
+        assert!(
+            upstream
+                .headers
+                .to_ascii_lowercase()
+                .contains("x-api-key: fixture-only-dummy-token"),
+            "the policy must set the selected provider's key"
+        );
         if status == 400 {
             let error: Value = serde_json::from_str(&parse_body(&response)).expect("OpenAI error JSON");
             assert_eq!(error["error"]["message"], "fixture backend rejected sampling");
             assert_eq!(error["error"]["type"], "invalid_request_error");
-            assert_eq!(error["error"]["code"], 400);
+            assert_eq!(
+                error["error"]["code"], "invalid_request",
+                "the code must be the shared table's string, not the numeric HTTP status"
+            );
+            assert!(error["error"]["param"].is_null());
         }
     }
     assert_eq!(

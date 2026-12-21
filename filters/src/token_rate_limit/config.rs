@@ -57,6 +57,9 @@ use serde::Deserialize;
 ///
 /// - `praxis_trl_unauthenticated_total{rule}`
 ///
+/// - `praxis_trl_quota_source_missing_total{rule}`: shared-quota responses for
+///   which PPE produced no decision; `rule` is the configured rule name.
+///
 /// - `praxis_trl_tokens_reserved_total{rule}`
 ///
 /// - `praxis_trl_tokens_reconciled_total{rule}`
@@ -235,6 +238,18 @@ pub(super) struct TokenRateLimitConfig {
     /// reserves the estimation/`reserved_tokens` cost unweighted.
     #[serde(default)]
     pub default_weights: super::weights::TokenTypeWeightsConfig,
+
+    /// Reconcile reservations from a PPE token-quota plugin result instead of
+    /// recomputing static token weights inside this filter. Defaults to `false`
+    /// for full compatibility with existing configurations.
+    /// Requires the `token-quota-filter` feature when set to `true`.
+    ///
+    /// Mutually exclusive with both `default_weights` and per-rule `weights`:
+    /// the PPE result must be the single source of quota units.
+    /// Server startup also requires one unconditional response chain ordered
+    /// `token_rate_limit`, `policy`, then `token_count`.
+    #[serde(default)]
+    pub use_token_quota: bool,
 
     /// Optional three-level hierarchy enforcing independent org, team,
     /// and user budgets on each request. Exactly three levels in
@@ -899,8 +914,11 @@ pub(super) struct RuleConfig {
     pub enforcement: EnforcementMode,
 
     /// Request headers set when the algorithm admits the reservation.
-    /// The names are stripped from the client request first, then written
-    /// by this filter. A missing block leaves those headers unset.
+    /// `headers` must be nonempty. Names are stripped from the client request
+    /// first, then written by this filter. They must not collide (case
+    /// insensitively) with inject-tier headers, but may also appear in
+    /// [`over_quota`](Self::over_quota) because the outcomes are exclusive.
+    /// A missing block leaves those headers unset.
     #[serde(default)]
     pub within_quota: Option<WithinQuotaConfig>,
 
@@ -916,7 +934,8 @@ pub(super) struct RuleConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WithinQuotaConfig {
-    /// Static headers set on the upstream request when the reservation is admitted.
+    /// Nonempty static headers set when the reservation is admitted.
+    /// Names are compared case-insensitively when validating collisions.
     pub headers: BTreeMap<String, String>,
 }
 

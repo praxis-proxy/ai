@@ -563,6 +563,39 @@ class TestNativePassthrough:
             for block in blocks
         ), "tool_result block must reach the native backend unchanged"
 
+    def test_repeated_top_level_model_is_rejected_before_backend(self, native_client):
+        """A raw body can repeat ``model`` where ``messages.create`` cannot, and
+        the request filter must refuse it instead of forwarding both copies."""
+        duplicate_body = json.dumps({
+            "model": MODEL,
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Hi"}],
+        })[:-1].encode() + b',"model":"other-model"}'
+
+        with pytest.raises(BadRequestError) as exc_info:
+            native_client.post(
+                "/v1/messages",
+                cast_to=dict,
+                content=duplicate_body,
+                options={"headers": {"Content-Type": "application/json"}},
+            )
+
+        assert exc_info.value.status_code == 400
+        envelope = exc_info.value.response.json()
+        assert envelope["type"] == "error", "rejection must use the Anthropic error envelope"
+        assert envelope["error"]["type"] == "invalid_request_error", envelope
+        assert "more than one top-level 'model' field" in envelope["error"]["message"], envelope
+        assert NATIVE_STATE.requests == [], "a repeated model must not reach the backend"
+
+        # Control: the same client and route still serve one unambiguous model.
+        response = native_client.messages.create(
+            model=MODEL,
+            max_tokens=64,
+            messages=[{"role": "user", "content": "Hi"}],
+        )
+        assert response.content[0].text == "hello"
+        assert len(NATIVE_STATE.requests) == 1, "the control request must reach the backend once"
+
 
 class TestTranslatedToChatCompletions:
     """Route 2: Anthropic Messages -> Chat Completions (`messages-to-openai.yaml`)."""
@@ -724,7 +757,7 @@ class TestTranslatedToChatCompletions:
             )
 
         assert excinfo.value.status_code == 400
-        assert "`citations` cannot be translated" in str(excinfo.value)
+        assert "Remove `citations` from the text block" in excinfo.value.response.json()["error"]["message"]
         assert TRANSLATED_STATE.requests == [], "rejected request must not reach the backend"
 
     def test_document_block_is_rejected(self, translated_client):
@@ -825,6 +858,56 @@ class TestMcpConnector:
         assert "MCP connector" in excinfo.value.body["error"]["message"]
         assert TRANSLATED_STATE.requests == [], "rejected request must not reach the backend"
 
+
+
+SAFEGUARDS_BETA = "dangerous-tool-use-2026-09-03"
+
+
+def _create_with_safeguards(client: Anthropic):
+    # Claude Code's server-side classifier review: the `safeguards` field
+    # paired with its beta value, sent untyped through `extra_body`.
+    return client.messages.create(
+        model=MODEL,
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Run the tests"}],
+        extra_headers={"anthropic-beta": SAFEGUARDS_BETA},
+        extra_body={"safeguards": {}},
+    )
+
+
+def _assert_safeguards_rejection(excinfo) -> None:
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.body["error"]["type"] == "invalid_request_error"
+    message = excinfo.value.body["error"]["message"]
+    assert "`safeguards`" in message, "the refusal must name the field"
+    assert f"capability_rejected: beta_header:{SAFEGUARDS_BETA}" in message, (
+        "the refusal must name the beta value in the token Claude Code recognizes"
+    )
+
+
+class TestServerSideClassifierReview:
+    """Claude Code's server-side auto-mode classifier review on each Messages route (#2444)."""
+
+    def test_untagged_native_route_forwards_the_pair_unchanged(self, native_client):
+        _create_with_safeguards(native_client)
+
+        [(_, headers, body)] = NATIVE_STATE.requests
+        assert headers.get("anthropic-beta") == SAFEGUARDS_BETA
+        assert body["safeguards"] == {}
+
+    def test_native_vllm_route_rejects_the_pair(self, native_vllm_client):
+        with pytest.raises(BadRequestError) as excinfo:
+            _create_with_safeguards(native_vllm_client)
+
+        _assert_safeguards_rejection(excinfo)
+        assert NATIVE_STATE.requests == [], "a vLLM backend must never receive the pair"
+
+    def test_translated_route_rejects_the_pair(self, translated_client):
+        with pytest.raises(BadRequestError) as excinfo:
+            _create_with_safeguards(translated_client)
+
+        _assert_safeguards_rejection(excinfo)
+        assert TRANSLATED_STATE.requests == [], "rejected request must not reach the backend"
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"] + sys.argv[1:]))

@@ -14,8 +14,11 @@
 //! reconciles each call in place (status, results, citations, and a private
 //! model-context bridge for the next round). It never parses the response body
 //! and never decides whether another round runs. Search context remains private
-//! to the model round trip; completed call items and citations are assembled by
-//! the owner into the final public Responses API object.
+//! to the model: clients see it only through the opt-in
+//! `file_search_call.results` include, while stored responses retain the private
+//! bridge so `previous_response_id` continuations and compaction replay it
+//! (#2036). Completed call items and citations are assembled by the owner into
+//! the final public Responses API object.
 
 pub(crate) mod citations;
 pub(crate) mod client;
@@ -47,6 +50,7 @@ use self::{
     model_context::{FormatLimits, FormatTemplates, MODEL_CONTEXT_TEMPLATES, format_search_results},
 };
 use crate::{
+    RecordAiMetadata as _,
     callout_headers::effective_body_callout_headers,
     callout_identity::{CalloutContextMissing, stage_callout_identity},
     callout_policy::{MISSING_CALLOUT_CONTEXT, OnFailure},
@@ -56,7 +60,7 @@ use crate::{
         responses::{
             bounded_json_size,
             error::responses_error_rejection,
-            state::{DispatchFailure, FileSearchAssignment, MAX_CITATION_FILES, ResponsesState},
+            state::{DispatchFailure, FileSearchAssignment, ResponsesState},
         },
         translation::chat_completions::{
             TranslationError, responses_file_search_tool_choice_lowering, synthesized_file_search_tool_responses,
@@ -78,8 +82,10 @@ const MAX_QUERIES_PER_CALL: usize = 64;
 /// Maximum formatted context retained across one continuation execution.
 ///
 /// This remains well below the 64 MiB proxy request ceiling after bridge
-/// metadata is added. Synthetic bridge messages are used only for the next
-/// inference round and are not persisted into rehydration history.
+/// metadata is added. Synthetic bridge messages feed the next inference round
+/// and, when the exchange is stored, share their payloads with the durable
+/// rehydration history, so this cap also bounds the context each stored
+/// response retains.
 const MAX_TOTAL_MODEL_CONTEXT_BYTES: usize = 2_097_152;
 
 /// Wire, decoder, decoded result, and formatting owners can overlap during
@@ -213,7 +219,7 @@ impl FileSearchDispatchFilter {
                 truncated,
             } = BridgeBudget {
                 known_citation_files: &state.citation_files,
-                max_new_citation_files: MAX_CITATION_FILES.saturating_sub(state.citation_files.len()),
+                max_new_citation_files: state.new_citation_file_slots(),
                 remaining_model_bytes,
                 source_item,
                 output_index: call.output_index,
@@ -282,12 +288,9 @@ impl FileSearchDispatchFilter {
         // function_call_output pairs) to `messages`. The loop owner already routed
         // this round's reasoning items into `messages`; a hosted file_search_call
         // is not valid OpenResponses input (issue #808), so no output item is
-        // replayed here. Bridges are next-round-only and never persisted (see
-        // `MAX_TOTAL_MODEL_CONTEXT_BYTES`).
+        // replayed here.
         for bridge in bridges {
-            let result_start = state.messages.len();
-            state.messages.extend(bridge);
-            state.mark_local_tool_results_from(result_start);
+            state.append_local_tool_results(bridge);
         }
         Ok(retained_charge)
     }
@@ -429,7 +432,7 @@ impl FileSearchDispatchFilter {
             if let Some(state) = ctx.extensions.get_mut::<ResponsesState>() {
                 state.dispatch_failure = Some(file_search_budget_failure());
             }
-            ctx.set_metadata("responses.skip_persist", "true");
+            ctx.record_ai_metadata("responses.skip_persist", "true");
             return Ok(FilterAction::Continue);
         };
         let hdrs = callout_request_headers(ctx);
@@ -437,12 +440,7 @@ impl FileSearchDispatchFilter {
         // sub-request, then bind the request-scoped transport to the prebuilt
         // outbound chain. `run` takes `&self`, so one transport drives the whole
         // bounded fan-out.
-        let downstream = SubrequestRuntime::new(
-            ctx.client_addr,
-            ctx.downstream_tls,
-            ctx.peer_identity.clone(),
-            ctx.request_start,
-        );
+        let downstream = SubrequestRuntime::from_context(ctx);
         let transport = CalloutTransport {
             outbound: &self.outbound,
             downstream,
@@ -453,7 +451,7 @@ impl FileSearchDispatchFilter {
             if let Some(state) = ctx.extensions.get_mut::<ResponsesState>() {
                 state.dispatch_failure = Some(file_search_budget_failure());
             }
-            ctx.set_metadata("responses.skip_persist", "true");
+            ctx.record_ai_metadata("responses.skip_persist", "true");
             return Ok(FilterAction::Continue);
         }
         if let Some(failure) = self.dispatch_failure(&batch) {
@@ -468,14 +466,14 @@ impl FileSearchDispatchFilter {
         };
         let Some((peak_charge, model_limit)) = file_search_format_reservation(state, &plan, &batch) else {
             state.dispatch_failure = Some(file_search_budget_failure());
-            ctx.set_metadata("responses.skip_persist", "true");
+            ctx.record_ai_metadata("responses.skip_persist", "true");
             return Ok(FilterAction::Continue);
         };
         if let Some(budget) = state.simple_budget.as_mut()
             && !budget.reserve_additional_input(peak_charge)
         {
             state.dispatch_failure = Some(file_search_budget_failure());
-            ctx.set_metadata("responses.skip_persist", "true");
+            ctx.record_ai_metadata("responses.skip_persist", "true");
             return Ok(FilterAction::Continue);
         }
         // Terminalize any assignments the per-continuation server cap dropped
@@ -485,7 +483,7 @@ impl FileSearchDispatchFilter {
             Ok(charge) => charge,
             Err(failure) => {
                 state.dispatch_failure = Some(failure);
-                ctx.set_metadata("responses.skip_persist", "true");
+                ctx.record_ai_metadata("responses.skip_persist", "true");
                 return Ok(FilterAction::Continue);
             },
         };
@@ -496,7 +494,7 @@ impl FileSearchDispatchFilter {
             && !budget.settle_additional_input(peak_charge, retained_charge)
         {
             state.dispatch_failure = Some(file_search_budget_failure());
-            ctx.set_metadata("responses.skip_persist", "true");
+            ctx.record_ai_metadata("responses.skip_persist", "true");
             return Ok(FilterAction::Continue);
         }
         if !continuation_state_fits(framework_bytes, state, self.max_state_bytes, 0) {
@@ -553,7 +551,7 @@ impl HttpFilter for FileSearchDispatchFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -566,7 +564,7 @@ impl HttpFilter for FileSearchDispatchFilter {
         // The dispatcher no longer parses or rewrites response bytes — the loop
         // owner (`openai_agentic_loop`) is the sole response parser and terminal
         // owner. Reading nothing keeps this filter a pure request-phase executor.
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn response_body_mode(&self) -> BodyMode {
@@ -1284,7 +1282,9 @@ fn extract_file_search_tool_def(tools: &[Value]) -> FileSearchToolDef {
         .map(|store_id| bounded_string_copy(store_id, MAX_VECTOR_STORE_ID_BYTES))
         .collect();
 
-    let filters = tool.and_then(|tool| tool.get("filters"));
+    let filters = tool
+        .and_then(|tool| tool.get("filters"))
+        .filter(|value| !value.is_null());
     let ranking_options = tool.and_then(|tool| tool.get("ranking_options"));
     if bounded_json_size(&(filters, ranking_options), MAX_SEARCH_REQUEST_BYTES)
         .ok()

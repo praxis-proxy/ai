@@ -164,14 +164,8 @@ fn resolve_listener_pipeline(
         .map(|(name, filters)| (name.as_str(), filters.as_slice()))
         .collect();
 
-    let mut pipeline = FilterPipeline::build_with_chains(
-        &mut entries,
-        registry,
-        &chains,
-        &config.insecure_options,
-        &config.clusters,
-    )
-    .unwrap();
+    let mut pipeline = praxis_ai::build_listener_pipeline(&mut entries, registry, &chains, config, &listener.name)
+        .unwrap_or_else(|error| panic!("invalid listener pipeline: {error}"));
     #[cfg(feature = "openai-responses")]
     let request_body_limit = praxis_ai::agentic_request_body_cap(config.body_limits.max_request_bytes, budget_policy);
     #[cfg(not(feature = "openai-responses"))]
@@ -555,6 +549,9 @@ fn build_pingora_server(
 
     if let Some(recorder) = prometheus_recorder {
         health::add_prometheus_upkeep_to_pingora_server(&mut server, recorder);
+        // Mirror boot_server: seed after the recorder is installed so zero
+        // attempt series appear before any NeMo traffic.
+        praxis_ai::seed_guardrail_callout_metrics();
     }
 
     if let Some(metrics_addr) = &config.admin.metrics_address {
@@ -724,7 +721,9 @@ impl ReloadableProxyGuard {
         std::fs::write(&self.config_path, yaml.as_ref()).expect("failed to write config file");
     }
 
-    /// Rewrite config and wait for the debounce window.
+    /// Rewrite config and allow a fixed settling interval for the watcher.
+    /// This does not acknowledge a generation swap; callers must wait for their
+    /// expected observable behavior when reload completion matters.
     pub fn reload(&self, yaml: &str) {
         self.write_config(yaml);
         std::thread::sleep(RELOAD_SETTLE);
@@ -732,15 +731,15 @@ impl ReloadableProxyGuard {
 }
 
 /// Time to wait after writing a config file for the watcher
-/// to debounce (500ms) and apply the reload.
+/// to debounce (500ms) and start applying the reload; not a completion signal.
 const RELOAD_SETTLE: Duration = Duration::from_millis(1500);
 
 /// Start a proxy with hot reload enabled by writing config
 /// to a temp file and passing the path to the server.
 ///
 /// Returns a guard with the listen address and config path.
-/// Use [`ReloadableProxyGuard::reload`] to mutate the config
-/// and wait for the change to take effect.
+/// Use [`ReloadableProxyGuard::write_config`] to mutate the config, then wait
+/// for the expected observable behavior. `reload` only adds a fixed settling delay.
 ///
 /// # Panics
 ///
@@ -915,6 +914,8 @@ mod tests {
         let mut config =
             Config::from_yaml(&simple_proxy_yaml(proxy_port, backend.port())).expect("test config should parse");
         config.body_limits.max_buffer_bytes = 64.try_into().expect("buffer cap should be valid");
+        config.body_limits.max_request_bytes = None;
+        config.insecure_options.allow_unbounded_body = true;
         config.filter_chains[0].filters.insert(
             0,
             serde_yaml::from_str("filter: json_body\nrequest_remove: [/secret]")
@@ -927,7 +928,7 @@ mod tests {
         assert_eq!(
             crate::http_post(&address, "/", &oversized).0,
             413,
-            "the buffering cap must reject bodies below the larger transfer ceiling"
+            "the buffering cap must reject oversized bodies without a transfer ceiling"
         );
     }
 

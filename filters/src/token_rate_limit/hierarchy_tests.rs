@@ -11,6 +11,7 @@
 use std::{sync::Arc, time::Instant};
 
 use http::HeaderName;
+use praxis_ai_apis::RecordAiMetadata as _;
 use praxis_filter::{FilterAction, HttpFilter as _, HttpFilterContext, Request};
 
 use super::{
@@ -80,6 +81,7 @@ fn filter(rule_body: &str) -> TokenRateLimitFilter {
         epoch: Instant::now(),
         valkey_clock: false,
         hierarchy: Some(hierarchy),
+        reconciliation_source: super::ReconciliationSource::LegacyWeights,
         on_failure: cfg.backend.on_failure,
     }
 }
@@ -112,12 +114,12 @@ async fn admit(filter: &TokenRateLimitFilter, req: &Request) -> FilterAction {
 
 /// Finish an exchange whose response reported `usage`, as `token.*`
 /// metadata keys and values.
-fn complete(filter: &TokenRateLimitFilter, ctx: &mut HttpFilterContext<'_>, usage: &[(&str, &str)]) {
+async fn complete(filter: &TokenRateLimitFilter, ctx: &mut HttpFilterContext<'_>, usage: &[(&str, &str)]) {
     for &(key, tokens) in usage {
-        ctx.set_metadata(key, tokens);
+        ctx.record_ai_metadata(key, tokens);
     }
     let mut body = None;
-    drop(filter.on_response_body(ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(ctx, &mut body, true).await.unwrap());
 }
 
 /// The token limit a 429 reports, which names the budget that denied it.
@@ -143,7 +145,7 @@ async fn hierarchy_holds_settle_against_actual_usage_at_end_of_stream() {
         filter.on_request(&mut ctx).await.unwrap(),
         FilterAction::Continue
     ));
-    complete(&filter, &mut ctx, &[(META_TOKEN_TOTAL, "100")]);
+    complete(&filter, &mut ctx, &[(META_TOKEN_TOTAL, "100")]).await;
 
     // Settled at 100: 100 + 400 + 400 fits the user's 1000; a third 400 does not.
     assert!(matches!(admit(&filter, &req).await, FilterAction::Continue));
@@ -226,7 +228,8 @@ async fn soft_forward_keeps_hierarchy_holds_and_settles_them_by_the_rule() {
             (META_TOKEN_OUTPUT, "50"),
             (META_TOKEN_TOTAL, "100"),
         ],
-    );
+    )
+    .await;
 
     // 700 + 400 exceeds alice's 1000. Settled at the raw total (100) or left
     // at the 400 estimate, her next 400 would fit.

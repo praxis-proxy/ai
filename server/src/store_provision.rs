@@ -27,8 +27,12 @@ use pingora_core::{
     server::ShutdownWatch,
     services::{ServiceReadyNotifier, background::BackgroundService},
 };
+#[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
+use praxis_ai_apis::store::plan::validate_cross_store_collisions;
+#[cfg(feature = "openai-files")]
+use praxis_ai_apis::store::plan::validate_files_catalog_conflicts;
 #[cfg(feature = "openai-conversations")]
-use praxis_ai_apis::store::plan::{StoreRefLocation, coalesce_compatible_filter_refs, validate_cross_store_collisions};
+use praxis_ai_apis::store::plan::{StoreRefLocation, coalesce_compatible_filter_refs};
 #[cfg(feature = "openai-conversations")]
 use praxis_ai_apis::store::{CONVERSATIONS_STORE_NAME, DEFAULT_STORE_NAME};
 use praxis_ai_apis::store::{ResponseStoreRegistry, plan, store_backend_factories};
@@ -269,49 +273,87 @@ fn preserve_active_store_configs(
     Ok(())
 }
 
-/// Build a per-listener store plan for every listener whose chains configure a
-/// response or conversations store. All reachable filters are retained here so
-/// their effective configurations can be checked before duplicate registry
-/// names are collapsed.
-fn build_listener_store_plans(config: &Config) -> Vec<ListenerStorePlan> {
-    let chains: HashMap<&str, &[FilterEntry]> = config
+/// Chain index used by store discovery helpers.
+fn store_filter_chains(config: &Config) -> HashMap<&str, &[FilterEntry]> {
+    config
         .filter_chains
         .iter()
         .map(|c| (c.name.as_str(), c.filters.as_slice()))
-        .collect();
+        .collect()
+}
+
+/// Build a per-listener store plan for every listener whose chains configure a
+/// response or conversations store. All reachable filters are retained here so
+/// their effective configurations can be checked before duplicate registry
+/// names are collapsed. Each declaration's reaper policy is paired at discovery
+/// time; within-listener retention disagreements are rejected before refs are
+/// returned.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError`] when a discoverable store filter has a malformed
+/// reaper field, or when repeated declarations of the same store name on one
+/// listener disagree on retention (including enabled vs unset `ttl`).
+fn build_listener_store_plans(config: &Config) -> Result<Vec<ListenerStorePlan>, ProvisionError> {
+    let chains = store_filter_chains(config);
 
     let mut plans = Vec::new();
     for listener in &config.listeners {
-        let refs = plan::discover_store_refs_permissive(&listener.filter_chains, &chains);
-        if !refs.is_empty() {
-            let reaper_bindings = plan::discover_reaper_bindings_permissive(&listener.filter_chains, &chains);
-            plans.push(ListenerStorePlan {
-                listener: listener.name.clone(),
-                registry: StoreRegistry::new(),
-                refs,
-                reaper_bindings,
-            });
+        let declarations = plan::discover_store_declarations_permissive(&listener.filter_chains, &chains)?;
+        if declarations.is_empty() {
+            continue;
         }
+        validate_within_listener_declarations(&listener.name, &declarations)?;
+        let mut refs = Vec::with_capacity(declarations.len());
+        let mut reaper_bindings = Vec::new();
+        for (store_ref, policy) in declarations {
+            if let Some(policy) = policy {
+                reaper_bindings.push((Arc::clone(&store_ref.name), policy));
+            }
+            refs.push(store_ref);
+        }
+        plans.push(ListenerStorePlan {
+            listener: listener.name.clone(),
+            registry: StoreRegistry::new(),
+            refs,
+            reaper_bindings,
+        });
     }
-    plans
+    Ok(plans)
 }
 
 /// Whether any listener reaches a persisted-state store filter.
+///
+/// Uses ref-only permissive discovery so presence checks stay available even
+/// when a kept declaration's reaper fields fail to parse (wiring then surfaces
+/// that parse error).
 pub(crate) fn config_uses_store(config: &Config) -> bool {
-    !build_listener_store_plans(config).is_empty()
+    let chains = store_filter_chains(config);
+    config
+        .listeners
+        .iter()
+        .any(|listener| !plan::discover_store_refs_permissive(&listener.filter_chains, &chains).is_empty())
 }
 
 /// Listener names whose live pipelines can hold references to a store
 /// generation built from `config`.
 pub(crate) fn store_listener_names(config: &Config) -> Vec<String> {
-    build_listener_store_plans(config)
-        .into_iter()
-        .map(|plan| plan.listener)
+    let chains = store_filter_chains(config);
+    config
+        .listeners
+        .iter()
+        .filter(|listener| !plan::discover_store_refs_permissive(&listener.filter_chains, &chains).is_empty())
+        .map(|listener| listener.name.clone())
         .collect()
 }
 
 /// Reject one listener binding a registry name to different effective backend
 /// configurations, then collapse repeated references to the same backend.
+///
+/// Within-listener retention consistency is checked earlier in
+/// [`build_listener_store_plans`], while each declaration still has its paired
+/// reaper policy. After [`plan::deduplicate_refs`], same-name refs collapse to
+/// one identity, so that check must not wait until here.
 fn validate_and_deduplicate_refs(
     plans: &mut [ListenerStorePlan],
     factories: &[Arc<dyn StoreBackendFactory>],
@@ -344,14 +386,93 @@ fn validate_and_deduplicate_refs(
         if let (Some(cache), Some(active_plans)) = (cache, active_plans) {
             preserve_active_store_configs(plans, active_plans, &factories, cache, &promoted)?;
         }
-        validate_cross_store_collisions(plans, &factories)?;
     }
+
+    #[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
+    validate_cross_store_collisions(plans, &factories)?;
+    #[cfg(feature = "openai-files")]
+    validate_files_catalog_conflicts(plans, &factories)?;
 
     for plan in plans.iter_mut() {
         plan::deduplicate_refs(&format!("listener '{}'", plan.listener), &mut plan.refs, &factories)?;
     }
     validate_reaper_policy_conflicts(plans, &factories)?;
     Ok(())
+}
+
+/// Reject one listener whose paired store declarations disagree on retention for
+/// the same registry name before duplicate refs are collapsed.
+///
+/// Each declaration carries its own `Option<ReaperPolicy>` from discovery, so
+/// enabled-vs-unset is a concrete `Some`/`None` mix — never inferred from
+/// binding counts. After [`plan::deduplicate_refs`], same-name refs collapse to
+/// one identity and [`validate_reaper_policy_conflicts`] can see at most the
+/// first binding per name. The same policy repeated on multiple identical
+/// filters is allowed.
+fn validate_within_listener_declarations(
+    listener: &str,
+    declarations: &[plan::StoreDeclaration],
+) -> Result<(), ProvisionError> {
+    let mut policies_by_name: HashMap<&Arc<str>, Vec<Option<ReaperPolicy>>> = HashMap::new();
+    for (store_ref, policy) in declarations {
+        policies_by_name.entry(&store_ref.name).or_default().push(*policy);
+    }
+    for (store_name, policies) in policies_by_name {
+        check_store_reaper_discovery(listener, store_name, &policies)?;
+    }
+    Ok(())
+}
+
+/// Reject distinct policies (including enabled vs unset) for one registry name.
+fn check_store_reaper_discovery(
+    listener: &str,
+    store_name: &Arc<str>,
+    policies: &[Option<ReaperPolicy>],
+) -> Result<(), ProvisionError> {
+    let distinct = distinct_optional_reaper_policies(policies);
+    if distinct.len() <= 1 {
+        return Ok(());
+    }
+    if distinct.iter().any(Option::is_none) {
+        Err(within_listener_enabled_vs_unset(listener, store_name))
+    } else {
+        Err(within_listener_conflicting_policies(listener, store_name))
+    }
+}
+
+/// Unique optional policies in declaration order.
+fn distinct_optional_reaper_policies(policies: &[Option<ReaperPolicy>]) -> Vec<Option<ReaperPolicy>> {
+    let mut distinct = Vec::new();
+    for policy in policies {
+        if !distinct.contains(policy) {
+            distinct.push(*policy);
+        }
+    }
+    distinct
+}
+
+/// Conflicting non-empty reaper policies on repeated same-name declarations.
+fn within_listener_conflicting_policies(listener: &str, store_name: &Arc<str>) -> ProvisionError {
+    ProvisionError::Backend {
+        name: Arc::clone(store_name),
+        source: BackendError::Config(format!(
+            "listener '{listener}' has conflicting reaper policies on store '{store_name}' \
+             (filter declarations disagree on ttl/sweep_interval/sweep_batch_size); configure one \
+             ttl/sweep_interval/sweep_batch_size for every declaration of that store"
+        )),
+    }
+}
+
+/// Some declarations enable a ttl reaper while others of the same name omit it.
+fn within_listener_enabled_vs_unset(listener: &str, store_name: &Arc<str>) -> ProvisionError {
+    ProvisionError::Backend {
+        name: Arc::clone(store_name),
+        source: BackendError::Config(format!(
+            "listener '{listener}' store '{store_name}' enables a ttl reaper on some filter declarations \
+             while other declarations of the same store set no ttl and must retain their rows; \
+             give every declaration the same ttl or stop omitting it"
+        )),
+    }
 }
 
 /// Suffix the responses schema appends to derive its server-owned
@@ -383,6 +504,12 @@ const EVENTS_SUFFIX: &str = "_events";
 /// effective-key check, so identical in-memory config with a different ttl (one
 /// shared backend) is still rejected. Both checks must hold. The same policy on a
 /// shared table is idempotent and allowed.
+///
+/// Within-listener discovery consistency (conflicting or partially unset TTLs on
+/// the same registry name before refs collapse) is checked earlier by
+/// [`validate_within_listener_declarations`] during [`build_listener_store_plans`].
+/// This function runs after [`plan::deduplicate_refs`] and catches cross-listener
+/// / cross-name physical overlap.
 ///
 /// The loop walks **every** provisioned store (`plan.refs`), not just the
 /// TTL-enabled ones in `plan.reaper_bindings`. A store without a `ttl` is recorded
@@ -641,7 +768,7 @@ pub type StoreWiring = (
 /// Returns [`ProvisionError`] when a configured store names an unknown backend
 /// or its configuration is rejected.
 pub fn build_store_wiring(config: &Config) -> Result<StoreWiring, ProvisionError> {
-    let mut plans = build_listener_store_plans(config);
+    let mut plans = build_listener_store_plans(config)?;
     let factories = store_backend_factories();
     validate_and_deduplicate_refs(&mut plans, &factories, None, None)?;
     let registries = registries_map(&plans);
@@ -797,7 +924,7 @@ impl StoreProvisionService {
         config: &Config,
         active_plans: &[ListenerStorePlan],
     ) -> Result<Vec<ListenerStorePlan>, ProvisionError> {
-        let mut plans = build_listener_store_plans(config);
+        let mut plans = build_listener_store_plans(config)?;
         validate_and_deduplicate_refs(&mut plans, &self.factories, Some(&self.cache), Some(active_plans))?;
         let refs: Vec<StoreRef> = plans.iter().flat_map(|p| p.refs.iter().cloned()).collect();
         self.cache.validate(&refs)?;
@@ -1147,16 +1274,20 @@ async fn release_after_drain(old_pipelines: Vec<Weak<FilterPipeline>>, leases: V
 #[cfg(test)]
 #[cfg(any(feature = "store-postgres", feature = "store-sqlite"))]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
-#[allow(clippy::expect_used, clippy::too_many_lines, reason = "tests")]
+#[allow(clippy::expect_used, clippy::too_many_lines, clippy::unimplemented, reason = "tests")]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    use praxis_ai_apis::store::FILE_CATALOG_NAME;
     use praxis_ai_store::{
-        BackendError, BackendNamespaceKey, ConversationItemRecord, ConversationItemStore, ConversationRecord,
-        EffectiveConfigKey, EventLogStatus, PendingApprovalRecord, ProvisionedBackend, ResponseCasOutcome,
-        ResponseEventRecord, ResponseRecord, ResponseStore, RetireBackend, StateOwner, StoreBackendFactory, StoreError,
-        SweepStats, memory::InMemoryStore,
+        BackendError, BackendHandle, BackendNamespaceKey, ConversationItemRecord, ConversationItemStore,
+        ConversationRecord, EffectiveConfigKey, EventLogStatus, PendingApprovalRecord, ProvisionedBackend,
+        ResponseCasOutcome, ResponseEventRecord, ResponseRecord, ResponseStore, RetireBackend, StateOwner,
+        StoreBackendFactory, StoreError, SweepStats, memory::InMemoryStore,
     };
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    use praxis_ai_store::{FileCatalog, POSTGRES_FILE_CATALOG_BACKEND_ID, StubCatalog};
     use praxis_filter::FilterRegistry;
     use serde_json::json;
     use tokio::sync::Notify;
@@ -1195,7 +1326,7 @@ mod tests {
 
         async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
             })
         }
@@ -1223,7 +1354,7 @@ mod tests {
         async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
             })
         }
@@ -1299,7 +1430,7 @@ mod tests {
                 return Err(BackendError::Unavailable("replacement backend is down".to_owned()));
             }
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
             })
         }
@@ -1321,7 +1452,7 @@ mod tests {
                 return Err(BackendError::Transient("test backend has not recovered yet".to_owned()));
             }
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
             })
         }
@@ -1520,7 +1651,7 @@ filter_chains:
         config.filter_chains.first_mut().expect("main chain").filters = serde_yaml::from_str(
             "- filter: openai_responses_store\n  backend: 7\n- filter: iterative_request_router\n  steps:\n    - filters: malformed\n    - filters: [7, {filter: openai_responses_store, backend: sqlite, database_url: 'sqlite::memory:'}]",
         ).expect("mixed filter entries");
-        let plans = build_listener_store_plans(&config);
+        let plans = build_listener_store_plans(&config).expect("listener store plans");
         assert_eq!(plans.len(), 1);
         let refs = &plans.first().expect("listener plan").refs;
         assert_eq!(refs.len(), 1, "valid nested sibling must survive malformed entries");
@@ -1672,7 +1803,7 @@ filter_chains:
             "real backend factories must receive one combined config"
         );
 
-        let mut plans = build_listener_store_plans(&config);
+        let mut plans = build_listener_store_plans(&config).expect("listener store plans");
         validate_and_deduplicate_refs(&mut plans, &[Arc::clone(&factory)], None, None)
             .expect("compatible filter stores");
         let plan = plans.first().expect("listener plan");
@@ -1798,9 +1929,58 @@ filter_chains:
             builds: Arc::new(AtomicUsize::new(0)),
             retires: Arc::new(AtomicUsize::new(0)),
         });
-        let mut plans = build_listener_store_plans(&ambiguous_combined_config());
+        let mut plans = build_listener_store_plans(&ambiguous_combined_config()).expect("listener store plans");
 
         validate_and_deduplicate_refs(&mut plans, &[factory], None, None).expect("valid ambiguous stores");
+
+        let first = plans.first().expect("first listener");
+        let second = plans.get(1).expect("second listener");
+        assert_eq!(
+            first.refs.get(1).map(|r| &r.config),
+            second.refs.get(1).map(|r| &r.config)
+        );
+        assert_ne!(
+            first.refs.first().map(|r| &r.config),
+            first.refs.get(1).map(|r| &r.config)
+        );
+        assert_ne!(
+            second.refs.first().map(|r| &r.config),
+            second.refs.get(1).map(|r| &r.config)
+        );
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn ambiguous_private_memory_tolerates_unselected_pair_collision() {
+        // items_table named like responses_a collides only inside the
+        // responses_a×conversations speculative union. Ambiguous private-memory
+        // listeners must still validate with separate store identities.
+        #[cfg(feature = "store-sqlite")]
+        let backend_id = "sqlite";
+        #[cfg(all(not(feature = "store-sqlite"), feature = "store-postgres"))]
+        let backend_id = "postgres";
+        let factory: Arc<dyn StoreBackendFactory> = Arc::new(TableAwareFactory {
+            backend_id,
+            builds: Arc::new(AtomicUsize::new(0)),
+            retires: Arc::new(AtomicUsize::new(0)),
+        });
+        let mut config = ambiguous_combined_config();
+        let conversations = config
+            .filter_chains
+            .iter_mut()
+            .find(|chain| chain.name == "conversations")
+            .and_then(|chain| chain.filters.first_mut())
+            .expect("Conversations filter");
+        let items_table = conversations
+            .config
+            .as_mapping_mut()
+            .and_then(|mapping| mapping.get_mut(serde_yaml::Value::String("items_table".to_owned())))
+            .expect("items table config");
+        *items_table = serde_yaml::Value::String("responses_a".to_owned());
+
+        let mut plans = build_listener_store_plans(&config).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut plans, &[factory], None, None)
+            .expect("unselected pair collision must not reject ambiguous stores");
 
         let first = plans.first().expect("first listener");
         let second = plans.get(1).expect("second listener");
@@ -2141,7 +2321,7 @@ filter_chains:
         let factories = vec![Arc::clone(&factory)];
         let mut initial = responses_and_conversations_config_for(backend_id, &database_url);
         initial.listeners.first_mut().expect("combined listener").filter_chains = vec!["responses".to_owned()];
-        let mut initial_plans = build_listener_store_plans(&initial);
+        let mut initial_plans = build_listener_store_plans(&initial).expect("listener store plans");
         validate_and_deduplicate_refs(&mut initial_plans, &factories, None, None).expect("initial stores");
         let cache = BackendCache::new(factories.clone());
         let mut initial_leases = Vec::new();
@@ -2156,7 +2336,7 @@ filter_chains:
         assert_eq!(builds.load(Ordering::SeqCst), 1);
 
         let replacement = responses_and_conversations_config_for(backend_id, &database_url);
-        let mut replacement_plans = build_listener_store_plans(&replacement);
+        let mut replacement_plans = build_listener_store_plans(&replacement).expect("listener store plans");
         validate_and_deduplicate_refs(&mut replacement_plans, &factories, Some(&cache), Some(&initial_plans))
             .expect("replacement stores");
         let combined = replacement_plans.first().expect("combined listener");
@@ -2225,7 +2405,7 @@ filter_chains:
         let factories = vec![Arc::clone(&factory)];
         let mut initial = responses_and_conversations_config_for("sqlite", database_url);
         initial.listeners.first_mut().expect("combined listener").filter_chains = vec!["responses".to_owned()];
-        let mut initial_plans = build_listener_store_plans(&initial);
+        let mut initial_plans = build_listener_store_plans(&initial).expect("listener store plans");
         validate_and_deduplicate_refs(&mut initial_plans, &factories, None, None).expect("initial stores");
         for plan in &mut initial_plans {
             plan.listener = format!("old-{}", plan.listener);
@@ -2243,7 +2423,7 @@ filter_chains:
         assert_eq!(builds.load(Ordering::SeqCst), 1);
 
         let replacement = responses_and_conversations_config_for("sqlite", database_url);
-        let mut replacement_plans = build_listener_store_plans(&replacement);
+        let mut replacement_plans = build_listener_store_plans(&replacement).expect("listener store plans");
         let error =
             validate_and_deduplicate_refs(&mut replacement_plans, &factories, Some(&cache), Some(&initial_plans))
                 .expect_err("an in-memory pool cannot be replaced without losing state");
@@ -2288,7 +2468,7 @@ filter_chains:
         config.filter_chains.push(other);
         config.listeners.get_mut(1).expect("second listener").filter_chains = vec!["other-responses".to_owned()];
 
-        let mut active_plans = build_listener_store_plans(&config);
+        let mut active_plans = build_listener_store_plans(&config).expect("listener store plans");
         validate_and_deduplicate_refs(&mut active_plans, &factories, None, None).expect("active stores");
         let cache = BackendCache::new(factories.clone());
         let mut leases = Vec::new();
@@ -2306,7 +2486,7 @@ filter_chains:
             "distinct table sets need distinct pools"
         );
 
-        let mut replacement_plans = build_listener_store_plans(&config);
+        let mut replacement_plans = build_listener_store_plans(&config).expect("listener store plans");
         validate_and_deduplicate_refs(&mut replacement_plans, &factories, Some(&cache), Some(&active_plans))
             .expect("an unchanged reload must reuse each listener's exact pool");
 
@@ -2321,7 +2501,7 @@ filter_chains:
         *mapping
             .get_mut(serde_yaml::Value::String("items_table".to_owned()))
             .expect("items table") = serde_yaml::Value::String("items_v2".to_owned());
-        let mut changed_plans = build_listener_store_plans(&changed);
+        let mut changed_plans = build_listener_store_plans(&changed).expect("listener store plans");
         let error = validate_and_deduplicate_refs(&mut changed_plans, &factories, Some(&cache), Some(&active_plans))
             .expect_err("changing an in-memory combined table set requires a restart");
         assert!(error.to_string().contains("requires a restart"));
@@ -2615,7 +2795,8 @@ filter_chains:
             retires: Arc::clone(&retires),
         });
         let factories = vec![Arc::clone(&factory)];
-        let mut plans = build_listener_store_plans(&single_store_config("reload", "initial"));
+        let mut plans =
+            build_listener_store_plans(&single_store_config("reload", "initial")).expect("listener store plans");
         validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("initial plans");
         let (readiness, mut readiness_rx) = watch::channel(StoreReadiness::Pending);
         let (commands, command_rx) = mpsc::unbounded_channel();
@@ -2683,7 +2864,7 @@ filter_chains:
         });
         let factories = vec![Arc::clone(&factory)];
         let initial_config = single_store_config("reload", "initial");
-        let mut plans = build_listener_store_plans(&initial_config);
+        let mut plans = build_listener_store_plans(&initial_config).expect("listener store plans");
         validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("initial plans");
         let cache = Arc::new(BackendCache::new(factories.clone()));
         let (readiness, mut readiness_rx) = watch::channel(StoreReadiness::Pending);
@@ -3108,6 +3289,13 @@ filter_chains:
             Ok(EffectiveConfigKey::new(url))
         }
 
+        fn schema_objects(
+            &self,
+            config: &serde_json::Value,
+        ) -> Result<Option<Vec<praxis_ai_store::SchemaObject>>, BackendError> {
+            Ok(praxis_ai_store::responses_schema_objects_from_config(config))
+        }
+
         fn namespace_key(&self, config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
             Ok(config
                 .get("database_url")
@@ -3118,10 +3306,10 @@ filter_chains:
         async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
             Ok(ProvisionedBackend {
-                backend: Arc::new(SpyBackend {
+                backend: BackendHandle::persisted_state(Arc::new(SpyBackend {
                     spy: Arc::clone(&self.spy),
                     gate: self.gate.as_ref().map(Arc::clone),
-                }),
+                })),
                 retire: Arc::new(CountingRetire(Arc::new(AtomicUsize::new(0)))),
             })
         }
@@ -3158,10 +3346,10 @@ filter_chains:
         async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
             Ok(ProvisionedBackend {
-                backend: Arc::new(SpyBackend {
+                backend: BackendHandle::persisted_state(Arc::new(SpyBackend {
                     spy: Arc::clone(&self.spy),
                     gate: None,
-                }),
+                })),
                 retire: Arc::new(CountingRetire(Arc::new(AtomicUsize::new(0)))),
             })
         }
@@ -3192,6 +3380,13 @@ filter_chains:
             )))
         }
 
+        fn schema_objects(
+            &self,
+            config: &serde_json::Value,
+        ) -> Result<Option<Vec<praxis_ai_store::SchemaObject>>, BackendError> {
+            Ok(praxis_ai_store::responses_schema_objects_from_config(config))
+        }
+
         fn namespace_key(&self, config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
             Ok(config
                 .get("database_url")
@@ -3207,7 +3402,7 @@ filter_chains:
                 Err(poisoned) => poisoned.into_inner().push(Arc::clone(&spy)),
             }
             Ok(ProvisionedBackend {
-                backend: Arc::new(SpyBackend { spy, gate: None }),
+                backend: BackendHandle::persisted_state(Arc::new(SpyBackend { spy, gate: None })),
                 retire: Arc::new(CountingRetire(Arc::new(AtomicUsize::new(0)))),
             })
         }
@@ -3238,6 +3433,13 @@ filter_chains:
             )))
         }
 
+        fn schema_objects(
+            &self,
+            config: &serde_json::Value,
+        ) -> Result<Option<Vec<praxis_ai_store::SchemaObject>>, BackendError> {
+            Ok(praxis_ai_store::responses_schema_objects_from_config(config))
+        }
+
         fn namespace_key(&self, config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
             Ok(config
                 .get("database_url")
@@ -3248,7 +3450,7 @@ filter_chains:
         async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire(Arc::new(AtomicUsize::new(0)))),
             })
         }
@@ -3330,7 +3532,7 @@ filter_chains:
         watch::Receiver<StoreReadiness>,
     ) {
         let factories = vec![factory];
-        let mut plans = build_listener_store_plans(config);
+        let mut plans = build_listener_store_plans(config).expect("listener store plans");
         validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("initial plans");
         let (readiness, readiness_rx) = watch::channel(StoreReadiness::Pending);
         let (commands, command_rx) = mpsc::unbounded_channel();
@@ -3611,7 +3813,7 @@ filter_chains:
         .expect("two stores sharing one database with distinct table sets");
 
         let factories = vec![Arc::clone(&factory)];
-        let mut plans = build_listener_store_plans(&config);
+        let mut plans = build_listener_store_plans(&config).expect("listener store plans");
         // Different table sets → different effective keys → not a policy conflict.
         validate_and_deduplicate_refs(&mut plans, &factories, None, None)
             .expect("distinct table sets are independent and must not conflict");
@@ -3874,6 +4076,246 @@ filter_chains:
         );
     }
 
+    /// One listener, one chain: two response-store filters on the same physical
+    /// tables. `first_ttl` / `second_ttl` are optional YAML duration strings.
+    #[cfg(feature = "store-sqlite")]
+    fn within_listener_dual_store_config(
+        database_url: &str,
+        first_ttl: Option<&str>,
+        second_ttl: Option<&str>,
+    ) -> Config {
+        within_listener_dual_store_config_with_sweeps(database_url, first_ttl, None, second_ttl, None)
+    }
+
+    /// Like [`within_listener_dual_store_config`], with optional per-declaration
+    /// `sweep_interval` YAML duration strings.
+    #[cfg(feature = "store-sqlite")]
+    fn within_listener_dual_store_config_with_sweeps(
+        database_url: &str,
+        first_ttl: Option<&str>,
+        first_sweep: Option<&str>,
+        second_ttl: Option<&str>,
+        second_sweep: Option<&str>,
+    ) -> Config {
+        let retention_lines = |ttl: Option<&str>, sweep: Option<&str>| {
+            format!(
+                "{}{}",
+                ttl.map_or(String::new(), |ttl| format!("\n        ttl: {ttl}")),
+                sweep.map_or(String::new(), |sweep| format!("\n        sweep_interval: {sweep}")),
+            )
+        };
+        let first = retention_lines(first_ttl, first_sweep);
+        let second = retention_lines(second_ttl, second_sweep);
+        Config::from_yaml(&format!(
+            r#"
+listeners:
+  - name: a
+    address: "127.0.0.1:8080"
+    filter_chains: [chain-a]
+filter_chains:
+  - name: chain-a
+    filters:
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "{database_url}"
+        responses_table: responses
+        conversations_table: conversations{first}
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "{database_url}"
+        responses_table: responses
+        conversations_table: conversations{second}
+"#
+        ))
+        .expect("within-listener dual store config")
+    }
+
+    #[test]
+    #[cfg(feature = "store-sqlite")]
+    fn within_listener_conflicting_ttl_policies_fail_validation() {
+        let directory = tempfile::tempdir().expect("temporary SQLite directory");
+        let database_url = format!("sqlite://{}?mode=rwc", directory.path().join("within.db").display());
+        let config = within_listener_dual_store_config(&database_url, Some("1h"), Some("7d"));
+        let error = build_store_wiring(&config)
+            .err()
+            .expect("1h then 7d on the same listener store must fail");
+        let text = error.to_string();
+        assert!(
+            text.contains("conflicting reaper policies")
+                && text.contains("listener 'a'")
+                && text.contains("ttl/sweep_interval/sweep_batch_size"),
+            "actionable within-listener conflict error: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "store-sqlite")]
+    fn within_listener_conflicting_ttl_policies_reversed_fail_validation() {
+        let directory = tempfile::tempdir().expect("temporary SQLite directory");
+        let database_url = format!("sqlite://{}?mode=rwc", directory.path().join("within.db").display());
+        let config = within_listener_dual_store_config(&database_url, Some("7d"), Some("1h"));
+        let error = build_store_wiring(&config)
+            .err()
+            .expect("7d then 1h on the same listener store must fail");
+        let text = error.to_string();
+        assert!(
+            text.contains("conflicting reaper policies")
+                && text.contains("listener 'a'")
+                && text.contains("ttl/sweep_interval/sweep_batch_size"),
+            "actionable within-listener conflict error: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "store-sqlite")]
+    fn within_listener_same_ttl_different_sweep_interval_fail_validation() {
+        let directory = tempfile::tempdir().expect("temporary SQLite directory");
+        let database_url = format!("sqlite://{}?mode=rwc", directory.path().join("within.db").display());
+        let config = within_listener_dual_store_config_with_sweeps(
+            &database_url,
+            Some("1h"),
+            Some("5m"),
+            Some("1h"),
+            Some("10m"),
+        );
+        let error = build_store_wiring(&config)
+            .err()
+            .expect("same ttl with different sweep_interval must fail");
+        let text = error.to_string();
+        assert!(
+            text.contains("conflicting reaper policies")
+                && text.contains("listener 'a'")
+                && text.contains("ttl/sweep_interval/sweep_batch_size")
+                && !text.contains("must retain their rows"),
+            "sweep_interval mismatch must name policy fields, not enabled-vs-unset: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "store-sqlite")]
+    fn within_listener_malformed_ttl_is_not_enabled_vs_unset() {
+        let directory = tempfile::tempdir().expect("temporary SQLite directory");
+        let database_url = format!("sqlite://{}?mode=rwc", directory.path().join("within.db").display());
+        let config = within_listener_dual_store_config(&database_url, Some("1h"), Some("1hr30"));
+        let error = build_store_wiring(&config)
+            .err()
+            .expect("malformed ttl on a kept store declaration must fail");
+        let text = error.to_string();
+        assert!(
+            !text.contains("must retain their rows"),
+            "malformed ttl must not be misclassified as enabled-vs-unset: {error}"
+        );
+        assert!(
+            text.contains("ttl") || text.contains("duration") || text.contains("1hr30"),
+            "parse/config error expected for malformed ttl: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "store-sqlite")]
+    fn within_listener_unset_then_enabled_ttl_fail_validation() {
+        let directory = tempfile::tempdir().expect("temporary SQLite directory");
+        let database_url = format!("sqlite://{}?mode=rwc", directory.path().join("within.db").display());
+        let config = within_listener_dual_store_config(&database_url, None, Some("1h"));
+        let error = build_store_wiring(&config)
+            .err()
+            .expect("unset then 1h on the same listener store must fail");
+        let text = error.to_string();
+        assert!(
+            text.contains("must retain their rows") && text.contains("listener 'a'"),
+            "actionable enabled-vs-unset error: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "store-sqlite")]
+    fn within_listener_enabled_then_unset_ttl_fail_validation() {
+        let directory = tempfile::tempdir().expect("temporary SQLite directory");
+        let database_url = format!("sqlite://{}?mode=rwc", directory.path().join("within.db").display());
+        let config = within_listener_dual_store_config(&database_url, Some("1h"), None);
+        let error = build_store_wiring(&config)
+            .err()
+            .expect("1h then unset on the same listener store must fail");
+        let text = error.to_string();
+        assert!(
+            text.contains("must retain their rows") && text.contains("listener 'a'"),
+            "actionable enabled-vs-unset error: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "store-sqlite")]
+    fn within_listener_matching_ttl_policies_succeed() {
+        let directory = tempfile::tempdir().expect("temporary SQLite directory");
+        let database_url = format!("sqlite://{}?mode=rwc", directory.path().join("within.db").display());
+        let config = within_listener_dual_store_config(&database_url, Some("1h"), Some("1h"));
+        let result = build_store_wiring(&config);
+        assert!(
+            result.is_ok(),
+            "identical ttl on duplicate same-table filters should succeed: {:?}",
+            result.err()
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "store-sqlite")]
+    fn within_listener_both_unset_ttl_succeed() {
+        let directory = tempfile::tempdir().expect("temporary SQLite directory");
+        let database_url = format!("sqlite://{}?mode=rwc", directory.path().join("within.db").display());
+        let config = within_listener_dual_store_config(&database_url, None, None);
+        let result = build_store_wiring(&config);
+        assert!(
+            result.is_ok(),
+            "duplicate same-table filters with no ttl should succeed: {:?}",
+            result.err()
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    fn within_listener_conversations_conflicting_ttl_fail_validation() {
+        let directory = tempfile::tempdir().expect("temporary SQLite directory");
+        let database_url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("within-conversations.db").display()
+        );
+        let config = Config::from_yaml(&format!(
+            r#"
+listeners:
+  - name: a
+    address: "127.0.0.1:8080"
+    filter_chains: [chain-a]
+filter_chains:
+  - name: chain-a
+    filters:
+      - filter: openai_conversations
+        backend: sqlite
+        database_url: "{database_url}"
+        conversations_table: conversations
+        items_table: items
+        ttl: 1h
+      - filter: openai_conversations
+        backend: sqlite
+        database_url: "{database_url}"
+        conversations_table: conversations
+        items_table: items
+        ttl: 7d
+"#
+        ))
+        .expect("within-listener dual conversations store config");
+        let error = build_store_wiring(&config)
+            .err()
+            .expect("conflicting conversations ttl on one listener must fail");
+        let text = error.to_string();
+        assert!(
+            text.contains("conflicting reaper policies")
+                && text.contains("listener 'a'")
+                && text.contains(CONVERSATIONS_STORE_NAME)
+                && text.contains("ttl/sweep_interval/sweep_batch_size"),
+            "conversations same-name retention conflict must name the store: {error}"
+        );
+    }
+
     #[test]
     #[cfg(feature = "store-sqlite")]
     fn conflicting_policies_shared_memory_backend_fail_validation() {
@@ -4004,7 +4446,7 @@ filter_chains:
         ))
         .expect("two stores sharing one conversations table");
 
-        let mut plans = build_listener_store_plans(&config);
+        let mut plans = build_listener_store_plans(&config).expect("listener store plans");
         let error = validate_and_deduplicate_refs(&mut plans, &[factory], None, None)
             .expect_err("a shared physical table with conflicting ttls must be rejected");
         let message = error.to_string();
@@ -4058,7 +4500,7 @@ filter_chains:
         ))
         .expect("two stores with disjoint table sets");
 
-        let mut plans = build_listener_store_plans(&config);
+        let mut plans = build_listener_store_plans(&config).expect("listener store plans");
         validate_and_deduplicate_refs(&mut plans, &[factory], None, None)
             .expect("disjoint table sets on one database may set independent retention policies");
     }
@@ -4105,7 +4547,7 @@ filter_chains:
         ))
         .expect("one ttl store sharing a conversations table with a ttl-less store");
 
-        let mut plans = build_listener_store_plans(&config);
+        let mut plans = build_listener_store_plans(&config).expect("listener store plans");
         let error = validate_and_deduplicate_refs(&mut plans, &[factory], None, None)
             .expect_err("a ttl reaper sharing a physical table with a ttl-less store must be rejected");
         let message = error.to_string();
@@ -4117,5 +4559,347 @@ filter_chains:
             message.contains("conversations"),
             "the error must name the shared physical table: {message}"
         );
+    }
+
+    // Files catalog provisioning through a fake catalog factory, so no database is needed.
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    /// Fake catalog factory keyed by table, URL and quota.
+    struct FakeCatalogFactory {
+        builds: Arc<AtomicUsize>,
+        retires: Arc<AtomicUsize>,
+        bound_store_id: std::sync::Mutex<Option<String>>,
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[async_trait]
+    impl StoreBackendFactory for FakeCatalogFactory {
+        fn backend_id(&self) -> &str {
+            POSTGRES_FILE_CATALOG_BACKEND_ID
+        }
+
+        fn effective_key(&self, config: &serde_json::Value) -> Result<EffectiveConfigKey, BackendError> {
+            let field = |name| config.get(name).map_or_else(String::new, serde_json::Value::to_string);
+            Ok(EffectiveConfigKey::new(format!(
+                "{}|{}|{}|{}",
+                field("database_url"),
+                field("files_table"),
+                field("tenant_quota_bytes"),
+                field("store_id"),
+            )))
+        }
+
+        fn namespace_key(&self, _config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
+            Ok(None)
+        }
+
+        fn schema_objects(
+            &self,
+            _config: &serde_json::Value,
+        ) -> Result<Option<Vec<praxis_ai_store::SchemaObject>>, BackendError> {
+            Ok(None)
+        }
+
+        fn validate_config(&self, _config: &serde_json::Value) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn build(&self, config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
+            self.builds.fetch_add(1, Ordering::SeqCst);
+            let store_id = config
+                .get("store_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let mut bound = self.bound_store_id.lock().expect("binding lock");
+            if let Some(bound) = bound.as_deref().filter(|bound| *bound != store_id) {
+                return Err(BackendError::Config(format!(
+                    "catalog is bound to store '{bound}', configured '{store_id}'"
+                )));
+            }
+            bound.get_or_insert_with(|| store_id.to_owned());
+            drop(bound);
+            Ok(ProvisionedBackend {
+                backend: BackendHandle::file_catalog(Arc::new(StubCatalog::failing())),
+                retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
+            })
+        }
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    fn files_config(table: &str) -> Config {
+        files_config_in_bucket(table, "praxis-files")
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    fn files_config_in_bucket(table: &str, bucket: &str) -> Config {
+        Config::from_yaml(&format!(
+            r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: openai_files
+        catalog:
+          postgres:
+            database_url: "postgresql://user:password@8.8.8.8/store"
+            files_table: {table}
+            tenant_quota_bytes: 1000
+        store:
+          s3:
+            cluster: s3
+            bucket: {bucket}
+            region: us-east-1
+            multipart_lifecycle_configured: true
+            credentials:
+              access_key_id: {{ value: AKIA }}
+              secret_access_key: {{ value: SECRET }}
+"#
+        ))
+        .expect("files config")
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    /// A running provisioner over the fake catalog factory.
+    struct Harness {
+        builds: Arc<AtomicUsize>,
+        retires: Arc<AtomicUsize>,
+        registries: HashMap<String, ResponseStoreRegistry>,
+        handle: StoreReloadHandle,
+        readiness: watch::Receiver<StoreReadiness>,
+        shutdown: watch::Sender<bool>,
+        running: tokio::task::JoinHandle<()>,
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    impl Harness {
+        fn start(config: &Config) -> Self {
+            let builds = Arc::new(AtomicUsize::new(0));
+            let retires = Arc::new(AtomicUsize::new(0));
+            let factories: Vec<Arc<dyn StoreBackendFactory>> = vec![Arc::new(FakeCatalogFactory {
+                builds: Arc::clone(&builds),
+                retires: Arc::clone(&retires),
+                bound_store_id: std::sync::Mutex::new(None),
+            })];
+            let mut plans = build_listener_store_plans(config).expect("listener store plans");
+            validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("files plans");
+            let registries = registries_map(&plans);
+            let (readiness_tx, readiness) = watch::channel(StoreReadiness::Pending);
+            let (commands, command_rx) = mpsc::unbounded_channel();
+            let service = Arc::new(StoreProvisionService {
+                cache: Arc::new(BackendCache::new(factories.clone())),
+                factories,
+                plans,
+                readiness: readiness_tx,
+                commands: AsyncMutex::new(Some(command_rx)),
+            });
+            let (shutdown, shutdown_rx) = watch::channel(false);
+            let running = tokio::spawn(async move { service.start(shutdown_rx).await });
+            Self {
+                builds,
+                retires,
+                registries,
+                handle: StoreReloadHandle { commands },
+                readiness,
+                shutdown,
+                running,
+            }
+        }
+
+        async fn wait_ready(&mut self) {
+            self.readiness
+                .wait_for(|state| *state == StoreReadiness::Ready)
+                .await
+                .expect("generation should become ready");
+        }
+
+        /// Prepare and commit `config`, draining the previous pipeline at once.
+        async fn reload(&self, config: Config) -> PreparedRegistries {
+            let prepared = tokio::task::spawn_blocking({
+                let handle = self.handle.clone();
+                move || handle.prepare(&config)
+            })
+            .await
+            .expect("prepare task")
+            .expect("replacement generation should provision");
+            let registries = prepared.registries.clone();
+            let registry = FilterRegistry::with_builtins();
+            let mut entries = [];
+            let old_pipeline = Arc::new(FilterPipeline::build(&mut entries, &registry).expect("old pipeline"));
+            let observer = Arc::downgrade(&old_pipeline);
+            drop(old_pipeline);
+            tokio::task::spawn_blocking({
+                let handle = self.handle.clone();
+                move || handle.commit(prepared, vec![observer])
+            })
+            .await
+            .expect("commit task")
+            .expect("replacement generation should commit");
+            registries
+        }
+
+        async fn stop(self) {
+            self.shutdown.send(true).expect("service should receive shutdown");
+            self.running.await.expect("provisioner task should stop");
+        }
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    type PreparedRegistries = HashMap<String, ResponseStoreRegistry>;
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    fn catalog_of(registries: &PreparedRegistries) -> Arc<dyn FileCatalog> {
+        registries
+            .get("web")
+            .and_then(|registry| registry.file_catalog(FILE_CATALOG_NAME))
+            .expect("file catalog registered")
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    async fn wait_for(counter: &AtomicUsize, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while counter.load(Ordering::SeqCst) != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("counter should reach the expected value");
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provisioning_registers_the_files_backend_and_marks_ready() {
+        let mut harness = Harness::start(&files_config("openai_files"));
+        harness.wait_ready().await;
+
+        let registry = harness.registries.get("web").expect("listener registry");
+        assert!(registry.is_ready());
+        assert!(registry.file_catalog(FILE_CATALOG_NAME).is_some());
+        assert_eq!(harness.builds.load(Ordering::SeqCst), 1);
+
+        harness.stop().await;
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unchanged_reload_reuses_the_backend() {
+        let config = files_config("openai_files");
+        let mut harness = Harness::start(&config);
+        harness.wait_ready().await;
+        let before = catalog_of(&harness.registries);
+
+        let after = catalog_of(&harness.reload(config).await);
+
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "an unchanged reload must reuse the catalog"
+        );
+        assert_eq!(harness.builds.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(harness.retires.load(Ordering::SeqCst), 0);
+
+        harness.stop().await;
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changed_files_table_builds_a_new_backend_and_retires_the_old_after_drain() {
+        let mut harness = Harness::start(&files_config("openai_files"));
+        harness.wait_ready().await;
+        let before = catalog_of(&harness.registries);
+
+        let after = catalog_of(&harness.reload(files_config("other_files")).await);
+
+        assert!(!Arc::ptr_eq(&before, &after), "a new table needs a new catalog");
+        assert_eq!(harness.builds.load(Ordering::SeqCst), 2);
+        wait_for(&harness.retires, 1).await;
+
+        harness.stop().await;
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changed_bucket_aborts_the_reload_and_the_active_generation_keeps_serving() {
+        let mut harness = Harness::start(&files_config("openai_files"));
+        harness.wait_ready().await;
+        let active = catalog_of(&harness.registries);
+
+        let handle = harness.handle.clone();
+        let replacement = files_config_in_bucket("openai_files", "other-bucket");
+        let error = tokio::task::spawn_blocking(move || handle.prepare(&replacement))
+            .await
+            .expect("prepare task")
+            .err()
+            .expect("a different bucket against the same table must abort the reload");
+
+        assert!(error.contains("bound to store"), "{error}");
+        assert_eq!(
+            harness.builds.load(Ordering::SeqCst),
+            2,
+            "the replacement was attempted"
+        );
+        assert!(
+            Arc::ptr_eq(&active, &catalog_of(&harness.registries)),
+            "the active generation keeps its catalog"
+        );
+        assert!(harness.registries.get("web").expect("registry").is_ready());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(harness.retires.load(Ordering::SeqCst), 0, "nothing active is retired");
+
+        harness.stop().await;
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[test]
+    fn files_table_colliding_with_a_responses_table_is_rejected() {
+        let config = Config::from_yaml(
+            r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: openai_responses_store
+        backend: postgres
+        database_url: "postgresql://user:password@8.8.8.8/store"
+        responses_table: responses
+        conversations_table: conversations
+      - filter: openai_files
+        catalog:
+          postgres:
+            database_url: "postgresql://user:password@8.8.8.8/store"
+            files_table: responses
+            tenant_quota_bytes: 1000
+        store:
+          s3:
+            cluster: s3
+            bucket: praxis-files
+            region: us-east-1
+            multipart_lifecycle_configured: true
+            credentials:
+              access_key_id: { value: AKIA }
+              secret_access_key: { value: SECRET }
+"#,
+        )
+        .expect("colliding config");
+
+        let error = build_store_wiring(&config)
+            .err()
+            .expect("a shared table name must fail startup");
+        assert!(error.to_string().contains("same SQL namespace"), "{error}");
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[test]
+    fn missing_catalog_factory_is_rejected_at_wiring() {
+        // A build without a catalog factory, such as one lacking `_store-postgres`.
+        let factories: Vec<Arc<dyn StoreBackendFactory>> = Vec::new();
+        let mut plans = build_listener_store_plans(&files_config("openai_files")).expect("listener store plans");
+        let error = validate_and_deduplicate_refs(&mut plans, &factories, None, None)
+            .expect_err("no catalog factory is available");
+        assert!(error.to_string().contains(POSTGRES_FILE_CATALOG_BACKEND_ID), "{error}");
     }
 }

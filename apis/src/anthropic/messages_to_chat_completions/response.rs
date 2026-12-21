@@ -7,7 +7,7 @@ use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::anthropic::wire::{self, ContentBlock, MessageResponse, MessageUsage};
+use crate::anthropic::wire::{self, CacheTokens, ContentBlock, MessageResponse, MessageUsage, non_cached_input_tokens};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -110,6 +110,14 @@ fn validate_translatable_response(obj: &Map<String, Value>) -> Result<(), String
     {
         return Err("Chat assistant `tool_calls` must be an array".to_owned());
     }
+    for field in REASONING_FIELDS {
+        if message
+            .get(field)
+            .is_some_and(|value| !value.is_null() && !value.is_string())
+        {
+            return Err("Chat response field cannot be translated to Anthropic Messages".to_owned());
+        }
+    }
     if message.get("refusal").is_some_and(|value| !value.is_null())
         || message.get("audio").is_some_and(|value| !value.is_null())
         || message.get("function_call").is_some_and(|value| !value.is_null())
@@ -168,10 +176,33 @@ fn build_content_blocks<'a>(obj: &'a Map<String, Value>) -> Result<Vec<ContentBl
     };
 
     let message = choice.get("message");
+    extract_thinking_block(message, &mut blocks);
     extract_text_block(message, &mut blocks);
     extract_tool_call_blocks(message, &mut blocks)?;
 
     Ok(blocks)
+}
+
+/// Upstream fields carrying assistant reasoning, in preference order.
+///
+/// vLLM prefers `reasoning` and keeps `reasoning_content` as a deprecated
+/// alias; other backends emit only `reasoning_content`. Both spellings carry
+/// output the backend produced and billed, so both are read.
+pub(crate) const REASONING_FIELDS: [&str; 2] = ["reasoning", "reasoning_content"];
+
+/// Extract a thinking content block from the message's reasoning, if any.
+///
+/// The block precedes text and tool calls, matching Anthropic's ordering:
+/// reasoning is emitted before the answer it produced.
+fn extract_thinking_block<'a>(message: Option<&'a Value>, blocks: &mut Vec<ContentBlock<'a>>) {
+    if let Some(reasoning) = REASONING_FIELDS.iter().find_map(|field| {
+        message
+            .and_then(|m| m.get(*field))
+            .and_then(Value::as_str)
+            .filter(|reasoning| !reasoning.is_empty())
+    }) {
+        blocks.push(ContentBlock::thinking(reasoning));
+    }
 }
 
 /// Extract a text content block from the message if present.
@@ -277,11 +308,11 @@ fn map_finish_reason<'a>(obj: &'a Map<String, Value>, stop_sequences: &[String])
 
 /// Build Anthropic usage object from Chat Completions usage.
 ///
-/// Anthropic's `input_tokens` excludes cached tokens (they are reported
-/// separately via `cache_read_input_tokens`), whereas OpenAI's
-/// `prompt_tokens` includes them. The cached count must be subtracted
-/// here so downstream Anthropic-format consumers that sum
-/// `input_tokens + cache_read_input_tokens` don't double-count.
+/// Anthropic's `input_tokens` excludes cache reads and writes (they are
+/// reported separately via `cache_read_input_tokens` and
+/// `cache_creation_input_tokens`), whereas Chat Completions' `prompt_tokens`
+/// includes them. Both cache counts are subtracted here so downstream
+/// Anthropic-format consumers that sum the three counters don't double-count.
 fn build_usage(obj: &Map<String, Value>) -> MessageUsage {
     let usage = obj.get("usage");
 
@@ -295,17 +326,10 @@ fn build_usage(obj: &Map<String, Value>) -> MessageUsage {
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
-    let cache_read = usage
-        .and_then(|u| u.get("prompt_tokens_details"))
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(Value::as_u64);
+    let cache = usage.map(CacheTokens::from_usage).unwrap_or_default();
+    let input_tokens = non_cached_input_tokens(Some(prompt_tokens), cache).unwrap_or(0);
 
-    let input_tokens = match cache_read {
-        Some(cached) => prompt_tokens.saturating_sub(cached),
-        None => prompt_tokens,
-    };
-
-    MessageUsage::new(input_tokens, output_tokens, cache_read)
+    MessageUsage::new(input_tokens, output_tokens, cache)
 }
 
 // -----------------------------------------------------------------------------
@@ -622,6 +646,38 @@ mod tests {
     }
 
     #[test]
+    fn cache_write_tokens_map_to_cache_creation_input_tokens() {
+        // Bedrock-style usage folds both cache counters into prompt_tokens.
+        let body = br#"{"id":"chatcmpl-7","model":"gpt-4","choices":[{"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":60,"cache_write_tokens":30}}}"#;
+        let tr = transform_response(body, "gpt-4", &[]).unwrap();
+        let parsed: Value = serde_json::from_slice(&tr.body).unwrap();
+
+        assert_eq!(
+            parsed["usage"]["cache_creation_input_tokens"], 30,
+            "cache writes mapped"
+        );
+        assert_eq!(parsed["usage"]["cache_read_input_tokens"], 60, "cache reads mapped");
+        assert_eq!(
+            parsed["usage"]["input_tokens"], 10,
+            "input_tokens excludes cache reads and writes (100 - 60 - 30)"
+        );
+    }
+
+    #[test]
+    fn cache_write_without_cache_read_is_mapped_and_subtracted() {
+        let body = br#"{"id":"chatcmpl-8","model":"gpt-4","choices":[{"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":5,"prompt_tokens_details":{"cache_write_tokens":0}}}"#;
+        let tr = transform_response(body, "gpt-4", &[]).unwrap();
+        let parsed: Value = serde_json::from_slice(&tr.body).unwrap();
+
+        assert_eq!(
+            parsed["usage"]["cache_creation_input_tokens"], 0,
+            "explicit zero is kept"
+        );
+        assert_eq!(parsed["usage"]["input_tokens"], 50);
+        assert_null_fields(&parsed["usage"], &["cache_read_input_tokens"]);
+    }
+
+    #[test]
     fn no_cached_tokens_leaves_input_tokens_unchanged() {
         let body = br#"{"id":"chatcmpl-6","model":"gpt-4","choices":[{"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":5}}"#;
         let tr = transform_response(body, "gpt-4", &[]).unwrap();
@@ -681,6 +737,68 @@ mod tests {
         assert!(
             parsed["content"].as_array().unwrap().is_empty(),
             "empty content string should not produce a text block"
+        );
+    }
+
+    #[test]
+    fn reasoning_content_becomes_a_leading_thinking_block() {
+        let body = br#"{"id":"chatcmpl-1","model":"gpt-4","choices":[{"message":{"role":"assistant","reasoning_content":"let me think","content":"Hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":7}}"#;
+        let tr = transform_response(body, "gpt-4", &[]).unwrap();
+        let parsed: Value = serde_json::from_slice(&tr.body).unwrap();
+
+        let content = parsed["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "reasoning then text: {content:?}");
+        let thinking = content.first().unwrap();
+        assert_eq!(thinking.pointer("/type"), Some(&Value::String("thinking".to_owned())));
+        assert_eq!(
+            thinking.pointer("/thinking"),
+            Some(&Value::String("let me think".to_owned()))
+        );
+        assert_eq!(
+            thinking.pointer("/signature"),
+            Some(&Value::String(String::new())),
+            "translated reasoning carries no Anthropic signature"
+        );
+        let text = content.get(1).unwrap();
+        assert_eq!(text.pointer("/type"), Some(&Value::String("text".to_owned())));
+        assert_eq!(text.pointer("/text"), Some(&Value::String("Hello".to_owned())));
+    }
+
+    #[test]
+    fn the_reasoning_field_is_preferred_over_reasoning_content() {
+        let body = br#"{"id":"chatcmpl-1","model":"gpt-4","choices":[{"message":{"role":"assistant","reasoning":"preferred","reasoning_content":"deprecated alias","content":"Hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":7}}"#;
+        let tr = transform_response(body, "gpt-4", &[]).unwrap();
+        let parsed: Value = serde_json::from_slice(&tr.body).unwrap();
+
+        let content = parsed["content"].as_array().unwrap();
+        assert_eq!(
+            content.first().unwrap().pointer("/thinking"),
+            Some(&Value::String("preferred".to_owned())),
+            "vLLM's current field wins over its deprecated alias"
+        );
+    }
+
+    #[test]
+    fn empty_reasoning_produces_no_thinking_block() {
+        let body = br#"{"id":"chatcmpl-1","model":"gpt-4","choices":[{"message":{"role":"assistant","reasoning_content":"","content":"Hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":7}}"#;
+        let tr = transform_response(body, "gpt-4", &[]).unwrap();
+        let parsed: Value = serde_json::from_slice(&tr.body).unwrap();
+
+        let content = parsed["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1, "empty reasoning should not produce a block");
+        assert_eq!(
+            content.first().unwrap().pointer("/type"),
+            Some(&Value::String("text".to_owned()))
+        );
+    }
+
+    #[test]
+    fn non_string_reasoning_is_rejected() {
+        let body = br#"{"id":"chatcmpl-1","model":"gpt-4","choices":[{"message":{"role":"assistant","reasoning_content":7,"content":"Hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":7}}"#;
+        let error = transform_response(body, "gpt-4", &[]).err().unwrap();
+        assert!(
+            error.contains("cannot be translated"),
+            "a non-string reasoning field should fail transformation: {error}"
         );
     }
 

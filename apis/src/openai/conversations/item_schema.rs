@@ -184,4 +184,38 @@ mod tests {
             "missing required fields should fail InputItem validation: {malformed}"
         );
     }
+
+    #[test]
+    fn default_include_projection_keeps_required_conversation_item_fields() {
+        use crate::openai::include::{IncludeFields, project_item};
+
+        let mut message = json!({
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{
+                "type": "output_text",
+                "text": "hello",
+                "annotations": [],
+                "logprobs": [{"token": "hello", "logprob": -0.1, "top_logprobs": []}]
+            }]
+        });
+        let mut code = json!({
+            "type": "code_interpreter_call",
+            "id": "ci_1",
+            "status": "completed",
+            "container_id": "cntr_1",
+            "code": null,
+            "outputs": [{"type": "logs", "logs": "done"}]
+        });
+
+        project_item(&mut message, IncludeFields::default());
+        project_item(&mut code, IncludeFields::default());
+
+        assert_eq!(message.pointer("/content/0/logprobs"), Some(&json!([])));
+        assert_eq!(code.get("outputs"), Some(&json!(null)));
+        validate_output_item(&message).unwrap();
+        validate_output_item(&code).unwrap();
+    }
 }

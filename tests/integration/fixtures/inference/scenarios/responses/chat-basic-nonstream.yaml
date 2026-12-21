@@ -10,7 +10,9 @@ features:
   - responses.chat.continuation
   - responses.chat.auto_tool_choice_without_tools
   - responses.chat.shared_controls
+  - responses.chat.text_format_defaults
   - responses.chat.access_programs
+  - responses.chat.usage.missing_total
 turns:
   - name: initial
     request:
@@ -41,8 +43,6 @@ turns:
             ttl: 30m
             mode: explicit
           text:
-            format:
-              type: text
             verbosity: high
     expect:
       client_status: 200

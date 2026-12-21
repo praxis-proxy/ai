@@ -46,7 +46,7 @@ impl WireParser {
                 self.pending_cr = false;
             }
             if !self.frame.is_empty() {
-                return Err(self.failure(frames, "Vertex AI ended an incomplete SSE frame"));
+                return Err(self.failure(frames, "Vertex AI ended an incomplete SSE frame. Ask your platform administrator to check why the upstream stream was truncated."));
             }
         }
         Ok(frames)
@@ -91,7 +91,9 @@ impl WireParser {
     /// Enforce the frame limit for every wire byte, including CRLF suffixes.
     fn retain_byte(&mut self, byte: u8) -> Result<(), &'static str> {
         if self.frame.len() >= self.limit {
-            return Err("Vertex AI exceeded the SSE frame size limit");
+            return Err(
+                "Vertex AI exceeded the SSE frame size limit. Ask your platform administrator to increase the translation frame size limit or check why the upstream sends oversized events.",
+            );
         }
         self.frame.push(byte);
         Ok(())

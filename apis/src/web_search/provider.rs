@@ -9,6 +9,7 @@
 //! [`SubRequestClient`]: praxis_core::subrequest::SubRequestClient
 
 use std::{
+    future::Future,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -108,12 +109,7 @@ impl CalloutContext {
     /// lifetime; the clone only bumps a refcount.
     pub(crate) fn from_filter_context(ctx: &HttpFilterContext<'_>) -> Self {
         Self {
-            runtime: SubrequestRuntime::new(
-                ctx.client_addr,
-                ctx.downstream_tls,
-                ctx.peer_identity.clone(),
-                ctx.request_start,
-            ),
+            runtime: SubrequestRuntime::from_context(ctx),
             depth: current_outbound_depth(ctx),
         }
     }
@@ -283,10 +279,14 @@ impl SearchClient {
         // surface at callout time, silently dropping the deferred credential and
         // dialing the provider unauthenticated. Every provider defers a header
         // credential bound to this authority.
-        let base = config
+        // Strip trailing slashes once at construction so `/api` and `/api/`
+        // produce the same provider endpoint when builders append `/…` paths.
+        // Matches `openai/api_client` and `file_search_dispatch` base handling.
+        let base_url = config
             .base_url
             .as_deref()
-            .unwrap_or_else(|| default_base_url(config.provider));
+            .map(|base| base.trim_end_matches('/').to_owned());
+        let base = base_url.as_deref().unwrap_or_else(|| default_base_url(config.provider));
         credential_authority(base)
             .map_err(|e| FilterError::from(format!("{filter_name}: invalid search base URL: {e}")))?;
         Ok(Self {
@@ -295,7 +295,7 @@ impl SearchClient {
             provider: config.provider,
             api_key: config.api_key.clone(),
             default_context_size: config.default_context_size,
-            base_url: config.base_url.clone(),
+            base_url,
         })
     }
 
@@ -509,7 +509,7 @@ impl SearchClient {
             response_limit.min(MAX_SEARCH_RESPONSE_BYTES),
             self.timeout,
         );
-        let result = Self::dispatch_callout(executor, outbound, prepared.request(), extensions, deadline).await;
+        let result = Self::dispatch_callout(&executor, outbound, prepared.request(), extensions, deadline).await;
         self.map_callout_outcome(result, response_limit < MAX_SEARCH_RESPONSE_BYTES)
     }
 
@@ -649,18 +649,21 @@ impl SearchClient {
 
     /// Run the prepared callout through the outbound chain executor.
     ///
-    /// Kept as a dedicated leaf so the executor's large run future is boxed in a
-    /// minimal frame: the box keeps this future's state machine small (satisfies
-    /// `large_futures`) while the surrounding locals stay off the stack that
-    /// materializes the box (satisfies `large_stack_frames`).
-    async fn dispatch_callout(
-        executor: FilteredSubrequestExecutor,
-        outbound: &Arc<FilterPipeline>,
-        request: &SubRequest,
+    /// Borrow the executor and box its future in a synchronous frame so
+    /// constructing the box needs only the callout arguments and future.
+    #[expect(clippy::allow_attributes, reason = "the lint fires on some targets only")]
+    #[allow(
+        clippy::large_stack_frames,
+        reason = "the executor future is built here before it is boxed; it crosses the threshold on Linux only"
+    )]
+    fn dispatch_callout<'call>(
+        executor: &'call FilteredSubrequestExecutor,
+        outbound: &'call Arc<FilterPipeline>,
+        request: &'call SubRequest,
         extensions: RequestExtensions,
         deadline: Instant,
-    ) -> Result<CalloutOutcome, FilterError> {
-        Box::pin(executor.run_classified(outbound, request, extensions, deadline)).await
+    ) -> impl Future<Output = Result<CalloutOutcome, FilterError>> + 'call {
+        Box::pin(executor.run_classified(outbound, request, extensions, deadline))
     }
 
     /// Map the executor's classified callout outcome to a [`SearchOutcome`].
@@ -955,24 +958,49 @@ fn parse_tavily_results(json: &Value) -> Vec<SearchResult> {
 
 /// Parse You.com Search API results.
 ///
-/// Expected shape: `{ "results": { "web": [ { "title", "url", "description" } ], "news": [...] } }`.
+/// Titles and descriptions are optional. Keep URL-bearing results and fall back
+/// to snippets when the provider has no usable description (issue #2186).
 fn parse_you_results(json: &Value) -> Vec<SearchResult> {
     ["web", "news"]
         .into_iter()
         .filter_map(|section| json.get("results")?.get(section)?.as_array())
         .flatten()
         .filter_map(|result| {
+            let url = result.get("url")?.as_str().filter(|url| !url.trim().is_empty())?;
+            let title = result
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or(url);
             Some(SearchResult {
-                title: result.get("title")?.as_str()?.to_owned(),
-                url: result.get("url")?.as_str()?.to_owned(),
-                snippet: result
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                title: title.to_owned(),
+                url: url.to_owned(),
+                snippet: you_result_snippet(result),
             })
         })
         .collect()
+}
+
+/// Prefer a usable You.com description, falling back to its nonblank excerpts.
+fn you_result_snippet(result: &Value) -> String {
+    result
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|description| !description.trim().is_empty())
+        .map_or_else(
+            || {
+                result
+                    .get("snippets")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|snippet| !snippet.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+            str::to_owned,
+        )
 }
 
 // -----------------------------------------------------------------------------
@@ -1268,6 +1296,68 @@ mod tests {
     }
 
     #[test]
+    fn parse_you_results_preserves_optional_titles_and_snippets() {
+        let results = parse_you_results(&json!({"results": {
+            "web": [
+                {"url": "https://example.org/untitled", "snippets": ["first excerpt", "second excerpt"]},
+                {"title": "Titled", "url": "https://example.org/empty", "description": "", "snippets": ["third excerpt"]},
+                {"title": "Control", "url": "https://example.org/control", "description": "original description", "snippets": ["unused fallback"]}
+            ],
+            "news": [{"url": "https://example.org/news", "snippets": ["news excerpt"]}]
+        }}));
+
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].title, "https://example.org/untitled");
+        assert_eq!(results[0].url, "https://example.org/untitled");
+        assert_eq!(results[0].snippet, "first excerpt\nsecond excerpt");
+        assert_eq!(results[1].title, "Titled");
+        assert_eq!(results[1].snippet, "third excerpt");
+        assert_eq!(results[2].snippet, "original description");
+        assert_eq!(results[3].title, "https://example.org/news");
+        assert_eq!(results[3].snippet, "news excerpt");
+    }
+
+    #[test]
+    fn parse_you_results_uses_nonblank_fallbacks() {
+        for title in [Value::Null, json!(""), json!(" \t")] {
+            for description in [Value::Null, json!(""), json!(" \n")] {
+                let results = parse_you_results(&json!({"results": {"web": [{
+                    "url": "https://example.org/fallback",
+                    "title": title,
+                    "description": description,
+                    "snippets": ["", " \t", "first", "second"]
+                }]}}));
+                assert_eq!(results.len(), 1);
+                assert_eq!(results[0].title, "https://example.org/fallback");
+                assert_eq!(results[0].snippet, "first\nsecond");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_you_results_keeps_urls_without_excerpt_text() {
+        for snippets in [Value::Null, json!([]), json!(["", " \t"])] {
+            let results = parse_you_results(&json!({"results": {"web": [{
+                "url": "https://example.org/url-only", "snippets": snippets
+            }]}}));
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].snippet, "");
+        }
+        let results = parse_you_results(&json!({"results": {"web": [{"url": "https://example.org/url-only"}]}}));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].snippet, "");
+    }
+
+    #[test]
+    fn parse_you_results_requires_a_usable_url() {
+        let results = parse_you_results(&json!({"results": {"web": [
+            {"title": "Missing", "snippets": ["no URL"]},
+            {"url": null}, {"url": 42}, {"url": ""}, {"url": " \t"}
+        ]}}));
+        assert!(results.is_empty());
+    }
+
+    #[test]
     fn search_client_from_config() {
         let config = ValidatedConfig {
             provider: SearchProvider::Brave,
@@ -1368,6 +1458,63 @@ mod tests {
         assert!(
             url.starts_with("http://localhost:9999/"),
             "base_url should override the default You.com URL; got: {url}"
+        );
+    }
+
+    fn client_with_base(provider: SearchProvider, base: &str) -> SearchClient {
+        let config = ValidatedConfig {
+            provider,
+            api_key: test_api_key("test-key"),
+            default_context_size: SearchContextSize::Medium,
+            timeout_ms: 5000,
+            max_body_bytes: 64 * 1024 * 1024,
+            max_query_bytes: MAX_SEARCH_QUERY_BYTES,
+            base_url: Some(base.into()),
+            user_credential: None,
+        };
+        SearchClient::from_config("test", &config, test_subrequest_client()).unwrap()
+    }
+
+    #[test]
+    fn from_config_strips_trailing_slash_on_base_url() {
+        let client = client_with_base(SearchProvider::Tavily, "http://127.0.0.1:9999/api/");
+        assert_eq!(client.effective_base_url(), "http://127.0.0.1:9999/api");
+    }
+
+    #[test]
+    fn trailing_slash_base_url_matches_bare_tavily_path() {
+        let bare = client_with_base(SearchProvider::Tavily, "http://127.0.0.1:9999/api");
+        let trailing = client_with_base(SearchProvider::Tavily, "http://127.0.0.1:9999/api/");
+        let (bare_url, _) = bare.build_tavily_request("q", SearchContextSize::Medium);
+        let (trailing_url, _) = trailing.build_tavily_request("q", SearchContextSize::Medium);
+        assert_eq!(bare_url, trailing_url);
+        assert_eq!(bare_url, "http://127.0.0.1:9999/api/search");
+    }
+
+    #[test]
+    fn trailing_slash_base_url_matches_bare_you_path() {
+        let bare = client_with_base(SearchProvider::You, "http://127.0.0.1:9999/api");
+        let trailing = client_with_base(SearchProvider::You, "http://127.0.0.1:9999/api/");
+        let (bare_url, _) = bare.build_you_request("q", 5, None);
+        let (trailing_url, _) = trailing.build_you_request("q", 5, None);
+        assert_eq!(bare_url, trailing_url);
+        assert_eq!(bare_url, "http://127.0.0.1:9999/api/v1/search");
+    }
+
+    #[test]
+    fn trailing_slash_base_url_matches_bare_brave_path() {
+        let bare = client_with_base(SearchProvider::Brave, "http://127.0.0.1:9999/api");
+        let trailing = client_with_base(SearchProvider::Brave, "http://127.0.0.1:9999/api/");
+        let (bare_url, _) = bare.build_brave_request("q", 5, None);
+        let (trailing_url, _) = trailing.build_brave_request("q", 5, None);
+        assert_eq!(bare_url, trailing_url);
+        assert!(
+            bare_url.starts_with("http://127.0.0.1:9999/api/res/v1/web/search?"),
+            "Brave path must keep a single separator after the base prefix; got {bare_url}"
+        );
+        assert!(
+            !bare_url.contains("/api//"),
+            "Brave must not double the separator after a path-prefix base; got {bare_url}"
         );
     }
 
@@ -1868,48 +2015,50 @@ mod tests {
         );
     }
 
-    /// Outbound filter that rejects every request, standing in for a security or
-    /// policy filter that denies the callout before it can reach the provider.
+    /// Outbound filter that rejects a request with the expected downstream socket addresses, standing in for a security
+    /// or policy filter that denies the callout before it can reach the provider.
     struct RejectingFilter;
 
     #[async_trait::async_trait]
     impl praxis_filter::HttpFilter for RejectingFilter {
         fn name(&self) -> &'static str {
-            "reject_all"
+            "reject_by_socket"
         }
 
         async fn on_request(
             &self,
-            _ctx: &mut HttpFilterContext<'_>,
+            ctx: &mut HttpFilterContext<'_>,
         ) -> Result<praxis_filter::FilterAction, FilterError> {
+            if ctx.client_socket_addr != Some(([192, 0, 2, 1], 51000).into())
+                || ctx.local_socket_addr != Some(([127, 0, 0, 1], 8080).into())
+            {
+                return Ok(praxis_filter::FilterAction::Continue);
+            }
             Ok(praxis_filter::FilterAction::Reject(praxis_filter::Rejection::status(
                 403,
             )))
         }
     }
 
-    /// Build a bound outbound chain whose sole filter rejects every callout, so
+    /// Build a bound outbound chain whose sole filter checks the parent sockets, so
     /// the executor short-circuits before dialing the provider.
     fn rejecting_outbound() -> Arc<FilterPipeline> {
         let mut registry = praxis_filter::FilterRegistry::with_builtins();
         registry
             .register(
-                "reject_all",
+                "reject_by_socket",
                 praxis_filter::FilterFactory::Http(Arc::new(|_config| Ok(Box::new(RejectingFilter)))),
             )
             .unwrap();
-        let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str("- filter: reject_all\n").unwrap();
+        let mut entries: Vec<praxis_filter::FilterEntry> =
+            serde_yaml::from_str("- filter: reject_by_socket\n").unwrap();
         let mut pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
         pipeline.set_allow_private_upstreams(true);
         Arc::new(pipeline)
     }
 
     #[tokio::test]
-    async fn search_reject_from_outbound_chain_returns_failed() {
-        // Positive control: `search_2xx_with_valid_json_returns_results` proves
-        // this same server and request return results through a non-rejecting
-        // chain. An outbound filter returning `FilterAction::Reject` must
-        // short-circuit that callout to a failed outcome instead.
+    async fn search_outbound_chain_can_reject_by_parent_socket_addresses() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         spawn_http_server(
@@ -1923,21 +2072,19 @@ mod tests {
 
         let client = test_search_client();
         let url = format!("http://{addr}/res/v1/web/search?q=test&count=5");
-        let request = test_get_request();
+        let outbound = rejecting_outbound();
 
-        let outcome = client
-            .execute_search(
-                &rejecting_outbound(),
-                CalloutContext::for_test(),
-                &url,
-                request,
-                &shared_key_identity(),
-            )
-            .await;
-        assert!(
-            matches!(outcome, SearchOutcome::Failed),
-            "an outbound filter rejecting the callout must map to Failed: {outcome:?}"
-        );
+        let parent = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+        let mut ctx = crate::test_utils::make_filter_context(&parent);
+        ctx.client_socket_addr = Some(([192, 0, 2, 1], 51000).into());
+        ctx.local_socket_addr = Some(([127, 0, 0, 1], 8080).into());
+        let identity = shared_key_identity();
+        let search = |context| client.execute_search(&outbound, context, &url, test_get_request(), &identity);
+        let outcome = search(CalloutContext::from_filter_context(&ctx)).await;
+        assert!(matches!(outcome, SearchOutcome::Failed));
+
+        let addressless = search(CalloutContext::for_test()).await;
+        assert!(matches!(addressless, SearchOutcome::Results(hits) if hits.len() == 1));
     }
 
     /// Spawn a one-shot HTTP server that records the raw request bytes it
@@ -2319,7 +2466,7 @@ mod tests {
         );
         let prepared = target.bind(test_get_request());
         let _outcome =
-            SearchClient::dispatch_callout(executor, &test_outbound(), prepared.request(), extensions, deadline).await;
+            SearchClient::dispatch_callout(&executor, &test_outbound(), prepared.request(), extensions, deadline).await;
     }
 
     #[tokio::test]

@@ -96,6 +96,7 @@ use crate::{
 ///   items_table: conversation_items
 ///   allow_private_database_url: true
 ///   rate_limit:
+///     scope: local
 ///     mode: global
 ///     rate: 100
 ///     burst: 200
@@ -185,8 +186,12 @@ impl OpenaiConversationsFilter {
         validate_config(&cfg)?;
         let rate_limit = cfg
             .rate_limit
-            .as_ref()
-            .map(praxis_filter::builtins::RateLimitFilter::from_config)
+            .map(|mut limiter| {
+                if let Some(fields) = limiter.as_mapping_mut() {
+                    fields.entry("scope".into()).or_insert_with(|| "local".into());
+                }
+                praxis_filter::builtins::RateLimitFilter::from_config(&limiter)
+            })
             .transpose()?;
         Ok(Box::new(Self { rate_limit }))
     }
@@ -417,32 +422,6 @@ impl OpenaiConversationsFilter {
             ))),
         }
     }
-
-    /// Persist conversation items synchronously using `block_in_place`.
-    ///
-    /// The store is resolved for the captured append owner, so the handle is
-    /// bound to the same owner the exchange authenticated as.
-    fn append_items_blocking(
-        owner: &StateOwner,
-        conversation_id: &str,
-        ctx: &HttpFilterContext<'_>,
-        items: Vec<Value>,
-        max_append_charge_bytes: Option<usize>,
-    ) -> Result<(), FilterError> {
-        let store = resolve_store(ctx, owner)
-            .ok_or_else(|| FilterError::from("openai_conversations: store unavailable for append-back"))?;
-
-        let handle = tokio::runtime::Handle::current();
-        tokio::task::block_in_place(|| {
-            handle.block_on(persist_items(
-                &store,
-                conversation_id,
-                ctx,
-                items,
-                max_append_charge_bytes,
-            ))
-        })
-    }
 }
 
 // -----------------------------------------------------------------------------
@@ -456,15 +435,15 @@ impl HttpFilter for OpenaiConversationsFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn bound_upstream_request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -628,7 +607,7 @@ impl HttpFilter for OpenaiConversationsFilter {
         clippy::too_many_lines,
         reason = "terminal eligibility, bounded append, and failure handling share one callback"
     )]
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -697,9 +676,7 @@ impl HttpFilter for OpenaiConversationsFilter {
         if let Some(state) = ctx.get_filter_state_mut::<ConversationResponseState>() {
             state.append_attempted = true;
         }
-        if let Err(error) =
-            Self::append_items_blocking(&items.owner, &conv_id, ctx, items.all_items, max_append_charge_bytes)
-        {
+        if let Err(error) = persist_items(&items.owner, &conv_id, ctx, items.all_items, max_append_charge_bytes).await {
             warn!(error = %error, conversation_id = %conv_id, "conversation append-back failed");
             if error
                 .downcast_ref::<StoreError>()
@@ -726,14 +703,14 @@ impl HttpFilter for OpenaiConversationsFilter {
 /// Whether this request should trigger conversation append-back on
 /// the response path.
 fn should_append_back(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.get_metadata("openai_responses_request.has_conversation") == Some("true")
-        && ctx.get_metadata("responses.conversation_id").is_some()
-        && ctx.get_metadata("openai_responses_request.background") != Some("true")
+    ctx.filter_metadata.get("openai_responses_request.has_conversation") == Some("true")
+        && ctx.filter_metadata.get("responses.conversation_id").is_some()
+        && ctx.filter_metadata.get("openai_responses_request.background") != Some("true")
 }
 
 /// Whether the classified Responses request selected streamed delivery.
 fn is_streaming_request(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.get_metadata("openai_responses_request.stream") == Some("true")
+    ctx.filter_metadata.get("openai_responses_request.stream") == Some("true")
 }
 
 /// Whether the stream composer placed its canonical terminal in this chunk.
@@ -939,7 +916,7 @@ fn extract_append_back_items(
     let Some(bytes) = body.as_ref().filter(|b| !b.is_empty()) else {
         return Ok(None);
     };
-    let Some(conv_id) = ctx.get_metadata("responses.conversation_id").map(str::to_owned) else {
+    let Some(conv_id) = ctx.filter_metadata.get("responses.conversation_id").map(str::to_owned) else {
         return Ok(None);
     };
 
@@ -961,7 +938,7 @@ fn extract_streaming_append_back_items(ctx: &HttpFilterContext<'_>, owner: State
     if state.response_object.get("status").and_then(Value::as_str) != Some("completed") {
         return None;
     }
-    let conv_id = ctx.get_metadata("responses.conversation_id")?.to_owned();
+    let conv_id = ctx.filter_metadata.get("responses.conversation_id")?.to_owned();
     // The canonical resource remains available to response-store and terminal
     // handling, so its output must be copied at this durable item boundary.
     let mut all_items: Vec<Value> = state.input.iter().cloned().collect();
@@ -1020,12 +997,14 @@ fn merge_input_output_items(ctx: &HttpFilterContext<'_>, bytes: &[u8]) -> Result
 /// Records are built with the handle's bound owner, so the owner-scoped write
 /// path accepts them; a record under any other owner would be rejected.
 async fn persist_items(
-    store: &OwnerScopedResponseStore,
+    owner: &StateOwner,
     conversation_id: &str,
     ctx: &HttpFilterContext<'_>,
     items: Vec<Value>,
     max_append_charge_bytes: Option<usize>,
 ) -> Result<(), FilterError> {
+    let store = resolve_store(ctx, owner)
+        .ok_or_else(|| FilterError::from("openai_conversations: store unavailable for append-back"))?;
     let created_at = handlers::current_timestamp(ctx);
 
     let records = build_item_records(store.owner(), conversation_id, created_at, 0, items, || {

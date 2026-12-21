@@ -25,7 +25,12 @@ def test_https_backend_configuration_preserves_pipeline(tmp_path):
     config = configure_gateway("managed", "https://backend.example/v1", "vision-model", 8081, tmp_path)
     filters = config["filter_chains"][0]["filters"]
     compact = next(item for item in filters if item["filter"] == "openai_responses_compact")
-    assert compact["inference_url"] == "https://backend.example/v1/chat/completions"
+    cluster = next(item for item in config["clusters"] if item["name"] == compact["cluster"])
+    assert cluster["endpoints"] == ["backend.example:443"]
+    assert cluster["tls"] == {"sni": "backend.example"}
+    inline = filters[-1]["steps"][0]["filters"][-1]["clusters"][0]
+    assert inline["tls"] == cluster["tls"]
+    assert inline["http"] == cluster["http"]
     assert compact["default_model"] == "vision-model"
     websocket = filters[1]["branch_chains"][0]["chains"][0]["filters"][-1]["clusters"][0]
     assert websocket["endpoints"] == ["backend.example:443"]

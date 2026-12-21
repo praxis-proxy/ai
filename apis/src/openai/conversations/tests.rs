@@ -23,6 +23,7 @@ use super::{
     validate::validate_metadata,
 };
 use crate::{
+    RecordAiMetadata as _,
     openai::{
         operation::conformance::{
             OperationKey, assert_matches_schema, generated_operation_keys, generated_response_schemas,
@@ -56,7 +57,7 @@ fn build_test_filter() -> OpenaiConversationsFilter {
 
 /// Publish the same generic extension as `ai_operation`.
 fn insert_classifier_matches(ctx: &mut HttpFilterContext<'_>, req: &Request) {
-    if let Some(matched) = classify(req.method.as_str(), req.uri.path(), Transport::Http) {
+    if let Some(matched) = classify(req.method.as_str(), req.uri.path(), Transport::Http, &req.headers) {
         ctx.extensions.insert(matched);
     }
 }
@@ -1956,6 +1957,136 @@ async fn create_and_delete_item_endpoints_are_local() {
 }
 
 #[tokio::test]
+async fn item_endpoints_keep_required_fields_on_default_projection() {
+    use super::item_schema::validate_output_item;
+
+    let (filter, store) = harness();
+    let conv_id = create_test_conversation(filter.as_ref(), &store, serde_json::json!({})).await;
+
+    let req = make_request(Method::POST, &format!("/v1/conversations/{conv_id}/items"));
+    let mut ctx = conv_ctx(&store, &req);
+    drop(filter.on_request(&mut ctx).await.unwrap());
+    let sample_logprob = serde_json::json!({
+        "token": "hello",
+        "logprob": -0.1,
+        "bytes": [104, 101, 108, 108, 111],
+        "top_logprobs": []
+    });
+    let body_json = serde_json::json!({
+        "items": [
+            {
+                "type": "message",
+                "id": "msg_fixture",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": "hello",
+                    "annotations": [],
+                    "logprobs": [sample_logprob]
+                }]
+            },
+            {
+                "type": "code_interpreter_call",
+                "id": "ci_fixture",
+                "code": null,
+                "status": "completed",
+                "container_id": "cntr_fixture",
+                "outputs": [{"type": "logs", "logs": "done"}]
+            }
+        ]
+    });
+    let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    let FilterAction::Reject(rejection) = action else {
+        panic!("expected Reject from create items");
+    };
+    assert_eq!(rejection.status, 200);
+    let created = rejection_body(&rejection);
+
+    let req = make_request(Method::GET, &format!("/v1/conversations/{conv_id}/items"));
+    let mut ctx = conv_ctx(&store, &req);
+    let action = filter.on_request(&mut ctx).await.unwrap();
+    let FilterAction::Reject(rejection) = action else {
+        panic!("expected Reject from list items");
+    };
+    let listed = rejection_body(&rejection);
+
+    for row in created["data"].as_array().unwrap() {
+        let id = row["id"].as_str().unwrap();
+        let listed_row = listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .expect("listed item");
+
+        let req = make_request(Method::GET, &format!("/v1/conversations/{conv_id}/items/{id}"));
+        let mut ctx = conv_ctx(&store, &req);
+        let action = filter.on_request(&mut ctx).await.unwrap();
+        let FilterAction::Reject(rejection) = action else {
+            panic!("expected Reject from retrieve item");
+        };
+        let retrieved = rejection_body(&rejection);
+
+        let include_selector = if row["type"] == "message" {
+            "message.output_text.logprobs"
+        } else {
+            "code_interpreter_call.outputs"
+        };
+        let req = make_request(
+            Method::GET,
+            &format!("/v1/conversations/{conv_id}/items/{id}?include={include_selector}"),
+        );
+        let mut ctx = conv_ctx(&store, &req);
+        let action = filter.on_request(&mut ctx).await.unwrap();
+        let FilterAction::Reject(rejection) = action else {
+            panic!("expected Reject from retrieve with include");
+        };
+        let included = rejection_body(&rejection);
+
+        for (endpoint, value) in [("create", row), ("list", listed_row), ("retrieve", &retrieved)] {
+            if row["type"] == "message" {
+                assert_eq!(
+                    value["content"][0]["logprobs"],
+                    serde_json::json!([]),
+                    "{endpoint} default message must redact logprobs to []"
+                );
+            } else {
+                assert_eq!(
+                    value["outputs"],
+                    Value::Null,
+                    "{endpoint} default code interpreter call must redact outputs to null"
+                );
+            }
+            validate_output_item(value)
+                .unwrap_or_else(|err| panic!("{endpoint} default {} must validate: {err}", row["type"]));
+        }
+
+        if row["type"] == "message" {
+            assert_eq!(
+                included["content"][0]["logprobs"],
+                serde_json::json!([{
+                    "token": "hello",
+                    "logprob": -0.1,
+                    "bytes": [104, 101, 108, 108, 111],
+                    "top_logprobs": []
+                }]),
+                "include must reveal stored non-empty logprobs"
+            );
+        } else {
+            assert_eq!(
+                included["outputs"],
+                serde_json::json!([{"type": "logs", "logs": "done"}]),
+                "include must reveal stored code interpreter outputs"
+            );
+        }
+        validate_output_item(&included)
+            .unwrap_or_else(|err| panic!("include control for {} must validate: {err}", row["type"]));
+    }
+}
+
+#[tokio::test]
 async fn item_endpoints_apply_include_projection_without_changing_stored_items() {
     let (filter, store) = harness();
     let conv_id = create_test_conversation(filter.as_ref(), &store, serde_json::json!({})).await;
@@ -3598,8 +3729,14 @@ async fn delete_item_returns_updated_conversation() {
 #[test]
 fn filter_declares_dual_phase_request_body_access() {
     let filter = build_test_filter();
-    assert_eq!(filter.request_body_access(), BodyAccess::ReadOnly);
-    assert_eq!(filter.bound_upstream_request_body_access(), BodyAccess::ReadOnly);
+    assert_eq!(
+        filter.request_body_access(),
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
+    );
+    assert_eq!(
+        filter.bound_upstream_request_body_access(),
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -3705,8 +3842,8 @@ async fn patch_on_conversation_path_continues() {
 // -----------------------------------------------------------------------------
 
 fn set_append_back_metadata(ctx: &mut HttpFilterContext<'_>) {
-    ctx.set_metadata("openai_responses_request.has_conversation", "true");
-    ctx.set_metadata("responses.conversation_id", "conv_test_123");
+    ctx.record_ai_metadata("openai_responses_request.has_conversation", "true");
+    ctx.record_ai_metadata("responses.conversation_id", "conv_test_123");
 }
 
 async fn capture_append_owner_for_test(filter: &dyn HttpFilter, ctx: &mut HttpFilterContext<'_>) {
@@ -3749,10 +3886,10 @@ async fn streaming_terminal_appends_once_without_buffering_sse() {
     let mut ctx = conv_ctx(&store, &req);
     ctx.current_filter_id = Some(0);
     ctx.response_body_mode = filter.response_body_mode();
-    ctx.set_metadata("openai_responses_request.has_conversation", "true");
-    ctx.set_metadata("responses.conversation_id", &conv_id);
-    ctx.set_metadata("openai_responses_request.stream", "true");
-    ctx.set_metadata("openai_responses_request.store", "false");
+    ctx.record_ai_metadata("openai_responses_request.has_conversation", "true");
+    ctx.record_ai_metadata("responses.conversation_id", &conv_id);
+    ctx.record_ai_metadata("openai_responses_request.stream", "true");
+    ctx.record_ai_metadata("openai_responses_request.store", "false");
     ctx.extensions.insert(ResponsesState {
         input: vec![serde_json::json!({"role":"user","content":"streamed question"})].into(),
         response_object: serde_json::json!({
@@ -3775,7 +3912,7 @@ async fn streaming_terminal_appends_once_without_buffering_sse() {
     assert!(matches!(ctx.response_body_mode, BodyMode::Stream));
 
     let mut terminal = Some(Bytes::from_static(b"event: response.completed\ndata: {}\n\n"));
-    let action = filter.on_response_body(&mut ctx, &mut terminal, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
         terminal.as_deref(),
@@ -3783,7 +3920,7 @@ async fn streaming_terminal_appends_once_without_buffering_sse() {
     );
 
     let mut eos: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let list_req = make_request(Method::GET, &format!("/v1/conversations/{conv_id}/items?order=asc"));
@@ -3800,16 +3937,16 @@ async fn streaming_terminal_appends_once_without_buffering_sse() {
     assert_eq!(items[1]["content"][0]["text"], "streamed answer");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn local_stream_completion_appends_before_eos() {
     let (filter, store) = harness();
     let conv_id = create_test_conversation(filter.as_ref(), &store, serde_json::json!({})).await;
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = conv_ctx(&store, &req);
     ctx.current_filter_id = Some(0);
-    ctx.set_metadata("openai_responses_request.has_conversation", "true");
-    ctx.set_metadata("responses.conversation_id", &conv_id);
-    ctx.set_metadata("openai_responses_request.stream", "true");
+    ctx.record_ai_metadata("openai_responses_request.has_conversation", "true");
+    ctx.record_ai_metadata("responses.conversation_id", &conv_id);
+    ctx.record_ai_metadata("openai_responses_request.stream", "true");
     ctx.extensions.insert(ResponsesState {
         input: vec![serde_json::json!({"type":"message","role":"user","content":"local input"})].into(),
         response_object: serde_json::json!({
@@ -3828,7 +3965,7 @@ async fn local_stream_completion_appends_before_eos() {
     drop(filter.on_response(&mut ctx).await.unwrap());
 
     let mut delta = Some(Bytes::from_static(b"event: response.output_text.delta\ndata: {}\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut delta, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut delta, false).await.unwrap());
     let list_req = make_request(Method::GET, &format!("/v1/conversations/{conv_id}/items?order=asc"));
     let mut list_ctx = conv_ctx(&store, &list_req);
     let action = filter.on_request(&mut list_ctx).await.unwrap();
@@ -3838,10 +3975,10 @@ async fn local_stream_completion_appends_before_eos() {
     assert!(rejection_body(&rejection)["data"].as_array().unwrap().is_empty());
 
     let mut terminal = Some(Bytes::from_static(b"event: response.completed\ndata: {}\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut terminal, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap());
 
     let mut eos: Option<Bytes> = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap());
 
     let mut list_ctx = conv_ctx(&store, &list_req);
     let action = filter.on_request(&mut list_ctx).await.unwrap();
@@ -3863,9 +4000,9 @@ async fn stream_without_completed_terminal_does_not_append_conversation_items() 
         let req = make_request(Method::POST, "/v1/responses");
         let mut ctx = conv_ctx(&store, &req);
         ctx.current_filter_id = Some(0);
-        ctx.set_metadata("openai_responses_request.has_conversation", "true");
-        ctx.set_metadata("responses.conversation_id", &conv_id);
-        ctx.set_metadata("openai_responses_request.stream", "true");
+        ctx.record_ai_metadata("openai_responses_request.has_conversation", "true");
+        ctx.record_ai_metadata("responses.conversation_id", &conv_id);
+        ctx.record_ai_metadata("openai_responses_request.stream", "true");
         ctx.extensions.insert(ResponsesState {
             input: vec![serde_json::json!({"type":"message","role":"user","content":"unfinished"})].into(),
             response_object: serde_json::json!({"status":status,"output":[]}),
@@ -3881,9 +4018,9 @@ async fn stream_without_completed_terminal_does_not_append_conversation_items() 
         drop(filter.on_response(&mut ctx).await.unwrap());
         let mut body =
             (status == "incomplete").then(|| Bytes::from_static(b"event: response.incomplete\ndata: {}\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let mut eos: Option<Bytes> = None;
-        drop(filter.on_response_body(&mut ctx, &mut eos, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap());
 
         let list_req = make_request(Method::GET, &format!("/v1/conversations/{conv_id}/items?order=asc"));
         let mut list_ctx = conv_ctx(&store, &list_req);
@@ -3905,7 +4042,7 @@ async fn on_response_not_armed_when_background() {
     let mut ctx = conv_ctx(&store, &req);
     ctx.current_filter_id = Some(0);
     set_append_back_metadata(&mut ctx);
-    ctx.set_metadata("openai_responses_request.background", "true");
+    ctx.record_ai_metadata("openai_responses_request.background", "true");
 
     let action = filter.on_response(&mut ctx).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
@@ -3997,7 +4134,7 @@ async fn on_response_body_continues_when_not_armed() {
     drop(filter.on_response(&mut ctx).await.unwrap());
 
     let mut body = Some(Bytes::from_static(b"{}"));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 }
 
@@ -4017,7 +4154,7 @@ async fn on_response_body_continues_when_not_end_of_stream() {
     drop(filter.on_response(&mut ctx).await.unwrap());
 
     let mut body = Some(Bytes::from_static(b"partial"));
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 }
 
@@ -4041,7 +4178,7 @@ async fn on_response_body_skips_non_completed_status() {
         "output": [{"type": "message", "role": "assistant", "content": "oops"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 }
 
@@ -4066,7 +4203,7 @@ async fn on_response_body_surfaces_invalid_json() {
     // conversation history (#950), so it propagates like any other append-back
     // failure and the pipeline's failure mode decides what the client sees.
     let mut body = Some(Bytes::from_static(b"{not-json"));
-    let result = filter.on_response_body(&mut ctx, &mut body, true);
+    let result = filter.on_response_body(&mut ctx, &mut body, true).await;
 
     assert!(
         result.is_err(),
@@ -4115,6 +4252,7 @@ async fn on_response_body_skips_nothing_to_persist_without_resolving_store() {
         let mut body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
         let action = filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .unwrap_or_else(|e| panic!("{label} must not reach the append path: {e}"));
         assert!(matches!(action, FilterAction::Continue), "{label} should continue");
     }
@@ -4143,7 +4281,7 @@ async fn budgeted_append_rejects_before_item_copy_when_headroom_is_exhausted() {
     let response_bytes =
         br#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]}"#;
     let mut body = Some(Bytes::from_static(response_bytes));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 413));
     assert_eq!(
         body.as_deref(),
@@ -4174,7 +4312,7 @@ async fn budgeted_incomplete_response_skips_append_reservation() {
     drop(filter.on_response(&mut ctx).await.unwrap());
 
     let mut body = Some(Bytes::from_static(br#"{"status":"incomplete","output":[]}"#));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "incomplete response needs no append"
@@ -4211,7 +4349,7 @@ async fn on_response_body_skips_empty_items() {
         "output": []
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 }
 
@@ -4231,7 +4369,7 @@ async fn on_response_body_skips_empty_body() {
     drop(filter.on_response(&mut ctx).await.unwrap());
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 }
 
@@ -4243,8 +4381,8 @@ async fn on_response_body_appends_completed_response() {
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = conv_ctx(&store, &req);
     ctx.current_filter_id = Some(0);
-    ctx.set_metadata("openai_responses_request.has_conversation", "true");
-    ctx.set_metadata("responses.conversation_id", &conv_id);
+    ctx.record_ai_metadata("openai_responses_request.has_conversation", "true");
+    ctx.record_ai_metadata("responses.conversation_id", &conv_id);
 
     let input_items = vec![serde_json::json!({
         "role": "user",
@@ -4272,7 +4410,7 @@ async fn on_response_body_appends_completed_response() {
         "output": [{"type": "message", "role": "assistant", "content": "hi from model"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert!(
         ctx.extensions
@@ -4321,8 +4459,8 @@ async fn append_back_cannot_write_another_owners_conversation() {
     let mut ctx = conv_ctx(&store, &req);
     ctx.current_filter_id = Some(0);
     ctx.extensions.insert(other_subject);
-    ctx.set_metadata("openai_responses_request.has_conversation", "true");
-    ctx.set_metadata("responses.conversation_id", &conversation_id);
+    ctx.record_ai_metadata("openai_responses_request.has_conversation", "true");
+    ctx.record_ai_metadata("responses.conversation_id", &conversation_id);
     ctx.extensions.insert(ResponsesState {
         input: vec![serde_json::json!({"type": "message", "role": "user", "content": "intruder"})].into(),
         ..ResponsesState::default()
@@ -4339,7 +4477,7 @@ async fn append_back_cannot_write_another_owners_conversation() {
         br#"{"status":"completed","output":[{"type":"message","role":"assistant","content":"not yours"}]}"#,
     ));
 
-    let result = filter.on_response_body(&mut ctx, &mut body, true);
+    let result = filter.on_response_body(&mut ctx, &mut body, true).await;
     assert!(result.is_err(), "foreign append-back must fail closed");
 
     let req = make_request(
@@ -4393,7 +4531,7 @@ async fn on_response_body_surfaces_item_insert_failure() {
         "output": [{"type": "message", "role": "assistant", "content": "hi from model"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
-    let result = filter.on_response_body(&mut ctx, &mut body, true);
+    let result = filter.on_response_body(&mut ctx, &mut body, true).await;
 
     assert!(
         result.is_err(),
@@ -4412,7 +4550,7 @@ async fn streaming_terminal_propagates_append_failure_before_release() {
     let mut ctx = conv_ctx(&store, &req);
     ctx.current_filter_id = Some(0);
     set_append_back_metadata(&mut ctx);
-    ctx.set_metadata("openai_responses_request.stream", "true");
+    ctx.record_ai_metadata("openai_responses_request.stream", "true");
     ctx.extensions.insert(ResponsesState {
         input: vec![serde_json::json!({"type":"message","role":"user","content":"hello"})].into(),
         response_object: serde_json::json!({"status":"completed","output":[]}),
@@ -4429,13 +4567,13 @@ async fn streaming_terminal_propagates_append_failure_before_release() {
 
     let mut terminal = Some(Bytes::from_static(b"event: response.completed\ndata: {}\n\n"));
     assert!(
-        filter.on_response_body(&mut ctx, &mut terminal, false).is_err(),
+        filter.on_response_body(&mut ctx, &mut terminal, false).await.is_err(),
         "a failed item transaction must withhold the completed stream frame"
     );
     let mut eos: Option<Bytes> = None;
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut eos, true),
+            filter.on_response_body(&mut ctx, &mut eos, true).await,
             Ok(FilterAction::Continue)
         ),
         "a failure-mode-open terminal must not retry an ambiguous item commit at EOS"
@@ -4475,7 +4613,7 @@ async fn on_response_body_surfaces_transaction_failure() {
         "output": [{"type": "message", "role": "assistant", "content": "hi from model"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
-    let result = filter.on_response_body(&mut ctx, &mut body, true);
+    let result = filter.on_response_body(&mut ctx, &mut body, true).await;
     assert!(result.is_err(), "transactional item/cache failure must propagate");
 }
 
@@ -4490,8 +4628,13 @@ fn conformance_conversations_routes_match_runtime_registry() {
 
     for operation in operation_specs() {
         let path = runtime_path(operation, Some("conv_sync"), Some("item_sync"));
-        let matched = classify(operation.method().as_str(), &path, Transport::Http)
-            .unwrap_or_else(|| panic!("ai_operation did not classify {} {path}", operation.method().as_str()));
+        let matched = classify(
+            operation.method().as_str(),
+            &path,
+            Transport::Http,
+            &http::HeaderMap::new(),
+        )
+        .unwrap_or_else(|| panic!("ai_operation did not classify {} {path}", operation.method().as_str()));
         assert_eq!(
             ConversationOperation::from_operation_id(matched.operation_id),
             Some(operation.operation),
@@ -5922,7 +6065,7 @@ async fn conformance_conversations_rate_limit_rejects_every_operation_before_sto
     let validator = pinned_error_validator();
     for operation in operation_specs() {
         let config = serde_yaml::from_str(
-            "backend: sqlite\ndatabase_url: 'sqlite::memory:'\nrate_limit: {mode: global, rate: 0.000001, burst: 1}",
+            "backend: sqlite\ndatabase_url: 'sqlite::memory:'\nrate_limit: {scope: local, mode: global, rate: 0.000001, burst: 1}",
         )
         .unwrap();
         let filter = OpenaiConversationsFilter::from_config(&config).unwrap();
@@ -6063,6 +6206,7 @@ fn rate_limit_config_reuses_core_validation_and_stays_out_of_store_config() {
         "{mode: global, rate: 0, burst: 1}",
         "{mode: global, rate: 1, burst: 0}",
         "{mode: owner, rate: 1, burst: 1}",
+        "{scope: unknown, mode: global, rate: 1, burst: 1}",
         "{mode: global, rate: 1, burst: 1, unknown: true}",
     ] {
         let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(

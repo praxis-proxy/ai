@@ -63,11 +63,13 @@ use tracing::{debug, trace};
 
 use self::config::{AnthropicMessagesRequestConfig, build_config};
 use crate::{
+    RecordAiMetadata as _,
     anthropic::{
         routes::{AnthropicMessagesOperation, match_route},
-        wire,
+        safeguards, wire,
     },
     classifier::{AiRequestFormat, ClassifiedRequest, classify_object},
+    model_field::{self, DUPLICATE_MODEL_MESSAGE, ParseError},
     promotion::is_promotable_value,
 };
 
@@ -81,7 +83,16 @@ const FILTER_NAME: &str = "anthropic_messages_request";
 /// state, survives `iterative_request_router` re-entry.
 pub(crate) const MCP_CONNECTOR_METADATA_KEY: &str = "anthropic_messages_request.mcp_connector";
 
+/// [`MCP_CONNECTOR_METADATA_KEY`] value once Praxis has resolved the connector.
+///
+/// `anthropic_mcp_connector` rewrites the connector into plain tools, so the
+/// backend no longer receives it and the protocol filter must not refuse it.
+pub(crate) const MCP_CONNECTOR_RESOLVED: &str = "resolved";
+
 /// Processes an Anthropic create-message body once and publishes its facts.
+///
+/// Structured image/audio content is published as `modality` metadata and a
+/// branch result; it is never promoted to an HTTP header.
 ///
 /// The registry decides which operation this filter owns, so only
 /// `POST /v1/messages` has its body processed. Every other Anthropic Messages
@@ -92,7 +103,9 @@ pub(crate) const MCP_CONNECTOR_METADATA_KEY: &str = "anthropic_messages_request.
 ///
 /// `on_invalid` governs the envelope: a missing, malformed, or non-object body
 /// is refused with an Anthropic-compatible client error under `reject`, or
-/// forwarded for the backend to answer under `continue`.
+/// forwarded for the backend to answer under `continue`. A body that repeats its
+/// top-level `model` is refused under either setting, because no single model
+/// fact exists for routing to act on.
 pub struct AnthropicMessagesRequestFilter {
     /// Parsed and validated configuration.
     config: AnthropicMessagesRequestConfig,
@@ -109,12 +122,12 @@ impl AnthropicMessagesRequestFilter {
     /// for a gateway that refuses malformed payloads, `continue` for a chain
     /// that forwards them unchanged.
     fn handle_bad_envelope(&self, ctx: &mut HttpFilterContext<'_>, reason: &BadEnvelope) -> FilterAction {
-        match self.config.on_invalid {
-            OnInvalidBehavior::Reject | OnInvalidBehavior::Error => {
+        match (reason, self.config.on_invalid) {
+            (BadEnvelope::DuplicateModel, _) | (_, OnInvalidBehavior::Reject | OnInvalidBehavior::Error) => {
                 debug!(reason = reason.message(), "rejecting create-message envelope");
                 FilterAction::Reject(wire::invalid_request_rejection(reason.message()))
             },
-            OnInvalidBehavior::Continue => {
+            (_, OnInvalidBehavior::Continue) => {
                 // The head still identified Anthropic traffic, so the error
                 // shape is installed even though the payload is forwarded.
                 trace!(reason = reason.message(), "forwarding malformed create-message body");
@@ -141,16 +154,16 @@ impl AnthropicMessagesRequestFilter {
         ctx: &mut HttpFilterContext<'_>,
         object: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), FilterError> {
-        let mut classified = classify_object(object);
-        classified.format = AiRequestFormat::AnthropicMessages;
+        let classified = classify_object(object, AiRequestFormat::AnthropicMessages);
         let mcp_connector = uses_mcp_connector(object);
+        let safeguards = safeguards::body_requests_review(object);
 
-        debug!(model = ?classified.model, mcp_connector, "processed anthropic create-message body");
+        debug!(model = ?classified.model, mcp_connector, safeguards, "processed anthropic create-message body");
 
         write_metadata(ctx, &classified, mcp_connector);
         promote_headers(ctx, &classified, &self.config);
         promote_filter_results(ctx, &classified, mcp_connector)?;
-        insert_state(ctx, &classified, mcp_connector);
+        insert_state(ctx, &classified, mcp_connector, safeguards);
         Ok(())
     }
 
@@ -168,15 +181,16 @@ impl AnthropicMessagesRequestFilter {
 
 /// Proxy-required facts extracted from one Anthropic create-message body.
 ///
-/// Published as a typed extension beside the promoted metadata. Consumers read
-/// the metadata today, because it survives the iterative request/response loop
-/// where request extensions are rebuilt; this is the typed form of the same
-/// facts for anything running in the request phase.
+/// Published as a typed request extension beside the promoted filter metadata.
+/// Request extensions reach every `iterative_request_router` step, while each
+/// step starts with empty filter metadata, so a consumer that must see a fact
+/// inside those steps reads it here.
 ///
 /// The parsed body is deliberately not retained. Holding a whole JSON tree for
 /// every request would only pay off if a consumer read it instead of parsing
 /// the forwarded bytes, and none does.
 #[derive(Clone, Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "independent body facts")]
 pub struct AnthropicMessagesState {
     /// Extracted `model`, when present.
     pub model: Option<String>,
@@ -193,6 +207,15 @@ pub struct AnthropicMessagesState {
     /// Whether the body uses the Anthropic MCP connector: a non-empty
     /// `mcp_servers` or any `tools` entry of type `mcp_toolset`.
     pub uses_mcp_connector: bool,
+
+    /// Whether the body asks for Anthropic's server-side classifier review: a
+    /// non-null `safeguards` field.
+    ///
+    /// `anthropic_messages_protocol` reads it after upstream selection to
+    /// refuse the review on backends that cannot return `safeguard_results`.
+    /// Request extensions, unlike filter metadata, reach every
+    /// `iterative_request_router` step.
+    pub requests_safeguard_review: bool,
 }
 
 #[async_trait]
@@ -202,7 +225,7 @@ impl HttpFilter for AnthropicMessagesRequestFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -298,6 +321,8 @@ enum BadEnvelope {
     NotJson,
     /// Valid JSON that is not a top-level object.
     NotObject,
+    /// A top-level object that repeats `model`.
+    DuplicateModel,
 }
 
 impl BadEnvelope {
@@ -307,6 +332,7 @@ impl BadEnvelope {
             Self::Missing => "request body is required",
             Self::NotJson => "request body is not valid JSON",
             Self::NotObject => "request body is not a JSON object",
+            Self::DuplicateModel => DUPLICATE_MODEL_MESSAGE,
         }
     }
 }
@@ -320,14 +346,14 @@ fn parse_envelope(body: &Option<Bytes>) -> Result<serde_json::Map<String, serde_
         .as_deref()
         .filter(|chunk| !chunk.is_empty())
         .ok_or(BadEnvelope::Missing)?;
-    let parsed = serde_json::from_slice::<serde_json::Value>(bytes).map_err(|error| {
-        debug!(%error, "create-message body is not valid JSON");
-        BadEnvelope::NotJson
-    })?;
-    match parsed {
-        serde_json::Value::Object(object) => Ok(object),
-        _ => Err(BadEnvelope::NotObject),
-    }
+    model_field::parse_object(bytes).map_err(|error| match error {
+        ParseError::Json(error) => {
+            debug!(%error, "create-message body is not valid JSON");
+            BadEnvelope::NotJson
+        },
+        ParseError::NotObject => BadEnvelope::NotObject,
+        ParseError::DuplicateModel => BadEnvelope::DuplicateModel,
+    })
 }
 
 /// Whether the body uses the Anthropic MCP connector.
@@ -353,27 +379,30 @@ fn uses_mcp_connector(object: &serde_json::Map<String, serde_json::Value>) -> bo
 
 /// Write durable routing metadata.
 fn write_metadata(ctx: &mut HttpFilterContext<'_>, classified: &ClassifiedRequest, mcp_connector: bool) {
-    ctx.set_metadata("anthropic_messages_request.format", classified.format.as_str());
+    ctx.record_ai_metadata("anthropic_messages_request.format", classified.format.as_str());
 
     if let Some(model) = &classified.model
         && is_promotable_value(model)
     {
-        ctx.set_metadata("anthropic_messages_request.model", model.clone());
+        ctx.record_ai_metadata("anthropic_messages_request.model", model.clone());
     }
     if let Some(stream) = classified.stream {
-        ctx.set_metadata(
+        ctx.record_ai_metadata(
             "anthropic_messages_request.stream",
             if stream { "true" } else { "false" },
         );
     }
     if let Some(max_tokens) = classified.max_tokens {
-        ctx.set_metadata("anthropic_messages_request.max_tokens", max_tokens.to_string());
+        ctx.record_ai_metadata("anthropic_messages_request.max_tokens", max_tokens.to_string());
     }
     if classified.has_tools {
-        ctx.set_metadata("anthropic_messages_request.has_tools", "true");
+        ctx.record_ai_metadata("anthropic_messages_request.has_tools", "true");
     }
     if mcp_connector {
-        ctx.set_metadata(MCP_CONNECTOR_METADATA_KEY, "true");
+        ctx.record_ai_metadata(MCP_CONNECTOR_METADATA_KEY, "true");
+    }
+    if let Some(modality) = classified.modality {
+        ctx.record_ai_metadata(crate::classifier::MODALITY_METADATA_KEY, modality.as_str());
     }
 }
 
@@ -434,6 +463,9 @@ fn promote_filter_results(
     if classified.has_tools {
         results.set("has_tools", "true")?;
     }
+    if let Some(modality) = classified.modality {
+        results.set("modality", modality.as_str())?;
+    }
     if mcp_connector {
         results.set("mcp_connector", "true")?;
     }
@@ -442,12 +474,18 @@ fn promote_filter_results(
 }
 
 /// Insert the typed facts derived from the one parse.
-fn insert_state(ctx: &mut HttpFilterContext<'_>, classified: &ClassifiedRequest, mcp_connector: bool) {
+fn insert_state(
+    ctx: &mut HttpFilterContext<'_>,
+    classified: &ClassifiedRequest,
+    mcp_connector: bool,
+    requests_safeguard_review: bool,
+) {
     ctx.extensions.insert(AnthropicMessagesState {
         model: classified.model.clone(),
         stream: classified.stream,
         max_tokens: classified.max_tokens,
         has_tools: classified.has_tools,
         uses_mcp_connector: mcp_connector,
+        requests_safeguard_review,
     });
 }

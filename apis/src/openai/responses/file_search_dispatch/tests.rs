@@ -32,7 +32,7 @@ use crate::{
     callout_policy::OnFailure,
     openai::responses::{
         agentic_loop::budget::SimpleBudget,
-        state::{CollectedRound, FileSearchAssignment, SynthesisKind},
+        state::{CollectedRound, FileSearchAssignment, MAX_CITATION_FILES, SynthesisKind},
     },
     subrequest::{SubRequestClient, SubRequestError, SubResponse},
 };
@@ -508,6 +508,73 @@ async fn no_state_or_pending_calls_is_a_noop() {
 }
 
 #[tokio::test]
+async fn completed_search_bridge_is_mirrored_into_durable_history() {
+    let server = MockServer::json(200, &one_result("file-a", "report.pdf", 0.95, "PASSAGE-MARKER-2036"));
+    let filter = make_filter(server.port, "");
+    let state = state_with(
+        &["vs-a"],
+        vec![json!({"type":"file_search_call","id":"fs-1","status":"searching","queries":["revenue"]})],
+    );
+    let persisted_start = state.persisted_messages.len();
+    let working_start = state.messages.len();
+    let mut ctx = make_context(Some(state));
+
+    assert!(matches!(dispatch(&*filter, &mut ctx).await, FilterAction::Continue));
+    let state = ctx.extensions.get::<ResponsesState>().unwrap();
+    // Without `include`, the public item stays result-free; only the private
+    // bridge carries the passage into durable history (#2036).
+    assert!(state.accumulated_output[0].get("results").is_none());
+    let persisted = state
+        .persisted_messages
+        .iter()
+        .skip(persisted_start)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        persisted
+            .iter()
+            .map(|item| item["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["function_call", "function_call_output"],
+        "the private model-context pair must reach durable history"
+    );
+    assert_eq!(
+        persisted[0]["call_id"], persisted[1]["call_id"],
+        "correlation id preserved"
+    );
+    assert!(
+        persisted[1]["output"].as_str().unwrap().contains("PASSAGE-MARKER-2036"),
+        "retrieved passage must be replayable on continuation"
+    );
+    for offset in 0..2 {
+        assert!(
+            state.messages.shares_item_with(
+                working_start + offset,
+                &state.persisted_messages,
+                persisted_start + offset
+            ),
+            "durable history must share, not deep-copy, the bridge payload"
+        );
+    }
+}
+
+#[tokio::test]
+async fn completed_search_bridge_skips_durable_history_when_not_persisting() {
+    let server = MockServer::json(200, &one_result("file-a", "report.pdf", 0.95, "PASSAGE"));
+    let filter = make_filter(server.port, "");
+    let mut state = state_with(
+        &["vs-a"],
+        vec![json!({"type":"file_search_call","id":"fs-1","status":"searching","queries":["revenue"]})],
+    );
+    state.persistence_history_enabled = false;
+    let mut ctx = make_context(Some(state));
+
+    assert!(matches!(dispatch(&*filter, &mut ctx).await, FilterAction::Continue));
+    let state = ctx.extensions.get::<ResponsesState>().unwrap();
+    assert!(state.persisted_messages.is_empty());
+    assert_eq!(state.messages.len(), 2, "the next round still receives the bridge");
+}
+
+#[tokio::test]
 async fn successful_callout_preserves_full_output_order_and_is_idempotent() {
     let server = MockServer::json(200, &one_result("file-a", "report.pdf", 0.95, "Revenue grew."));
     let filter = make_filter(server.port, "");
@@ -882,6 +949,45 @@ async fn query_cap_marks_the_call_incomplete() {
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.accumulated_output[0]["status"], "incomplete");
     assert_eq!(server.requests().len(), MAX_QUERIES_PER_CALL);
+}
+
+#[tokio::test]
+async fn nullable_filters_are_omitted_and_filter_objects_are_preserved() {
+    for filters in [
+        None,
+        Some(Value::Null),
+        Some(json!({"type": "eq", "key": "team", "value": "infra"})),
+        Some(json!({
+            "type": "and",
+            "filters": [
+                {"type": "eq", "key": "team", "value": "infra"},
+                {"type": "gte", "key": "year", "value": 2026}
+            ]
+        })),
+    ] {
+        let server = MockServer::json(200, &json!({"data": []}));
+        let filter = make_filter(server.port, "");
+        let mut state = one_pending_state(&["vs-a", "vs-b"]);
+        if let Some(value) = &filters {
+            state.tools[0]["filters"] = value.clone();
+        }
+        let mut ctx = make_context(Some(state));
+
+        assert!(matches!(dispatch(&*filter, &mut ctx).await, FilterAction::Continue));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "each vector store must receive one search");
+        for request in &requests {
+            let body = request_json(request);
+            assert_eq!(
+                body.get("filters"),
+                filters.as_ref().filter(|value| !value.is_null()),
+                "every search must omit null filters and retain filter objects"
+            );
+        }
+        let state = ctx.extensions.get::<ResponsesState>().unwrap();
+        assert_eq!(state.accumulated_output[0]["status"], "completed");
+        assert_eq!(state.tools[0].get("filters"), filters.as_ref());
+    }
 }
 
 #[tokio::test]
@@ -1480,7 +1586,7 @@ async fn exhausted_file_response_allowance_stops_before_paid_fanout() {
     );
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.dispatch_failure.as_ref().map(|failure| failure.status), Some(502));
-    assert_eq!(ctx.get_metadata("responses.skip_persist"), Some("true"));
+    assert_eq!(ctx.filter_metadata.get("responses.skip_persist"), Some("true"));
 }
 
 #[tokio::test]
@@ -1500,7 +1606,7 @@ async fn request_budget_body_overflow_is_terminal_even_with_fail_open() {
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.dispatch_failure.as_ref().map(|failure| failure.status), Some(502));
     assert_eq!(state.accumulated_output[0], pending);
-    assert_eq!(ctx.get_metadata("responses.skip_persist"), Some("true"));
+    assert_eq!(ctx.filter_metadata.get("responses.skip_persist"), Some("true"));
     let requests = server.requests();
     assert!(
         !requests.is_empty(),
@@ -2045,7 +2151,7 @@ fn make_context_with_request_headers(
     }
     let request = Box::leak(Box::new(request));
     let mut ctx = crate::test_utils::make_filter_context(request);
-    ctx.set_metadata("openai_responses_request.stream", "false");
+    ctx.record_ai_metadata("openai_responses_request.stream", "false");
     if let Some(state) = state {
         ctx.extensions.insert(state);
     }

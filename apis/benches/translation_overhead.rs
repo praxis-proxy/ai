@@ -24,6 +24,27 @@ use std::time::Duration;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use serde_json::{Value, json};
 
+/// Bench-local mirror of the Bedrock Converse lossy-features enum.
+///
+/// The real enum lives in the filter's config module, whose YAML-validation
+/// machinery (and cfg(test) fixtures) this allocation harness does not need.
+/// Re-declaring the enum lets the included `request.rs` bind to it exactly as
+/// it binds to the config type in the library; adding a variant that
+/// `request.rs` uses fails to compile here until this shim is extended, so
+/// the two cannot drift silently.
+mod config {
+    use serde::Deserialize;
+
+    /// Operator-approved losses when translating to Bedrock Converse, as
+    /// declared by the filter configuration.
+    #[derive(Debug, Deserialize, Eq, PartialEq)]
+    #[serde(rename_all = "snake_case")]
+    pub(crate) enum BedrockConverseLossyFeature {
+        /// Discard per-message metadata Bedrock Converse cannot represent.
+        MessageMetadata,
+    }
+}
+
 #[cfg_attr(
     test,
     expect(
@@ -34,6 +55,12 @@ use serde_json::{Value, json};
 )]
 #[path = "../src/bedrock/converse/request.rs"]
 mod bedrock_request;
+
+#[path = "../src/vertex/gemini/lossy_feature.rs"]
+mod lossy_feature;
+
+#[path = "../src/lossy_translation.rs"]
+mod lossy_translation;
 
 #[cfg_attr(
     test,
@@ -70,13 +97,13 @@ const STOP_SEQUENCE_COUNT: usize = 16;
 
 /// Run Bedrock request translation on an opaque benchmark input.
 fn translate_bedrock(body: &[u8]) {
-    let result = bedrock_request::transform_request(std::hint::black_box(body)).unwrap();
+    let result = bedrock_request::transform_request(std::hint::black_box(body), &[]).unwrap();
     std::hint::black_box((&result.body, &result.model, result.stream, result.include_usage));
 }
 
 /// Run Gemini request translation on an opaque benchmark input.
 fn translate_gemini(body: &[u8]) {
-    let result = gemini_request::transform_request(std::hint::black_box(body)).unwrap();
+    let result = gemini_request::transform_request(std::hint::black_box(body), &[]).unwrap();
     std::hint::black_box((
         &result.body,
         &result.model,

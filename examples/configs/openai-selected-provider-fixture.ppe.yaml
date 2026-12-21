@@ -1,0 +1,27 @@
+# Provider credential policy shared by the examples that route to the synthetic
+# Anthropic fixture: the overlay names a Secret, and this policy holds the key.
+#
+# The key is a checked-in dummy. A deployment points `base_dir` at its mounted
+# Secrets.
+
+secrets:
+  providers:
+    mounts: { kind: file, base_dir: tests/integration/fixtures/inference/credentials }
+  values:
+    anthropic_key: { provider: mounts, ref: anthropic-fixture-secret/api-key }
+
+global:
+  assertions:
+    request:
+      credential:
+        mapping:
+          - ref: { kubernetes_secret: { name: anthropic-fixture-secret, namespace: grid-fixture, key: api-key } }
+            secret: anthropic_key
+            clusters: [anthropic-backend]
+            present: { api_key: x-api-key }
+
+routes:
+  - llm: "*"
+    assertions:
+      request:
+        credential: { allow: [anthropic_key] }

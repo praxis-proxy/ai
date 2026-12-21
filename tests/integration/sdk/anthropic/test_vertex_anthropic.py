@@ -128,7 +128,7 @@ def test_google_quota_error_is_anthropic_rate_limit_error(vertex_client):
 
 
 def test_oversized_sse_frame_raises_sdk_error(vertex_client):
-    with pytest.raises(APIError, match="SSE frame size limit"):
+    with pytest.raises(APIError, match="Ask your platform administrator to increase the translation frame size limit"):
         with vertex_client.messages.create(model="public-claude-snapshot", max_tokens=8, messages=[{"role": "user", "content": "hi"}], stream=True) as stream:
             list(stream)
 

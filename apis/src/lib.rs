@@ -23,14 +23,32 @@ pub mod callout_policy;
 pub mod callout_target;
 pub mod classifier;
 pub mod credential_source;
+pub mod gemini;
 pub mod guardrail_messages;
 pub mod hash;
 #[cfg(all(test, feature = "openai-responses"))]
 mod history_allocation_tests;
 pub mod http_hop;
 pub mod json_body;
-#[cfg(feature = "openai-mcp-tools")]
+mod lossy_translation;
+#[cfg(feature = "mcp-client")]
+#[cfg_attr(
+    not(feature = "mcp"),
+    expect(dead_code, reason = "the hosted MCP adapters use the rest of the client")
+)]
 pub(crate) mod mcp_client;
+#[cfg(feature = "mcp")]
+pub(crate) mod mcp_core;
+/// MCP session lifecycle for callers that keep their own session map.
+#[cfg(feature = "mcp-client")]
+pub mod mcp_session {
+    pub use crate::mcp_client::{
+        DISCOVERY_FAILURES_META_KEY, MAX_LISTING_RESPONSE_BYTES, MAX_PAGES, McpExchangeStage, McpInitializeError,
+        McpListingError, McpListingLimits, McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError,
+        McpSessionInit, McpStreamingRequested, McpToolPage, paginate_tools,
+    };
+}
+pub mod model_field;
 pub mod openai;
 pub mod operation;
 pub mod operation_classifier;
@@ -51,9 +69,24 @@ pub const MODEL_PROVIDER_CLIENT_MODEL_METADATA: &str = "model_to_provider.client
 
 pub use callout_credentials::{CalloutCredentials, CalloutCredentialsFilter};
 pub use callout_identity::credential_authority;
+pub use openai::sse::buffered_sse_event_data;
 pub use praxis_ai_store::{StateOwner, StateOwnerError};
 pub use project_state_owner_headers::ProjectStateOwnerHeadersFilter;
 pub use state_owner::{StateOwnerFilter, project_state_owner};
+
+/// Best-effort AI request metadata shared by the API and filter crates.
+pub trait RecordAiMetadata {
+    /// Record a routing or response fact, logging rejected writes through Core.
+    fn record_ai_metadata(&mut self, key: impl Into<String>, value: impl Into<String>);
+}
+
+impl RecordAiMetadata for praxis_filter::HttpFilterContext<'_> {
+    fn record_ai_metadata(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.filter_metadata
+            .insert(key, value)
+            .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
+    }
+}
 
 /// Whether a `Content-Type` header value indicates `text/event-stream`,
 /// ignoring parameters (e.g. `; charset=utf-8`) and ASCII case.
@@ -116,42 +149,171 @@ pub(crate) mod test_utils {
     /// Run `f` and return every tracing event it emits on this thread, at
     /// every level, rendered as `name=value` fields.
     ///
-    /// Installs a thread-local subscriber, so parallel tests sharing the
-    /// process-wide subscriber are unaffected. Use it to assert that request
-    /// or response content never reaches logs.
-    #[cfg(feature = "openai-responses")]
+    /// Tracing caches callsite interest process-wide, so a scoped subscriber
+    /// can race another test and leave a callsite disabled for the rest of the
+    /// run. One always-interested layer owns the test subscriber and routes
+    /// events through thread-local state instead. Use this to assert that
+    /// request or response content never reaches logs.
     pub(crate) fn capture_log_output<F: FnOnce()>(f: F) -> String {
-        use std::{
-            fmt::Write as _,
-            sync::{Arc, Mutex},
-        };
+        capture_events(f)
+            .into_iter()
+            .map(|event| event.rendered)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
+    /// Capture events from a future driven on the current test thread.
+    pub(crate) async fn capture_log_output_async<T>(future: impl Future<Output = T>) -> (T, String) {
+        let (events, _guard) = start_capture();
+        let result = future.await;
+        let logs = events
+            .lock()
+            .expect("log capture lock")
+            .iter()
+            .map(|event| event.rendered.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (result, logs)
+    }
+
+    fn start_capture() -> (CaptureSink, CaptureGuard) {
+        install_capture();
+        let events = CaptureSink::default();
+        let guard = CaptureGuard {
+            previous: ACTIVE_CAPTURE.with(|active| active.replace(Some(std::sync::Arc::clone(&events)))),
+        };
+        (events, guard)
+    }
+
+    /// One tracing event captured for the current test thread.
+    pub(crate) struct CapturedEvent {
+        /// Event level.
+        pub(crate) level: tracing::Level,
+        /// All fields rendered as `name=value`, prefixed by the level.
+        pub(crate) rendered: String,
+        /// String-typed fields keyed by name, unquoted. Non-string fields keep
+        /// their `Debug` rendering.
+        pub(crate) fields: std::collections::BTreeMap<String, String>,
+        /// The event `message` field, unquoted when the field is a string.
+        pub(crate) message: String,
+    }
+
+    /// Capture every tracing event emitted on the current thread while `f`
+    /// runs.
+    pub(crate) fn capture_events<F: FnOnce()>(f: F) -> Vec<CapturedEvent> {
+        let (events, _guard) = start_capture();
+        f();
+        let captured = events.lock().expect("log capture lock");
+        captured
+            .iter()
+            .map(|event| CapturedEvent {
+                level: event.level,
+                rendered: event.rendered.clone(),
+                fields: event.fields.clone(),
+                message: event.message.clone(),
+            })
+            .collect()
+    }
+
+    /// Event sink shared with the always-interested capture layer.
+    type CaptureSink = std::sync::Arc<std::sync::Mutex<Vec<RawCapturedEvent>>>;
+
+    #[derive(Clone)]
+    struct RawCapturedEvent {
+        level: tracing::Level,
+        rendered: String,
+        fields: std::collections::BTreeMap<String, String>,
+        message: String,
+    }
+
+    thread_local! {
+        /// The active capture for this test thread.
+        static ACTIVE_CAPTURE: std::cell::RefCell<Option<CaptureSink>> = const {
+            std::cell::RefCell::new(None)
+        };
+    }
+
+    /// Restores a prior capture, including while unwinding.
+    struct CaptureGuard {
+        previous: Option<CaptureSink>,
+    }
+
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            ACTIVE_CAPTURE.with(|active| {
+                drop(active.replace(self.previous.take()));
+            });
+        }
+    }
+
+    /// Install the test subscriber once per process.
+    fn install_capture() {
         use tracing_subscriber::layer::SubscriberExt as _;
 
-        struct Capture(Arc<Mutex<String>>);
+        static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        INSTALLED.get_or_init(|| {
+            assert!(
+                tracing::subscriber::set_global_default(tracing_subscriber::registry().with(CaptureLayer)).is_ok(),
+                "Praxis test log capture must own the test subscriber"
+            );
+        });
+    }
 
-        struct FieldWriter<'a>(&'a mut String);
+    struct CaptureLayer;
 
-        impl tracing::field::Visit for FieldWriter<'_> {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                write!(self.0, " {}={value:?}", field.name()).expect("writing to a String cannot fail");
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
+        fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+            let sink = ACTIVE_CAPTURE.with(|active| active.borrow().clone());
+            let Some(sink) = sink else {
+                return;
+            };
+            let mut visitor = CaptureVisitor::default();
+            event.record(&mut visitor);
+            let mut rendered = event.metadata().level().to_string();
+            for (field, value) in &visitor.rendered_fields {
+                use std::fmt::Write as _;
+                write!(rendered, " {field}={value}").expect("writing to a String cannot fail");
+            }
+            sink.lock().expect("log capture lock").push(RawCapturedEvent {
+                level: *event.metadata().level(),
+                rendered,
+                fields: visitor.fields,
+                message: visitor.message.unwrap_or_default(),
+            });
+        }
+    }
+
+    #[derive(Default)]
+    struct CaptureVisitor {
+        fields: std::collections::BTreeMap<String, String>,
+        rendered_fields: std::collections::BTreeMap<String, String>,
+        message: Option<String>,
+    }
+
+    impl tracing::field::Visit for CaptureVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            let rendered = format!("{value:?}");
+            self.rendered_fields.insert(field.name().to_owned(), rendered.clone());
+            self.fields
+                .entry(field.name().to_owned())
+                .or_insert_with(|| rendered.clone());
+            if field.name() == "message" {
+                self.message = Some(rendered);
             }
         }
 
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
-            fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-                let mut line = event.metadata().level().to_string();
-                event.record(&mut FieldWriter(&mut line));
-                let mut out = self.0.lock().expect("log capture lock");
-                out.push_str(&line);
-                out.push('\n');
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.rendered_fields
+                .insert(field.name().to_owned(), format!("{value:?}"));
+            self.fields.insert(field.name().to_owned(), value.to_owned());
+            if field.name() == "message" {
+                self.message = Some(value.to_owned());
             }
         }
-
-        let output = Arc::new(Mutex::new(String::new()));
-        let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&output)));
-        tracing::subscriber::with_default(subscriber, f);
-        std::mem::take(&mut *output.lock().expect("log capture lock"))
     }
 
     /// Build a minimal filter context for unit tests.
@@ -167,9 +329,12 @@ pub(crate) mod test_utils {
             branch_iterations: std::collections::HashMap::new(),
             grpc_completion: None,
             client_addr: None,
+            client_socket_addr: None,
+            local_socket_addr: None,
             cluster: None,
             current_filter_id: None,
             downstream_tls: false,
+            endpoint_lease: None,
             hedge_policy: None,
             extensions: RequestExtensions::default(),
             executed_filter_indices: Vec::new(),
@@ -177,13 +342,15 @@ pub(crate) mod test_utils {
             extra_request_headers: Vec::new(),
             request_headers_to_remove: Vec::new(),
             request_headers_to_set: Vec::new(),
-            filter_metadata: std::collections::HashMap::new(),
+            request_header_mutations: Vec::new(),
+            filter_metadata: praxis_filter::FilterMetadata::default(),
             pre_read_mutations: Vec::new(),
             prior_pre_read_mutations: Vec::new(),
             structured_metadata: std::collections::HashMap::new(),
             filter_results: std::collections::HashMap::new(),
             filter_state: std::collections::HashMap::new(),
             health_registry: None,
+            job_handle: None,
             id_generator: &TEST_ID_GENERATOR,
             kv_stores: None,
             session_stores: None,
@@ -193,6 +360,7 @@ pub(crate) mod test_utils {
             request_body_bytes: 0,
             request_body_mode: praxis_filter::BodyMode::Stream,
             request_start: std::time::Instant::now(),
+            response_delivery_complete: None,
             response_body_bytes: 0,
             response_body_mode: praxis_filter::BodyMode::Stream,
             response_header: None,
@@ -202,8 +370,7 @@ pub(crate) mod test_utils {
             attempted_endpoints: Vec::new(),
             retry_policy: None,
             route_retry_policy: None,
-            cluster_retry_state: None,
-            cluster_retry_state_released: false,
+            cluster_admission: None,
             endpoint_reselector: None,
             pinned_endpoint_address: None,
             rewritten_path: None,

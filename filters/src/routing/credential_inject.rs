@@ -123,6 +123,11 @@ use super::{
     },
 };
 
+/// Logged whenever the filter is configured.
+const DEPRECATED: &str = "credential_inject is deprecated; set provider credentials with a `policy` filter after the \
+     router. FIPS builds, projected_credential_mount_base and pipelines that also sign for a cloud provider have no \
+     replacement yet";
+
 /// Maximum credential references accepted by one filter instance.
 const MAX_CREDENTIALS: usize = 1024;
 
@@ -365,6 +370,15 @@ fn trim_projected_cache(entries: &mut ProjectedCacheEntries, target_len: usize) 
 /// Replaces caller credentials with the upstream credential selected by
 /// `intelligent_route` or `provider_route`.
 ///
+/// Deprecated: a `policy` filter after the router sets the same credential and
+/// also decides which route and caller may use it. The
+/// [provider credentials guide](https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/provider-credentials.md)
+/// shows how to move each entry. Keep this filter for now in FIPS builds, which
+/// have no `policy` filter, with `projected_credential_mount_base`, which
+/// resolves Secrets the configuration does not name, and in a pipeline that also
+/// runs `aws_sigv4_sign`, `azure_ad` or `gcp_adc`, since a `policy` that sets
+/// keys cannot share a pipeline with them.
+///
 /// Reads `intelligent_route.credential.*` filter metadata written by the preceding
 /// routing filter, looks up the configured token, removes caller authorization,
 /// and sets exactly one provider credential header (a bearer `Authorization`
@@ -418,6 +432,7 @@ impl CredentialInjectFilter {
         if cfg.credentials.is_empty() && cfg.projected_credential_mount_base.is_none() {
             return Err("credential_inject: empty credentials requires projected_credential_mount_base".into());
         }
+        tracing::warn!("{DEPRECATED}");
         if let Some(base) = &cfg.projected_credential_mount_base {
             validate_projected_mount_base(base)?;
         }
@@ -575,6 +590,10 @@ impl HttpFilter for CredentialInjectFilter {
         "credential_inject"
     }
 
+    fn injects_upstream_credential(&self) -> bool {
+        true
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "request filter preserves the security decision as one operation"
@@ -679,10 +698,10 @@ struct SelectedCredential {
 /// Absence of all four fields means that the selected route requires no
 /// credential. Any partial or unsupported reference fails closed.
 fn selected_credential_ref(ctx: &HttpFilterContext<'_>) -> Option<Result<SelectedCredential, ()>> {
-    let strategy = ctx.get_metadata(CREDENTIAL_STRATEGY);
-    let name = ctx.get_metadata(CREDENTIAL_NAME);
-    let namespace = ctx.get_metadata(CREDENTIAL_NAMESPACE);
-    let key = ctx.get_metadata(CREDENTIAL_KEY);
+    let strategy = ctx.filter_metadata.get(CREDENTIAL_STRATEGY);
+    let name = ctx.filter_metadata.get(CREDENTIAL_NAME);
+    let namespace = ctx.filter_metadata.get(CREDENTIAL_NAMESPACE);
+    let key = ctx.filter_metadata.get(CREDENTIAL_KEY);
 
     if strategy.is_none() && name.is_none() && namespace.is_none() && key.is_none() {
         return None;
@@ -1046,12 +1065,27 @@ fn validate_token(value: &str) -> Result<(), FilterError> {
 )]
 mod tests {
     use http::{HeaderValue, Method};
+    use praxis_ai_apis::RecordAiMetadata as _;
 
     use super::*;
 
     // -------------------------------------------------------------------------
     // Config Validation
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn configuring_the_filter_warns_that_it_is_deprecated() {
+        let output = crate::test_utils::capture_log_output(|| {
+            parse("credentials:\n  - { name: n, namespace: ns, key: k, value: secret-token }\n").unwrap();
+        });
+
+        assert_eq!(
+            output.matches(&format!("WARN message={DEPRECATED}")).count(),
+            1,
+            "{output}"
+        );
+        assert!(!output.contains("secret-token"), "{output}");
+    }
 
     #[test]
     fn empty_credentials_require_projected_mount_base() {
@@ -2221,8 +2255,8 @@ mod tests {
         let f = make_filter_with_value("sec", "ns", "key", "tok");
         let req = crate::test_utils::make_request(Method::POST, "/chat");
         let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.set_metadata(CREDENTIAL_STRATEGY, STRATEGY_BEARER_TOKEN);
-        ctx.set_metadata(CREDENTIAL_NAME, "sec");
+        ctx.record_ai_metadata(CREDENTIAL_STRATEGY, STRATEGY_BEARER_TOKEN);
+        ctx.record_ai_metadata(CREDENTIAL_NAME, "sec");
 
         let action = f.on_request(&mut ctx).await.unwrap();
         assert!(
@@ -2351,9 +2385,9 @@ mod tests {
         namespace: &str,
         key: &str,
     ) {
-        ctx.set_metadata(CREDENTIAL_STRATEGY, strategy);
-        ctx.set_metadata(CREDENTIAL_NAME, name);
-        ctx.set_metadata(CREDENTIAL_NAMESPACE, namespace);
-        ctx.set_metadata(CREDENTIAL_KEY, key);
+        ctx.record_ai_metadata(CREDENTIAL_STRATEGY, strategy);
+        ctx.record_ai_metadata(CREDENTIAL_NAME, name);
+        ctx.record_ai_metadata(CREDENTIAL_NAMESPACE, namespace);
+        ctx.record_ai_metadata(CREDENTIAL_KEY, key);
     }
 }

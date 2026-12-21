@@ -41,6 +41,7 @@ on:
       - ".github/actions/wait-vllm/**"
       - ".github/actions/start-ec2-runner/**"
       - ".github/actions/stop-ec2-runner/**"
+      - ".github/scripts/ec2_launch_config.py"
       - ".github/workflows/vllm-gpu-container.yaml"
   pull_request:
     branches: [main]
@@ -55,6 +56,7 @@ on:
       - ".github/actions/wait-vllm/**"
       - ".github/actions/start-ec2-runner/**"
       - ".github/actions/stop-ec2-runner/**"
+      - ".github/scripts/ec2_launch_config.py"
       - ".github/workflows/vllm-gpu-container.yaml"
   merge_group:
     branches: [main]
@@ -80,8 +82,15 @@ on:
         type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # PR runs key on the pull request ref, so a new push still cancels the run it
+  # supersedes. Runs that can publish key on the commit instead: the write-once
+  # :<tag>-<sha> coordinate is shared by every ref pointing at that commit, so
+  # a second run of the same commit (a push to main plus a dispatch on the
+  # branch it came from) must queue behind the first rather than race the
+  # registry check against the push. Only PR runs cancel anything; a queued
+  # publishing run waits for the earlier one.
+  group: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && format('{0}-{1}', github.workflow, github.sha) || format('{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions: {}
 
@@ -128,6 +137,7 @@ jobs:
             '.github/actions/wait-vllm/' \
             '.github/actions/start-ec2-runner/' \
             '.github/actions/stop-ec2-runner/' \
+            '.github/scripts/ec2_launch_config.py' \
             '.github/workflows/vllm-gpu-container.yaml')
           if [ -n "$CHANGED" ]; then
             echo "relevant=true" >> "$GITHUB_OUTPUT"
@@ -234,6 +244,7 @@ jobs:
     outputs:
       label: ${{ steps.start.outputs.label }}
       ec2-instance-id: ${{ steps.start.outputs.ec2-instance-id }}
+      ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -241,11 +252,8 @@ jobs:
         id: start
         uses: ./.github/actions/start-ec2-runner
         with:
-          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
+          launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
-          ami-id: ${{ vars.AWS_GPU_AMI_ID }}
-          subnet-id: ${{ vars.AWS_SUBNET_ID || vars.US_EAST_2A_SUBNET_ID }}
-          security-group-id: ${{ vars.AWS_SECURITY_GROUP_ID || vars.US_EAST_2_SG_ID }}
           instance-type: ${{ inputs.gpu_instance_type || env.GPU_INSTANCE_TYPE }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
 
@@ -307,10 +315,10 @@ jobs:
           df -h /
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@2a0d28ddd3690ed73347ddbe59d08dac02f604ce # v0.5.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # The GPU AMI ships Python 3.9; ogx[starter] needs >=3.12, so pin the
           # interpreter setup-uv provisions.
@@ -471,20 +479,60 @@ jobs:
         env:
           TAG: ${{ matrix.tag }}
           PUBLISH_LATEST: ${{ matrix.publish_latest }}
+          # Same credential pair the login steps used, for the registry-API
+          # existence check below.
+          REGISTRY_USERNAME: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           # Three coordinates, same strategy for every image in the manifest:
           #
           #   :<tag>            moving pointer at the newest validated build.
           #                     What the consuming workflows resolve.
-          #   :<tag>-<sha>      immutable, so a specific build stays addressable
-          #                     after :<tag> moves -- qualification evidence and
-          #                     bisects need to name one exact image.
+          #   :<tag>-<sha>      write-once, so a specific build stays addressable
+          #                     at one digest after :<tag> moves -- qualification
+          #                     evidence and bisects need to name one exact image.
+          #                     A rerun of the same commit republishes the moving
+          #                     :tag but never overwrites the build it validated
+          #                     first.
           #   :latest           only the manifest's default image claims it, so
           #                     two models cannot race to clobber it.
           "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:${TAG}"
-          "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
-          "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
+
+          # Whether the write-once :<tag>-<sha> already exists, asked of the
+          # registry API. `manifest inspect` cannot make this call: a missing
+          # tag and a failed lookup (rate limit, network blip) both exit
+          # nonzero, and mistaking the latter for a miss would overwrite the
+          # build already pinned at that coordinate. 404 is the only answer
+          # that means absent; anything but 200 or 404 fails the step, so an
+          # unconfirmed lookup never publishes.
+          REPO="${IMAGE_NAME#"${REGISTRY}/"}"
+          TOKEN="$(curl -sf --retry 3 \
+            --user "${REGISTRY_USERNAME}:${REGISTRY_TOKEN}" \
+            "https://${REGISTRY}/token?scope=repository:${REPO}:pull&service=${REGISTRY}" \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')" || {
+              echo "::error::could not obtain a ${REGISTRY} pull token to check ${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
+              exit 1
+            }
+          ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+          STATUS="$(curl -s -o /dev/null -w '%{http_code}' --retry 3 \
+            -H "Authorization: Bearer ${TOKEN}" -H "Accept: ${ACCEPT}" \
+            "https://${REGISTRY}/v2/${REPO}/manifests/${TAG}-${GITHUB_SHA}")" || STATUS=000
+          case "${STATUS}" in
+            200)
+              echo "### Kept \`${IMAGE_NAME}:${TAG}-${GITHUB_SHA}\` (rerun: keeping the first validated build)"
+              echo
+              ;;
+            404)
+              "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
+              "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
+              ;;
+            *)
+              echo "::error::${REGISTRY} answered ${STATUS} for \`${IMAGE_NAME}:${TAG}-${GITHUB_SHA}\`; without a confirmed miss the write-once tag is not republished"
+              exit 1
+              ;;
+          esac
+
           if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$PUBLISH_LATEST" = "true" ]; then
             "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:latest"
             "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:latest"
@@ -501,9 +549,14 @@ jobs:
     # MUST depend on every job that runs on the instance; otherwise the runner
     # could be deregistered while a build-test leg is still queued/running.
     needs: [gpu-start-runner, build-test]
-    # Always tear down the instance, even on failure/cancel, but skip when the
-    # runner was never started.
-    if: always() && needs.gpu-start-runner.result != 'skipped'
+    # Always tear down the instance, even on failure/cancel. A failed launch
+    # with no runner identifiers has nothing to stop; keep partial outputs
+    # visible as cleanup errors.
+    if: >-
+      always() &&
+      (needs.gpu-start-runner.result == 'success' ||
+       needs.gpu-start-runner.outputs.ec2-instance-id != '' ||
+       needs.gpu-start-runner.outputs.label != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -515,7 +568,7 @@ jobs:
       - name: Stop EC2 GPU runner
         uses: ./.github/actions/stop-ec2-runner
         with:
-          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
+          aws-region: ${{ needs.gpu-start-runner.outputs.ec2-instance-region }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
           label: ${{ needs.gpu-start-runner.outputs.label }}

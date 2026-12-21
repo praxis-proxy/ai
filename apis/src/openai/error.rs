@@ -3,7 +3,6 @@
 
 //! Shared OpenAI error envelope for Praxis-owned operation contracts.
 
-
 use serde::Serialize;
 use utoipa::{
     PartialSchema, ToSchema,
@@ -14,7 +13,7 @@ use utoipa::{
 };
 
 /// JSON error envelope returned by Conversations handlers and admission, and
-/// declared by the Files contract.
+/// declared by the Files and Vector Stores contracts.
 #[derive(Serialize)]
 pub(crate) struct ErrorResponse<'error> {
     /// Structured error information.
@@ -153,10 +152,10 @@ fn review_target_schema() -> RefOr<Schema> {
 impl<'error> ErrorResponse<'error> {
     /// Borrow error fields until serialization without copying request data.
     #[cfg_attr(
-        all(not(feature = "openai-conversations"), not(test)),
+        all(not(feature = "openai-conversations"), not(feature = "openai-files"), not(test)),
         expect(
             dead_code,
-            reason = "Files declares the envelope in its contract; local Files handlers construct it (#499-#501)"
+            reason = "only the Conversations and Files handlers construct the envelope"
         )
     )]
     pub(crate) const fn new(

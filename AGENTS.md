@@ -12,7 +12,8 @@ to the human contributor responsible for the change.
 - Rust stable 1.96+
 - Rust nightly (for `rustfmt`)
 - CMake 3.31+ (for Pingora build via praxis dep)
-- Docker 29.3.0+ or Podman (for container builds)
+- Docker 29.3.0+ or Podman (for container builds and RustFS S3 integration tests)
+- AWS CLI v2 (for `make test-integration` and `make test-s3-file-store-e2e`)
 - Optional Praxis core checkout at `../praxis` for testing local core
   changes through `make patch-praxis`
 
@@ -37,13 +38,13 @@ fields, or process data incrementally.
 ```console
 make setup-hooks    # install git pre-commit hook
 make build          # workspace build
-make test           # all tests
+make test           # workspace unit tests
 make fmt            # format with nightly rustfmt
 make lint           # clippy, fmt, dependency, docs, and example checks
 make doc            # rustdoc with -D warnings
 make audit          # cargo audit + cargo deny check
 make container      # build praxis-ai container image
-make container-fips # FIPS runtime image on UBI 9 (see docs/fips.md)
+make container-fips # FIPS runtime image on UBI 9 (see docs/operations/fips.md)
 ```
 
 Run a single test:
@@ -75,7 +76,7 @@ targets.
 server (praxis-ai-proxy)
   -> filters (praxis-ai-filters)
   -> apis (praxis-ai-apis)
-  -> praxis-filter (versioned Praxis core dependency)
+  -> praxis-filter (pinned Praxis Core dependency)
 ```
 
 - **server** (`praxis-ai-proxy`): binary entry point,
@@ -90,8 +91,8 @@ server (praxis-ai-proxy)
   inference routing, prompt enrichment, token usage
   header injection)
 
-**Dependencies on Praxis core** use the versioned crates in the root
-`Cargo.toml`: `praxis-filter` for `HttpFilter`, pipeline, and registry;
+**Dependencies on Praxis core** track core main in the root `Cargo.toml` and share a commit pinned
+in `Cargo.lock`: `praxis-filter` for `HttpFilter`, pipeline, and registry;
 `praxis-core` for config types; `praxis-protocol` for HTTP/TCP adapters;
 and `praxis-tls` for TLS. Use `make patch-praxis` only when testing a
 local sibling checkout at `../praxis`.
@@ -134,6 +135,37 @@ When a change starts in one protocol, identify the underlying operation and trac
 - Apply the shared behavior to every existing path whose contract requires it. Check that each path can use the implementation with its own feature flags. If a related path is outside the change, explain why in the PR.
 - Test the common behavior once at its owner, then test each affected protocol through its normal entry point. For web-search domain restrictions, verify which results reach the model through each adapter.
 
+## Lossy translation
+
+Reject requests with unsupported translation semantics by default. Add a
+named entry to the filter's `allow_lossy_features` configuration so an
+administrator can explicitly opt into the loss. Use
+`apis/src/lossy_translation.rs` for typed request-time opt-in checks.
+Document which semantics are lost and test default rejection and opt-in behavior.
+
+## Filter ordering and dependencies
+
+When implementing or reviewing behavior that spans filters, trace each
+supported pipeline from the input through the decision that depends on it.
+Use the documented filter contracts, example configurations, and hook
+implementations to establish which filter sees the input first, what it
+guarantees, and which later filters rely on that guarantee. Account for
+branches and operations where an earlier filter skips processing or hands
+the body to another filter.
+
+Give each check one owner per execution path. A downstream filter may rely
+on a required predecessor while its guarantee still holds. For example, if
+a request filter validates the body model and publishes it for routing,
+the router can consume that fact directly. A supported pipeline that
+selects a provider directly from the body needs an owner for the same
+check on that path.
+
+Make required ordering explicit in the filter contract. An example shows
+one supported order; establishing a new prerequisite for a filter that
+already supports standalone use is a compatibility change. Cover edge
+cases at the owning filter and verify the client-visible outcome through
+the supported pipeline.
+
 ## Conventions
 
 Follows the same conventions as
@@ -143,6 +175,24 @@ and [CONTRIBUTING.md] for contribution requirements.
 
 [development conventions]: https://github.com/praxis-proxy/conventions/blob/main/docs/conventions.md
 [CONTRIBUTING.md]: CONTRIBUTING.md
+
+## Documentation
+
+Write docs people read to the end: short, plain, and exact.
+
+- Name the page's reader and the task they finish with it. Keep only what
+  serves that task.
+- Every sentence carries a fact the reader acts on. Leave background the
+  reader already has, change history, restated summaries, and notes about
+  how the page was written to commit messages and PR descriptions.
+- Give each concept one owner page; elsewhere, write one sentence and link
+  to it. Generated filter pages (`cargo xtask generate-filter-docs`) own
+  filter config fields, so link to them instead of restating fields.
+- Keep commands, config blocks, and identifiers exact. Some doc blocks are
+  compared against fixtures by tests.
+- Edit a generated page or region through its generator's source.
+- When updating a page, remove what the change made stale or redundant, so
+  the page stays as short as the last edit left it.
 
 ## Git Workflow
 
@@ -163,6 +213,11 @@ New capabilities require:
 4. Functional integration test for the example config
 5. Generated example and filter documentation kept in sync
 
+When you add, rename, or remove a test lane, a `test-*` Make target, or a
+workflow under `.github/workflows/` that runs tests, update
+`docs/developing/testing.md` in the same PR so its lane tables keep matching
+the Makefile and workflow triggers.
+
 When changing anything under `apis/src/openai/`, always add or extend
 integration tests exercised through the OpenAI client where possible, in
 `tests/integration/sdk/openai/test_openai_conversations.py` or
@@ -172,6 +227,12 @@ When changing anything under `apis/src/anthropic/`, always add or extend
 integration tests exercised through the Anthropic client where possible, in
 `tests/integration/sdk/anthropic/` (e.g.
 `tests/integration/sdk/anthropic/test_anthropic_error_formatter.py`).
+
+When a change affects behavior, configuration, CLI flags, or filter
+contracts, update the documentation that describes the affected surface
+in the same PR. Check example configs in `examples/configs/`, generated
+filter docs, architecture docs in `docs/`, and the AGENTS.md conventions
+themselves. Do not leave documentation that contradicts the new behavior.
 
 ## Inference Fixture Maintenance
 
@@ -212,6 +273,10 @@ which existing filters were considered and why extending them is unsuitable.
 
 ## Key Patterns
 
+- **Protocol compliance**: Follow the specs Praxis speaks (SSE, MCP, OpenAI, Anthropic, etc.). Let upstream violations fail.
+  Do not add lenient parsing, synthetic terminators, or retries solely to accommodate a violation.
+  Fix or track gaps for permitted behavior, including SHOULD-level choices such as an MCP server keeping an SSE stream open after its response.
+  Decline review findings that only help a spec-violating upstream and cite the relevant spec section.
 - **Filter callouts**: use `FilteredSubrequestExecutor` for every outbound call made by a filter. It runs the configured outbound filter chain around the HTTP exchange, including credential injection and other outbound policies. `SubRequestClient::execute_url()` performs the HTTP exchange without running a configured filter pipeline.
 - **Callout targets**: an operator-configured target is a `cluster` name from top-level `clusters:`, so endpoints, TLS, client certificates, private-address policy, and `credential_injection` come from the cluster. URL fields are for request-derived and protocol-owned targets only. Existing operator URL fields (`server_url`, `endpoint`, `*_url`) are migration debt, not precedent. Classification and checklist: `docs/architecture/outbound-callouts.md`.
 - **Classify → route → branch**: classifier filters
@@ -247,6 +312,10 @@ which existing filters were considered and why extending them is unsuitable.
 - **Validate only proxy-needed fields**: let the
   backend handle parameter ranges, model
   availability, and role ordering.
+- **Actionable client errors**: Explain what the end user can change
+  in the request. When the remedy requires administrator access, tell
+  the user what behavior to ask their administrator to enable or change.
+  Keep configuration keys and exact flag settings in operator documentation.
 - **Log metadata, never content**: tracing fields
   carry sizes, counts, JSON types, IDs, and bounded
   classification fields (`type`, `code`). Request,

@@ -175,7 +175,7 @@
               "error": {
                 "type": "invalid_request_error",
                 "code": "invalid_request_error",
-                "message": "unsupported Responses tool type for Chat Completions translation: unknown",
+                "message": "unsupported Responses tool type for Chat Completions translation: unknown. Remove the unsupported entry from `tools` or use an endpoint that supports it.",
                 "param": null
               }
             }
