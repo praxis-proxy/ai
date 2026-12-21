@@ -28,6 +28,7 @@ pub(crate) mod connector;
 )]
 pub(crate) mod execute;
 pub(crate) mod fingerprint;
+pub(crate) mod forwarded_headers;
 #[cfg_attr(
     not(any(test, feature = "openai-mcp-tools")),
     expect(

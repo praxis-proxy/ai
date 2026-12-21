@@ -986,6 +986,71 @@ fn config_rejects_non_always_minimum_approval() {
 }
 
 #[tokio::test]
+async fn exhausted_budget_routes_forwarded_header_charge_through_the_loop_owner() {
+    // The round-zero capture re-charges the forwarded selection on every
+    // re-entry round, so a nearly spent budget can now fail at the header
+    // reservation mid-loop. The failure must reach the agentic owner as a
+    // recorded dispatch failure with the round's calls cleared — a bare
+    // Reject would bypass the DispatchFailure -> terminal SSE conversion on
+    // a committed stream.
+    let yaml: serde_yaml::Value = serde_yaml::from_str("forward_headers:\n  - x-tenant-id").unwrap();
+    let filter = McpConnectorFilter::from_config(&yaml).unwrap();
+    let mut req = make_request(http::Method::POST, "/v1/responses");
+    req.headers.insert(
+        http::header::HeaderName::from_static("x-tenant-id"),
+        http::HeaderValue::from_static("integration-tenant"),
+    );
+    let mut ctx = make_owned_filter_context(&req);
+    let mut tool_map = HashMap::new();
+    tool_map.insert(
+        ("weather".to_owned(), "get_weather".to_owned()),
+        json!({
+            "server_label": "weather",
+            "connector_id": "trusted-mcp",
+            "tool_definition": {"name": "get_weather"},
+            "require_approval": "never",
+        }),
+    );
+    // A budget drained to single-digit headroom: the forwarded-header
+    // reservation (name + value, times four, plus a fixed per-header cost)
+    // cannot fit.
+    let mut state = ResponsesState {
+        mcp_tool_map: tool_map,
+        simple_budget: SimpleBudget::new(65_536, 0),
+        ..ResponsesState::default()
+    };
+    let remaining = state.simple_budget.as_ref().unwrap().remaining_bytes().unwrap();
+    assert!(
+        state
+            .simple_budget
+            .as_mut()
+            .unwrap()
+            .reserve_additional_input(remaining - 8),
+        "draining the budget must succeed"
+    );
+    ctx.extensions.insert(state);
+
+    let mut body = Some(Bytes::from_static(br#"{"model":"gpt-4.1"}"#));
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+    assert!(
+        matches!(action, FilterAction::Continue),
+        "budget exhaustion must route through the loop owner, not Reject: {action:?}"
+    );
+    let state = ctx.extensions.get::<ResponsesState>().unwrap();
+    let failure = state
+        .dispatch_failure
+        .as_ref()
+        .expect("the dispatch failure is recorded for the agentic owner");
+    assert_eq!(failure.status, 502);
+    assert_eq!(failure.code, "server_error");
+    assert!(
+        state.tool_calls.is_empty() && state.approved_tool_calls.is_empty(),
+        "the owner sees a clean round with the terminal failure"
+    );
+}
+
+#[tokio::test]
 async fn on_request_body_publishes_configured_minimum_approval() {
     // The dispatcher publishes the operator floor onto typed request state during
     // the request phase so the agentic-loop owner reads it back when it partitions

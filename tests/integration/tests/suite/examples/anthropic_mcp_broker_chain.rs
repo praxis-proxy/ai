@@ -19,7 +19,8 @@ use std::{
 
 use praxis_test_utils::{
     McpMockConfig, McpMockServerGuard, McpToolFixture, StatefulCapturingBackend, example_config_path, free_port,
-    http_send, json_post, parse_body, parse_status, patch_yaml, start_mcp_mock_server_with_config, start_proxy,
+    http_send, json_post, json_post_with_header, parse_body, parse_status, patch_yaml,
+    start_mcp_mock_server_with_config, start_proxy,
 };
 use serde_json::{Value, json};
 
@@ -536,4 +537,162 @@ fn wait_for(condition: impl Fn() -> bool) {
         assert!(Instant::now() < deadline, "condition not met within five seconds");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+// -----------------------------------------------------------------------------
+// Per-caller identity across agent-loop rounds
+// -----------------------------------------------------------------------------
+
+/// Write a per-caller policy: an api-key identity resolved from the forwarded
+/// `x-user-dept-key` header, and a tool route admitting only `alice`. A request
+/// whose header view carries no credential fails closed at global
+/// authentication.
+fn write_caller_policy(dir: &std::path::Path) {
+    use std::fmt::Write as _;
+
+    use openssl::sha::sha256;
+
+    const KEY_PREFIX: &str = "dept-test-";
+    let mut keys = String::from("keys:\n");
+    for caller in ["alice", "bob"] {
+        keys.push_str("  - hash: sha256:");
+        for byte in sha256(format!("{KEY_PREFIX}{caller}").as_bytes()) {
+            let _infallible = write!(keys, "{byte:02x}");
+        }
+        let _infallible = writeln!(keys, "\n    user: {caller}");
+    }
+    let keys_path = dir.join("keys.yaml");
+    std::fs::write(&keys_path, keys).expect("write keys.yaml");
+    let policy = format!(
+        r#"plugins:
+  - name: dept-keys
+    kind: identity/api-key
+    hooks: [identity.resolve]
+    on_error: fail
+    config:
+      credential:
+        kind: header
+        name: x-user-dept-key
+      prefix: "Bearer {KEY_PREFIX}"
+      provider:
+        kind: file
+        path: "{keys_path}"
+        index: sha256
+      record_map:
+        subject:
+          id: user
+global:
+  authentication: [dept-keys]
+  authorization:
+    pre_invocation:
+      - "require(authenticated)"
+routes:
+  - tool: weather_get_weather
+    authorization:
+      pre_invocation:
+        - "require(subject.id == 'alice')"
+"#,
+        keys_path = keys_path.display(),
+    );
+    std::fs::write(dir.join("policy.yaml"), policy).expect("write policy.yaml");
+}
+
+/// [`example_config`] with the connector forwarding the per-user credential and
+/// the per-caller policy document in its place.
+fn caller_identity_config(
+    model_port: u16,
+    weather: &McpMockServerGuard,
+    dir: &std::path::Path,
+) -> praxis_core::config::Config {
+    example_config_with(model_port, weather, |yaml| {
+        let policy = dir.join("policy.yaml").to_string_lossy().into_owned();
+        yaml.replacen(POLICY, &policy, 1).replacen(
+            "              - filter: anthropic_mcp_connector\n                connectors:\n",
+            "              - filter: anthropic_mcp_connector\n                forward_headers:\n                  \
+                 - x-user-dept-key\n                connectors:\n",
+            1,
+        )
+    })
+}
+
+/// Per-caller allow and deny on a hosted MCP call in a re-entry round (#2393).
+///
+/// The model emits the tool call in round one; `anthropic_mcp_connector`
+/// dispatches `tools/call` on the iterative request router's re-entry round,
+/// whose request begins with empty headers. The connector captures its
+/// `forward_headers` selection on the initial round and re-sends it on every
+/// later round, so the outbound-chain `policy` resolves each caller on the
+/// re-entry call: the allowed caller's call executes on the server and the
+/// denied caller's never reaches it.
+#[test]
+fn policy_decides_per_caller_on_the_reentry_round() {
+    let model = StatefulCapturingBackend::new(vec![
+        (200, tool_round("msg_1", &[("toolu_1", ALLOWED_TOOL)])),
+        (200, answer_round("msg_2")),
+        (200, tool_round("msg_3", &[("toolu_2", ALLOWED_TOOL)])),
+        (200, answer_round("msg_4")),
+    ])
+    .start_with_shutdown();
+    let weather = start_weather_server();
+    let dir = tempfile::tempdir().expect("policy tempdir");
+    write_caller_policy(dir.path());
+    let proxy = start_proxy(&caller_identity_config(model.port(), &weather, dir.path()));
+
+    // The allowed caller: the captured credential reaches the re-entry
+    // dispatch, the outbound-chain policy admits the subject, and the server
+    // executes the call.
+    let alice = json_post_with_header(
+        "/v1/messages",
+        &request_body(false, &toolset()),
+        "x-user-dept-key: Bearer dept-test-alice",
+    );
+    let raw = http_send(proxy.addr(), &alice);
+    assert_eq!(parse_status(&raw), 200, "the allowed caller's request succeeds: {raw}");
+    let response: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    let results: Vec<&Value> = response["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|block| block["type"] == "mcp_tool_result")
+        .collect();
+    assert_eq!(results.len(), 1, "one dispatched call: {response:#}");
+    assert_eq!(results[0]["is_error"], false, "the allowed call succeeds: {response:#}");
+    assert_eq!(weather.tool_call_count("get_weather"), 1);
+
+    // The denied caller: authenticated, so discovery succeeds, but the
+    // re-entry call is denied by the per-caller rule and never reaches the
+    // server.
+    let bob = json_post_with_header(
+        "/v1/messages",
+        &request_body(false, &toolset()),
+        "x-user-dept-key: Bearer dept-test-bob",
+    );
+    let raw = http_send(proxy.addr(), &bob);
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "a denied tool is a tool error, not a request error: {raw}"
+    );
+    let response: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    let results: Vec<&Value> = response["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|block| block["type"] == "mcp_tool_result")
+        .collect();
+    assert_eq!(results.len(), 1, "one dispatched call: {response:#}");
+    assert_eq!(
+        results[0]["is_error"], true,
+        "the denied call is a tool error: {response:#}"
+    );
+    assert_eq!(
+        weather.tool_call_count("get_weather"),
+        1,
+        "the denied re-entry call never reaches the server"
+    );
+    assert_eq!(
+        model.requests().len(),
+        4,
+        "each caller's loop runs one dispatch round and one final round"
+    );
 }

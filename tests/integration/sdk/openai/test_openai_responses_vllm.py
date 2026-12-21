@@ -22,6 +22,7 @@ Usage:
 """
 
 import base64
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 import io
 from itertools import islice
@@ -9283,6 +9284,163 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, weather_serv
         assert len(results) == 1
         assert results[0]["call_id"] == "call_mcp_invalid_1"
         assert "72F and sunny in Paris" in results[0]["output"]
+
+
+
+
+def _write_caller_policy(dir: Path) -> Path:
+    """Write a per-caller api-key policy: identity from the forwarded
+    ``x-user-dept-key`` header, one tool route admitting only ``alice``."""
+    keys = "keys:\n" + "".join(
+        f'  - hash: sha256:{hashlib.sha256(f"dept-test-{caller}".encode()).hexdigest()}\n'
+        f"    user: {caller}\n"
+        for caller in ("alice", "bob")
+    )
+    (dir / "keys.yaml").write_text(keys)
+    (dir / "policy.yaml").write_text(
+        f"""plugins:
+  - name: dept-keys
+    kind: identity/api-key
+    hooks: [identity.resolve]
+    on_error: fail
+    config:
+      credential:
+        kind: header
+        name: x-user-dept-key
+      prefix: "Bearer dept-test-"
+      provider:
+        kind: file
+        path: "{dir / "keys.yaml"}"
+        index: sha256
+      record_map:
+        subject:
+          id: user
+global:
+  authentication: [dept-keys]
+  authorization:
+    pre_invocation:
+      - "require(authenticated)"
+routes:
+  - tool: weather_get_weather
+    authorization:
+      pre_invocation:
+        - "require(subject.id == 'alice')"
+"""
+    )
+    return dir / "policy.yaml"
+
+
+def test_mcp_connector_carries_caller_identity_into_round_two(
+    tmp_path, nemo_guardrails_server, weather_server
+):
+    """Per-caller allow and deny on the re-entry round's ``tools/call`` (#2393).
+
+    The scripted model emits the tool call in round one; the connector
+    dispatches ``tools/call`` on the IRR re-entry round, whose request begins
+    with empty headers. The connector captures its ``forward_headers``
+    selection on the initial round and re-sends it on every later round, so the
+    outbound-chain ``policy`` resolves the SDK client's per-user credential on
+    the re-entry call: the allowed caller's call reaches the server and the
+    denied caller's never does.
+    """
+    weather_server.clear()
+
+    class RoundTwoModel(McpStructuredResultBackendHandler):
+        """Scripts one ``get_weather`` call, then a final message.
+
+        The broker also discovers the clock server, so the model request
+        carries more than one function tool; the base handler's single-tool
+        unpack does not apply.
+        """
+
+        @staticmethod
+        def _encoded_tool(request_body: dict) -> str:
+            return next(tool["name"] for tool in request_body["tools"] if tool["name"].endswith("get_weather"))
+
+    model_port = _free_port()
+    model = HTTPServer(("127.0.0.1", model_port), RoundTwoModel)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    policy_dir = tmp_path / "policy"
+    policy_dir.mkdir()
+    policy_path = _write_caller_policy(policy_dir)
+    port = _free_port()
+    config = Path(_write_full_flow_config(
+        port,
+        str(tmp_path / "responses.db"),
+        backend_endpoint=f"127.0.0.1:{model_port}",
+        mcp_endpoint=weather_server.url,
+        nemo_port=nemo_guardrails_server,
+    ))
+    try:
+        yaml = config.read_text()
+        policy_anchor = "config_path: examples/configs/openai/responses/full-flow-agentic.ppe.yaml"
+        assert yaml.count(policy_anchor) == 1, yaml
+        yaml = yaml.replace(policy_anchor, f"config_path: {policy_path}")
+        forward_anchor = (
+            "                require_connector: true\n"
+            "                forward_headers:\n"
+            "                  - x-tenant-id\n"
+            "                  - x-user-id\n"
+        )
+        assert yaml.count(forward_anchor) == 1, yaml
+        yaml = yaml.replace(
+            forward_anchor, forward_anchor + "                  - x-user-dept-key\n"
+        )
+        config.write_text(yaml)
+        log_path = tmp_path / "praxis.log"
+        with log_path.open("w") as log, subprocess.Popen(
+            [_find_binary(), "-c", str(config)], stdout=log, stderr=subprocess.STDOUT,
+        ) as proc:
+            try:
+                _wait_for_proxy(port, proc, str(log_path))
+                tool = {
+                    "type": "mcp",
+                    "server_label": "weather",
+                    "connector_id": "trusted-mcp",
+                    "allowed_tools": ["weather_get_weather"],
+                    "require_approval": "never",
+                }
+                trusted = {**TRUSTED_OWNER_HEADERS, **TRUSTED_MCP_HEADERS}
+
+                # The allowed caller: the round-two tools/call carries the
+                # captured credential, the policy admits the subject, and the
+                # server executes the call.
+                with _make_openai_client(
+                    port, default_headers={**trusted, "x-user-dept-key": "Bearer dept-test-alice"},
+                ) as client:
+                    response = client.responses.create(
+                        model=VLLM_MODEL, input="What is the weather in Paris?",
+                        tools=[tool], store=False,
+                    )
+                assert response.status == "completed"
+                assert response.output_text == "done"
+                assert weather_server.tool_call_count() == 1
+
+                # The denied caller: authenticated, so discovery succeeds, but
+                # the round-two call is denied by the per-caller rule and never
+                # reaches the server.
+                with _make_openai_client(
+                    port, default_headers={**trusted, "x-user-dept-key": "Bearer dept-test-bob"},
+                ) as client:
+                    response = client.responses.create(
+                        model=VLLM_MODEL, input="What is the weather in Paris?",
+                        tools=[tool], store=False,
+                    )
+                assert response.status == "completed"
+                calls = [item for item in response.output if item.type == "mcp_call"]
+                assert len(calls) == 1, response.output
+                assert calls[0].error is not None, calls[0]
+                assert weather_server.tool_call_count() == 1
+            finally:
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+    finally:
+        config.unlink()
+        model.shutdown()
 
 
 @pytest.fixture(scope="session")
