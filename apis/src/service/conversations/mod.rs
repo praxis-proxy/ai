@@ -107,6 +107,7 @@ fn normalize_item(item: Value, generate_item_id: &mut impl FnMut() -> String) ->
     map.insert("id".to_owned(), Value::String(item_id.clone()));
     normalize_message_item(&mut map)?;
     strip_known_nullable_nulls(&mut map);
+    normalize_optional_resource_fields(&mut map);
     normalize_legacy_mcp_error(&mut map);
     default_item_status(&mut map);
     if matches!(
@@ -122,13 +123,71 @@ fn normalize_item(item: Value, generate_item_id: &mut impl FnMut() -> String) ->
     Ok((item_id, item))
 }
 
-/// Input permits null optional fields, but output permits only absent or string values.
+/// Remove nullable input values that their output contracts represent by omission.
 fn strip_known_nullable_nulls(map: &mut Map<String, Value>) {
-    if map.get("type").and_then(Value::as_str) == Some("function_call_output") {
-        for key in ["call_id", "name", "namespace"] {
-            if map.get(key).is_some_and(Value::is_null) {
-                map.remove(key);
+    match map.get("type").and_then(Value::as_str) {
+        Some("function_call_output") => {
+            for key in ["call_id", "name", "namespace"] {
+                if map.get(key).is_some_and(Value::is_null) {
+                    map.remove(key);
+                }
             }
+        },
+        // The input contract accepts null, while the returned resource accepts
+        // only an array when this optional field is present.
+        Some("computer_call_output") if map.get("acknowledged_safety_checks").is_some_and(Value::is_null) => {
+            map.remove("acknowledged_safety_checks");
+        },
+        _ => {},
+    }
+}
+
+/// Supply resource fields that the input contract makes optional.
+///
+/// Input and resource schemas intentionally differ for several fields. Keep
+/// these defaults at the shared storage boundary so create and append return
+/// the same normalized item, while output validation remains strict.
+fn normalize_optional_resource_fields(map: &mut Map<String, Value>) {
+    match map.get("type").and_then(Value::as_str) {
+        Some("function_call_output") => normalize_function_output_images(map),
+        // The shell execution environment is optional on input and nullable on
+        // output, but required by the returned resource schema.
+        Some("shell_call") => {
+            map.entry("environment".to_owned()).or_insert(Value::Null);
+            if let Some(action) = map.get_mut("action").and_then(Value::as_object_mut) {
+                // These limits are optional on input but required (and nullable) on output.
+                for key in ["timeout_ms", "max_output_length"] {
+                    action.entry(key.to_owned()).or_insert(Value::Null);
+                }
+            }
+        },
+        // These values are optional on input but required by their resource
+        // schemas. Tool search without an explicit execution mode is the
+        // server-executed form.
+        Some("shell_call_output") => {
+            map.entry("max_output_length".to_owned()).or_insert(Value::Null);
+        },
+        Some("tool_search_call" | "tool_search_output") => {
+            map.entry("execution".to_owned())
+                .or_insert_with(|| Value::String("server".to_owned()));
+        },
+        _ => {},
+    }
+}
+
+/// Default optional image detail in function tool output content to `auto`.
+fn normalize_function_output_images(map: &mut Map<String, Value>) {
+    let Some(Value::Array(contents)) = map.get_mut("output") else {
+        return;
+    };
+    for content in contents {
+        let Some(content) = content.as_object_mut() else {
+            continue;
+        };
+        if content.get("type").and_then(Value::as_str) == Some("input_image")
+            && (content.get("detail").is_none() || content.get("detail").is_some_and(Value::is_null))
+        {
+            content.insert("detail".to_owned(), Value::String("auto".to_owned()));
         }
     }
 }

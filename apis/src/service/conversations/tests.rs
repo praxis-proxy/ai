@@ -158,6 +158,80 @@ fn function_output_nullable_call_id_normalizes_and_validates() {
 }
 
 #[test]
+fn optional_conversation_item_fields_normalize_to_resource_defaults() {
+    let inputs = [
+        json!({
+            "type": "shell_call", "call_id": "shell_1",
+            "action": {"commands": ["echo hello"]}
+        }),
+        json!({
+            "type": "shell_call_output", "call_id": "shell_1", "output": []
+        }),
+        json!({"type": "tool_search_call", "arguments": {}}),
+        json!({"type": "tool_search_output", "tools": []}),
+        json!({
+            "type": "computer_call_output", "call_id": "computer_1",
+            "output": {"type": "computer_screenshot"}
+        }),
+        json!({
+            "type": "computer_call_output", "call_id": "computer_2",
+            "output": {"type": "computer_screenshot"},
+            "acknowledged_safety_checks": null
+        }),
+    ];
+
+    for input in inputs {
+        crate::openai::conversations::item_schema::validate_input_item(&input)
+            .expect("fixture must satisfy the input item contract");
+        let (_, output) = normalize_item(input, &mut counter()).unwrap();
+        validate_output_item(&output).expect("normalized item must satisfy the resource contract");
+        assert_eq!(output["status"], "completed");
+        match output["type"].as_str().unwrap() {
+            "shell_call" => {
+                assert_eq!(output["environment"], Value::Null);
+                assert_eq!(output["action"]["timeout_ms"], Value::Null);
+                assert_eq!(output["action"]["max_output_length"], Value::Null);
+            },
+            "shell_call_output" => assert_eq!(output["max_output_length"], Value::Null),
+            "tool_search_call" | "tool_search_output" => {
+                assert_eq!(output["execution"], "server");
+            },
+            "computer_call_output" => {
+                assert!(output.get("acknowledged_safety_checks").is_none());
+            },
+            item_type => panic!("unexpected fixture type: {item_type}"),
+        }
+    }
+}
+
+#[test]
+fn function_output_image_detail_defaults_to_auto_and_preserves_explicit_detail() {
+    for (image, expected_detail) in [
+        (
+            json!({"type": "input_image", "image_url": "https://example.com/a.png"}),
+            "auto",
+        ),
+        (
+            json!({"type": "input_image", "image_url": "https://example.com/a.png", "detail": null}),
+            "auto",
+        ),
+        (
+            json!({"type": "input_image", "image_url": "https://example.com/a.png", "detail": "low"}),
+            "low",
+        ),
+    ] {
+        let input = json!({
+            "type": "function_call_output", "call_id": "call_1", "output": [image]
+        });
+        crate::openai::conversations::item_schema::validate_input_item(&input)
+            .expect("fixture must satisfy the input item contract");
+        let (_, output) = normalize_item(input, &mut counter()).unwrap();
+        assert_eq!(output["output"][0]["detail"], expected_detail);
+        validate_output_item(&output).expect("normalized item must satisfy the resource contract");
+    }
+}
+
+#[test]
 fn legacy_mcp_error_normalizes_before_append_back_validation() {
     for error in [
         json!("legacy tool failure"),
