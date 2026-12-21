@@ -170,9 +170,11 @@ jobs at a time, or one per discovering server if the configuration has more
 than 128. At capacity, a request can still join a running job. A new discovery
 reports `discovery_capacity` and can be retried on the next request.
 
-Each request stops waiting at its own deadline. Discovery can finish after its
-waiters leave. When a discovery handshake fails, the broker reports the
-failure while it terminates the abandoned backend session in the background.
+Each request stops waiting at its own deadline. Discovery through outbound
+filters uses that deadline for backend exchanges. Shared discovery can run for
+`discovery.timeout_ms` even after its waiters leave. When a discovery handshake
+fails, the broker reports the failure while it terminates the abandoned backend
+session in the background.
 Reacting to `notifications/tools/list_changed` and dropping tools of unhealthy
 servers are tracked in #2191.
 

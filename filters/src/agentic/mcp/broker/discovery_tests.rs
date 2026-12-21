@@ -51,6 +51,7 @@ struct PageRequest {
     cursor: Option<String>,
     /// Backend session id, or `stateless:<version>`.
     scope: String,
+    deadline: Instant,
 }
 
 /// Backend answering the handshake and serving scripted listings.
@@ -220,6 +221,7 @@ impl McpToolPages for ScriptedBackend {
             authorization: authorization(callout),
             cursor: cursor.clone(),
             scope,
+            deadline: callout.deadline,
         });
         self.page_requested.notify_one();
         if let Some(gate) = &self.page_gate {
@@ -604,6 +606,41 @@ async fn a_waiter_stops_at_its_own_deadline() {
     let (action, ..) = send(&filter, &req, &body).await;
     assert_eq!(list_names(&action), ["weather_radar"]);
     assert_eq!(backend.page_requests("weather-mcp").len(), 1);
+}
+
+#[tokio::test]
+async fn request_specific_discovery_keeps_the_callout_deadline() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve("weather-mcp", &["radar"]);
+    let filter = stateless_broker(&backend, STATELESS_YAML);
+    let req = stateless_request("tools/list", None);
+    let ctx = crate::test_utils::make_filter_context(&req);
+    let discovery = filter.discovery.as_ref().unwrap();
+    let settings = discovery.stateless_transport().unwrap();
+    let callout = request_callout(
+        &ctx,
+        settings.fallback_client,
+        settings.forward_headers,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let deadline = callout.deadline;
+    let mut listings = discovery.cached(None);
+    discovery
+        .discover(
+            BrokerView {
+                servers: &filter.servers,
+                static_tools: &filter.static_tools,
+            },
+            RunScope::Stateless { version: "2026-07-28" },
+            callout,
+            &mut listings,
+        )
+        .await;
+
+    let pages = backend.page_requests("weather-mcp");
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].deadline, deadline);
 }
 
 #[tokio::test]

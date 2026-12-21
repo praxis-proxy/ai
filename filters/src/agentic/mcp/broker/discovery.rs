@@ -18,7 +18,8 @@
 //! A listing older than `max_age` is rediscovered before it is used again,
 //! by `tools/list` and by a `tools/call` naming one of its tools. Concurrent
 //! requests that can reuse a listing share a background discovery.
-//! Each request waits only until its own deadline. A transient failure keeps
+//! Each request waits only until its own deadline, and a request-specific job
+//! uses that deadline too. A transient failure keeps
 //! serving the caller's previous listing for at most [`STALE_GRACE`] more;
 //! a backend `401` or `403` drops it at once. Each failed discovery is logged
 //! and counted once. The cache bounds both entry count and serialized bytes
@@ -1272,10 +1273,12 @@ impl Discovery {
             },
         };
         let wait_deadline = callout.deadline;
-        let now = Instant::now();
-        callout.deadline = now.checked_add(self.timeout).unwrap_or(now);
+        if listings.caller.is_some() {
+            let now = Instant::now();
+            callout.deadline = now.checked_add(self.timeout).unwrap_or(now);
+        }
         // Move the credential headers already copied from the request. The
-        // background jobs share this owned callout and can outlive the request.
+        // background jobs share this owned callout.
         let run = Arc::new(DiscoveryRun { callout, scope });
         let mut waiting = Vec::new();
         let mut at_capacity = Vec::new();
