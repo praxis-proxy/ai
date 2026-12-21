@@ -51,7 +51,9 @@ use super::complexity_policy::{
 /// `chat-text-v1` retains ordered text messages (system, developer, user,
 /// assistant), with `role: content` separated by blank lines. A single user
 /// message is bare trimmed text, matching the upstream adapter's model input.
-/// Messages support only role/content fields; other message fields decline input.
+/// Messages support role/content and an optional string `name`, ignored only for
+/// classification text. Original forwarded messages retain their names. Other
+/// message fields decline input.
 /// Text content arrays are joined with newlines. Top-level `tools` or `functions`
 /// fields (even empty), multimodal content,
 /// empty input, more than 16 KiB of serialized text, and tokens beyond the
@@ -60,7 +62,8 @@ use super::complexity_policy::{
 /// is silently truncated. History support is serialization, not a model-quality
 /// guarantee. `delta` deliberately abstains through the native library.
 ///
-/// Limits must be positive and workers cannot exceed total admission. The finite
+/// Limits must be positive; workers cannot exceed total admission, and admission
+/// cannot exceed `tokio::sync::Semaphore::MAX_PERMITS`. The finite
 /// classifier cutoff includes extraction and queue wait and honors an earlier
 /// trusted request deadline. Cancellation drops the native receiver: queued
 /// canceled/expired jobs never start; running inference finishes in the background
@@ -70,6 +73,8 @@ use super::complexity_policy::{
 /// and reuses the runtime owned by existing pipelines. Conflicting artifact,
 /// worker or admission settings require a restart while that runtime is owned.
 /// Rejected candidates release their ownership; the previous pipeline keeps serving.
+/// Re-enablement is refused while an old native service is draining, preventing a
+/// second admission pool before already-running inference completes.
 /// This feature does not establish a supported target image or FIPS profile.
 ///
 /// # YAML configuration
@@ -134,8 +139,14 @@ impl SemanticClassifierFilter {
     pub fn from_config(value: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
         let cfg: Config = parse_filter_config("semantic_classifier", value)?;
         let timeout = Duration::from_millis(cfg.timeout_ms.get());
-        if cfg.workers > cfg.queue_bound || Instant::now().checked_add(timeout).is_none() {
+        if cfg.workers > cfg.queue_bound
+            || cfg.queue_bound.get() > tokio::sync::Semaphore::MAX_PERMITS
+            || Instant::now().checked_add(timeout).is_none()
+        {
             return Err("semantic_classifier: invalid worker/admission limits or deadline".into());
+        }
+        if cfg.expected_digest != resident::QUALIFIED_DIGEST {
+            return Err("semantic_classifier: unqualified ModelCar digest".into());
         }
         let resident = Resident::get(&cfg)?;
         Ok(Box::new(Self {

@@ -23,7 +23,10 @@ before body pre-read. Classifier failures never select a fallback implicitly.
 Pipelines and in-flight requests own the resident runtime. Compatible reloads
 reuse it; a rejected first-enable candidate releases its ownership. After the
 last owner drops, the executor closes and running forwards finish before their
-resources are released. Restart to change an actively owned model or worker settings.
+resources are released. Re-enablement while an old native service is draining
+rejects the candidate; retry after its forwards finish. This prevents a second
+worker/admission pool overlapping old running work. Restart to change actively
+owned worker settings.
 See the [filter reference](../filters/routing/semantic_classifier.md) for
 configuration and the supported `chat-text-v1` input profile.
 
@@ -64,3 +67,29 @@ source, lockfile, binary, model digest, cutoff, cache state and offered load.
 Keep the original 50 ms spike results, higher-load failures, dependency audit,
 server-free library split, target-image/FIPS qualification, and any unmeasured
 gRPC comparison visible. Passing this experiment does not close those gates.
+
+## Qualified artifact identity
+
+This first implementation accepts only the artifact below. `expected_digest`
+is a verification pin, not permission to load arbitrary replacement weights or
+tokenizers. Changing it to an unqualified content digest fails construction even
+if the replacement is loadable. A new artifact needs an explicitly qualified
+identity mapping and compatible policy pins; changing configuration alone is
+insufficient. The upstream definition reports fixed revision strings, so those
+strings alone cannot establish the identity of arbitrary mounted bytes.
+
+| Identity | Qualified value |
+|---|---|
+| ModelCar digest | `blake3:d6a7f9582d3af81a88673f53c9512427c6d13c35f9fc93ec574840d4841cf995` |
+| Classifier | `complexity` |
+| Model and tokenizer revision | `c5f55ef419d268ba843c544dc00988d1e9878044` |
+| Taxonomy revision | `scr-default-anchors-v1` |
+| Score semantics | `llmd-anchor-cosine-f32-v1` |
+
+Enable the normal metrics endpoint and send a qualification request before
+checking `praxis_ai_classifier_model_info`. It is set to 1 when the producer
+handles a request, and to 0 when the last resident pipeline/request owner drops.
+Labels are `artifact_digest`, `model_revision`, `tokenizer_revision`, and
+`taxonomy_revision`; the single qualified tuple bounds the series count. This
+is not a readiness probe: old native work can still be draining after the metric
+becomes 0. Use deployment readiness and correlated request evidence as well.

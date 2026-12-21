@@ -31,7 +31,8 @@ use praxis_test_utils::{
 fn embedded_classifier_example_covers_policy_failure_bypass_and_streaming() {
     let dir = std::env::var("EMBEDDED_CLASSIFIER_MODEL_DIR").expect("pinned model fixture");
     let sse = "data: {\"delta\":\"ok\"}\n\ndata: [DONE]\n\n";
-    let small = StatefulCapturingBackend::new(vec![(200, "small".into()), (200, sse.into())]).start_with_shutdown();
+    let small = StatefulCapturingBackend::new(vec![(200, "small".into()), (200, sse.into()), (200, "small".into())])
+        .start_with_shutdown();
     let reasoning = StatefulCapturingBackend::new(vec![(200, "reasoning".into()); 4]).start_with_shutdown();
     let forbidden = StatefulCapturingBackend::new(vec![(200, "forbidden".into()); 4]).start_with_shutdown();
     let config = super::load_example_config(
@@ -84,16 +85,22 @@ fn embedded_classifier_example_covers_policy_failure_bypass_and_streaming() {
         )
         .unwrap();
     let proxy = start_proxy_with_registry(&config, &registry);
-    for (text, expected, model) in [
-        ("What is the capital of France?", "small", "small-model"),
+    for (text, expected, model, name) in [
+        ("What is the capital of France?", "small", "small-model", None),
         (
             "Prove by mathematical induction that the sum of the first n odd positive integers equals n squared.",
             "reasoning",
             "reasoning-model",
+            None,
         ),
-        ("What is the capital of France?", sse, "small-model"),
+        ("What is the capital of France?", sse, "small-model", None),
+        ("What is the capital of France?", "small", "small-model", Some("Alice")),
     ] {
-        let body=serde_json::json!({"model":"untrusted-hint","messages":[{"role":"user","content":text}],"extra":{"preserve":true},"stream":expected.starts_with("data:")}).to_string();
+        let mut input = serde_json::json!({"model":"untrusted-hint","messages":[{"role":"user","content":text}],"extra":{"preserve":true},"stream":expected.starts_with("data:")});
+        if let Some(name) = name {
+            input["messages"][0]["name"] = name.into();
+        }
+        let body = input.to_string();
         let request = format!(
             "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -108,7 +115,7 @@ fn embedded_classifier_example_covers_policy_failure_bypass_and_streaming() {
     }
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        3,
+        4,
         "positive control: real native filter invoked"
     );
     // This stays under the byte cap, but exceeds the pinned 256-token limit.
@@ -120,13 +127,18 @@ fn embedded_classifier_example_covers_policy_failure_bypass_and_streaming() {
     assert_eq!(parse_status(&raw), 503, "{raw}");
     let error: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
     assert_eq!(error["error"]["code"], "abstain");
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
     assert_eq!(declines.load(Ordering::SeqCst), 1, "real producer published InputLimit");
     assert_zero_call_bypass(&registry, &calls);
+    let named: serde_json::Value = serde_json::from_str(&small.requests()[2].body).unwrap();
+    assert_eq!(
+        named["messages"][0]["name"], "Alice",
+        "forwarded message identity must be preserved"
+    );
     assert!(forbidden.requests().is_empty());
     for backend in [&small, &reasoning] {
         let requests = backend.requests();
-        assert_eq!(requests.len(), if backend.port() == small.port() { 2 } else { 1 });
+        assert_eq!(requests.len(), if backend.port() == small.port() { 3 } else { 1 });
         let body: serde_json::Value = serde_json::from_str(&requests.first().unwrap().body).unwrap();
         assert_eq!(body["extra"], serde_json::json!({"preserve":true}));
         assert_ne!(body["model"], "untrusted-hint");

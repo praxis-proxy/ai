@@ -44,10 +44,14 @@ pub(super) fn extract(raw: &[u8]) -> Result<String, NotAttemptedReason> {
 
 /// Append one supported message, bounding allocation before every append.
 fn append_message(output: &mut String, message: &Value, bare: bool) -> Result<(), NotAttemptedReason> {
-    if message
-        .as_object()
-        .is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(), "role" | "content")))
-    {
+    if message.as_object().is_none_or(|object| {
+        object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "role" | "content" | "name"))
+    }) {
+        return Err(NotAttemptedReason::UnsupportedInput);
+    }
+    if message.get("name").is_some_and(|name| !name.is_string()) {
         return Err(NotAttemptedReason::UnsupportedInput);
     }
     let role = message

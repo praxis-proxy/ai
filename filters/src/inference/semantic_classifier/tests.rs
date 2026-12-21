@@ -196,6 +196,20 @@ fn completeness_is_explicit_and_delta_is_not_full() {
 }
 
 
+/// Retain nested `ModelCar` files when constructing a loadable replacement.
+fn copy_artifact(source: &std::path::Path, target: &std::path::Path) {
+    std::fs::create_dir_all(target).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let destination = target.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_artifact(&entry.path(), &destination);
+        } else {
+            std::fs::copy(entry.path(), destination).unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -208,7 +222,7 @@ async fn real_model_filter_and_reload() {
     let cfg:serde_yaml::Value=serde_yaml::from_str(&format!("model_dir: {dir}\nexpected_digest: blake3:d6a7f9582d3af81a88673f53c9512427c6d13c35f9fc93ec574840d4841cf995\nworkers: 4\nqueue_bound: 4\ntimeout_ms: 500\ncontext_completeness: full")).unwrap();
     {
         let candidate = SemanticClassifierFilter::from_config(&cfg).unwrap();
-        let owner = resident::RESIDENT.lock().unwrap().clone();
+        let owner = std::sync::Weak::clone(&resident::RESIDENT.lock().unwrap().0);
         drop(candidate);
         assert!(
             owner.upgrade().is_none(),
@@ -216,11 +230,58 @@ async fn real_model_filter_and_reload() {
         );
         let mut corrected = cfg.clone();
         corrected["workers"] = 3.into();
-        assert!(
-            SemanticClassifierFilter::from_config(&corrected).is_ok(),
-            "corrected candidate can change settings before activation"
-        );
+        let cutoff = Instant::now() + Duration::from_secs(5);
+        loop {
+            match SemanticClassifierFilter::from_config(&corrected) {
+                Ok(candidate) => {
+                    drop(candidate);
+                    break;
+                },
+                Err(error) if error.to_string().contains("draining") && Instant::now() < cutoff => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                },
+                Err(error) => panic!("corrected candidate failed: {error}"),
+            }
+        }
+        while resident::RESIDENT.lock().unwrap().1.upgrade().is_some() {
+            assert!(Instant::now() < cutoff, "candidate workers must shut down");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
+    let replacement = tempfile::tempdir().unwrap();
+    copy_artifact(std::path::Path::new(&dir), replacement.path());
+    let tokenizer_path = replacement.path().join("tokenizer.json");
+    let mut tokenizer: serde_json::Value = serde_json::from_slice(&std::fs::read(&tokenizer_path).unwrap()).unwrap();
+    let france = tokenizer["model"]["vocab"]["france"].clone();
+    let induction = tokenizer["model"]["vocab"]["induction"].clone();
+    assert!(france.is_number() && induction.is_number());
+    tokenizer["model"]["vocab"]["france"] = induction;
+    tokenizer["model"]["vocab"]["induction"] = france;
+    std::fs::write(tokenizer_path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+    let digest = llm_d_sc::runtime::modelcar_digest(
+        replacement.path(),
+        llm_d_sc::runtime::modelcar_required_files(replacement.path()),
+    )
+    .unwrap();
+    assert_ne!(digest, resident::QUALIFIED_DIGEST);
+    assert!(
+        llm_d_sc::classify::CandleClassifier::from_modelcar_with(
+            replacement.path(),
+            llm_d_sc::taxonomy::ClassifierDefinition::resolve("complexity").unwrap()
+        )
+        .is_ok()
+    );
+    let mut changed = cfg.clone();
+    changed["model_dir"] = replacement.path().to_str().unwrap().into();
+    changed["expected_digest"] = digest.into();
+    let error = SemanticClassifierFilter::from_config(&changed)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("unqualified ModelCar"),
+        "replacement cannot claim the old policy pins: {error}"
+    );
     let filter = SemanticClassifierFilter::from_config(&cfg).unwrap();
     let factual = "What is the capital of France?";
     let induction =
@@ -290,6 +351,40 @@ async fn real_model_filter_and_reload() {
         assert!(SemanticClassifierFilter::from_config(&invalid).is_err());
         assert!(SemanticClassifierFilter::from_config(&cfg).is_ok());
     }
+    let resident_cfg: Config = serde_yaml::from_value(cfg.clone()).unwrap();
+    let runtime = Resident::get(&resident_cfg).unwrap();
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    *resident::FORWARD_GATE.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&release)));
+    let mut pending = Box::pin(runtime.classify(
+        "native-drain-regression".into(),
+        ContextCompleteness::Full,
+        Instant::now() + Duration::from_secs(60),
+    ));
+    assert!(futures::poll!(&mut pending).is_pending());
+    entered.wait();
+    drop(pending);
+    drop(runtime);
+    drop(filter);
+    let reenable = SemanticClassifierFilter::from_config(&cfg).err().map(|e| e.to_string());
+    *resident::FORWARD_GATE.lock().unwrap() = None;
+    release.wait();
+    assert!(
+        reenable.as_deref().is_some_and(|e| e.contains("draining")),
+        "old running work must prevent a fresh admission pool"
+    );
+    let cutoff = Instant::now() + Duration::from_secs(5);
+    while resident::RESIDENT.lock().unwrap().1.upgrade().is_some() {
+        assert!(
+            Instant::now() < cutoff,
+            "old inference must finish and release its lease"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        SemanticClassifierFilter::from_config(&cfg).is_ok(),
+        "reenable succeeds after drain"
+    );
 }
 
 
@@ -366,4 +461,50 @@ fn extraction_expiry_overrides_both_valid_and_declined_input() {
             .unwrap(),
         "text"
     );
+}
+
+
+#[test]
+fn admission_above_native_semaphore_limit_is_rejected_before_model_io() {
+    let value = serde_yaml::from_str(&format!(
+        "model_dir: /missing\nexpected_digest: invalid\nworkers: 4\nqueue_bound: {}\ntimeout_ms: 100",
+        tokio::sync::Semaphore::MAX_PERMITS + 1
+    ))
+    .unwrap();
+    let error = SemanticClassifierFilter::from_config(&value).err().unwrap().to_string();
+    assert!(error.contains("invalid worker/admission limits"), "{error}");
+}
+
+#[test]
+fn message_names_are_identity_metadata_not_classifier_text() {
+    let named =
+        serde_json::json!({"messages":[{"role":"user","name":"Alice","content":"What is the capital of France?"}]});
+    let unnamed = serde_json::json!({"messages":[{"role":"user","content":"What is the capital of France?"}]});
+    assert_eq!(extract(named.clone()).unwrap(), extract(unnamed).unwrap());
+    for name in [serde_json::Value::Null, serde_json::json!(42)] {
+        let mut invalid = named.clone();
+        invalid["messages"][0]["name"] = name;
+        assert_eq!(extract(invalid), Err(NotAttemptedReason::UnsupportedInput));
+    }
+}
+
+
+#[test]
+fn model_info_exposes_one_bounded_qualified_identity_series() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    for value in [1.0, 0.0] {
+        metrics::with_local_recorder(&recorder, || resident::model_info(value));
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert_eq!(snapshot.len(), 1);
+        let (key, _, _, observed) = &snapshot[0];
+        assert_eq!(key.key().name(), "praxis_ai_classifier_model_info");
+        let labels: std::collections::BTreeMap<_, _> = key.key().labels().map(|l| (l.key(), l.value())).collect();
+        assert_eq!(labels.len(), 4);
+        assert_eq!(labels["artifact_digest"], resident::QUALIFIED_DIGEST);
+        assert_eq!(labels["model_revision"], "c5f55ef419d268ba843c544dc00988d1e9878044");
+        assert_eq!(labels["tokenizer_revision"], labels["model_revision"]);
+        assert_eq!(labels["taxonomy_revision"], "scr-default-anchors-v1");
+        assert!(matches!(observed, metrics_util::debugging::DebugValue::Gauge(gauge) if f64::from(*gauge) == value));
+    }
 }

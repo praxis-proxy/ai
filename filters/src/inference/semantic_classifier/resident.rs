@@ -27,7 +27,29 @@ use crate::inference::complexity_policy::{
 };
 
 /// Pipelines own residency; a rejected candidate cannot retain a global commitment.
-pub(super) static RESIDENT: Mutex<Weak<Resident>> = Mutex::new(Weak::new());
+pub(super) static RESIDENT: Mutex<(Weak<Resident>, Weak<()>)> = Mutex::new((Weak::new(), Weak::new()));
+
+/// Qualified artifact identity; a new entry requires model/policy qualification.
+pub(super) const QUALIFIED_DIGEST: &str = "blake3:d6a7f9582d3af81a88673f53c9512427c6d13c35f9fc93ec574840d4841cf995";
+/// Model and tokenizer source revision qualified with the mounted digest.
+const MODEL_REVISION: &str = "c5f55ef419d268ba843c544dc00988d1e9878044";
+/// Anchor taxonomy qualified with the mounted digest.
+const TAXONOMY_REVISION: &str = "scr-default-anchors-v1";
+
+/// Deterministic native-forward entry and release signals for the reload test.
+#[cfg(test)]
+type ForwardGate = (Arc<std::sync::Barrier>, Arc<std::sync::Barrier>);
+
+#[cfg(test)]
+pub(super) static FORWARD_GATE: Mutex<Option<ForwardGate>> = Mutex::new(None);
+
+/// Bounded identity series: only the compile-time qualified artifact can reach it.
+pub(super) fn model_info(value: f64) {
+    metrics::gauge!("praxis_ai_classifier_model_info", "model_revision" => MODEL_REVISION,
+        "tokenizer_revision" => MODEL_REVISION, "taxonomy_revision" => TAXONOMY_REVISION,
+        "artifact_digest" => QUALIFIED_DIGEST)
+    .set(value);
+}
 
 /// Native tokenizer preflight error, kept internal and never matched from clients.
 const INPUT_LIMIT: &str = "praxis_chat_text_token_limit";
@@ -56,7 +78,7 @@ impl Resident {
         let mut slot = RESIDENT
             .lock()
             .map_err(|_poisoned| FilterError::from("semantic_classifier: resident lock poisoned"))?;
-        if let Some(resident) = slot.upgrade() {
+        if let Some(resident) = slot.0.upgrade() {
             if resident.metadata.artifact_digest.as_deref() != Some(digest.as_str())
                 || resident.executor.workers() != cfg.workers.get()
                 || resident.executor.bound() != cfg.queue_bound.get()
@@ -66,14 +88,18 @@ impl Resident {
             tracing::info!("semantic_classifier_model_reused");
             return Ok(resident);
         }
-        let resident = Arc::new(Self::load(cfg)?);
-        *slot = Arc::downgrade(&resident);
+        if slot.1.upgrade().is_some() {
+            return Err("semantic_classifier: previous workers are draining; retry enable after completion".into());
+        }
+        let lease = Arc::new(());
+        let resident = Arc::new(Self::load(cfg, Arc::clone(&lease))?);
+        *slot = (Arc::downgrade(&resident), Arc::downgrade(&lease));
         Ok(resident)
     }
 
     /// Load and warm synchronously during pipeline construction, before serving.
-    fn load(cfg: &Config) -> Result<Self, FilterError> {
-        let runtime = Preflight::load(cfg)?;
+    fn load(cfg: &Config, lease: Arc<()>) -> Result<Self, FilterError> {
+        let runtime = Preflight::load(cfg, lease)?;
         let metadata = runtime.metadata();
         let metrics = runtime.classifier.metrics();
         let core = ServiceCore::with_metrics(runtime, metrics.clone());
@@ -121,6 +147,7 @@ impl Resident {
 
     /// Surface native counters without adding a second queue or sampler thread.
     pub(super) fn observe(&self, ctx: &mut HttpFilterContext<'_>) {
+        model_info(1.0);
         let snapshot = self.metrics.snapshot();
         for (key, value) in [
             ("cache_hits", snapshot.cache_hits),
@@ -147,6 +174,14 @@ fn load_classifier(cfg: &Config) -> Result<Box<CandleClassifier>, FilterError> {
     let metadata = classifier.metadata();
     if metadata.artifact_digest.as_deref() != Some(cfg.expected_digest.as_str()) {
         return Err("semantic_classifier: ModelCar changed while loading".into());
+    }
+    if metadata.model_revision != MODEL_REVISION
+        || metadata.tokenizer_revision != MODEL_REVISION
+        || metadata.taxonomy_revision != TAXONOMY_REVISION
+        || metadata.classifier_id != "complexity"
+        || metadata.ranking_mode != llm_d_sc::classify::RankingMode::AnchorCosine
+    {
+        return Err("semantic_classifier: qualified artifact revision tuple mismatch".into());
     }
     let warmup = classifier
         .classify(input(
@@ -176,11 +211,13 @@ struct Preflight {
     tokenizer: tokenizers::Tokenizer,
     /// Maximum including special tokens, read from the artifact tokenizer.
     max_tokens: usize,
+    /// Dropped last, after the old model and every detached forward are released.
+    _lease: Arc<()>,
 }
 
 impl Preflight {
     /// Preserve the tokenizer's declared cap while disabling silent truncation.
-    fn load(cfg: &Config) -> Result<Self, FilterError> {
+    fn load(cfg: &Config, lease: Arc<()>) -> Result<Self, FilterError> {
         let classifier = load_classifier(cfg)?;
         let dir = &cfg.model_dir;
         let mut tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))
@@ -194,6 +231,7 @@ impl Preflight {
             .with_truncation(None)
             .map_err(|e| FilterError::from(e.to_string()))?;
         Ok(Self {
+            _lease: lease,
             classifier,
             tokenizer,
             max_tokens,
@@ -214,6 +252,14 @@ impl ClassifierRuntime for Preflight {
         if encoded.len() > self.max_tokens {
             return Err(ClassifyError::Unavailable(INPUT_LIMIT.to_owned()));
         }
+        #[cfg(test)]
+        if input.text == "native-drain-regression" {
+            let gate = FORWARD_GATE.lock().ok().and_then(|gate| gate.clone());
+            if let Some((entered, release)) = gate {
+                entered.wait();
+                release.wait();
+            }
+        }
         self.classifier.embed(input)
     }
 
@@ -228,5 +274,12 @@ pub(super) fn validate_warmup(answer: ClassificationResult, metadata: &RuntimeMe
     match result::validate(answer, metadata) {
         ComplexityEvidence::Classified(_) => Ok(()),
         _ => Err("semantic_classifier: warmup did not produce usable complexity evidence".into()),
+    }
+}
+
+
+impl Drop for Resident {
+    fn drop(&mut self) {
+        model_info(0.0);
     }
 }
