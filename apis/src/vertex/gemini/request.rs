@@ -919,7 +919,7 @@ impl ToolCallNameIndex {
 /// - `presence_penalty` → `presencePenalty`
 /// - `frequency_penalty` → `frequencyPenalty`
 /// - `seed` → `seed`
-/// - `response_format` → `responseMimeType` + `responseSchema`
+/// - `response_format` → `responseMimeType` and optionally `responseJsonSchema`
 fn build_generation_config(obj: &mut Map<String, Value>) -> Map<String, Value> {
     let mut config = Map::new();
 
@@ -968,12 +968,10 @@ fn copy_stop_sequences(config: &mut Map<String, Value>, obj: &mut Map<String, Va
     }
 }
 
-/// Convert OpenAI `response_format` to Gemini `responseMimeType` and
-/// optionally `responseSchema`.
+/// Convert OpenAI `response_format` to Vertex generation configuration fields.
 ///
-/// - `{"type": "json_object"}` → `responseMimeType: "application/json"`
-/// - `{"type": "json_schema", "json_schema": {"schema": ...}}` → `responseMimeType: "application/json"` +
-///   `responseSchema`
+/// - `{"type": "json_object"}` → `responseMimeType`
+/// - `{"type": "json_schema", "json_schema": {"schema": ...}}` → `responseMimeType` + `responseJsonSchema`
 /// - `{"type": "text"}` → no-op (Gemini default)
 fn convert_response_format(config: &mut Map<String, Value>, obj: &mut Map<String, Value>) {
     let Some(Value::Object(mut rf)) = obj.remove("response_format") else {
@@ -990,14 +988,14 @@ fn convert_response_format(config: &mut Map<String, Value>, obj: &mut Map<String
             );
         },
         Some("json_schema") => {
-            config.insert(
-                "responseMimeType".to_owned(),
-                Value::String("application/json".to_owned()),
-            );
             if let Some(Value::Object(mut js)) = rf.remove("json_schema")
                 && let Some(schema) = js.remove("schema")
             {
-                config.insert("responseSchema".to_owned(), schema);
+                config.insert(
+                    "responseMimeType".to_owned(),
+                    Value::String("application/json".to_owned()),
+                );
+                config.insert("responseJsonSchema".to_owned(), schema);
             }
         },
         _ => {},
@@ -1051,7 +1049,7 @@ fn convert_tools(obj: &mut Map<String, Value>) -> Result<Option<Value>, String> 
         }
 
         if let Some(params) = function.remove("parameters") {
-            decl.insert("parameters".to_owned(), params);
+            decl.insert("parametersJsonSchema".to_owned(), params);
         }
 
         if let Some((field, value)) = function.iter().find(|(key, value)| {
@@ -2146,13 +2144,36 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&result.body).unwrap();
 
         assert_eq!(parsed["generationConfig"]["responseMimeType"], "application/json");
-        assert_eq!(parsed["generationConfig"]["responseSchema"]["type"], "object");
+        assert_eq!(parsed["generationConfig"]["responseJsonSchema"]["type"], "object");
+        assert!(parsed["generationConfig"].get("responseSchema").is_none());
+        assert!(parsed["generationConfig"].get("responseFormat").is_none());
 
         let mut explicit_false: Value = serde_json::from_slice(body).unwrap();
         explicit_false["response_format"]["json_schema"]["strict"] = Value::Bool(false);
         let result = transform_request(explicit_false.to_string().as_bytes()).unwrap();
         let with_false: Value = serde_json::from_slice(&result.body).unwrap();
         assert_eq!(with_false, parsed, "strict false must match an omitted strict flag");
+    }
+
+    #[test]
+    fn response_format_preserves_nullable_and_composed_json_schema() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": ["string", "null"]},
+                "value": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+            }
+        });
+
+        let body = json!({
+            "model": "gemini-2.0-flash",
+            "messages": [{"role": "user", "content": "Return JSON."}],
+            "response_format": {"type": "json_schema", "json_schema": {"schema": schema}}
+        });
+        let translated = transform_request(body.to_string().as_bytes()).unwrap();
+        let parsed: Value = serde_json::from_slice(&translated.body).unwrap();
+
+        assert_eq!(parsed["generationConfig"]["responseJsonSchema"], schema);
     }
 
     #[test]
@@ -2203,7 +2224,7 @@ mod tests {
         let decl = &parsed["tools"][0]["functionDeclarations"][0];
         assert_eq!(decl["name"], "get_weather");
         assert_eq!(decl["description"], "Get weather");
-        assert_eq!(decl["parameters"]["type"], "object");
+        assert_eq!(decl["parametersJsonSchema"]["type"], "object");
     }
 
     #[test]

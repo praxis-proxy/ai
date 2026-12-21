@@ -198,16 +198,55 @@ impl DirectCaller {
     }
 }
 
+/// Prompt-cache counters read from Chat Completions `prompt_tokens_details`.
+///
+/// `cached_tokens` is the cache-read count; `cache_write_tokens` is the
+/// cache-write count that translators such as Bedrock Converse report. Both
+/// are subsets of Chat Completions `prompt_tokens`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CacheTokens {
+    /// Tokens read from the prompt cache (`cached_tokens`).
+    pub read: Option<u64>,
+    /// Tokens written to the prompt cache (`cache_write_tokens`).
+    pub write: Option<u64>,
+}
+
+impl CacheTokens {
+    /// Read both cache counters from a Chat Completions `usage` object.
+    pub(crate) fn from_usage(usage: &Value) -> Self {
+        let details = usage.get("prompt_tokens_details");
+        let counter = |key: &str| details.and_then(|d| d.get(key)).and_then(Value::as_u64);
+        Self {
+            read: counter("cached_tokens"),
+            write: counter("cache_write_tokens"),
+        }
+    }
+
+    /// Replace a counter reported by an earlier event and absent now with an
+    /// explicit zero.
+    ///
+    /// SDK accumulation treats an omitted delta count as "the `message_start`
+    /// value survives", so null would leave a stale opening count in the
+    /// client's final message.
+    pub(crate) fn zero_cleared(self, earlier: Self) -> Self {
+        Self {
+            read: self.read.or_else(|| earlier.read.map(|_| 0)),
+            write: self.write.or_else(|| earlier.write.map(|_| 0)),
+        }
+    }
+}
+
 /// Derive Anthropic non-cached input tokens from Chat Completions counts.
 ///
-/// Anthropic's `input_tokens` excludes cached tokens (they are reported
-/// separately via `cache_read_input_tokens`), whereas Chat Completions'
-/// `prompt_tokens` includes them. The subtraction saturates so a cache count
-/// larger than the prompt count cannot underflow.
-pub(crate) fn non_cached_input_tokens(prompt_tokens: Option<u64>, cache_read: Option<u64>) -> Option<u64> {
-    prompt_tokens.map(|pt| match cache_read {
-        Some(cached) => pt.saturating_sub(cached),
-        None => pt,
+/// Anthropic's `input_tokens` excludes cache reads and cache writes (they are
+/// reported separately via `cache_read_input_tokens` and
+/// `cache_creation_input_tokens`), whereas Chat Completions' `prompt_tokens`
+/// includes them. The subtraction saturates so cache counts larger than the
+/// prompt count cannot underflow.
+pub(crate) fn non_cached_input_tokens(prompt_tokens: Option<u64>, cache: CacheTokens) -> Option<u64> {
+    prompt_tokens.map(|pt| {
+        pt.saturating_sub(cache.read.unwrap_or(0))
+            .saturating_sub(cache.write.unwrap_or(0))
     })
 }
 
@@ -236,11 +275,11 @@ pub(crate) struct MessageUsage {
 
 impl MessageUsage {
     /// Create usage from token values available in Chat Completions.
-    pub(crate) fn new(input_tokens: u64, output_tokens: u64, cache_read_input_tokens: Option<u64>) -> Self {
+    pub(crate) fn new(input_tokens: u64, output_tokens: u64, cache: CacheTokens) -> Self {
         Self {
             cache_creation: None,
-            cache_creation_input_tokens: None,
-            cache_read_input_tokens,
+            cache_creation_input_tokens: cache.write,
+            cache_read_input_tokens: cache.read,
             inference_geo: None,
             input_tokens,
             output_tokens,
@@ -270,10 +309,10 @@ pub(crate) struct MessageDeltaUsage {
 
 impl MessageDeltaUsage {
     /// Create terminal delta usage with token counts.
-    pub(crate) fn new(output_tokens: u64, input_tokens: Option<u64>, cache_read_input_tokens: Option<u64>) -> Self {
+    pub(crate) fn new(output_tokens: u64, input_tokens: Option<u64>, cache: CacheTokens) -> Self {
         Self {
-            cache_creation_input_tokens: None,
-            cache_read_input_tokens,
+            cache_creation_input_tokens: cache.write,
+            cache_read_input_tokens: cache.read,
             input_tokens,
             output_tokens,
             output_tokens_details: None,

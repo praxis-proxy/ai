@@ -1053,10 +1053,22 @@ fn build_conversation_text_renders_typed_tool_items() {
     let text = build_conversation_text(messages.iter());
     assert!(text.contains("do_work(data)"), "custom_tool_call should render: {text}");
     assert!(text.contains("result"), "custom_tool_call_output should render: {text}");
-    assert!(text.contains("shell(ls; pwd)"), "shell_call should join commands: {text}");
-    assert!(text.contains("file.txt"), "shell_call_output stdout should render: {text}");
-    assert!(text.contains("tool_search(weather)"), "tool_search_call should render: {text}");
-    assert!(text.contains("[1 tools found]"), "tool_search_output should render tool count: {text}");
+    assert!(
+        text.contains("shell(ls; pwd)"),
+        "shell_call should join commands: {text}"
+    );
+    assert!(
+        text.contains("file.txt"),
+        "shell_call_output stdout should render: {text}"
+    );
+    assert!(
+        text.contains("tool_search(weather)"),
+        "tool_search_call should render: {text}"
+    );
+    assert!(
+        text.contains("[1 tools found]"),
+        "tool_search_output should render tool count: {text}"
+    );
 }
 
 #[test]

@@ -1326,7 +1326,11 @@ async fn fetch_response(
             }
             Ok(r)
         },
-        Ok(None) => Err(reject_compact(404, "invalid_request_error", &response_not_found_message(response_id))),
+        Ok(None) => Err(reject_compact(
+            404,
+            "invalid_request_error",
+            &response_not_found_message(response_id),
+        )),
         Err(StoreError::PayloadTooLarge) if budget.is_some() => Err(reject_compaction_budget()),
         Err(e) => {
             warn!(error = %e, "failed to fetch response for compact");
@@ -2042,7 +2046,10 @@ fn build_conversation_text<'a>(messages: impl IntoIterator<Item = &'a Value> + '
 }
 
 /// Append a single conversation item to the text buffer.
-#[expect(clippy::too_many_lines, reason = "flat match dispatch; splitting arms obscures the parallel structure")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "flat match dispatch; splitting arms obscures the parallel structure"
+)]
 fn append_item(buf: &mut String, msg: &Value) {
     match msg.get("type").and_then(Value::as_str) {
         Some("compaction") => append_compaction_summary(buf, msg),
@@ -2076,12 +2083,7 @@ fn append_item(buf: &mut String, msg: &Value) {
                 .get("action")
                 .and_then(|a| a.get("commands"))
                 .and_then(Value::as_array)
-                .map(|cmds| {
-                    cmds.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                })
+                .map(|cmds| cmds.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "))
                 .unwrap_or_default();
             append_function_call(buf, "shell", &commands);
         },
@@ -2110,10 +2112,7 @@ fn append_item(buf: &mut String, msg: &Value) {
             append_function_call(buf, "tool_search", query);
         },
         Some("tool_search_output") => {
-            let count = msg
-                .get("tools")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
+            let count = msg.get("tools").and_then(Value::as_array).map_or(0, Vec::len);
             append_line(buf, "function_call_output", &format!("[{count} tools found]"));
         },
         _ => {
