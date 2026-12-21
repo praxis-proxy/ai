@@ -1324,7 +1324,10 @@ impl Discovery {
                     waiting.push((index, tokio::time::timeout_at(wait_deadline.into(), outcome)));
                 },
                 DiscoveryLookup::Cached(cached) => listings.apply_cached(index, cached),
-                DiscoveryLookup::AtCapacity => at_capacity.push(index),
+                DiscoveryLookup::AtCapacity => {
+                    record_server_failure(view.servers, index, &DiscoveryError::AtCapacity);
+                    at_capacity.push(index);
+                },
             }
         }
         let results = discover_concurrently(waiting).await;

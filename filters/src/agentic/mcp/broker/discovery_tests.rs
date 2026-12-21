@@ -12,6 +12,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::FutureExt as _;
 use http::HeaderValue;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use praxis_ai_apis::mcp_session::McpToolPage;
@@ -558,6 +559,62 @@ async fn unresolved_calls_report_discovery_capacity_and_can_retry() {
         assert_eq!(reply["error"]["message"], "unknown tool");
         assert_eq!(status, if stateless { 400 } else { 200 });
     }
+}
+
+#[tokio::test]
+async fn an_admission_failure_is_logged_and_counted_without_cache_backoff() {
+    let backend = Arc::new(ScriptedBackend::gated());
+    backend.serve("weather-mcp", &["radar"]);
+    let filter = current_broker(&backend, CURRENT_YAML);
+    let alice = request(Some(&issue(&filter).await), "Bearer alice");
+    let bob = request(Some(&issue(&filter).await), "Bearer admission-test-marker");
+    let admission = filter.discovery.as_ref().unwrap().admission();
+    let occupied = admission
+        .try_acquire_many(u32::try_from(admission.available_permits() - 1).unwrap())
+        .unwrap();
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut first = Box::pin(listed_names(&filter, &alice));
+    assert!(futures::poll!(&mut first).is_pending());
+    backend.wait_for_page().await;
+    let mut joined = Box::pin(listed_names(&filter, &alice));
+    assert!(futures::poll!(&mut joined).is_pending());
+
+    let logs = crate::test_utils::capture_log_output(|| {
+        let (action, ..) = send(&filter, &bob, TOOLS_LIST).now_or_never().unwrap();
+        let (_, body) = json_of(&action);
+        assert_eq!(
+            body["result"]["_meta"]["io.github.praxis-proxy/discoveryFailures"],
+            json!([{"server": "weather", "reason": "discovery_capacity"}])
+        );
+    });
+
+    backend.release_pages();
+    let (first, joined) = tokio::join!(first, joined);
+    assert_eq!(first, ["weather_radar", "cal_create_event"]);
+    assert_eq!(joined, first);
+    assert_eq!(backend.page_requests("weather-mcp").len(), 1);
+    drop(occupied);
+    assert_eq!(listed_names(&filter, &bob).await, first);
+
+    let counts: Vec<_> = recorder
+        .snapshotter()
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == METRIC_DISCOVERY_FAILURES_TOTAL)
+        .collect();
+    let [(key, _, _, count)] = counts.as_slice() else {
+        panic!("expected one discovery failure counter");
+    };
+    assert_eq!(*count, DebugValue::Counter(1));
+    let labels: HashMap<_, _> = key.key().labels().map(|label| (label.key(), label.value())).collect();
+    assert_eq!(
+        labels,
+        HashMap::from([("server", "weather"), ("reason", "discovery_capacity")])
+    );
+    assert_eq!(logs.matches("reason=\"discovery_capacity\"").count(), 1, "{logs}");
+    assert!(!logs.contains("admission-test-marker"));
 }
 
 #[tokio::test]

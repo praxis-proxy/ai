@@ -168,7 +168,8 @@ When listings can be cached, concurrent requests from the same caller share
 one background discovery per server. The broker admits at most 128 discovery
 jobs at a time, or one per discovering server if the configuration has more
 than 128. At capacity, a request can still join a running job. A new discovery
-reports `discovery_capacity` and can be retried on the next request.
+reports `discovery_capacity` and can be retried on the next request. The broker
+logs and counts each rejected admission with that reason.
 If capacity prevents a `tools/call` from resolving a name, the broker returns
 JSON-RPC `-32603` with `error.data.reason: discovery_capacity`. The current
 profile uses HTTP `200` and the stateless profile uses HTTP `503`.
