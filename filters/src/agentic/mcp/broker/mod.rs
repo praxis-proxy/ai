@@ -685,9 +685,10 @@ impl McpBrokerFilter {
     /// For each missing or aged listing, the request joins or starts a
     /// discovery and waits until its own deadline. In the current profile
     /// discovery runs in the starting request's backend session. With
-    /// `wanted`, if the cached catalog exposes the name, the request waits
-    /// only for discovery of the server that owns it. A failure keeps the
-    /// previous listing for a short grace, unless the backend refused the caller.
+    /// `wanted` and reusable discovery, if the catalog exposes the name,
+    /// the request waits only for discovery of the server that owns it.
+    /// A failure keeps the previous listing for a short grace, unless the
+    /// backend refused the caller.
     ///
     /// # Errors
     ///
@@ -729,7 +730,9 @@ impl McpBrokerFilter {
             },
         });
         let mut listings = discovery.cached(caller);
-        if let Some(owner) = wanted.and_then(|name| listings.owner_of(view, name)) {
+        if caller.is_some()
+            && let Some(owner) = wanted.and_then(|name| listings.owner_of(view, name))
+        {
             listings.only(owner);
         }
         if listings.needed.is_empty() {

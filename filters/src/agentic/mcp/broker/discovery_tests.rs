@@ -466,6 +466,61 @@ async fn concurrent_requests_share_discovery_only_without_outbound_filters() {
 }
 
 #[tokio::test]
+async fn calls_use_the_listed_tool_when_discovery_has_outbound_filters() {
+    const SERVERS: &str = "
+servers:
+  - name: weather
+    cluster: weather-mcp
+    discover: true
+  - name: fallback
+    cluster: fallback-mcp
+    tools:
+      - name: forecast
+        description: static forecast
+";
+
+    for stateless in [true, false] {
+        let mut config: Vec<praxis_core::config::FilterEntry> =
+            serde_yaml::from_str("- filter: trace_context").unwrap();
+        let backend = Arc::new(ScriptedBackend {
+            outbound_chain: Some(FilterPipeline::build(&mut config, &FilterRegistry::with_builtins()).unwrap()),
+            ..ScriptedBackend::default()
+        });
+        backend.serve("weather-mcp", &["forecast"]);
+        let (filter, mut req, list_body) = if stateless {
+            (
+                stateless_broker(&backend, &format!("protocol_profile: stateless\n{SERVERS}")),
+                stateless_request("tools/list", None),
+                stateless_body("tools/list", ""),
+            )
+        } else {
+            let filter = current_broker(&backend, &format!("backend_sessions: {{}}\n{SERVERS}"));
+            let gateway = issue(&filter).await;
+            (filter, request(Some(&gateway), "Bearer alice"), TOOLS_LIST.to_owned())
+        };
+
+        let (action, ..) = send(&filter, &req, &list_body).await;
+        let (status, body) = json_of(&action);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["result"]["tools"],
+            json!([{"name": "forecast", "description": "forecast from weather-mcp", "inputSchema": {"type": "object"}}])
+        );
+
+        let call_body = if stateless {
+            req = stateless_request("tools/call", Some("forecast"));
+            stateless_body("tools/call", r#""name":"forecast","arguments":{},"#)
+        } else {
+            call("forecast")
+        };
+        let (action, _, cluster, _) = send(&filter, &req, &call_body).await;
+        assert!(matches!(action, FilterAction::Release));
+        assert_eq!(cluster.as_deref(), Some("weather-mcp"));
+        assert_eq!(backend.page_requests("weather-mcp").len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn different_callers_do_not_share_a_discovery() {
     let backend = Arc::new(ScriptedBackend::gated());
     backend.serve("weather-mcp", &["radar"]);

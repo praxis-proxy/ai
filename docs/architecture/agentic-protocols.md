@@ -122,8 +122,9 @@ different callers, so the catalog is per caller:
 - With an empty outbound filter chain, a listing is cached per caller and
   server, keyed on the fingerprint of the forwarded headers. A refreshed
   token is a new caller until #2191 binds callers to a verified identity.
-  With outbound filters configured, each request discovers through that
-  chain using its own context. In the stateless profile it returns `ttlMs: 0`.
+  With outbound filters configured, both `tools/list` and `tools/call`
+  discover through that chain using the current request's context. In the
+  stateless profile the list response includes `ttlMs: 0`.
 - The broker follows `nextCursor` for at most 100 pages,
   `discovery.max_tools` tools, and 4 MiB of tool definitions. A server `ping`
   on a listing's response stream is answered as during the handshake.
