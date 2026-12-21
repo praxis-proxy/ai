@@ -1224,12 +1224,12 @@ mod tests {
 
         assert_eq!(cache.len(), 4, "no entry is dropped");
         for caller in [caller_a, caller_b] {
-            let invalidated = cache.get(caller, 0, after).expect("the listing keeps serving");
+            let invalidated = cache.get(caller, 0, after).unwrap();
             assert!(!invalidated.fresh, "server 0's listing needs rediscovery");
             assert!(invalidated.tools.is_some(), "the previous listing keeps serving");
         }
         for caller in [caller_a, caller_b] {
-            let untouched = cache.get(caller, 1, after).expect("server 1's listing stays cached");
+            let untouched = cache.get(caller, 1, after).unwrap();
             assert!(untouched.fresh, "server 1's listing stays fresh");
         }
     }
