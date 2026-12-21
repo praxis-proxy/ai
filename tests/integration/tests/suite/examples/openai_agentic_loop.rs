@@ -390,6 +390,49 @@ fn retained_budget_explicit_compact_rejects_oversized_stored_history_before_call
 }
 
 #[test]
+fn retained_budget_explicit_compact_unknown_previous_response_id_returns_invalid_request_404() {
+    // With a retained-payload budget armed, rehydrate releases the explicit
+    // compact request (compact owns its bounded Store read), so compact's own
+    // lookup builds the 404. The client must see the OpenAI error envelope with
+    // `error.type` = invalid_request_error and the standard not-found message.
+    let never = r#"{"id":"resp_never","object":"response","created_at":1760000000,"model":"gpt-4.1","status":"completed","output":[]}"#;
+    let model = StatefulCapturingBackend::new(vec![(200, never.to_owned())]).start_with_shutdown();
+    let db = TempSqlite::new("budgeted_compact_missing_id");
+    let config = load_agentic_config_with_budget_and_store(free_port(), model.port(), 8_388_608, db.url());
+    let proxy = start_proxy(&config);
+
+    let compacted = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses/compact",
+            r#"{"model":"gpt-4.1","previous_response_id":"resp_never_stored"}"#,
+        ),
+    );
+
+    assert_eq!(
+        parse_status(&compacted),
+        404,
+        "an unknown previous_response_id must return 404: {compacted}"
+    );
+    let body: serde_json::Value =
+        serde_json::from_str(&parse_body(&compacted)).expect("the budgeted 404 must carry a JSON error envelope");
+    assert_eq!(
+        body["error"]["type"], "invalid_request_error",
+        "the error type must name an invalid request: {compacted}"
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("No response found")),
+        "the error message must explain the missing id: {compacted}"
+    );
+    assert!(
+        model.requests().is_empty(),
+        "a missing id must fail before any summarization callout"
+    );
+}
+
+#[test]
 fn retained_budget_appends_plain_conversation_and_restores_next_turn() {
     let first = r#"{"id":"resp_conv_first","object":"response","created_at":1760000000,"model":"gpt-4.1","status":"completed","output":[{"type":"message","id":"msg_conv_first","role":"assistant","content":[{"type":"output_text","text":"First answer"}]}]}"#;
     let second = r#"{"id":"resp_conv_second","object":"response","created_at":1760000001,"model":"gpt-4.1","status":"completed","output":[{"type":"message","id":"msg_conv_second","role":"assistant","content":[{"type":"output_text","text":"Second answer"}]}]}"#;

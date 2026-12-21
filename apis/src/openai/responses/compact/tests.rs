@@ -1033,11 +1033,97 @@ fn compaction_source_accepts_typed_tool_items() {
         json!({"type": "custom_tool_call", "call_id": "call_1", "name": "do_work", "input": "data"}),
         json!({"type": "custom_tool_call_output", "call_id": "call_1", "output": "result"}),
         json!({"type": "shell_call", "call_id": "call_sh", "action": {"commands": ["ls"]}, "environment": {"type": "local"}, "id": "sh_1", "status": "completed"}),
-        json!({"type": "shell_call_output", "call_id": "call_sh", "output": [{"stdout": "file.txt", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]}),
-        json!({"type": "tool_search_call", "call_id": "call_ts", "arguments": {"query": "weather"}, "execution": "client", "id": "tsc_1"}),
-        json!({"type": "tool_search_output", "call_id": "call_ts", "tools": []}),
+        json!({"type": "shell_call_output", "call_id": "call_sh", "id": "sho_1", "status": "completed", "max_output_length": 1024, "output": [{"stdout": "file.txt", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]}),
+        json!({"type": "tool_search_call", "call_id": "call_ts", "arguments": {"query": "weather"}, "execution": "client", "id": "tsc_1", "status": "completed"}),
+        json!({"type": "tool_search_output", "call_id": "call_ts", "execution": "client", "id": "tso_1", "status": "completed", "tools": []}),
     ];
     validate_compaction_source(messages.iter()).expect("typed tool items must be compactable");
+}
+
+#[test]
+fn compaction_source_rejects_shell_call_without_string_array_commands() {
+    // The summary renders only `action.commands`, so a missing, scalar, or
+    // non-string value must fail closed instead of silently summarizing an
+    // empty `shell()` call.
+    for action in [
+        json!({"commands": "ls"}),
+        json!({"commands": ["ls", 5]}),
+        json!({}),
+        json!(null),
+    ] {
+        let messages = [json!({
+            "type": "shell_call",
+            "call_id": "call_sh",
+            "action": action,
+            "environment": {"type": "local"},
+            "id": "sh_1",
+            "status": "completed"
+        })];
+        let Err(FilterAction::Reject(rejection)) = validate_compaction_source(messages.iter()) else {
+            panic!("a shell_call with malformed action.commands must be rejected: {action}");
+        };
+        assert_eq!(rejection.status, 400, "the rejection must return HTTP 400");
+        let body = String::from_utf8_lossy(rejection.body.as_deref().unwrap_or_default());
+        assert!(
+            body.contains("shell_call.action.commands must be an array of strings"),
+            "unexpected rejection: {body}"
+        );
+    }
+}
+
+#[test]
+fn explicit_compact_rejects_each_pending_typed_tool_call_kind() {
+    // Compaction would drop the in-progress call, and the matching output a
+    // later continuation submits would find no call to answer, so the explicit
+    // endpoint fails closed with an actionable 400.
+    for call in [
+        json!({"type": "custom_tool_call", "call_id": "call_custom", "name": "do_work", "input": "data", "status": "in_progress"}),
+        json!({"type": "shell_call", "call_id": "call_sh", "action": {"commands": ["ls"]}, "environment": {"type": "local"}, "id": "sh_1", "status": "in_progress"}),
+        json!({"type": "tool_search_call", "call_id": "call_ts", "arguments": {"query": "weather"}, "execution": "client", "id": "tsc_1", "status": "in_progress"}),
+    ] {
+        let messages = [
+            json!({"type": "message", "role": "user", "content": "hello"}),
+            call.clone(),
+        ];
+        validate_compaction_source(messages.iter()).expect("the source itself is representable");
+        let Err(FilterAction::Reject(rejection)) = validate_no_pending_tool_calls(&messages) else {
+            panic!("a pending typed tool call must fail explicit compaction: {call}");
+        };
+        assert_eq!(
+            rejection.status, 400,
+            "pending tool call rejection must return HTTP 400"
+        );
+        let body = String::from_utf8_lossy(rejection.body.as_deref().unwrap_or_default());
+        let call_id = call["call_id"].as_str().unwrap_or_default();
+        assert!(body.contains(call_id), "the rejection names the pending call: {body}");
+        assert!(
+            body.contains("submit its matching output before compacting"),
+            "the rejection tells the client what to do first: {body}"
+        );
+    }
+}
+
+#[test]
+fn explicit_compact_accepts_pending_typed_tool_call_answered_in_the_source() {
+    // The matching output is part of the compacted source, so the pair completes
+    // and the summary can represent it.
+    let messages = [
+        json!({"type": "shell_call", "call_id": "call_sh", "action": {"commands": ["ls"]}, "environment": {"type": "local"}, "id": "sh_1", "status": "in_progress"}),
+        json!({"type": "shell_call_output", "call_id": "call_sh", "id": "sho_1", "status": "completed", "max_output_length": 1024, "output": [{"stdout": "file.txt", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]}),
+    ];
+    validate_compaction_source(messages.iter()).expect("representable source");
+    validate_no_pending_tool_calls(&messages).expect("an answered call stays compactable");
+}
+
+#[test]
+fn explicit_compact_accepts_completed_typed_tool_calls() {
+    let messages = [
+        json!({"type": "custom_tool_call", "call_id": "call_1", "name": "do_work", "input": "data", "status": "completed"}),
+        json!({"type": "shell_call", "call_id": "call_sh", "action": {"commands": ["ls"]}, "environment": {"type": "local"}, "id": "sh_1", "status": "completed"}),
+        json!({"type": "tool_search_call", "call_id": "call_ts", "arguments": {"query": "weather"}, "execution": "client", "id": "tsc_1", "status": "completed"}),
+    ];
+    validate_compaction_source(messages.iter()).expect("representable source");
+    validate_no_pending_tool_calls(&messages).expect("completed calls stay compactable");
 }
 
 #[test]
@@ -1077,9 +1163,9 @@ fn build_conversation_text_renders_typed_tool_items() {
         json!({"type": "custom_tool_call", "call_id": "call_1", "name": "do_work", "input": "data"}),
         json!({"type": "custom_tool_call_output", "call_id": "call_1", "output": "result"}),
         json!({"type": "shell_call", "call_id": "call_sh", "action": {"commands": ["ls", "pwd"]}, "environment": {"type": "local"}, "id": "sh_1", "status": "completed"}),
-        json!({"type": "shell_call_output", "call_id": "call_sh", "output": [{"stdout": "file.txt", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]}),
-        json!({"type": "tool_search_call", "call_id": "call_ts", "arguments": {"query": "weather"}, "execution": "client", "id": "tsc_1"}),
-        json!({"type": "tool_search_output", "call_id": "call_ts", "tools": [{"name": "get_weather", "description": "Get weather info"}]}),
+        json!({"type": "shell_call_output", "call_id": "call_sh", "id": "sho_1", "status": "completed", "max_output_length": 1024, "output": [{"stdout": "file.txt", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]}),
+        json!({"type": "tool_search_call", "call_id": "call_ts", "arguments": {"query": "weather"}, "execution": "client", "id": "tsc_1", "status": "completed"}),
+        json!({"type": "tool_search_output", "call_id": "call_ts", "execution": "client", "id": "tso_1", "status": "completed", "tools": [{"name": "get_weather", "description": "Get weather info"}]}),
     ];
     let text = build_conversation_text(messages.iter());
     assert!(text.contains("do_work(data)"), "custom_tool_call should render: {text}");
@@ -1111,6 +1197,9 @@ fn shell_call_output_renders_stderr_and_exit_code() {
     let messages = [json!({
         "type": "shell_call_output",
         "call_id": "call_sh",
+        "id": "sho_1",
+        "status": "completed",
+        "max_output_length": 1024,
         "output": [{"stdout": "", "stderr": "command not found", "outcome": {"type": "exit", "exit_code": 127}}]
     })];
     let text = build_conversation_text(messages.iter());
@@ -1129,6 +1218,9 @@ fn shell_call_output_renders_timeout() {
     let messages = [json!({
         "type": "shell_call_output",
         "call_id": "call_sh",
+        "id": "sho_1",
+        "status": "completed",
+        "max_output_length": 1024,
         "output": [{"stdout": "partial", "stderr": "", "outcome": {"type": "timeout"}}]
     })];
     let text = build_conversation_text(messages.iter());
@@ -1141,6 +1233,9 @@ fn shell_call_output_omits_zero_exit_code_and_empty_stderr() {
     let messages = [json!({
         "type": "shell_call_output",
         "call_id": "call_sh",
+        "id": "sho_1",
+        "status": "completed",
+        "max_output_length": 1024,
         "output": [{"stdout": "ok", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]
     })];
     let text = build_conversation_text(messages.iter());
@@ -1154,6 +1249,9 @@ fn tool_search_output_renders_definitions_with_parameters() {
     let messages = [json!({
         "type": "tool_search_output",
         "call_id": "call_ts",
+        "execution": "client",
+        "id": "tso_1",
+        "status": "completed",
         "tools": [
             {"name": "search", "description": "Search the web", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}},
             {"name": "fetch", "description": "Fetch a URL"}
@@ -1178,7 +1276,8 @@ fn tool_search_call_renders_full_arguments() {
         "call_id": "call_ts",
         "arguments": {"query": "weather", "location": "NYC"},
         "execution": "client",
-        "id": "tsc_1"
+        "id": "tsc_1",
+        "status": "completed"
     })];
     let text = build_conversation_text(messages.iter());
     assert!(text.contains("location"), "full arguments must be serialized: {text}");
@@ -2300,15 +2399,15 @@ fn client_owned_typed_tool_items_round_trip_through_canonical_replay() {
     assert_eq!(canonical_openresponses_replay_item(&output).as_ref(), Some(&output));
 
     let shell = json!({"type": "shell_call", "call_id": "call_sh", "action": {"commands": ["ls"]}, "environment": {"type": "local"}, "id": "sh_1", "status": "completed"});
-    let shell_out = json!({"type": "shell_call_output", "call_id": "call_sh", "output": [{"stdout": "file.txt", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]});
+    let shell_out = json!({"type": "shell_call_output", "call_id": "call_sh", "id": "sho_1", "status": "completed", "max_output_length": 1024, "output": [{"stdout": "file.txt", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]});
     assert_eq!(canonical_openresponses_replay_item(&shell).as_ref(), Some(&shell));
     assert_eq!(
         canonical_openresponses_replay_item(&shell_out).as_ref(),
         Some(&shell_out)
     );
 
-    let search = json!({"type": "tool_search_call", "call_id": "call_ts", "arguments": {"query": "weather"}, "execution": "client", "id": "tsc_1"});
-    let search_out = json!({"type": "tool_search_output", "call_id": "call_ts", "tools": []});
+    let search = json!({"type": "tool_search_call", "call_id": "call_ts", "arguments": {"query": "weather"}, "execution": "client", "id": "tsc_1", "status": "completed"});
+    let search_out = json!({"type": "tool_search_output", "call_id": "call_ts", "execution": "client", "id": "tso_1", "status": "completed", "tools": []});
     assert_eq!(canonical_openresponses_replay_item(&search).as_ref(), Some(&search));
     assert_eq!(
         canonical_openresponses_replay_item(&search_out).as_ref(),

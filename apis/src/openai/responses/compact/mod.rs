@@ -44,7 +44,7 @@ pub(super) mod config;
 )]
 mod tests;
 
-use std::{borrow::Cow, time::Duration};
+use std::{borrow::Cow, collections::HashSet, time::Duration};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -494,6 +494,7 @@ impl CompactFilter {
             mut budget,
         } = collected;
         validate_compaction_source(messages.iter())?;
+        validate_no_pending_tool_calls(&messages)?;
         reserve_explicit_compact_source(budget.as_mut(), &messages)?;
         let writer = CompactionWriter {
             filter: self,
@@ -1355,7 +1356,9 @@ fn stored_message_array(messages: Value) -> Vec<Value> {
 /// Reasoning items have explicit handling below: safe summaries are rendered,
 /// while raw reasoning text is deliberately omitted and encrypted state fails closed.
 /// Client-owned typed tool items (custom, shell, tool-search) are accepted
-/// because [`append_item`] renders them as text via the function-call format.
+/// because [`append_item`] renders them as text via the function-call format;
+/// a `shell_call` additionally requires a string-array `action.commands`, which
+/// is the only part of the call the summary text can carry.
 fn validate_compaction_source<I>(messages: I) -> Result<(), FilterAction>
 where
     I: IntoIterator,
@@ -1365,9 +1368,9 @@ where
         let item = &*item;
         match item.get("type").and_then(Value::as_str) {
             Some(
-                "function_call" | "custom_tool_call" | "shell_call" | "shell_call_output" | "tool_search_call"
-                | "tool_search_output",
+                "function_call" | "custom_tool_call" | "shell_call_output" | "tool_search_call" | "tool_search_output",
             ) => {},
+            Some("shell_call") => validate_shell_call_action(idx, item)?,
             Some("compaction") if decode_compaction_summary(item).is_some() => {},
             Some("compaction") => return Err(reject_unrepresentable_item(idx, "compaction")),
             Some("function_call_output" | "custom_tool_call_output") => {
@@ -1386,6 +1389,81 @@ where
         }
     }
     Ok(())
+}
+
+/// A `shell_call` renders only its `action.commands` into the summary text (see
+/// [`append_item`]), so the action must carry a string-array `commands`; a
+/// missing or scalar value would silently summarize an empty `shell()` call.
+fn validate_shell_call_action(item_idx: usize, item: &Value) -> Result<(), FilterAction> {
+    let commands = item.get("action").and_then(|action| action.get("commands"));
+    let is_string_array = commands.is_some_and(|commands| {
+        commands
+            .as_array()
+            .is_some_and(|cmds| cmds.iter().all(Value::is_string))
+    });
+    if !is_string_array {
+        return Err(reject_compact(
+            400,
+            "invalid_request_error",
+            &format!(
+                "compaction cannot replace source item {item_idx}: shell_call.action.commands must be an array of \
+                 strings"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject explicit compaction while a typed tool call is still awaiting its result.
+///
+/// Explicit compaction replaces the whole collected source (stored history plus
+/// inline input) with the summary. A typed tool call (`custom_tool_call`,
+/// `shell_call`, `tool_search_call`) whose `status` is `in_progress` has not
+/// received its matching output yet, so compacting would drop the call and
+/// orphan the output a later continuation submits: the raw `*_output` would
+/// reach the backend with no call to answer and fail translation. Fail closed
+/// with an actionable 400 instead — the client submits the tool result, then
+/// compacts. A pending call whose matching output is part of the same source
+/// already completes the pair and stays compactable.
+fn validate_no_pending_tool_calls(messages: &[Value]) -> Result<(), FilterAction> {
+    let answered: HashSet<&str> = messages
+        .iter()
+        .filter_map(|item| match item.get("type").and_then(Value::as_str) {
+            Some("custom_tool_call_output" | "shell_call_output" | "tool_search_output") => {
+                item.get("call_id").and_then(Value::as_str)
+            },
+            _ => None,
+        })
+        .collect();
+    for (idx, item) in messages.iter().enumerate() {
+        if !matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("custom_tool_call" | "shell_call" | "tool_search_call")
+        ) {
+            continue;
+        }
+        let Some(call_id) = item.get("call_id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+            // A pending call without a `call_id` can never be answered, so
+            // dropping it under compaction orphans nothing.
+            continue;
+        };
+        if item.get("status").and_then(Value::as_str) == Some("in_progress") && !answered.contains(call_id) {
+            return Err(reject_pending_tool_call(idx, call_id));
+        }
+    }
+    Ok(())
+}
+
+/// Build the fail-closed rejection for compacting over a pending typed tool call.
+fn reject_pending_tool_call(item_idx: usize, call_id: &str) -> FilterAction {
+    reject_compact(
+        400,
+        "invalid_request_error",
+        &format!(
+            "compaction cannot replace source item {item_idx}: the typed tool call '{call_id}' is still in \
+             progress; submit its matching output before compacting"
+        ),
+    )
 }
 
 /// Validate the reasoning fields that compaction can safely retain.

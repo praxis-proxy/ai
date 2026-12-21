@@ -1962,9 +1962,9 @@ fn replay_preserves_client_owned_shell_and_tool_search_history() {
 fn replay_preserves_apply_patch_and_computer_call_history() {
     let persisted = MessageHistory::from(vec![
         json!({"type": "message", "role": "user", "content": "Previous turn"}),
-        json!({"type": "apply_patch_call", "call_id": "call_patch", "patch": "diff content", "id": "apc_1", "status": "completed"}),
-        json!({"type": "apply_patch_call_output", "call_id": "call_patch", "output": "Applied successfully"}),
-        json!({"type": "computer_call", "call_id": "call_comp", "action": {"type": "click", "x": 100, "y": 200}, "id": "cc_1", "status": "completed"}),
+        json!({"type": "apply_patch_call", "call_id": "call_patch", "operation": {"type": "create_file", "path": "hello.txt", "diff": "diff content"}, "id": "apc_1", "status": "completed"}),
+        json!({"type": "apply_patch_call_output", "call_id": "call_patch", "status": "completed", "output": "Applied successfully"}),
+        json!({"type": "computer_call", "call_id": "call_comp", "action": {"type": "click", "x": 100, "y": 200}, "id": "cc_1", "status": "completed", "pending_safety_checks": []}),
         json!({"type": "computer_call_output", "call_id": "call_comp", "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,abc"}}),
         json!({"type": "web_search_call", "id": "ws_1", "status": "completed"}),
     ]);
