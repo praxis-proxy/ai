@@ -1041,6 +1041,37 @@ fn compaction_source_accepts_typed_tool_items() {
 }
 
 #[test]
+fn compaction_source_rejects_custom_tool_call_output_with_non_text_parts() {
+    for kind in ["input_image", "input_file"] {
+        let messages = [json!({
+            "type": "custom_tool_call_output",
+            "call_id": "call_1",
+            "output": [{"type": kind, "image_url": "https://example.test/asset"}]
+        })];
+        let Err(FilterAction::Reject(rejection)) = validate_compaction_source(messages.iter()) else {
+            panic!("custom_tool_call_output with {kind} parts must be rejected");
+        };
+        assert_eq!(rejection.status, 400, "{kind} rejection must return HTTP 400");
+        let body = String::from_utf8_lossy(rejection.body.as_deref().unwrap_or_default());
+        assert!(body.contains("non-text"), "unexpected rejection: {body}");
+        assert!(body.contains(kind), "unexpected rejection: {body}");
+    }
+}
+
+#[test]
+fn compaction_source_accepts_custom_tool_call_output_with_text_parts() {
+    let messages = [json!({
+        "type": "custom_tool_call_output",
+        "call_id": "call_1",
+        "output": [
+            {"type": "output_text", "text": "result line 1"},
+            {"type": "text", "text": "result line 2"}
+        ]
+    })];
+    validate_compaction_source(messages.iter()).expect("text-only custom_tool_call_output must be compactable");
+}
+
+#[test]
 fn build_conversation_text_renders_typed_tool_items() {
     let messages = [
         json!({"type": "custom_tool_call", "call_id": "call_1", "name": "do_work", "input": "data"}),
@@ -1048,7 +1079,7 @@ fn build_conversation_text_renders_typed_tool_items() {
         json!({"type": "shell_call", "call_id": "call_sh", "action": {"commands": ["ls", "pwd"]}, "environment": {"type": "local"}, "id": "sh_1", "status": "completed"}),
         json!({"type": "shell_call_output", "call_id": "call_sh", "output": [{"stdout": "file.txt", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]}),
         json!({"type": "tool_search_call", "call_id": "call_ts", "arguments": {"query": "weather"}, "execution": "client", "id": "tsc_1"}),
-        json!({"type": "tool_search_output", "call_id": "call_ts", "tools": [{"name": "get_weather"}]}),
+        json!({"type": "tool_search_output", "call_id": "call_ts", "tools": [{"name": "get_weather", "description": "Get weather info"}]}),
     ];
     let text = build_conversation_text(messages.iter());
     assert!(text.contains("do_work(data)"), "custom_tool_call should render: {text}");
@@ -1058,17 +1089,100 @@ fn build_conversation_text_renders_typed_tool_items() {
         "shell_call should join commands: {text}"
     );
     assert!(
-        text.contains("file.txt"),
+        text.contains("stdout: file.txt"),
         "shell_call_output stdout should render: {text}"
     );
     assert!(
-        text.contains("tool_search(weather)"),
-        "tool_search_call should render: {text}"
+        text.contains(r#""query":"weather""#),
+        "tool_search_call should serialize full arguments: {text}"
     );
     assert!(
-        text.contains("[1 tools found]"),
-        "tool_search_output should render tool count: {text}"
+        text.contains("get_weather: Get weather info"),
+        "tool_search_output should render tool definitions: {text}"
     );
+    assert!(
+        text.contains("[1 tools found:"),
+        "tool_search_output should include tool count: {text}"
+    );
+}
+
+#[test]
+fn shell_call_output_renders_stderr_and_exit_code() {
+    let messages = [json!({
+        "type": "shell_call_output",
+        "call_id": "call_sh",
+        "output": [{"stdout": "", "stderr": "command not found", "outcome": {"type": "exit", "exit_code": 127}}]
+    })];
+    let text = build_conversation_text(messages.iter());
+    assert!(
+        text.contains("stderr: command not found"),
+        "stderr must appear in rendering: {text}"
+    );
+    assert!(
+        text.contains("exit_code: 127"),
+        "non-zero exit code must appear: {text}"
+    );
+}
+
+#[test]
+fn shell_call_output_renders_timeout() {
+    let messages = [json!({
+        "type": "shell_call_output",
+        "call_id": "call_sh",
+        "output": [{"stdout": "partial", "stderr": "", "outcome": {"type": "timeout"}}]
+    })];
+    let text = build_conversation_text(messages.iter());
+    assert!(text.contains("stdout: partial"), "stdout must render: {text}");
+    assert!(text.contains("timeout"), "timeout must appear: {text}");
+}
+
+#[test]
+fn shell_call_output_omits_zero_exit_code_and_empty_stderr() {
+    let messages = [json!({
+        "type": "shell_call_output",
+        "call_id": "call_sh",
+        "output": [{"stdout": "ok", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]
+    })];
+    let text = build_conversation_text(messages.iter());
+    assert!(text.contains("stdout: ok"), "stdout must render: {text}");
+    assert!(!text.contains("stderr"), "empty stderr must be omitted: {text}");
+    assert!(!text.contains("exit_code"), "zero exit code must be omitted: {text}");
+}
+
+#[test]
+fn tool_search_output_renders_definitions_with_parameters() {
+    let messages = [json!({
+        "type": "tool_search_output",
+        "call_id": "call_ts",
+        "tools": [
+            {"name": "search", "description": "Search the web", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}},
+            {"name": "fetch", "description": "Fetch a URL"}
+        ]
+    })];
+    let text = build_conversation_text(messages.iter());
+    assert!(
+        text.contains("search: Search the web ("),
+        "first tool with params: {text}"
+    );
+    assert!(
+        text.contains("fetch: Fetch a URL"),
+        "second tool without params: {text}"
+    );
+    assert!(text.contains("[2 tools found:"), "count header: {text}");
+}
+
+#[test]
+fn tool_search_call_renders_full_arguments() {
+    let messages = [json!({
+        "type": "tool_search_call",
+        "call_id": "call_ts",
+        "arguments": {"query": "weather", "location": "NYC"},
+        "execution": "client",
+        "id": "tsc_1"
+    })];
+    let text = build_conversation_text(messages.iter());
+    assert!(text.contains("location"), "full arguments must be serialized: {text}");
+    assert!(text.contains("NYC"), "argument values must be present: {text}");
 }
 
 #[test]

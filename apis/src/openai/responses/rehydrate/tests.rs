@@ -1941,15 +1941,55 @@ fn replay_preserves_client_owned_shell_and_tool_search_history() {
             .all(|item| !matches!(item["type"].as_str(), Some("web_search_call" | "file_search_call"))),
         "hosted output items must not replay as request input: {replay:?}"
     );
-    // Positional: works because all hosted items are appended after the
-    // client-owned prefix. If a hosted item is inserted mid-history, the
-    // persisted index must track the offset shift.
-    for index in 0..replay.len() {
+    for (replay_idx, replay_item) in replay.iter().enumerate() {
+        let call_id = replay_item["call_id"].as_str().or_else(|| replay_item["id"].as_str());
+        let persisted_idx = persisted
+            .iter()
+            .position(|p| {
+                let p_cid = p["call_id"].as_str().or_else(|| p["id"].as_str());
+                p["type"] == replay_item["type"] && p_cid == call_id
+            })
+            .unwrap_or_else(|| panic!("replay item {replay_idx} not found in persisted by call_id"));
         assert!(
-            replay.shares_item_with(index, &persisted, index),
-            "client-owned item {index} must replay via the shared fast path, not a clone"
+            replay.shares_item_with(replay_idx, &persisted, persisted_idx),
+            "item {replay_idx} (type={}) must replay via the shared fast path, not a clone",
+            replay_item["type"]
         );
     }
+}
+
+#[test]
+fn replay_preserves_apply_patch_and_computer_call_history() {
+    let persisted = MessageHistory::from(vec![
+        json!({"type": "message", "role": "user", "content": "Previous turn"}),
+        json!({"type": "apply_patch_call", "call_id": "call_patch", "patch": "diff content", "id": "apc_1", "status": "completed"}),
+        json!({"type": "apply_patch_call_output", "call_id": "call_patch", "output": "Applied successfully"}),
+        json!({"type": "computer_call", "call_id": "call_comp", "action": {"type": "click", "x": 100, "y": 200}, "id": "cc_1", "status": "completed"}),
+        json!({"type": "computer_call_output", "call_id": "call_comp", "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,abc"}}),
+        json!({"type": "web_search_call", "id": "ws_1", "status": "completed"}),
+    ]);
+
+    let replay = replay_messages_from_stored(&persisted);
+
+    assert_eq!(replay.len(), 5, "hosted items excluded, client-owned kept: {replay:?}");
+    let has = |t: &str, cid: &str| replay.iter().any(|i| i["type"] == t && i["call_id"] == cid);
+    assert!(
+        has("apply_patch_call", "call_patch"),
+        "apply_patch_call must survive replay"
+    );
+    assert!(
+        has("apply_patch_call_output", "call_patch"),
+        "apply_patch_call_output must survive replay"
+    );
+    assert!(has("computer_call", "call_comp"), "computer_call must survive replay");
+    assert!(
+        has("computer_call_output", "call_comp"),
+        "computer_call_output must survive replay"
+    );
+    assert!(
+        replay.iter().all(|item| item["type"] != "web_search_call"),
+        "hosted items must not replay: {replay:?}"
+    );
 }
 
 #[test]

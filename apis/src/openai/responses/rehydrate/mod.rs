@@ -1614,9 +1614,10 @@ pub(super) fn replay_messages_from_stored(stored: &MessageHistory) -> MessageHis
 /// dedicated handlers (e.g. `apply_stored_configuration`), and other
 /// non-replayable items the gateway itself persists.
 ///
-/// `local_shell_call`/`local_shell_call_output` are deliberately *not* listed
-/// here: they pass through replay so the client-tool-compatibility adapter's
-/// `reject_unsupported_history_items` can return an explicit 400.
+/// Client-executed tool types (`apply_patch_call`, `computer_call`,
+/// `local_shell_call`, etc.) are deliberately *not* listed here: they pass
+/// through replay so the client-tool-compatibility adapter can lower or
+/// explicitly reject them.
 ///
 /// See [`super::state::is_client_executed_tool_call`] for the orthogonal
 /// execution-ownership classification. Types not listed here and not in
@@ -1627,13 +1628,9 @@ fn is_known_non_replay_type(item_type: &str) -> bool {
         item_type,
         "web_search_call"
             | "file_search_call"
-            | "computer_call"
-            | "computer_call_output"
             | "code_interpreter_call"
             | "image_generation_call"
             | "multi_agent_call"
-            | "apply_patch_call"
-            | "apply_patch_call_output"
             | "mcp_call"
             | "mcp_approval_request"
             | "mcp_approval_response"

@@ -1365,17 +1365,12 @@ where
         let item = &*item;
         match item.get("type").and_then(Value::as_str) {
             Some(
-                "function_call"
-                | "custom_tool_call"
-                | "custom_tool_call_output"
-                | "shell_call"
-                | "shell_call_output"
-                | "tool_search_call"
+                "function_call" | "custom_tool_call" | "shell_call" | "shell_call_output" | "tool_search_call"
                 | "tool_search_output",
             ) => {},
             Some("compaction") if decode_compaction_summary(item).is_some() => {},
             Some("compaction") => return Err(reject_unrepresentable_item(idx, "compaction")),
-            Some("function_call_output") => {
+            Some("function_call_output" | "custom_tool_call_output") => {
                 validate_representable_text_field(idx, "output", item.get("output"))?;
             },
             Some("reasoning") => validate_compactable_reasoning_item(idx, item)?,
@@ -2088,32 +2083,59 @@ fn append_item(buf: &mut String, msg: &Value) {
             append_function_call(buf, "shell", &commands);
         },
         Some("shell_call_output") => {
-            let output = msg
-                .get("output")
-                .and_then(Value::as_array)
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .filter_map(|e| e.get("stdout").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default();
-            if !output.is_empty() {
-                append_line(buf, "function_call_output", &output);
+            let mut parts = Vec::new();
+            if let Some(entries) = msg.get("output").and_then(Value::as_array) {
+                for entry in entries {
+                    if let Some(stdout) = entry.get("stdout").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        parts.push(format!("stdout: {stdout}"));
+                    }
+                    if let Some(stderr) = entry.get("stderr").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        parts.push(format!("stderr: {stderr}"));
+                    }
+                    if let Some(outcome) = entry.get("outcome") {
+                        if let Some(exit_code) = outcome.get("exit_code").and_then(Value::as_i64).filter(|&c| c != 0) {
+                            parts.push(format!("exit_code: {exit_code}"));
+                        }
+                        if outcome.get("type").and_then(Value::as_str) == Some("timeout") {
+                            parts.push("timeout".to_owned());
+                        }
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                append_line(buf, "function_call_output", &parts.join("\n"));
             }
         },
         Some("tool_search_call") => {
-            let query = msg
+            let args = msg
                 .get("arguments")
-                .and_then(|a| a.get("query"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            append_function_call(buf, "tool_search", query);
+                .map(|a| serde_json::to_string(a).unwrap_or_default())
+                .unwrap_or_default();
+            append_function_call(buf, "tool_search", &args);
         },
         Some("tool_search_output") => {
-            let count = msg.get("tools").and_then(Value::as_array).map_or(0, Vec::len);
-            append_line(buf, "function_call_output", &format!("[{count} tools found]"));
+            let tools = msg.get("tools").and_then(Value::as_array);
+            let rendered = match tools {
+                Some(tools) if !tools.is_empty() => {
+                    let defs: Vec<String> = tools
+                        .iter()
+                        .filter_map(|t| {
+                            let name = t.get("name").and_then(Value::as_str)?;
+                            let desc = t.get("description").and_then(Value::as_str).unwrap_or("");
+                            let params = t
+                                .get("parameters")
+                                .map(|p| serde_json::to_string(p).unwrap_or_default());
+                            Some(match params {
+                                Some(p) => format!("{name}: {desc} ({p})"),
+                                None => format!("{name}: {desc}"),
+                            })
+                        })
+                        .collect();
+                    format!("[{} tools found: {}]", defs.len(), defs.join("; "))
+                },
+                _ => "[0 tools found]".to_owned(),
+            };
+            append_line(buf, "function_call_output", &rendered);
         },
         _ => {
             let role = msg.get("role").and_then(Value::as_str).unwrap_or("unknown");

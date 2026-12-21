@@ -2009,3 +2009,90 @@ async fn compact_explicit_endpoint_rejects_text_kind_part_with_null_text() {
     );
     assert_eq!(rows, 0, "a null text-kind part must not persist a compaction");
 }
+
+/// A stored response whose output includes typed tool items alongside a long
+/// message, so the conversation exceeds the compaction threshold and triggers
+/// reactive compaction over the tool history.
+fn typed_tool_response_json() -> String {
+    let padding = "TCP is a connection-oriented protocol that provides reliable ordered delivery. \
+        UDP is connectionless and sends data without establishing a connection first. \
+        TCP guarantees delivery through acknowledgments and retransmissions while UDP does not. \
+        TCP is used for applications requiring reliability like web browsing and email. \
+        UDP is used for real-time applications like video streaming and gaming. "
+        .repeat(20);
+    format!(
+        concat!(
+            r#"{{"id":"resp_tools","created_at":1000,"model":"gpt-4.1","object":"response","status":"completed","input":"Run a command","output":["#,
+            r#"{{"type":"shell_call","call_id":"call_sh","action":{{"commands":["ls"]}},"environment":{{"type":"local"}},"id":"sh_1","status":"completed"}},"#,
+            r#"{{"type":"shell_call_output","call_id":"call_sh","output":[{{"stdout":"file.txt","stderr":"","outcome":{{"type":"exit","exit_code":0}}}}]}},"#,
+            r#"{{"type":"tool_search_call","call_id":"call_ts","arguments":{{"query":"weather"}},"execution":"client","id":"tsc_1"}},"#,
+            r#"{{"type":"tool_search_output","call_id":"call_ts","tools":[{{"name":"get_weather","description":"Get weather"}}]}},"#,
+            r#"{{"type":"message","content":[{{"type":"output_text","text":"{padding}"}}]}}]}}"#,
+        ),
+        padding = padding
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_reactive_compaction_over_typed_tool_history() {
+    let response_json = typed_tool_response_json();
+    let backend1 = Backend::fixed(&response_json)
+        .header("content-type", "application/json")
+        .start_with_shutdown();
+    let proxy_port = free_port();
+    let db = TempSqlite::new("compact_typed_tools");
+    let yaml = std::fs::read_to_string(example_config_path("openai/responses/compact.yaml"))
+        .expect("example config should exist");
+
+    let config1 = load_compact_config(&yaml, db.url(), proxy_port, backend1.port());
+    let proxy1 = start_proxy(&config1);
+    let raw1 = http_send(
+        proxy1.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"gpt-4.1","input":"Run a command","store":true}"#,
+        ),
+    );
+    assert_eq!(
+        parse_status(&raw1),
+        200,
+        "first request should store response with typed tool items"
+    );
+    drop(backend1);
+    drop(proxy1);
+
+    let (backend_port, captured_inference_body) =
+        start_sequenced_backend(CHAT_COMPLETIONS_RESPONSE, INFERENCE_RESPONSE);
+
+    let config2 = load_compact_config(&yaml, db.url(), proxy_port, backend_port);
+    let proxy2 = start_proxy(&config2);
+
+    let raw2 = http_send(
+        proxy2.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"gpt-4.1","input":"Continue","previous_response_id":"resp_tools","context_management":[{"type":"compaction","compact_threshold":1000}]}"#,
+        ),
+    );
+    assert_eq!(
+        parse_status(&raw2),
+        200,
+        "reactive compaction over typed tool history must succeed: {raw2}"
+    );
+
+    let inference_body = captured_inference_body
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("inference request body should have been captured");
+    let inference_json: serde_json::Value =
+        serde_json::from_str(&inference_body).expect("inference body should be valid JSON");
+    let input = inference_json["input"]
+        .as_array()
+        .expect("inference input should be an array");
+    assert!(
+        input.len() >= 2,
+        "compacted input should have at least summary + current input: {inference_json}"
+    );
+    drop(proxy2);
+}

@@ -708,6 +708,11 @@ fn promote_boolean_results(
 /// chains and function-only backends without `openai_client_tool_compat`. See
 /// [`state::is_client_executed_tool_call`] for which variants are lowerable.
 ///
+/// `apply_patch_call`/`apply_patch_call_output` and
+/// `computer_call`/`computer_call_output` are client-executed tool types that
+/// are replayed so the adapter can lower or explicitly reject them, rather
+/// than silently dropping client-owned history (#2048).
+///
 /// `local_shell_call`/`local_shell_call_output` are included so they reach
 /// the adapter's explicit `reject_unsupported_history_items` rejection rather
 /// than being silently dropped during replay.
@@ -733,6 +738,10 @@ pub(crate) fn is_canonical_openresponses_replay_type(item: &serde_json::Value) -
                 | "shell_call_output"
                 | "tool_search_call"
                 | "tool_search_output"
+                | "apply_patch_call"
+                | "apply_patch_call_output"
+                | "computer_call"
+                | "computer_call_output"
                 | "local_shell_call"
                 | "local_shell_call_output"
         )

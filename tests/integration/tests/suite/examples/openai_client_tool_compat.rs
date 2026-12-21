@@ -2196,7 +2196,7 @@ fn stored_shell_tool_history_survives_continuation() {
 
 /// #2048: a stored `tool_search_call`/`tool_search_output` pair must survive
 /// replay and be lowered to the function shape on the continuation backend
-/// request, and the discovered tool definition must be hoisted for the backend.
+/// request.
 #[test]
 fn stored_tool_search_history_survives_continuation() {
     const SENTINEL: &str = "DISCOVERED_TOOL_SENTINEL";

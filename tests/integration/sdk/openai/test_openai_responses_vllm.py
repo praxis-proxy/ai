@@ -8611,13 +8611,12 @@ class TestClientToolCompatVLLM:
     ):
         """#2048: a stored ``shell_call`` and its re-entered
         ``shell_call_output`` must survive replay on a native function-only
-        Responses continuation, lowering to a correlated ``function_call`` /
-        ``function_call_output`` pair for the backend without dropping the prior
-        shell execution context or leaking the private lowered name.
+        Responses continuation without dropping the prior shell execution
+        context or leaking the private lowered name.
 
-        The turn-1 ``shell_call`` lives only in persisted history, so the
-        continuation exercises the stored replay path. Before the fix the stored
-        call was silently dropped before adapter lowering.
+        Asserts that the continuation completes and that no ``function_call``
+        / ``function_call_output`` types leak into the client-visible output.
+        Wire-level lowering is verified by the Rust integration tests.
         """
         first = client_tool_compat_client.responses.create(
             model=VLLM_MODEL,
@@ -8677,14 +8676,12 @@ class TestClientToolCompatVLLM:
     ):
         """#2048: pre-populated ``tool_search_call`` / ``tool_search_output``
         history items must survive stored replay on a native function-only
-        Responses continuation, lowering to correlated ``function_call`` /
-        ``function_call_output`` pairs for the backend.
+        Responses continuation without losing the discovered-tool context or
+        leaking private lowered names.
 
-        The client pre-populates the tool-search history as input (the realistic
-        pattern for client-executed searches), stores the first turn, and
-        continues with ``previous_response_id``. Before the fix the stored
-        search items were silently dropped before adapter lowering, losing the
-        discovered-tool context.
+        Asserts that the continuation completes and that no ``function_call``
+        / ``function_call_output`` types leak into the client-visible output.
+        Wire-level lowering is verified by the Rust integration tests.
         """
         first = client_tool_compat_client.responses.create(
             model=VLLM_MODEL,
