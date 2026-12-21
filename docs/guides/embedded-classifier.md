@@ -9,6 +9,13 @@ The feature is absent from standard and FIPS profiles. The pinned upstream
 library still compiles server/protobuf dependencies; this runtime opens no
 gRPC connection. Its packaging split remains an upstream prerequisite.
 
+The workspace pins temporary `gemm` 0.19.0, `pulp` 0.22.3 and `tokenizers` 0.23.2
+patches replacing archived `paste` macros with maintained `pastey`. Their matrix,
+SIMD and tokenization implementations are unchanged. The dependency aliases
+follow [gemm #36](https://github.com/sarah-quinones/gemm/pull/36) and
+[tokenizers #1834](https://github.com/huggingface/tokenizers/pull/1834). Remove
+these pins after compatible maintained releases are available.
+
 Run `python3 scripts/fetch-classifier-model.py target/classifier-model` to
 fetch and verify the pinned fixture. Mount that directory read-only at
 `/models/complexity`, set `RAYON_NUM_THREADS=1`, and start Praxis with

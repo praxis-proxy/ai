@@ -79,6 +79,8 @@
 
 - Reject Chat token logprobs with unrepresentable bytes when translating
   to Responses, including top alternatives and streaming deltas (#2485).
+- Bound experimental classifier JSON parsing before extraction and replace its
+  archived compile-time `paste` dependency with maintained `pastey`.
 - Preserve the opening Chat Completions text fragment when an upstream SSE
   stream starts with a UTF-8 byte order mark on Messages routes (#2480).
 - Allow multiple deferred request guardrails to screen a request in order (#2562).

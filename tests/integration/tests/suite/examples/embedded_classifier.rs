@@ -129,6 +129,14 @@ fn embedded_classifier_example_covers_policy_failure_bypass_and_streaming() {
     assert_eq!(error["error"]["code"], "abstain");
     assert_eq!(calls.load(Ordering::SeqCst), 5);
     assert_eq!(declines.load(Ordering::SeqCst), 1, "real producer published InputLimit");
+    // Oversized raw JSON declines before parsing, even when its actual text is tiny.
+    let oversized = serde_json::json!({"model":"untrusted-hint","messages":[{"role":"user","content":"hello"}],"extra":"x".repeat(128 * 1024)}).to_string();
+    let raw = http_send(proxy.addr(), &post(&oversized));
+    assert_eq!(parse_status(&raw), 503, "{raw}");
+    let error: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(error["error"]["code"], "abstain");
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert_eq!(declines.load(Ordering::SeqCst), 2, "pre-parse cap publishes InputLimit");
     assert_zero_call_bypass(&registry, &calls);
     let named: serde_json::Value = serde_json::from_str(&small.requests()[2].body).unwrap();
     assert_eq!(

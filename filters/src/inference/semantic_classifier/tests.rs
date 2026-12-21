@@ -64,6 +64,34 @@ fn byte_limit_is_exact_and_never_truncates() {
 }
 
 #[test]
+fn raw_body_limit_is_checked_before_json_parsing() {
+    let mut raw = serde_json::to_vec(&serde_json::json!({"messages":[{"role":"user","content":"hello"}]})).unwrap();
+    raw.resize(input::MAX_BODY_BYTES, b' ');
+    assert_eq!(input::extract(&raw).unwrap(), "hello");
+    raw.push(b' ');
+    assert_eq!(input::extract(&raw), Err(NotAttemptedReason::InputLimit));
+
+    // Invalid JSON above the cap must take the size path rather than parse failure.
+    assert_eq!(
+        input::extract(&vec![b'['; input::MAX_BODY_BYTES + 1]),
+        Err(NotAttemptedReason::InputLimit)
+    );
+    assert_eq!(
+        input::extract(&vec![b'['; input::MAX_BODY_BYTES]),
+        Err(NotAttemptedReason::UnsupportedInput)
+    );
+}
+
+#[test]
+fn escaped_text_at_the_text_limit_fits_the_body_budget() {
+    let raw = format!(
+        "{{\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}",
+        "\\u0061".repeat(16_384)
+    );
+    assert_eq!(input::extract(raw.as_bytes()).unwrap(), "a".repeat(16_384));
+}
+
+#[test]
 fn malformed_and_duplicate_model_members_are_declined() {
     assert_eq!(
         input::extract(br#"{"messages":[]"#),

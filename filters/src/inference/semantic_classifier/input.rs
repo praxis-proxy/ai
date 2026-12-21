@@ -10,8 +10,15 @@ use crate::inference::complexity_policy::NotAttemptedReason;
 /// Classifier-text cap, independent of Core's HTTP body admission ceiling.
 const MAX_BYTES: usize = 16_384;
 
+/// Bound synchronous JSON parsing before constructing the object tree.
+/// This leaves room for JSON escaping and envelope fields around supported text.
+pub(super) const MAX_BODY_BYTES: usize = 128 * 1024;
+
 /// Extract the whole supported conversation without silently dropping content.
 pub(super) fn extract(raw: &[u8]) -> Result<String, NotAttemptedReason> {
+    if raw.len() > MAX_BODY_BYTES {
+        return Err(NotAttemptedReason::InputLimit);
+    }
     let object =
         praxis_ai_apis::model_field::parse_object(raw).map_err(|_invalid_json| NotAttemptedReason::UnsupportedInput)?;
     if object.contains_key("tools") || object.contains_key("functions") {
@@ -30,9 +37,6 @@ pub(super) fn extract(raw: &[u8]) -> Result<String, NotAttemptedReason> {
     }
     for message in messages {
         append_message(&mut output, message, bare)?;
-    }
-    if output.trim().is_empty() {
-        return Err(NotAttemptedReason::UnsupportedInput);
     }
     if bare {
         let leading = output.len() - output.trim_start().len();

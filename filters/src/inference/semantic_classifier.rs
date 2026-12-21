@@ -56,11 +56,15 @@ use super::complexity_policy::{
 /// message fields decline input.
 /// Text content arrays are joined with newlines. Top-level `tools` or `functions`
 /// fields (even empty), multimodal content,
-/// empty input, more than 16 KiB of serialized text, and tokens beyond the
+/// empty input, more than 128 KiB of raw JSON, more than 16 KiB of serialized text,
+/// and tokens beyond the
 /// artifact's tokenizer limit (256 including special tokens in the pinned fixture)
 /// yield explicit not-attempted evidence. Nothing
 /// is silently truncated. History support is serialization, not a model-quality
 /// guarantee. `delta` deliberately abstains through the native library.
+/// The raw-body cap is checked before JSON parsing to bound synchronous extraction
+/// on the async worker; exceeding it publishes input-limit evidence. It does not
+/// change Core's HTTP body-admission ceiling or truncate the forwarded body.
 ///
 /// Limits must be positive; workers cannot exceed total admission, and admission
 /// cannot exceed `tokio::sync::Semaphore::MAX_PERMITS`. The finite

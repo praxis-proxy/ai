@@ -353,3 +353,10 @@ private_doc_tests = "allow"
 
 [patch.crates-io]
 praxis-policy = { git = "https://github.com/praxis-proxy/policy", branch = "main" }
+# Temporary gemm 0.19.0 macro-only fix: use maintained pastey, no kernel changes.
+# Remove when https://github.com/sarah-quinones/gemm/pull/36 reaches a compatible release.
+gemm = { git = "https://github.com/abdallahsamabd/gemm", rev = "e197fe1c220eef7df1a9850f976cd2ace5ea8793" }
+# The same macro dependency is also reached through SIMD and tokenizer helpers.
+# Preserve their released implementations; tokenizers upstream fix: huggingface/tokenizers#1834.
+pulp = { git = "https://github.com/abdallahsamabd/pulp", rev = "76c943201e25fbab6785088266b42ebb0b25a141" }
+tokenizers = { git = "https://github.com/abdallahsamabd/tokenizers", rev = "32a1ba1edba73433952cefbd2e1b679cb36a044a" }
