@@ -27,6 +27,7 @@ use crate::{
         responses::{
             agentic_loop::budget::SimpleBudget,
             openai_client_tool_compat::custom_input::CustomInputFormat,
+            record_local_tool_guardrail_failure,
             state::{ClientToolEcho, ClientToolRestore, LoweredClientTool, ResponsesState, SynthesisKind},
         },
         sse::{SseFrameParser, SseParseError},
@@ -866,6 +867,47 @@ fn local_error_flushes_file_search_lifecycle_before_terminal() {
             .is_empty(),
         "local error must drain the synthesis queue exactly once"
     );
+}
+
+#[test]
+fn local_tool_guardrail_failure_discards_queued_file_search_without_a_sequence_gap() {
+    let req = make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = make_filter_context(&req);
+    ctx.extensions.insert(ResponsesState {
+        logical_stream_sequence: 7,
+        accumulated_output: vec![json!({
+            "type": "file_search_call",
+            "id": "fs_rejected",
+            "status": "completed",
+            "results": [{"text": "rejected result"}]
+        })],
+        pending_local_tool_synthesis: vec![(0, SynthesisKind::Private)],
+        ..ResponsesState::default()
+    });
+    assert!(record_local_tool_guardrail_failure(
+        &mut ctx.extensions,
+        403,
+        "content_blocked",
+        "blocked".to_owned(),
+    ));
+
+    let encoded = encode_local_error(&mut ctx, "content_blocked", "blocked").expect("local error should encode");
+    assert_eq!(
+        encoded,
+        make_sse_chunk(
+            "error",
+            &json!({
+                "type": "error",
+                "sequence_number": 7,
+                "code": "content_blocked",
+                "message": "blocked",
+                "param": null
+            })
+        )
+    );
+    let state = ctx.extensions.get::<ResponsesState>().unwrap();
+    assert!(state.pending_local_tool_synthesis.is_empty());
+    assert_eq!(state.logical_stream_sequence, 8);
 }
 
 #[test]

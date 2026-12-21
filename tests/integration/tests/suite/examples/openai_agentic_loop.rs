@@ -20,10 +20,10 @@ use std::{
 };
 
 use praxis_test_utils::{
-    McpMockConfig, McpToolFixture, StatefulCapturingBackend, StatefulCapturingGuard, TempSqlite, build_pipeline,
-    example_config_path, free_port, http_get, http_send, json_post, parse_body, parse_status, patch_yaml,
-    start_body_aware_backend, start_mcp_mock_server_with_config, start_proxy, start_proxy_with_registry,
-    test_subrequest_client,
+    HttpReadOutcome, McpMockConfig, McpToolFixture, StatefulCapturingBackend, StatefulCapturingGuard, TempSqlite,
+    build_pipeline, example_config_path, free_port, http_get, http_send, http_send_with_outcome, json_post, parse_body,
+    parse_status, patch_yaml, start_body_aware_backend, start_mcp_mock_server_with_config, start_proxy,
+    start_proxy_with_registry, test_subrequest_client,
 };
 
 // -----------------------------------------------------------------------------
@@ -2428,10 +2428,12 @@ fn assert_streamed_verdict(verdict: GuardrailVerdict) {
     let mcp = start_guardrail_mcp();
     let proxy = start_verdict_proxy(verdict, model_port, nemo.as_ref());
 
-    let raw = http_send(
+    let HttpReadOutcome::Eof(raw) = http_send_with_outcome(
         proxy.addr(),
         &json_post("/v1/responses", &guardrail_request(mcp.port(), true).to_string()),
-    );
+    ) else {
+        panic!("{}: the committed stream must reach EOF", verdict.label());
+    };
     let body = parse_body(&raw);
 
     assert_eq!(

@@ -729,6 +729,7 @@ jobs:
           # Turn termination, provider errors and usage accounting run through
           # the native example, whose response store needs sqlite.
           test "$("$suite_bin" codex_faults::pinned_codex_ --list | grep -c ': test$')" -eq 9
+          test "$("$suite_bin" examples::openai_agentic_loop::codex_termination::pinned_codex_guardrail_ --list | grep -c ': test$')" -eq 5
 
       - name: Run pinned Codex HTTP acceptance test without external network access
         env:
@@ -788,6 +789,9 @@ jobs:
                   \"$suite_bin\" codex_faults::pinned_codex_ \
                     | tee target/codex-http-faults.log
                   grep -F \"test result: ok. 9 passed; 0 failed; 0 ignored;\" target/codex-http-faults.log
+                  \"$suite_bin\" examples::openai_agentic_loop::codex_termination::pinned_codex_guardrail_ \
+                    | tee target/codex-http-guardrails.log
+                  grep -F \"test result: ok. 5 passed; 0 failed; 0 ignored;\" target/codex-http-guardrails.log
                 "
           ' bash \
             "$runner_uid" \
