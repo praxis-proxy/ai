@@ -236,6 +236,7 @@ class WorkflowWiringTest(unittest.TestCase):
                         "github.run_id, github.run_attempt ) }}"
                     )
                     self.assertIn(expected_tag, normalized_start)
+                    self.assertIn("run-tag:", start)
                     region = (
                         "aws-region: >- ${{ "
                         f"needs.{start_job}.outputs.ec2-instance-region "
@@ -251,7 +252,12 @@ class WorkflowWiringTest(unittest.TestCase):
                         "launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}",
                         stop,
                     )
-                    self.assertIn(expected_tag, stop)
+                    # Stop reuses the exact start tag so rerunning only the
+                    # stop job keeps the original attempt.
+                    expected_stop_tag = (
+                        f"run-tag: ${{{{ needs.{start_job}.outputs.run-tag }}}}"
+                    )
+                    self.assertIn(expected_stop_tag, " ".join(stop.split()))
                     condition = " ".join(
                         stop.split("    steps:", 1)[0].split()
                     )

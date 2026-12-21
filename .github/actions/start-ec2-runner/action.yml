@@ -43,6 +43,9 @@ outputs:
   ec2-instance-region:
     description: AWS region the instance launched in, required by stop-ec2-runner.
     value: ${{ steps.start-ec2-runner.outputs.region }}
+  run-tag:
+    description: The tag used for this launch, for teardown reuse.
+    value: ${{ inputs.run-tag }}
 runs:
   using: composite
   steps:
