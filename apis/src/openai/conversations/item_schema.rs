@@ -106,7 +106,45 @@ fn parse_item_schemas() -> Result<BTreeMap<String, Value>, String> {
             artifact.schema_version
         ));
     }
-    Ok(artifact.schemas)
+    let mut schemas = artifact.schemas;
+    apply_tool_search_output_namespace_contract(&mut schemas)?;
+    Ok(schemas)
+}
+
+/// Use tool-search's specialized namespace schema for returned search results.
+///
+/// The pinned `OpenAPI` input schema permits dotted function names inside a
+/// tool-search namespace, but the generic output `Tool` schema rejects them.
+/// Keep the resource validator and generated endpoint schema aligned with the
+/// accepted tool-search input contract without loosening namespaces elsewhere.
+fn apply_tool_search_output_namespace_contract(schemas: &mut BTreeMap<String, Value>) -> Result<(), String> {
+    let mut search_result_tool = schemas
+        .get("Tool")
+        .cloned()
+        .ok_or_else(|| "generated item contracts have no Tool schema".to_owned())?;
+    let variants = search_result_tool
+        .get_mut("oneOf")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "generated Tool schema has no oneOf variants".to_owned())?;
+    let mut replaced_namespace = false;
+    for variant in variants {
+        if variant.get("$ref").and_then(Value::as_str) == Some("#/components/schemas/NamespaceToolParam") {
+            variant["$ref"] = Value::String("#/components/schemas/ToolSearchOutputNamespaceToolParam".to_owned());
+            replaced_namespace = true;
+            break;
+        }
+    }
+    if !replaced_namespace {
+        return Err("generated Tool schema has no NamespaceToolParam variant".to_owned());
+    }
+    schemas.insert("ToolSearchOutputResourceTool".to_owned(), search_result_tool);
+
+    let output_tools = schemas
+        .get_mut("ToolSearchOutput")
+        .and_then(|schema| schema.pointer_mut("/properties/tools/items/$ref"))
+        .ok_or_else(|| "generated ToolSearchOutput schema has no tools item reference".to_owned())?;
+    *output_tools = Value::String("#/components/schemas/ToolSearchOutputResourceTool".to_owned());
+    Ok(())
 }
 
 /// Render the first schema error as an invalid-request diagnostic.
@@ -153,6 +191,36 @@ mod tests {
             "summary": []
         }))
         .unwrap();
+    }
+
+    #[test]
+    fn tool_search_output_resource_accepts_search_namespace_function_names() {
+        let tools = json!([{
+            "type": "namespace",
+            "name": "weather",
+            "description": "Weather tools",
+            "tools": [{"type": "function", "name": "lookup.v2"}]
+        }]);
+        let input = json!({"type": "tool_search_output", "tools": tools.clone()});
+        validate_input_item(&input).unwrap();
+
+        let output = json!({
+            "type": "tool_search_output",
+            "id": "tso_1",
+            "call_id": null,
+            "execution": "server",
+            "status": "completed",
+            "tools": tools
+        });
+        validate_output_item(&output).unwrap();
+
+        let components = openapi_components().unwrap();
+        assert_eq!(
+            components
+                .get("ToolSearchOutput")
+                .and_then(|schema| schema.pointer("/properties/tools/items/$ref")),
+            Some(&json!("#/components/schemas/ToolSearchOutputResourceTool"))
+        );
     }
 
     #[test]

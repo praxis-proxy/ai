@@ -184,10 +184,14 @@ fn normalize_function_output_images(map: &mut Map<String, Value>) {
         let Some(content) = content.as_object_mut() else {
             continue;
         };
-        if content.get("type").and_then(Value::as_str) == Some("input_image")
-            && (content.get("detail").is_none() || content.get("detail").is_some_and(Value::is_null))
-        {
+        if content.get("type").and_then(Value::as_str) != Some("input_image") {
+            continue;
+        }
+        if content.get("detail").is_none() || content.get("detail").is_some_and(Value::is_null) {
             content.insert("detail".to_owned(), Value::String("auto".to_owned()));
+        }
+        if content.get("prompt_cache_breakpoint").is_some_and(Value::is_null) {
+            content.remove("prompt_cache_breakpoint");
         }
     }
 }

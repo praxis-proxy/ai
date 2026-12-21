@@ -168,7 +168,13 @@ fn optional_conversation_item_fields_normalize_to_resource_defaults() {
             "type": "shell_call_output", "call_id": "shell_1", "output": []
         }),
         json!({"type": "tool_search_call", "arguments": {}}),
-        json!({"type": "tool_search_output", "tools": []}),
+        json!({
+            "type": "tool_search_output",
+            "tools": [{
+                "type": "namespace", "name": "weather", "description": "Weather tools",
+                "tools": [{"type": "function", "name": "lookup.v2"}]
+            }]
+        }),
         json!({
             "type": "computer_call_output", "call_id": "computer_1",
             "output": {"type": "computer_screenshot"}
@@ -201,23 +207,35 @@ fn optional_conversation_item_fields_normalize_to_resource_defaults() {
             },
             item_type => panic!("unexpected fixture type: {item_type}"),
         }
+        if output["type"] == "tool_search_output" {
+            assert_eq!(output["tools"][0]["tools"][0]["name"], "lookup.v2");
+        }
     }
 }
 
 #[test]
-fn function_output_image_detail_defaults_to_auto_and_preserves_explicit_detail() {
-    for (image, expected_detail) in [
+fn function_output_image_defaults_normalize_and_preserve_explicit_fields() {
+    for (image, expected_detail, expected_breakpoint) in [
         (
             json!({"type": "input_image", "image_url": "https://example.com/a.png"}),
             "auto",
+            None,
         ),
         (
-            json!({"type": "input_image", "image_url": "https://example.com/a.png", "detail": null}),
+            json!({
+                "type": "input_image", "image_url": "https://example.com/a.png",
+                "detail": null, "prompt_cache_breakpoint": null
+            }),
             "auto",
+            None,
         ),
         (
-            json!({"type": "input_image", "image_url": "https://example.com/a.png", "detail": "low"}),
+            json!({
+                "type": "input_image", "image_url": "https://example.com/a.png",
+                "detail": "low", "prompt_cache_breakpoint": {"mode": "explicit"}
+            }),
             "low",
+            Some(json!({"mode": "explicit"})),
         ),
     ] {
         let input = json!({
@@ -227,6 +245,11 @@ fn function_output_image_detail_defaults_to_auto_and_preserves_explicit_detail()
             .expect("fixture must satisfy the input item contract");
         let (_, output) = normalize_item(input, &mut counter()).unwrap();
         assert_eq!(output["output"][0]["detail"], expected_detail);
+        if let Some(expected_breakpoint) = expected_breakpoint {
+            assert_eq!(output["output"][0]["prompt_cache_breakpoint"], expected_breakpoint);
+        } else {
+            assert!(output["output"][0].get("prompt_cache_breakpoint").is_none());
+        }
         validate_output_item(&output).expect("normalized item must satisfy the resource contract");
     }
 }
