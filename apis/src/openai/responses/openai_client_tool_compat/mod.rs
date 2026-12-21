@@ -36,7 +36,12 @@
 //! `function_call_output` that carries every representation-compatible field the
 //! backend can consume — the correlating `call_id`, the produced `output`, and any
 //! schema-valid `id`, `status`, and `caller` — so continuation metadata is not
-//! silently dropped.
+//! silently dropped. Typed client-executed history items with no lossless function
+//! shape (`apply_patch_call`/`apply_patch_call_output`,
+//! `computer_call`/`computer_call_output`, and `local_shell_call`/
+//! `local_shell_call_output`) instead fail closed with an actionable 400 naming
+//! the item type, so an earlier turn's unsupported call can never reach a
+//! function-only backend unchanged on a continuation.
 //!
 //! A client-executed `tool_search` that already ran in an earlier turn reports the
 //! tools it discovered in a `tool_search_output.tools` array. On a **buffered**
@@ -2439,22 +2444,28 @@ fn lower_history_items(messages: &mut super::history::MessageHistory) -> Result<
 }
 
 /// Fail closed on prior typed history items a function-only backend cannot accept
-/// and this adapter does not yet lower.
+/// and this adapter does not lower.
 ///
 /// A `local_shell` declaration is rejected on the request (see
 /// [`reject_local_shell_unsupported`]); its typed history items
 /// (`local_shell_call`/`local_shell_call_output`) are rejected here so an earlier
 /// turn's unsupported call can never reach the backend unchanged on a
 /// continuation. Full `local_shell` lowering/restoration is a follow-up.
+/// `apply_patch_call`/`apply_patch_call_output` and `computer_call`/
+/// `computer_call_output` are likewise rejected: their structured payloads
+/// (patch operations, pending safety checks, screenshot outputs) have no
+/// lossless function shape, so [`reject_unlowerable_history_item`] fails closed
+/// instead of forwarding them raw.
 fn reject_unsupported_history_items<'a>(
     messages: impl IntoIterator<Item = &'a Value> + 'a,
 ) -> Result<(), FilterAction> {
     for item in messages {
-        if matches!(
-            item.get("type").and_then(Value::as_str),
-            Some("local_shell_call" | "local_shell_call_output")
-        ) {
-            return Err(reject_local_shell_unsupported());
+        match item.get("type").and_then(Value::as_str) {
+            Some("local_shell_call" | "local_shell_call_output") => return Err(reject_local_shell_unsupported()),
+            Some(
+                item_type @ ("apply_patch_call" | "apply_patch_call_output" | "computer_call" | "computer_call_output"),
+            ) => return Err(reject_unlowerable_history_item(item_type)),
+            _ => {},
         }
     }
     Ok(())
@@ -3242,6 +3253,22 @@ fn reject_local_shell_unsupported() -> FilterAction {
         "local_shell tools are not yet supported on a function-only Responses backend; declare a local shell tool \
          (type \"shell\" with environment.type \"local\") instead",
     )
+}
+
+/// Reject a typed client-executed history item this adapter cannot lower.
+///
+/// `apply_patch_call`/`apply_patch_call_output` and `computer_call`/
+/// `computer_call_output` carry structured payloads (patch operations, pending
+/// safety checks, screenshot outputs) that cannot round-trip through a
+/// `function_call`/`function_call_output` pair, so a continuation carrying them
+/// fails closed before any upstream call instead of forwarding them raw to a
+/// function-only backend.
+fn reject_unlowerable_history_item(item_type: &str) -> FilterAction {
+    reject_bad_request(&format!(
+        "{item_type} history items cannot be lowered to a function call for a function-only Responses backend; \
+         remove them from the conversation history, or ask an administrator to route the continuation to a \
+         backend that accepts them"
+    ))
 }
 
 /// Reject a namespace member this filter cannot lower to a private function.

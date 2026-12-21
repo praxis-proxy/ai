@@ -2376,6 +2376,85 @@ fn local_shell_call_output_history_item_is_rejected() {
     );
 }
 
+#[test]
+fn apply_patch_call_history_item_is_rejected() {
+    // An `apply_patch_call` carries a structured patch operation with no lossless
+    // function shape, so a continuation carrying one must fail closed before any
+    // upstream call instead of reaching a function-only backend raw.
+    let messages = vec![json!({
+        "type": "apply_patch_call",
+        "call_id": "call_1",
+        "id": "apc_1",
+        "status": "completed",
+        "operation": {"type": "create_file", "path": "hello.txt", "diff": "+hello"}
+    })];
+    let mut messages = super::super::history::MessageHistory::from(messages);
+    let action = lower_history_items(&mut messages).expect_err("a prior apply_patch_call must fail closed");
+    let (status, message) = reject_parts(&action);
+    assert_eq!(status, 400, "an unlowerable history item is a bad request");
+    assert!(
+        message.contains("apply_patch_call"),
+        "the rejection names the unlowerable history item: {message}"
+    );
+}
+
+#[test]
+fn apply_patch_call_output_history_item_is_rejected() {
+    let messages = vec![json!({
+        "type": "apply_patch_call_output",
+        "call_id": "call_1",
+        "status": "completed",
+        "output": "Applied successfully"
+    })];
+    let mut messages = super::super::history::MessageHistory::from(messages);
+    let action = lower_history_items(&mut messages).expect_err("a prior apply_patch_call_output must fail closed");
+    let (status, message) = reject_parts(&action);
+    assert_eq!(status, 400, "an unlowerable history item is a bad request");
+    assert!(
+        message.contains("apply_patch_call_output"),
+        "the rejection names the unlowerable history item: {message}"
+    );
+}
+
+#[test]
+fn computer_call_history_item_is_rejected() {
+    // A `computer_call` carries pending safety checks and a screenshot-producing
+    // action with no lossless function shape, so it fails closed the same way.
+    let messages = vec![json!({
+        "type": "computer_call",
+        "call_id": "call_1",
+        "id": "cc_1",
+        "status": "completed",
+        "action": {"type": "click", "x": 100, "y": 200},
+        "pending_safety_checks": []
+    })];
+    let mut messages = super::super::history::MessageHistory::from(messages);
+    let action = lower_history_items(&mut messages).expect_err("a prior computer_call must fail closed");
+    let (status, message) = reject_parts(&action);
+    assert_eq!(status, 400, "an unlowerable history item is a bad request");
+    assert!(
+        message.contains("computer_call"),
+        "the rejection names the unlowerable history item: {message}"
+    );
+}
+
+#[test]
+fn computer_call_output_history_item_is_rejected() {
+    let messages = vec![json!({
+        "type": "computer_call_output",
+        "call_id": "call_1",
+        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,abc"}
+    })];
+    let mut messages = super::super::history::MessageHistory::from(messages);
+    let action = lower_history_items(&mut messages).expect_err("a prior computer_call_output must fail closed");
+    let (status, message) = reject_parts(&action);
+    assert_eq!(status, 400, "an unlowerable history item is a bad request");
+    assert!(
+        message.contains("computer_call_output"),
+        "the rejection names the unlowerable history item: {message}"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // History-only rewrite cap (#1158 review F1)
 // -----------------------------------------------------------------------------

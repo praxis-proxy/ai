@@ -2290,6 +2290,82 @@ fn stored_tool_search_history_survives_continuation() {
     );
 }
 
+/// #2048: typed `apply_patch_call` and `computer_call` history items have no
+/// lossless function shape, so a continuation carrying them fails closed with an
+/// actionable 400 naming the item type, before any upstream call, instead of
+/// being forwarded raw to a function-only backend (or failing later in the Chat
+/// translator with a generic unsupported-item error).
+#[test]
+fn typed_apply_patch_and_computer_history_items_fail_closed_before_upstream() {
+    let backend_response = serde_json::json!({
+        "id": "resp_never_reached",
+        "object": "response",
+        "status": "completed",
+        "output": []
+    });
+    let model = StatefulCapturingBackend::new(vec![(200, backend_response.to_string())]).start_with_shutdown();
+    let proxy_port = free_port();
+    let db = TempSqlite::new("client_tool_compat_typed_reject");
+    let config = load_client_tool_compat_config(proxy_port, model.port(), db.url());
+    let proxy = start_proxy(&config);
+
+    let request = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": [
+            {"type": "message", "role": "user", "content": "Previous turn"},
+            {
+                "type": "apply_patch_call",
+                "call_id": "call_patch",
+                "id": "apc_1",
+                "status": "completed",
+                "operation": {"type": "create_file", "path": "hello.txt", "diff": "+hello"}
+            },
+            {
+                "type": "apply_patch_call_output",
+                "call_id": "call_patch",
+                "status": "completed",
+                "output": "Applied successfully"
+            },
+            {
+                "type": "computer_call",
+                "call_id": "call_comp",
+                "id": "cc_1",
+                "status": "completed",
+                "action": {"type": "click", "x": 100, "y": 200},
+                "pending_safety_checks": []
+            },
+            {
+                "type": "computer_call_output",
+                "call_id": "call_comp",
+                "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,abc"}
+            }
+        ]
+    });
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &serde_json::to_string(&request).unwrap()),
+    );
+
+    assert_eq!(
+        parse_status(&raw),
+        400,
+        "an unlowerable typed history item must fail closed: {raw}"
+    );
+    let body = parse_body(&raw);
+    assert!(
+        body.contains("apply_patch_call"),
+        "the rejection names the first unlowerable item type: {body}"
+    );
+    assert!(
+        body.contains("remove them from the conversation history"),
+        "the rejection tells the client what to change: {body}"
+    );
+    assert!(
+        backend_requests(&model).is_empty(),
+        "the backend must never be contacted when the request fails closed"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Round trip: Codex apply_patch grammar lowered with a pattern, restored, validated
 // -----------------------------------------------------------------------------

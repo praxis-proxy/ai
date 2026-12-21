@@ -554,13 +554,17 @@ surfaces:
           openai_client_tool_compat), replayed shell_call, tool_search_call,
           apply_patch_call, computer_call, and local_shell_call items fail with
           UnsupportedInputItemType (400) because the Chat Completions
-          translator does not accept them. The openai_client_tool_compat
-          adapter must be configured to lower these items to function_call /
-          function_call_output pairs. Hosted-tool output items
+          translator does not accept them. With openai_client_tool_compat
+          configured, custom_tool_call items and client-executed shell_call /
+          tool_search_call items are lowered to function_call /
+          function_call_output pairs; local_shell_call, apply_patch_call, and
+          computer_call items are rejected with an actionable 400 naming the
+          item type, because the adapter cannot lower them losslessly.
+          Hosted-tool output items
           (web_search_call, file_search_call, etc.) are intentionally excluded
           because backends do not accept them as input; unrecognized stored
           item types are excluded with a warn-level log.
-        evidence: apis/src/openai/responses/mod.rs:725-749; apis/src/openai/responses/rehydrate/mod.rs:1583-1607; apis/src/openai/responses/rehydrate/mod.rs:1705-1708
+        evidence: apis/src/openai/responses/mod.rs:728-752; apis/src/openai/responses/rehydrate/mod.rs:1583-1607; apis/src/openai/responses/rehydrate/mod.rs:1705-1708
       unsupported-operations:
         status: rejected
         note: >-

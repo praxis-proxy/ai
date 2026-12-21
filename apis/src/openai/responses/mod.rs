@@ -710,8 +710,11 @@ fn promote_boolean_results(
 ///
 /// `apply_patch_call`/`apply_patch_call_output` and
 /// `computer_call`/`computer_call_output` are client-executed tool types that
-/// are replayed so the adapter can lower or explicitly reject them, rather
-/// than silently dropping client-owned history (#2048).
+/// are replayed rather than silently dropped (#2048): a native Responses
+/// backend accepts them raw, a configured `openai_client_tool_compat` adapter
+/// rejects them with an actionable 400 (their structured payloads have no
+/// lossless function shape), and a Chat Completions translation chain without
+/// the adapter fails with `UnsupportedInputItemType` (400).
 ///
 /// `local_shell_call`/`local_shell_call_output` are included so they reach
 /// the adapter's explicit `reject_unsupported_history_items` rejection rather
