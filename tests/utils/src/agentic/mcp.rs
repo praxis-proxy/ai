@@ -590,21 +590,7 @@ fn dispatch_json_rpc(
         Some("initialize") => handle_initialize(stream, config, &id, sessions, state),
         None if json.get("result").is_some() || json.get("error").is_some() => handle_notification(stream),
         Some("notifications/initialized") => handle_initialized(stream, config, sessions, req),
-        Some("tools/list") => {
-            let auth = request_header(&req.headers, "authorization");
-            if config.require_authorization && !auth.is_some_and(|v| !v.is_empty()) {
-                write_response(stream, 401, "Unauthorized", &[], "");
-                return;
-            }
-            let tools = auth
-                .and_then(|bearer| config.tools_by_bearer.get(bearer))
-                .map_or(tools, Vec::as_slice);
-            let cursor = json
-                .get("params")
-                .and_then(|params| params.get("cursor"))
-                .and_then(Value::as_str);
-            handle_tools_list(stream, tools, &id, config.page_size, cursor);
-        },
+        Some("tools/list") => handle_tools_list_request(stream, config, req, &json, tools),
         Some("tools/call") if config.tools_call_not_found => write_response(stream, 404, "Not Found", &[], ""),
         Some("tools/call") => handle_tools_call(stream, config, tools, &id, tool_name),
         Some("ping") => handle_ping(stream, &id),
@@ -851,12 +837,32 @@ fn handle_notification(stream: &mut TcpStream) {
     write_response(stream, 202, "Accepted", &[], "");
 }
 
-/// Every emitted tool includes `inputSchema` to
-/// satisfy the MCP spec shape requirement.
+/// Select the listing for the incoming bearer before paginating it.
+fn handle_tools_list_request(
+    stream: &mut TcpStream,
+    config: &McpMockConfig,
+    req: &AgenticHttpRequest,
+    json: &Value,
+    tools: &[McpToolFixture],
+) {
+    let auth = request_header(&req.headers, "authorization");
+    if config.require_authorization && auth.is_none_or(str::is_empty) {
+        write_response(stream, 401, "Unauthorized", &[], "");
+        return;
+    }
+    let tools = auth
+        .and_then(|bearer| config.tools_by_bearer.get(bearer))
+        .map_or(tools, Vec::as_slice);
+    let cursor = json.pointer("/params/cursor").and_then(Value::as_str);
+    let id = json.get("id").unwrap_or(&Value::Null);
+    handle_tools_list(stream, tools, id, config.page_size, cursor);
+}
+
+/// Serialize a page of tools, including its continuation cursor if any.
 fn handle_tools_list(
     stream: &mut TcpStream,
     tools: &[McpToolFixture],
-    id: &Option<Value>,
+    id: &Value,
     page_size: Option<usize>,
     cursor: Option<&str>,
 ) {
@@ -870,22 +876,7 @@ fn handle_tools_list(
         _ => (tools, None),
     };
 
-    let tools: Vec<Value> = page
-        .iter()
-        .map(|t| {
-            let mut tool = json!({
-                "name": t.name,
-                "inputSchema": t.input_schema,
-            });
-            if let Some(desc) = &t.description {
-                tool["description"] = json!(desc);
-            }
-            if let Some(annotations) = &t.annotations {
-                tool["annotations"] = annotations.clone();
-            }
-            tool
-        })
-        .collect();
+    let tools: Vec<Value> = page.iter().map(listed_tool).collect();
 
     let mut result = json!({
         "jsonrpc": "2.0",
@@ -904,6 +895,21 @@ fn handle_tools_list(
         &[("Content-Type", "application/json".to_owned())],
         &body,
     );
+}
+
+/// Serialize a tool definition with its required input schema.
+fn listed_tool(fixture: &McpToolFixture) -> Value {
+    let mut tool = json!({
+        "name": fixture.name,
+        "inputSchema": fixture.input_schema,
+    });
+    if let Some(description) = &fixture.description {
+        tool["description"] = json!(description);
+    }
+    if let Some(annotations) = &fixture.annotations {
+        tool["annotations"] = annotations.clone();
+    }
+    tool
 }
 
 /// Known tools get a content result; unknown tools
