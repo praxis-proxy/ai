@@ -104,7 +104,7 @@ fn malformed_and_duplicate_model_members_are_declined() {
 }
 
 /// Fixture identity independent of the downloaded model.
-fn metadata() -> RuntimeMetadata {
+pub(super) fn metadata() -> RuntimeMetadata {
     RuntimeMetadata {
         classifier_id: "complexity".into(),
         signal: "complexity".into(),
@@ -117,7 +117,7 @@ fn metadata() -> RuntimeMetadata {
 }
 
 /// Native answer retaining its exact declared provenance.
-fn answer() -> ClassificationResult {
+pub(super) fn answer() -> ClassificationResult {
     let m = metadata();
     ClassificationResult {
         classifier_id: m.classifier_id,
@@ -248,6 +248,7 @@ async fn real_model_filter_and_reload() {
     use crate::test_utils::{make_filter_context, make_request};
     let dir = std::env::var("EMBEDDED_CLASSIFIER_MODEL_DIR").expect("model fixture directory");
     let cfg:serde_yaml::Value=serde_yaml::from_str(&format!("model_dir: {dir}\nexpected_digest: blake3:d6a7f9582d3af81a88673f53c9512427c6d13c35f9fc93ec574840d4841cf995\nworkers: 4\nqueue_bound: 4\ntimeout_ms: 500\ncontext_completeness: full")).unwrap();
+    executor::tests::assert_failed_enable_preserves_pipeline(&cfg).await;
     {
         let candidate = SemanticClassifierFilter::from_config(&cfg).unwrap();
         let owner = std::sync::Weak::clone(&resident::RESIDENT.lock().unwrap().0);
@@ -381,16 +382,26 @@ async fn real_model_filter_and_reload() {
     }
     let resident_cfg: Config = serde_yaml::from_value(cfg.clone()).unwrap();
     let runtime = Resident::get(&resident_cfg).unwrap();
-    let entered = Arc::new(std::sync::Barrier::new(2));
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let release = Arc::new(std::sync::Barrier::new(2));
     *resident::FORWARD_GATE.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&release)));
-    let mut pending = Box::pin(runtime.classify(
-        "native-drain-regression".into(),
-        ContextCompleteness::Full,
-        Instant::now() + Duration::from_secs(60),
-    ));
+    let mut pending = Box::pin(
+        runtime.classify(
+            serde_json::to_vec(&serde_json::json!({"messages":[{"role":"user","content":"native-drain-regression"}]}))
+                .unwrap()
+                .into(),
+            ContextCompleteness::Full,
+            Instant::now() + Duration::from_secs(60),
+        ),
+    );
     assert!(futures::poll!(&mut pending).is_pending());
-    entered.wait();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !entered.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     drop(pending);
     drop(runtime);
     drop(filter);

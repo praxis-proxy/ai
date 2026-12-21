@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! One verified, warmed native runtime; the library owns scheduling and caching.
+//! One verified, warmed native runtime with upstream inference and caching.
 
 use std::{
     collections::HashMap,
@@ -9,22 +9,20 @@ use std::{
     time::Instant,
 };
 
+use bytes::Bytes;
 use llm_d_sc::{
     classify::{
         CandleClassifier, ClassificationInput, ClassificationResult, ClassifierRuntime, ClassifyError,
         ContextCompleteness, Embedding, RuntimeMetadata, ServiceCore,
     },
-    handoff::InferenceExecutor,
     metrics::{LatencyStage, Metrics},
     taxonomy::ClassifierDefinition,
 };
 use praxis_ai_apis::RecordAiMetadata as _;
 use praxis_filter::{FilterError, HttpFilterContext};
 
-use super::{Config, result};
-use crate::inference::complexity_policy::{
-    ClassificationCause, ClassificationFailure, ComplexityEvidence, NotAttemptedReason,
-};
+use super::{Config, executor::Executor, result};
+use crate::inference::complexity_policy::{ClassificationCause, ClassificationFailure, ComplexityEvidence};
 
 /// Pipelines own residency; a rejected candidate cannot retain a global commitment.
 pub(super) static RESIDENT: Mutex<(Weak<Resident>, Weak<()>)> = Mutex::new((Weak::new(), Weak::new()));
@@ -38,7 +36,7 @@ const TAXONOMY_REVISION: &str = "scr-default-anchors-v1";
 
 /// Deterministic native-forward entry and release signals for the reload test.
 #[cfg(test)]
-type ForwardGate = (Arc<std::sync::Barrier>, Arc<std::sync::Barrier>);
+type ForwardGate = (Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::Barrier>);
 
 #[cfg(test)]
 pub(super) static FORWARD_GATE: Mutex<Option<ForwardGate>> = Mutex::new(None);
@@ -52,12 +50,12 @@ pub(super) fn model_info(value: f64) {
 }
 
 /// Native tokenizer preflight error, kept internal and never matched from clients.
-const INPUT_LIMIT: &str = "praxis_chat_text_token_limit";
+pub(super) const INPUT_LIMIT: &str = "praxis_chat_text_token_limit";
 
 /// Resident resources are shared, never duplicated on pipeline reload.
 pub(super) struct Resident {
-    /// Library executor bounds queued plus running jobs.
-    executor: InferenceExecutor<ServiceCore<Preflight>>,
+    /// One fallible executor bounds queued, parsing and running jobs.
+    executor: Executor,
     /// Library counters and latency decomposition.
     metrics: Metrics,
     /// Identity of the loaded model, not just configured revision strings.
@@ -103,8 +101,8 @@ impl Resident {
         let metadata = runtime.metadata();
         let metrics = runtime.classifier.metrics();
         let core = ServiceCore::with_metrics(runtime, metrics.clone());
-        let executor =
-            InferenceExecutor::spawn_with_workers(core, metrics.clone(), cfg.queue_bound.get(), cfg.workers.get());
+        let executor = Executor::spawn(core, metrics.clone(), cfg.queue_bound.get(), cfg.workers.get())
+            .map_err(|error| FilterError::from(format!("semantic_classifier: cannot start workers: {error}")))?;
         tracing::info!(model_revision = %metadata.model_revision, ranking_mode = metadata.ranking_mode.as_str(), artifact_digest = ?metadata.artifact_digest, "semantic_classifier_model_warmed");
         Ok(Self {
             executor,
@@ -116,17 +114,14 @@ impl Resident {
     /// Wait without occupying proxy workers; dropping this future cancels queued work.
     pub(super) async fn classify(
         &self,
-        text: String,
+        body: Bytes,
         completeness: ContextCompleteness,
         deadline: Instant,
     ) -> ComplexityEvidence {
         if Instant::now() >= deadline {
             return result::failure(ClassificationFailure::Timeout, ClassificationCause::LocalDeadline);
         }
-        let Ok(receiver) = self
-            .executor
-            .try_enqueue_with_deadline(input(text, completeness), Some(deadline))
-        else {
+        let Ok(receiver) = self.executor.try_enqueue(body, completeness, deadline) else {
             return result::failure(ClassificationFailure::Overload, ClassificationCause::LocalAdmission);
         };
         let answer = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), receiver).await;
@@ -134,13 +129,8 @@ impl Resident {
             return result::failure(ClassificationFailure::Timeout, ClassificationCause::LocalDeadline);
         }
         match answer {
-            Ok(Ok(Ok(answer))) => result::validate(answer, &self.metadata),
-            Ok(Ok(Err(ClassifyError::Unavailable(reason)))) if reason == INPUT_LIMIT => {
-                ComplexityEvidence::NotAttempted(NotAttemptedReason::InputLimit)
-            },
-            Err(_) | Ok(Ok(Err(ClassifyError::RequestExpired))) => {
-                result::failure(ClassificationFailure::Timeout, ClassificationCause::LocalDeadline)
-            },
+            Ok(Ok(evidence)) => evidence,
+            Err(_) => result::failure(ClassificationFailure::Timeout, ClassificationCause::LocalDeadline),
             _ => result::failure(ClassificationFailure::Unavailable, ClassificationCause::Runtime),
         }
     }
@@ -161,6 +151,8 @@ impl Resident {
             "semantic_classifier.max_admitted",
             self.executor.max_admitted().to_string(),
         );
+        ctx.record_ai_metadata("semantic_classifier.admitted", self.executor.admitted().to_string());
+        ctx.record_ai_metadata("semantic_classifier.queued", self.executor.queued().to_string());
         let queue = self.metrics.stage_percentiles(LatencyStage::Queue);
         ctx.record_ai_metadata("semantic_classifier.queue_p99_us", queue.p99.as_micros().to_string());
     }
@@ -194,7 +186,7 @@ fn load_classifier(cfg: &Config) -> Result<Box<CandleClassifier>, FilterError> {
 }
 
 /// Construct input identically for warmup and request inference.
-fn input(text: String, context_completeness: ContextCompleteness) -> ClassificationInput {
+pub(super) fn input(text: String, context_completeness: ContextCompleteness) -> ClassificationInput {
     ClassificationInput {
         text,
         requested_signals: vec!["complexity".to_owned()],
@@ -256,7 +248,7 @@ impl ClassifierRuntime for Preflight {
         if input.text == "native-drain-regression" {
             let gate = FORWARD_GATE.lock().ok().and_then(|gate| gate.clone());
             if let Some((entered, release)) = gate {
-                entered.wait();
+                entered.store(true, std::sync::atomic::Ordering::SeqCst);
                 release.wait();
             }
         }

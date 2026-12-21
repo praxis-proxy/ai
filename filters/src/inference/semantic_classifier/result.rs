@@ -3,7 +3,7 @@
 
 //! Native result validation and handoff to the existing transport-neutral policy.
 
-use llm_d_sc::classify::{ClassificationResult, ClassifyStatus, RankingMode, RuntimeMetadata};
+use llm_d_sc::classify::{ClassificationResult, ClassifyError, ClassifyStatus, RankingMode, RuntimeMetadata};
 
 use crate::inference::complexity_policy::{
     ClassificationCause, ClassificationFailure, ClassifierRevision, ComplexityEvidence, EvidenceDefect,
@@ -43,6 +43,23 @@ pub(super) fn validate(result: ClassificationResult, expected: &RuntimeMetadata)
         ClassifyStatus::Error => failure(ClassificationFailure::Unavailable, ClassificationCause::Runtime),
         ClassifyStatus::Abstain if result.ranked.is_empty() => ComplexityEvidence::Abstained,
         ClassifyStatus::Abstain => ComplexityEvidence::InvalidEvidence(EvidenceDefect::InvalidResult),
+    }
+}
+
+/// Map native errors without exposing internal details or changing policy meaning.
+pub(super) fn from_runtime(
+    answer: Result<ClassificationResult, ClassifyError>,
+    metadata: &RuntimeMetadata,
+) -> ComplexityEvidence {
+    match answer {
+        Ok(answer) => validate(answer, metadata),
+        Err(ClassifyError::Unavailable(reason)) if reason == super::resident::INPUT_LIMIT => {
+            ComplexityEvidence::NotAttempted(NotAttemptedReason::InputLimit)
+        },
+        Err(ClassifyError::RequestExpired) => {
+            failure(ClassificationFailure::Timeout, ClassificationCause::LocalDeadline)
+        },
+        Err(_) => failure(ClassificationFailure::Unavailable, ClassificationCause::Runtime),
     }
 }
 

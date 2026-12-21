@@ -3,6 +3,7 @@
 
 //! In-process complexity producer. Policy and routing remain downstream owners.
 
+mod executor;
 mod input;
 mod resident;
 mod result;
@@ -37,7 +38,7 @@ use resident::Resident;
 use serde::Deserialize;
 
 use super::complexity_policy::{
-    ClassificationCause, ClassificationFailure, ClassificationRequestBudget, ComplexityEvidence,
+    ClassificationCause, ClassificationFailure, ClassificationRequestBudget, ComplexityEvidence, NotAttemptedReason,
 };
 
 /// Read-only, experimental classifier for text Chat Completions.
@@ -62,21 +63,25 @@ use super::complexity_policy::{
 /// yield explicit not-attempted evidence. Nothing
 /// is silently truncated. History support is serialization, not a model-quality
 /// guarantee. `delta` deliberately abstains through the native library.
-/// The raw-body cap is checked before JSON parsing to bound synchronous extraction
-/// on the async worker; exceeding it publishes input-limit evidence. It does not
-/// change Core's HTTP body-admission ceiling or truncate the forwarded body.
+/// The raw-body cap is checked before admission; exceeding it publishes input-limit
+/// evidence. JSON extraction and native inference share a bounded worker pool;
+/// neither runs on a Tokio network worker. Core's HTTP admission ceiling and the
+/// forwarded body are unchanged.
 ///
 /// Limits must be positive; workers cannot exceed total admission, and admission
 /// cannot exceed `tokio::sync::Semaphore::MAX_PERMITS`. The finite
 /// classifier cutoff includes extraction and queue wait and honors an earlier
-/// trusted request deadline. Cancellation drops the native receiver: queued
-/// canceled/expired jobs never start; running inference finishes in the background
-/// and retains its admission slot. Pin `RAYON_NUM_THREADS` in the deployment.
+/// trusted request deadline. Queued canceled/expired jobs never start extraction.
+/// A started parse or inference retains admission until it finishes, even after
+/// its caller stops waiting. Cancellation/expiry after parsing prevents a later
+/// forward. Pin `RAYON_NUM_THREADS` in the deployment.
 ///
 /// Startup verifies and warms the local `ModelCar`. Reload re-verifies artifacts
 /// and reuses the runtime owned by existing pipelines. Conflicting artifact,
 /// worker or admission settings require a restart while that runtime is owned.
-/// Rejected candidates release their ownership; the previous pipeline keeps serving.
+/// Worker creation is fallible: partial startup closes and joins the unpublished
+/// pool, returning a construction error. Rejected candidates release their
+/// ownership; the previous pipeline keeps serving.
 /// Re-enablement is refused while an old native service is draining, preventing a
 /// second admission pool before already-running inference completes.
 /// This feature does not establish a supported target image or FIPS profile.
@@ -231,11 +236,13 @@ impl HttpFilter for SemanticClassifierFilter {
         let deadline = self.deadline(ctx, started);
         let evidence = if deadline <= started {
             result::failure(ClassificationFailure::Timeout, ClassificationCause::LocalDeadline)
+        } else if body.as_deref().unwrap_or_default().len() > input::MAX_BODY_BYTES {
+            ComplexityEvidence::NotAttempted(NotAttemptedReason::InputLimit)
         } else {
-            match checked_extraction(input::extract(body.as_deref().unwrap_or_default()), deadline) {
-                ControlFlow::Continue(text) => self.resident.classify(text, self.completeness, deadline).await,
-                ControlFlow::Break(evidence) => evidence,
-            }
+            // A worker may outlive this request; Bytes shares its immutable allocation.
+            self.resident
+                .classify(body.as_ref().cloned().unwrap_or_default(), self.completeness, deadline)
+                .await
         };
         self.observe(ctx, &evidence, started);
         ctx.extensions.insert(evidence);
@@ -246,7 +253,7 @@ impl HttpFilter for SemanticClassifierFilter {
 
 /// Deadline expiry takes precedence even when extraction declines the input.
 fn checked_extraction(
-    extracted: Result<String, super::complexity_policy::NotAttemptedReason>,
+    extracted: Result<String, NotAttemptedReason>,
     deadline: Instant,
 ) -> ControlFlow<ComplexityEvidence, String> {
     match extracted {

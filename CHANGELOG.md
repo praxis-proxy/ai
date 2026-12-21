@@ -79,6 +79,9 @@
 
 - Reject Chat token logprobs with unrepresentable bytes when translating
   to Responses, including top alternatives and streaming deltas (#2485).
+- Make experimental classifier worker startup fallible, cleaning up partial
+  pools on failure; run JSON extraction and native inference under one bounded
+  admission/deadline budget off Tokio network workers.
 - Bound experimental classifier JSON parsing before extraction and replace its
   archived compile-time `paste` dependency with maintained `pastey`.
 - Preserve the opening Chat Completions text fragment when an upstream SSE

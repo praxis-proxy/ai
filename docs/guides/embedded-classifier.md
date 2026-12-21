@@ -34,11 +34,26 @@ resources are released. Re-enablement while an old native service is draining
 rejects the candidate; retry after its forwards finish. This prevents a second
 worker/admission pool overlapping old running work. Restart to change actively
 owned worker settings.
+
+Praxis owns the small fallible worker pool; the unchanged classifier library
+still owns model inference, caching and single-flight behavior. If a worker
+cannot start, construction closes the unpublished queue, joins any workers
+already started, releases the candidate model and returns an error. The last
+healthy pipeline remains usable and enabling classification can be retried.
+
+The 128-KiB raw-body cap is checked before admission. JSON extraction then runs
+on the same bounded workers as inference, retaining the 16-KiB extracted-text
+limit. One absolute deadline covers queue wait, extraction and inference.
+If a caller stops waiting during a started parse, admission stays held until
+that parse finishes; a subsequent native forward is skipped. A request rejected
+at admission receives overload evidence before its JSON is inspected. Request
+bytes are shared immutably with the worker and forwarded unchanged.
+
 See the [filter reference](../filters/routing/semantic_classifier.md) for
 configuration and the supported `chat-text-v1` input profile.
 
 Start with four native workers, total admission four, and enough pod CPU for
-both the gateway and those workers. Admission includes running inference.
+both the gateway and those workers. Admission includes parsing and running inference.
 Increasing a queue does not create CPU capacity. A canceled or expired queued
 job never starts; already-running inference finishes and retains admission.
 
@@ -64,6 +79,9 @@ microseconds are available under the same metadata prefix. Prometheus exports
 `praxis_ai_classifier_outcomes_total` and `praxis_ai_classifier_seconds`, with
 bounded outcome labels. No prompt, request ID, or session ID is a metric label.
 Do not enable prompt-body logging when collecting benchmark receipts.
+`.admitted` and `.queued` are point-in-time observations, not an atomic joint
+snapshot. Queued depth includes canceled jobs awaiting worker discard;
+`.max_admitted` is the high-water bound across queued and started work.
 
 Run `make test-embedded-classifier` for the named producer and native scheduler
 suites. For real-model filter checks, set `EMBEDDED_CLASSIFIER_MODEL_DIR` to
