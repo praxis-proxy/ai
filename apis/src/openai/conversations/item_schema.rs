@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 /// Generated item contracts derived from the pinned OpenAI document.
 const ITEM_CONTRACTS_JSON: &str = include_str!("item_contracts.json");
 
-/// Parsed item schemas shared by validation and `OpenAPI` generation.
+/// Parsed item schemas from the pinned contract, also used for `OpenAPI` generation.
 static ITEM_SCHEMAS: LazyLock<Result<BTreeMap<String, Value>, String>> = LazyLock::new(parse_item_schemas);
 
 /// Compiled input and output item validators.
@@ -64,10 +64,11 @@ pub(crate) fn validate_output_item(item: &Value) -> Result<(), String> {
 
 /// Compile both validators from the same generated component closure.
 fn compile_item_validators() -> Result<ItemValidators, String> {
-    let schemas = ITEM_SCHEMAS.as_ref().map_err(Clone::clone)?;
+    let mut schemas = ITEM_SCHEMAS.as_ref().map_err(Clone::clone)?.clone();
+    apply_tool_search_output_namespace_contract(&mut schemas)?;
     Ok(ItemValidators {
-        input: compile_validator(schemas, "InputItem")?,
-        output: compile_validator(schemas, "ConversationItem")?,
+        input: compile_validator(&schemas, "InputItem")?,
+        output: compile_validator(&schemas, "ConversationItem")?,
     })
 }
 
@@ -106,17 +107,15 @@ fn parse_item_schemas() -> Result<BTreeMap<String, Value>, String> {
             artifact.schema_version
         ));
     }
-    let mut schemas = artifact.schemas;
-    apply_tool_search_output_namespace_contract(&mut schemas)?;
-    Ok(schemas)
+    Ok(artifact.schemas)
 }
 
-/// Use tool-search's specialized namespace schema for returned search results.
+/// Use tool-search's specialized namespace schema while validating stored results.
 ///
 /// The pinned `OpenAPI` input schema permits dotted function names inside a
-/// tool-search namespace, but the generic output `Tool` schema rejects them.
-/// Keep the resource validator and generated endpoint schema aligned with the
-/// accepted tool-search input contract without loosening namespaces elsewhere.
+/// tool-search namespace, while the generic output `Tool` schema rejects them.
+/// Apply this narrowly to runtime resource validation; keep generated endpoint
+/// schemas identical to the pinned `OpenAPI` reference.
 fn apply_tool_search_output_namespace_contract(schemas: &mut BTreeMap<String, Value>) -> Result<(), String> {
     let mut search_result_tool = schemas
         .get("Tool")
@@ -219,7 +218,7 @@ mod tests {
             components
                 .get("ToolSearchOutput")
                 .and_then(|schema| schema.pointer("/properties/tools/items/$ref")),
-            Some(&json!("#/components/schemas/ToolSearchOutputResourceTool"))
+            Some(&json!("#/components/schemas/Tool"))
         );
     }
 
