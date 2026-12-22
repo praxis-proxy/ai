@@ -776,11 +776,6 @@ impl StreamConverter {
                         || delta.reasoning_content.is_some()
                         || delta.content.as_deref().is_some_and(|content| !content.is_empty())
                         || delta.refusal.as_deref().is_some_and(|refusal| !refusal.is_empty())
-                        || delta
-                            .annotations
-                            .as_ref()
-                            .and_then(Value::as_array)
-                            .is_some_and(|annotations| !annotations.is_empty())
                         || !delta.tool_calls.is_empty()
                         || delta.function_call.is_some()
                 })
@@ -963,7 +958,7 @@ impl StreamConverter {
         if !self.pending_annotations.is_empty()
             && let Some(message) = self.message.as_mut()
         {
-            message.annotations.append(&mut self.pending_annotations);
+            message.annotations = std::mem::take(&mut self.pending_annotations);
         }
         let delta_logprobs = chat::logprobs_content(logprobs);
         // Retained logprobs are cloned into message state and re-serialized in

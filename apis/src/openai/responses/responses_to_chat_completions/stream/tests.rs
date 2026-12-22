@@ -253,9 +253,9 @@ fn streaming_chat_citations_survive_split_annotation_frames_and_closeout() {
 
     let annotation_frame = format!(
         "data: {}\n\n",
-        r#"{"id":"chatcmpl_citation_split","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"annotations":[{"type":"url_citation","url_citation":{"start_index":0,"end_index":5,"url":"https://example.com","title":"Example"}}]},"finish_reason":"stop"}]}"#
+        r#"{"id":"chatcmpl_citation_split","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"annotations":[{"type":"url_citation","url_citation":{"start_index":0,"end_index":6,"url":"https://example.com","title":"Example"}}]},"finish_reason":"stop"}]}"#
     );
-    let split_at = annotation_frame.len() / 2;
+    let split_at = annotation_frame.find("end_index").unwrap();
     push(&mut conv, &body, &annotation_frame.as_bytes()[..split_at], &mut raw);
     let after_partial_frame = parse_events(&raw);
     assert!(
@@ -270,19 +270,29 @@ fn streaming_chat_citations_survive_split_annotation_frames_and_closeout() {
         after_complete_frame
             .iter()
             .all(|(name, _)| name != "response.output_text.annotation.added"),
-        "closeout annotations stay deferred until clean EOF"
+        "closeout annotations stay deferred until clean provider termination"
     );
 
-    finish(&mut conv, &body, &mut raw);
+    push(&mut conv, &body, b"data: [DONE]\n\n", &mut raw);
     let events = parse_events(&raw);
+    let closeout = &events[after_complete_frame.len()..];
     assert_eq!(
-        events
-            .iter()
-            .filter(|(name, _)| name == "response.output_text.annotation.added")
-            .count(),
-        1
+        types(closeout),
+        [
+            "response.output_text.annotation.added",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.completed"
+        ]
     );
-    assert_eq!(events.last().unwrap().0, "response.completed");
+    assert_eq!(closeout[0].1["annotation"]["end_index"], 6);
+    assert_eq!(
+        closeout[0].1["annotation"],
+        closeout[4].1["response"]["output"][0]["content"][0]["annotations"][0]
+    );
+    finish(&mut conv, &body, &mut raw);
+    assert_eq!(parse_events(&raw).len(), events.len());
 }
 
 #[test]
@@ -369,7 +379,10 @@ fn annotations_before_text_are_retained_until_output_text_arrives() {
 #[test]
 fn malformed_annotations_are_discarded_before_retained_body_budget() {
     let body = request_body();
-    let mut conv = converter(wide_limits());
+    let mut conv = converter(StreamLimits {
+        max_body_bytes: 4096,
+        ..wide_limits()
+    });
     let mut raw = Vec::new();
     let large_invalid = json!({
         "id": "chatcmpl_invalid_annotations",
@@ -381,11 +394,24 @@ fn malformed_annotations_are_discarded_before_retained_body_budget() {
         }]
     })
     .to_string();
-    push(&mut conv, &body, &provider_stream(&[&large_invalid]), &mut raw);
+    push(
+        &mut conv,
+        &body,
+        format!("data: {large_invalid}\n\n").as_bytes(),
+        &mut raw,
+    );
+    assert!(raw.is_empty());
 
     assert_eq!(conv.accumulated_bytes, 0);
     assert!(conv.pending_annotations.is_empty());
     assert!(conv.message.is_none());
+    push(
+        &mut conv,
+        &body,
+        &provider_stream(&[r#"{"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#]),
+        &mut raw,
+    );
+    assert_eq!(parse_events(&raw).last().unwrap().0, "response.completed");
 }
 
 #[test]

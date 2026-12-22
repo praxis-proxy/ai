@@ -2344,59 +2344,48 @@ fn message_content_items(message: Option<&Value>, logprobs: &[Value]) -> Vec<Val
 ///
 /// The Chat response schema defines offsets as the indexes of the first and last
 /// characters in the message (`docs/conformance/specs/openai-openapi.yaml`), so
-/// the end index is inclusive. Unsupported or malformed annotations are omitted
-/// individually; annotation metadata must not turn a successful completion into
-/// a failed response.
+/// the documented end index is inclusive. Also accept an end at the text length
+/// for providers that use exclusive ends. Forward the offsets without shifting
+/// them, since offsets inside the text do not distinguish the two conventions.
 pub(crate) fn chat_url_citation_annotations(annotations: &[Value], content: Option<&str>) -> Vec<Value> {
-    let Some(content) = content.filter(|text| !text.is_empty()) else {
-        return Vec::new();
-    };
-    let Ok(content_char_count) = u64::try_from(content.chars().count()) else {
-        return Vec::new();
-    };
-
-    annotations
-        .iter()
-        .filter_map(|annotation| chat_url_citation_annotation(annotation, content_char_count))
+    chat_url_citations_in_text(annotations, content)
+        .filter_map(|(annotation, start, end, citation)| flatten_chat_url_citation(annotation, citation, start, end))
         .collect()
 }
 
 /// Count citations that will be emitted without constructing flattened copies.
 pub(crate) fn chat_url_citation_annotation_count(annotations: &[Value], content: Option<&str>) -> usize {
-    let Some(content) = content.filter(|text| !text.is_empty()) else {
-        return 0;
-    };
-    let Ok(content_char_count) = u64::try_from(content.chars().count()) else {
-        return 0;
-    };
+    chat_url_citations_in_text(annotations, content).count()
+}
 
-    annotations
-        .iter()
-        .filter(|annotation| {
-            chat_url_citation_fields(annotation).is_some_and(|(start, end, _)| start <= end && end < content_char_count)
-        })
-        .count()
+/// Validate citation offsets against the completed text for both counting and emitting.
+fn chat_url_citations_in_text<'a>(
+    annotations: &'a [Value],
+    content: Option<&str>,
+) -> impl Iterator<Item = (&'a Value, u64, u64, &'a Value)> + use<'a> {
+    let char_count = if annotations.is_empty() {
+        0
+    } else {
+        content
+            .and_then(|text| u64::try_from(text.chars().count()).ok())
+            .unwrap_or(0)
+    };
+    annotations.iter().filter_map(move |annotation| {
+        let (start, end, citation) = chat_url_citation_fields(annotation)?;
+        (start <= end && start < char_count && end <= char_count).then_some((annotation, start, end, citation))
+    })
 }
 
 /// Whether a Chat annotation has the fields needed to be a URL citation.
 ///
 /// Streaming can receive annotations before the full text is available, so this
 /// checks only the citation's self-contained shape. The final span check remains
-/// tied to the completed text in [`chat_url_citation_annotation`].
+/// tied to the completed text in [`chat_url_citations_in_text`].
 pub(crate) fn is_well_formed_chat_url_citation(annotation: &Value) -> bool {
     let Some((start_index, end_index, _citation)) = chat_url_citation_fields(annotation) else {
         return false;
     };
     start_index <= end_index
-}
-
-/// Translate one Chat URL citation to the flattened Responses shape.
-fn chat_url_citation_annotation(annotation: &Value, content_char_count: u64) -> Option<Value> {
-    let (start_index, end_index, citation) = chat_url_citation_fields(annotation)?;
-    if start_index > end_index || end_index >= content_char_count {
-        return None;
-    }
-    flatten_chat_url_citation(annotation, citation, start_index, end_index)
 }
 
 /// Read the provider fields required to represent a URL citation.

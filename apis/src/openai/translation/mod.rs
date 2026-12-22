@@ -5339,11 +5339,12 @@ mod tests {
     }
 
     #[test]
-    fn chat_url_citation_offsets_use_inclusive_character_indices() {
+    fn chat_url_citation_offsets_accept_inclusive_and_exclusive_ends() {
         let request = json!({"model": "gpt-5-search-api", "input": "Source"});
         let context = make_response_context(&request);
 
-        for (start_index, end_index) in [(6, 6), (5, 4), (0, 6)] {
+        for (start_index, end_index, valid) in [(6, 6, false), (5, 4, false), (0, 7, false), (0, 6, true), (2, 2, true)]
+        {
             let mut response = simple_chat_response("stop", "Source");
             response["choices"][0]["message"]["annotations"] = json!([{
                 "type": "url_citation",
@@ -5356,26 +5357,13 @@ mod tests {
             }]);
 
             let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
-            assert_eq!(
-                mapped["output"][0]["content"][0]["annotations"],
-                json!([]),
-                "{start_index}..{end_index}"
-            );
-        }
-
-        let mut one_character = simple_chat_response("stop", "Source");
-        one_character["choices"][0]["message"]["annotations"] = json!([{
-            "type": "url_citation",
-            "url_citation": {
-                "start_index": 2,
-                "end_index": 2,
-                "url": "https://example.com",
-                "title": "Example"
+            let annotations = mapped["output"][0]["content"][0]["annotations"].as_array().unwrap();
+            assert_eq!(annotations.len(), usize::from(valid), "{start_index}..{end_index}");
+            if let Some(annotation) = annotations.first() {
+                assert_eq!(annotation["start_index"], start_index);
+                assert_eq!(annotation["end_index"], end_index);
             }
-        }]);
-        let mapped = super::chat_completions::chat_response_to_response_resource(&one_character, &context).unwrap();
-        assert_eq!(mapped["output"][0]["content"][0]["annotations"][0]["start_index"], 2);
-        assert_eq!(mapped["output"][0]["content"][0]["annotations"][0]["end_index"], 2);
+        }
     }
 
     #[test]

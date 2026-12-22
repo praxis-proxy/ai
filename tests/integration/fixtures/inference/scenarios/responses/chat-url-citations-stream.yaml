@@ -1,6 +1,6 @@
 version: 1
 id: responses/chat-url-citations-stream
-description: Streaming Chat responses preserve valid URL citations in annotation events and the terminal response.
+description: Streamed Chat URL citations preserve an exclusive end at the text boundary in annotation events and the terminal response.
 protocol: openai_responses
 example_config: openai/responses/responses-to-chat-completions.yaml
 upstream_authority: 127.0.0.1:3001

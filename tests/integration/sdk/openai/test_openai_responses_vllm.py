@@ -1741,7 +1741,7 @@ class SimulatorBackendHandler(BaseHTTPRequestHandler):
                     "type": "url_citation",
                     "url_citation": {
                         "start_index": 0.0,
-                        "end_index": 5.0,
+                        "end_index": 6.0,
                         "url": "https://example.com/source",
                         "title": "Example source",
                         "provider_metadata": {"source_id": "search-1"},
@@ -6310,6 +6310,37 @@ class TestResponsesCompactionVLLM:
             "rejected opaque compaction state must never reach the summarizer"
         )
 
+    def test_explicit_compact_summarizes_cited_text(self, compact_client):
+        text = "TCP provides reliable delivery."
+        url = "https://example.test/tcp"
+        before = len(CompactionHandler.requests)
+        result = compact_client.responses.compact(
+            model=VLLM_MODEL,
+            extra_body={
+                "input": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": text,
+                        "annotations": [{
+                            "type": "url_citation",
+                            "start_index": 0,
+                            "end_index": len(text),
+                            "url": url,
+                            "title": "TCP reference",
+                        }],
+                    }],
+                }],
+            },
+        )
+
+        assert result.object == "response.compaction"
+        assert len(CompactionHandler.requests) == before + 1
+        conversation = CompactionHandler.requests[-1]["messages"][1]["content"]
+        assert conversation.count(text) == 1
+        assert url not in conversation
+
     def test_explicit_compact_preserves_reasoning_summary_without_raw_content(
         self, compact_client
     ):
@@ -6553,7 +6584,7 @@ class TestResponsesToChatCompletionsVLLM:
                 "type": "url_citation",
                 "url": "https://example.com/source",
                 "start_index": 0,
-                "end_index": 5,
+                "end_index": 6,
                 "title": "Example source",
                 "provider_metadata": {"source_id": "search-1"},
             }
