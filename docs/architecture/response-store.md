@@ -86,9 +86,12 @@ and validates the replacement generation first, the watcher swaps pipelines
 atomically only after that succeeds, and the old generation keeps its leases
 until request-held pipeline references drain. Identical configurations reuse
 the cached pool; changed configurations retire the previous pool after drain.
-Expanding an active in-memory SQLite Responses store into a combined Responses
-and Conversations topology requires a restart, because a replacement pool would
-be a different transient database and the active store state would be lost.
+Expanding an active in-memory SQLite Responses or Conversations store into a
+combined topology requires a restart, because a replacement pool would be a
+different transient database and the active store state would be lost. The
+reload guard keys that check on pools the backend cache still holds, including
+when the previous committed plans omitted the listener that still leases the
+pool.
 
 ## Store provisioning
 

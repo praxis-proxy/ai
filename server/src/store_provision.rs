@@ -172,6 +172,40 @@ fn same_filter_identity(
     Ok(factory.effective_key(&active_config)? == factory.effective_key(&candidate_config)?)
 }
 
+/// Rebuild the Responses-owned config this promoted ref had before Conversations
+/// added `items_table`, so the cache can be checked without committed plans.
+///
+/// Only Responses is reconstructed here: combined config is the Responses object
+/// plus that items table. Conversations-only expansion still relies on the
+/// active-plan identity scan, because stripping `responses_table` is not a valid
+/// SQLite factory config.
+#[cfg(feature = "openai-conversations")]
+fn pre_promotion_private_source(store_ref: &StoreRef) -> Option<StoreRef> {
+    if store_ref.name.as_ref() != DEFAULT_STORE_NAME {
+        return None;
+    }
+    let mut prior = StoreRef {
+        name: Arc::clone(&store_ref.name),
+        backend_id: Arc::clone(&store_ref.backend_id),
+        config: store_ref.config.clone(),
+    };
+    let object = prior.config.as_object_mut()?;
+    object.remove("items_table")?;
+    Some(prior)
+}
+
+/// Restart error when promotion would replace a live private SQLite pool.
+#[cfg(feature = "openai-conversations")]
+fn in_memory_promotion_requires_restart(store_ref: &StoreRef) -> ProvisionError {
+    ProvisionError::Backend {
+        name: Arc::clone(&store_ref.name),
+        source: BackendError::Config(
+            "combining Responses and Conversations on an active in-memory SQLite store requires a restart because replacing its pool would lose persisted state"
+                .to_owned(),
+        ),
+    }
+}
+
 /// Whether a store reference targets a process-local SQLite database.
 #[cfg(feature = "openai-conversations")]
 fn is_in_memory_sqlite(store_ref: &StoreRef) -> bool {
@@ -225,6 +259,22 @@ fn preserve_active_store_configs(
                                 name: Arc::clone(&store_ref.name),
                                 source,
                             })?;
+                    // Promotion adds the partner's table onto this ref. The pool
+                    // key before that edit is still live when a lease remains after
+                    // the listener was omitted from committed plans. Reject before
+                    // opening a replacement private database.
+                    if let Some(prior_ref) = pre_promotion_private_source(store_ref) {
+                        let prior_key =
+                            factory
+                                .effective_key(&prior_ref.config)
+                                .map_err(|source| ProvisionError::Backend {
+                                    name: Arc::clone(&store_ref.name),
+                                    source,
+                                })?;
+                        if prior_key != candidate_key && cache.contains(&prior_ref)? {
+                            return Err(in_memory_promotion_requires_restart(store_ref));
+                        }
+                    }
                     for active_ref in active_plans.iter().flat_map(|active| &active.refs) {
                         if active_ref.backend_id == store_ref.backend_id {
                             let active_key = factory.effective_key(&active_ref.config).map_err(|source| {
@@ -244,13 +294,7 @@ fn preserve_active_store_configs(
                             }
                         })?;
                         if is_source && cache.contains(active_ref)? {
-                            return Err(ProvisionError::Backend {
-                                name: Arc::clone(&store_ref.name),
-                                source: BackendError::Config(
-                                    "adding a compatible Conversations store to an active in-memory SQLite Responses store requires a restart because replacing its pool would lose persisted state"
-                                        .to_owned(),
-                                ),
-                            });
+                            return Err(in_memory_promotion_requires_restart(store_ref));
                         }
                     }
                 }
@@ -2376,6 +2420,62 @@ filter_chains:
             2,
             "the combined pool retires once after its generation"
         );
+    }
+
+    /// When a listener is omitted from committed plans but its lease still holds
+    /// the private pool, restoring it with a Conversations partner must restart
+    /// instead of opening an empty combined database.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn reload_omit_then_restore_rejects_while_private_pool_lease_lives() {
+        let builds = Arc::new(AtomicUsize::new(0));
+        let factory: Arc<dyn StoreBackendFactory> = Arc::new(TableAwareFactory {
+            backend_id: "sqlite",
+            builds: Arc::clone(&builds),
+            retires: Arc::new(AtomicUsize::new(0)),
+        });
+        let factories = vec![Arc::clone(&factory)];
+        let mut initial = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        initial.listeners.truncate(1);
+        initial.listeners.first_mut().expect("left").name = "left".to_owned();
+        initial.listeners.first_mut().expect("left").filter_chains = vec!["responses".to_owned()];
+        let mut active_plans = build_listener_store_plans(&initial).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut active_plans, &factories, None, None).expect("active stores");
+        let cache = BackendCache::new(factories.clone());
+        let mut leases = Vec::new();
+        for plan in &active_plans {
+            leases.push(
+                cache
+                    .provision_into(&plan.refs, &plan.registry)
+                    .await
+                    .expect("active backend"),
+            );
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        let omitted: Vec<ListenerStorePlan> = Vec::new();
+        let mut restored = initial.clone();
+        restored.listeners.first_mut().expect("left").filter_chains =
+            vec!["responses".to_owned(), "conversations".to_owned()];
+        let mut plans = build_listener_store_plans(&restored).expect("listener store plans");
+        let error = validate_and_deduplicate_refs(&mut plans, &factories, Some(&cache), Some(&omitted))
+            .expect_err("live private pool must force a restart after omit-then-restore");
+        assert!(error.to_string().contains("requires a restart"), "{error}");
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "rejected reload must leave the active pool unchanged"
+        );
+
+        for lease in leases {
+            lease.release().await;
+        }
+
+        // Once the lease is gone the private database is already retired; restore
+        // may open a new combined pool without claiming to preserve the old one.
+        let mut after_release = build_listener_store_plans(&restored).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut after_release, &factories, Some(&cache), Some(&omitted))
+            .expect("restore after the private pool retires is allowed");
     }
 
     #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
