@@ -131,9 +131,11 @@ struct ChatStreamOutputHandoff(usize);
 /// well-formed URL citations on assistant text and normalizing finite provider
 /// errors while preserving their HTTP status.
 ///
-/// Citation offsets follow the Chat schema's character indexes, with an
-/// inclusive end index. Unsupported or malformed annotations are skipped
-/// individually, and unknown fields on valid citations are preserved.
+/// Citation offsets follow the [Chat Completions message annotation
+/// schema](https://platform.openai.com/docs/api-reference/chat/object#chat/object-message)'s
+/// character indexes, with an inclusive end index. Unsupported or malformed
+/// annotations are skipped individually, and unknown fields on valid citations
+/// are preserved.
 ///
 /// Supported hosted web-search tools are exposed to the Chat backend as a
 /// private, bounded `web_search` function. Returned calls are restored to
