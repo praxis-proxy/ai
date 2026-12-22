@@ -20,6 +20,7 @@ its `paths:` filter or its `changes` job.
 | Lint | Clippy, rustfmt, dependency budget, and the xtask docs and registry sync checks | `make lint` (CI: `lint-clippy`, `lint-xtask`) | `tests.yaml` | PR, push, merge queue |
 | Microbenchmarks | Routing lookup latency | `make bench-model-to-provider`, `make bench-model-to-header` | `tests.yaml` | PR, push, merge queue |
 | Coverage | 95% workspace line-coverage floor | `make coverage-check` | `coverage.yaml` | PR, push, merge queue |
+| Schema | Configuration schema validation | `make test-schema` (CI: runs in `coverage-check`) | `coverage.yaml` | PR, push, merge queue |
 | MSRV | The workspace compiles on the `rust-version` in `Cargo.toml` | none (`cargo check --workspace`) | `msrv.yaml` | PR, push, merge queue |
 | Unicode safety | No hidden or bidirectional Unicode in the diff | none | `unicode-safety.yaml` | PR, merge queue |
 | Rustdoc | Docs build with `-D warnings` | `make doc` | `documentation.yaml` | PR, push, merge queue |
@@ -31,7 +32,6 @@ its `paths:` filter or its `changes` job.
 
 | Lane | Checks | Make target | Workflow | Runs on |
 | --- | --- | --- | --- | --- |
-| Schema | Configuration schema validation | `make test-schema` | `integration.yaml` | PR (scoped), push, merge queue |
 | Integration | Proxy binary end to end against mock backends, including every example config | `make test-integration` (CI: `test-integration-core`, `test-integration-experimental`) | `integration.yaml` | PR (scoped), push, merge queue |
 | Inference fixtures | Recorded provider traffic replayed through the translation filters | `make test-inference-fixtures` (CI: `test-inference-fixtures-core`, `test-inference-xtask`) | `integration.yaml` | PR (scoped), push, merge queue |
 | Responses features | Experimental Responses and agentic loop gates stay off by default | `make test-responses-features` | `integration.yaml` | PR (scoped), push, merge queue |
