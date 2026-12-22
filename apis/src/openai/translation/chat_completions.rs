@@ -648,7 +648,8 @@ fn copy_field(source: &Map<String, Value>, target: &mut Map<String, Value>, key:
     }
 }
 
-/// Map Responses logprob requests to Chat Completions.
+/// Responses `include` can request chosen-token probabilities without asking for
+/// alternatives; Chat requires its separate `logprobs` toggle for that output.
 fn map_logprobs(source: &Map<String, Value>, target: &mut Map<String, Value>) {
     if let Some(top_logprobs) = source.get("top_logprobs") {
         target.insert("top_logprobs".to_owned(), top_logprobs.clone());

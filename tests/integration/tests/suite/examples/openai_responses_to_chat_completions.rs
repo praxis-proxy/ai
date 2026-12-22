@@ -376,11 +376,20 @@ fn openai_responses_to_chat_completions_include_logprobs_enables_finite_chat_log
         .find(|request| request.method == "POST")
         .expect("Chat backend should receive the translated request");
     let forwarded: serde_json::Value = serde_json::from_str(&forwarded.body).expect("request should be JSON");
-    assert_eq!(forwarded["logprobs"], true);
-    assert!(forwarded.get("top_logprobs").is_none());
+    assert_eq!(
+        forwarded["logprobs"], true,
+        "include requests chosen-token probabilities from Chat"
+    );
+    assert!(
+        forwarded.get("top_logprobs").is_none(),
+        "the request did not select an alternatives count"
+    );
 
     let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("response should be JSON");
-    assert_eq!(response["output"][0]["content"][0]["logprobs"], logprobs);
+    assert_eq!(
+        response["output"][0]["content"][0]["logprobs"], logprobs,
+        "finite Responses output preserves Chat token probabilities"
+    );
 }
 
 #[test]
@@ -391,15 +400,21 @@ fn openai_responses_to_chat_completions_include_logprobs_enables_streaming_chat_
         "bytes": [72, 105],
         "top_logprobs": []
     }]);
-    let first_chunk = serde_json::json!({
+    let logprobs_only_chunk = serde_json::json!({
         "id": "chatcmpl_include_logprobs",
         "object": "chat.completion.chunk",
         "model": "gpt-4.1-mini",
         "choices": [{
             "index": 0,
-            "delta": {"content": "Hi"},
+            "delta": {},
             "logprobs": {"content": logprobs}
         }]
+    });
+    let text_chunk = serde_json::json!({
+        "id": "chatcmpl_include_logprobs",
+        "object": "chat.completion.chunk",
+        "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "delta": {"content": "Hi"}}]
     });
     let terminal_chunk = serde_json::json!({
         "id": "chatcmpl_include_logprobs",
@@ -407,7 +422,8 @@ fn openai_responses_to_chat_completions_include_logprobs_enables_streaming_chat_
         "model": "gpt-4.1-mini",
         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
     });
-    let chunks = format!("data: {first_chunk}\n\ndata: {terminal_chunk}\n\ndata: [DONE]\n\n");
+    let chunks =
+        format!("data: {logprobs_only_chunk}\n\ndata: {text_chunk}\n\ndata: {terminal_chunk}\n\ndata: [DONE]\n\n");
     let backend = StatefulCapturingBackend::new(vec![(200, chunks)]).start_with_shutdown();
     let (config, _db) = load_test_config(
         "include_logprobs_streaming",
@@ -434,10 +450,34 @@ fn openai_responses_to_chat_completions_include_logprobs_enables_streaming_chat_
         .find(|request| request.method == "POST")
         .expect("Chat backend should receive the translated request");
     let forwarded: serde_json::Value = serde_json::from_str(&forwarded.body).expect("request should be JSON");
-    assert_eq!(forwarded["logprobs"], true);
-    assert!(forwarded.get("top_logprobs").is_none());
+    assert_eq!(
+        forwarded["logprobs"], true,
+        "include requests chosen-token probabilities from Chat"
+    );
+    assert!(
+        forwarded.get("top_logprobs").is_none(),
+        "the request did not select an alternatives count"
+    );
 
     let body = parse_body(&raw);
+    let text_deltas: Vec<_> = body
+        .split("\n\n")
+        .filter(|frame| frame.starts_with("event: response.output_text.delta\n"))
+        .collect();
+    assert_eq!(
+        text_deltas.len(),
+        1,
+        "only the text-bearing Chat chunk emits a text delta"
+    );
+    let text_delta: serde_json::Value = serde_json::from_str(
+        text_deltas[0]
+            .lines()
+            .nth(1)
+            .and_then(|line| line.strip_prefix("data: "))
+            .expect("text delta should contain JSON data"),
+    )
+    .expect("text delta should be JSON");
+    assert_eq!(text_delta["delta"], "Hi", "text delta should contain provider text");
     let completed = body
         .split("\n\n")
         .find(|frame| frame.starts_with("event: response.completed\n"))
@@ -448,7 +488,10 @@ fn openai_responses_to_chat_completions_include_logprobs_enables_streaming_chat_
         .and_then(|line| line.strip_prefix("data: "))
         .expect("terminal event should contain JSON data");
     let response: serde_json::Value = serde_json::from_str(data).expect("terminal data should be JSON");
-    assert_eq!(response["response"]["output"][0]["content"][0]["logprobs"], logprobs);
+    assert_eq!(
+        response["response"]["output"][0]["content"][0]["logprobs"], logprobs,
+        "terminal Responses output preserves probabilities from a textless Chat chunk"
+    );
 }
 
 #[test]

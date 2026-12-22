@@ -6878,10 +6878,16 @@ class TestResponsesToChatCompletionsVLLM:
                     "choices": [
                         {
                             "index": 0,
-                            "delta": {"content": "Hi"},
+                            "delta": {},
                             "logprobs": {"content": logprobs},
                         }
                     ],
+                },
+                {
+                    "id": "chatcmpl_include_logprobs",
+                    "object": "chat.completion.chunk",
+                    "model": VLLM_MODEL,
+                    "choices": [{"index": 0, "delta": {"content": "Hi"}}],
                 },
                 {
                     "id": "chatcmpl_include_logprobs",
@@ -6909,9 +6915,11 @@ class TestResponsesToChatCompletionsVLLM:
         else:
             response_message = next(item for item in result.output if item.type == "message")
 
-        assert response_message.content[0].logprobs
-        assert captured[-1]["logprobs"] is True
-        assert "top_logprobs" not in captured[-1]
+        assert response_message.content[0].logprobs[0].token == "Hi", (
+            "the terminal Responses snapshot should retain probabilities from a textless Chat chunk"
+        )
+        assert captured[-1]["logprobs"] is True, "include must enable Chat chosen-token probabilities"
+        assert "top_logprobs" not in captured[-1], "include must not invent an alternatives count"
 
     def test_openai_sdk_derives_missing_total_and_preserves_usage_details(
         self, reasoning_capture_client

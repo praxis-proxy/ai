@@ -782,6 +782,12 @@ impl StreamConverter {
     fn chunk_requires_lifecycle(chunk: &ChatChunk<'_>) -> bool {
         chunk.choices.iter().any(|choice| {
             choice.finish_reason.is_some()
+                || choice
+                    .logprobs
+                    .as_ref()
+                    .and_then(|logprobs| logprobs.get("content"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|logprobs| !logprobs.is_empty())
                 || choice.delta.as_ref().is_some_and(|delta| {
                     delta.reasoning.is_some()
                         || delta.reasoning_content.is_some()
@@ -801,32 +807,52 @@ impl StreamConverter {
         out: &mut Vec<u8>,
     ) -> Result<(), ConvertError> {
         if let Some(delta) = &choice.delta {
-            if delta.role.as_deref().is_some_and(|role| role != "assistant") {
-                return Err(ConvertError::UnexpectedRole);
-            }
-            if delta.function_call.is_some() {
-                // Legacy singular function calling is not translated; failing
-                // closed avoids silently completing the stream with empty output.
-                return Err(ConvertError::LegacyFunctionCall);
-            }
-            self.process_reasoning(delta, out)?;
-            if let Some(content) = delta.content.as_deref()
-                && !content.is_empty()
-            {
-                self.process_text_delta(content, choice.logprobs.as_ref(), inputs, out)?;
-            }
-            if let Some(refusal) = delta.refusal.as_deref()
-                && !refusal.is_empty()
-            {
-                self.process_refusal_delta(refusal, inputs, out)?;
-            }
-            for fragment in &delta.tool_calls {
-                self.process_tool_call_fragment(fragment, inputs, out)?;
-            }
+            self.process_choice_delta(delta, choice.logprobs.as_ref(), inputs, out)?;
             self.process_annotations(delta.annotations.as_ref())?;
+        }
+        let had_text_delta = choice
+            .delta
+            .as_ref()
+            .and_then(|delta| delta.content.as_deref())
+            .is_some_and(|content| !content.is_empty());
+        if !had_text_delta {
+            self.process_text_logprobs(choice.logprobs.as_ref(), inputs, out)?;
         }
         if let Some(finish) = choice.finish_reason.as_deref() {
             self.process_finish_reason(finish)?;
+        }
+        Ok(())
+    }
+
+    /// Translate the fields carried inside a Chat choice delta.
+    fn process_choice_delta(
+        &mut self,
+        delta: &chat::ChatDelta<'_>,
+        logprobs: Option<&Value>,
+        inputs: &SnapshotInputs<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ConvertError> {
+        if delta.role.as_deref().is_some_and(|role| role != "assistant") {
+            return Err(ConvertError::UnexpectedRole);
+        }
+        if delta.function_call.is_some() {
+            // Legacy singular function calling is not translated; failing
+            // closed avoids silently completing the stream with empty output.
+            return Err(ConvertError::LegacyFunctionCall);
+        }
+        self.process_reasoning(delta, out)?;
+        if let Some(content) = delta.content.as_deref()
+            && !content.is_empty()
+        {
+            self.process_text_delta(content, logprobs, inputs, out)?;
+        }
+        if let Some(refusal) = delta.refusal.as_deref()
+            && !refusal.is_empty()
+        {
+            self.process_refusal_delta(refusal, inputs, out)?;
+        }
+        for fragment in &delta.tool_calls {
+            self.process_tool_call_fragment(fragment, inputs, out)?;
         }
         Ok(())
     }
@@ -1019,6 +1045,33 @@ impl StreamConverter {
                 .filter(|item| is_well_formed_chat_url_citation(item))
                 .cloned(),
         );
+        Ok(())
+    }
+
+    /// Retain text token probabilities from a chunk that carries no text.
+    ///
+    /// The Chat schema puts choice logprobs beside `delta`, so a valid chunk can
+    /// carry them independently. Keep them for the text part's terminal snapshot
+    /// without emitting an empty `response.output_text.delta` event.
+    fn process_text_logprobs(
+        &mut self,
+        logprobs: Option<&Value>,
+        inputs: &SnapshotInputs<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ConvertError> {
+        let Value::Array(items) = chat::logprobs_content(logprobs) else {
+            return Ok(());
+        };
+        if items.is_empty() {
+            return Ok(());
+        }
+        let values = Value::Array(items);
+        self.charge_bytes(logprobs_byte_cost(&values))?;
+        self.ensure_message_item(inputs, out)?;
+        self.ensure_text_part(out)?;
+        if let (Some(message), Value::Array(items)) = (self.message.as_mut(), values) {
+            message.logprobs.extend(items);
+        }
         Ok(())
     }
 

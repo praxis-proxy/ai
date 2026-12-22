@@ -2807,7 +2807,11 @@ mod tests {
         );
         assert_eq!(value["store"], true);
         assert_eq!(value["stream"], false);
-        assert_eq!(value["include"], serde_json::json!(["message.output_text.logprobs"]));
+        assert_eq!(
+            value["include"],
+            serde_json::json!(["message.output_text.logprobs"]),
+            "the non-streaming scenario requests output text logprobs"
+        );
         assert_eq!(value["tool_choice"], "auto");
         assert_eq!(
             value["safety_identifier"], "tenant-user",

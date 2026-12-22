@@ -1294,15 +1294,24 @@ mod tests {
             "include": ["message.output_text.logprobs"]
         }));
 
-        assert_eq!(mapped["logprobs"], true);
-        assert!(mapped.get("top_logprobs").is_none());
+        assert_eq!(
+            mapped["logprobs"], true,
+            "Responses include requests chosen-token probabilities from Chat"
+        );
+        assert!(
+            mapped.get("top_logprobs").is_none(),
+            "include does not specify an alternatives count"
+        );
 
         let unrelated_include = map(&json!({
             "model": "gpt-4o-mini",
             "input": "hello",
             "include": ["web_search_call.results"]
         }));
-        assert!(unrelated_include.get("logprobs").is_none());
+        assert!(
+            unrelated_include.get("logprobs").is_none(),
+            "an unrelated include must not enable Chat logprobs"
+        );
     }
 
     #[test]
