@@ -1544,9 +1544,10 @@ fn validate_representable_text_field(item_idx: usize, field: &str, value: Option
 
 /// Reject text-part fields that the summary renderer would silently omit.
 ///
-/// OpenAI output text commonly carries `annotations` and `logprobs` arrays.
+/// OpenAI output text may carry `annotations` and `logprobs` arrays. Non-empty
+/// annotations that are not supported URL citations remain unrepresentable.
 /// URL citations and token probabilities describe the original generation,
-/// rather than conversation meaning, so both are omitted from summarization.
+/// rather than conversation meaning, so they are omitted from the summary input.
 /// Other non-empty metadata and unknown extension fields remain unrepresentable.
 fn validate_text_part_metadata(
     item_idx: usize,

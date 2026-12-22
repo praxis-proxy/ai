@@ -156,7 +156,13 @@ struct ChatStreamOutputHandoff(usize);
 /// every top alternative. Chat's nullable byte representation cannot be carried
 /// faithfully into Responses: finite translation fails closed, and streaming
 /// translation emits `response.failed` before emitting the unsupported token.
-/// Retry without requesting logprobs when the backend cannot provide byte arrays.
+/// Include-only requests can therefore fail when a backend returns `bytes: null`
+/// or other non-integer byte arrays; previously those requests did not ask Chat
+/// for probabilities. Retry without requesting `message.output_text.logprobs`
+/// or use a backend that returns integer byte arrays.
+///
+/// Requests that include `message.output_text.logprobs` enable Chat Completions
+/// `logprobs` independently of the optional `top_logprobs` count.
 ///
 /// Only `createResponse` has a Chat Completions translation. Any other
 /// Responses HTTP operation that reaches this filter (compact, count input
