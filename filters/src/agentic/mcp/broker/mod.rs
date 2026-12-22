@@ -67,8 +67,8 @@ use praxis_core::{
     subrequest::{DEPTH_HEADER, SubRequestClient},
 };
 use praxis_filter::{
-    BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter,
-    HttpFilterContext, IterationState, Rejection, SubrequestRuntime, TraceContext,
+    AuthenticatedIdentity, BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline,
+    HttpFilter, HttpFilterContext, IterationState, Rejection, SubrequestRuntime, TraceContext,
     builtins::http::payload_processing::json_rpc::{
         config::JsonRpcConfig,
         envelope::{JsonRpcEnvelope, JsonRpcIdKind, JsonRpcKind, parse_json_rpc_value},
@@ -82,10 +82,13 @@ use self::{
         BackendCallout, BackendClusters, BackendInit, BackendTarget, FilteredMcpBackendClient, IssuedSession,
         MCP_PROTOCOL_VERSION, MCP_SESSION_ID, McpBackendClient, McpBackendError,
     },
-    config::{CacheScope, CatalogTool, McpBrokerConfig, McpServerConfig, ValidatedBackendSessions, build_config},
+    config::{
+        CacheScope, CatalogTool, DiscoveryAuth, McpBrokerConfig, McpServerConfig, ValidatedBackendSessions,
+        build_config,
+    },
     discovery::{
-        BrokerView, CallerCatalog, CalloutSettings, Discovery, DiscoveryError, DiscoveryRun, McpToolPages, RunScope,
-        ServerFailure, ServerTools,
+        BrokerView, CallerCatalog, CalloutSettings, Discovery, DiscoveryRun, McpToolPages, RunScope, ServerFailure,
+        ServerTools, has_single_bearer,
     },
     gateway::GatewaySessions,
     sessions::{
@@ -137,6 +140,11 @@ const BACKEND_CHAIN_NAME: &str = "mcp-backend-sessions";
 
 /// Name of the generated stateless-profile discovery chain.
 const DISCOVERY_CHAIN_NAME: &str = "mcp-discovery";
+
+/// Name of the generated `discovery_auth: caller_bearer` discovery chain.
+/// Always bound with an empty filter list, so no operator-installed
+/// credential can replace the caller's forwarded bearer.
+const CALLER_BEARER_CHAIN_NAME: &str = "mcp-discovery-caller-bearer";
 
 // -----------------------------------------------------------------------------
 // Backend Sessions
@@ -248,8 +256,24 @@ struct ForwardedCall {
 /// A server with `discover: true` contributes the tools its own `tools/list`
 /// returns instead of `tools:`, cached per caller. In the current profile
 /// the listing runs inside the caller's backend session (which needs
-/// `backend_sessions`); the stateless profile forwards no client header. A
-/// `tool_overrides` entry replaces a listed tool's description or hides it
+/// `backend_sessions`). Stateless discovery sends no caller headers by default.
+/// Set `discovery_auth: caller_bearer` on a stateless discovering server to
+/// send the caller bearer without running `discovery.outbound_filters`.
+/// Before discovery can run, policy must authenticate the original
+/// `Authorization` bearer as the sole credential and validate an audience
+/// intended for every opted-in backend. Leave that header unchanged so the
+/// broker can forward it. The broker checks for an authenticated identity
+/// and one bearer before consulting the catalog. When any server uses this
+/// setting, the check applies to every `tools/list` and `tools/call` request,
+/// including requests that need only shared or static listings. This mode
+/// does not support unauthenticated callers or callers authenticated without
+/// a bearer. The broker does not verify that the configured policy checked
+/// that exact bearer or audience. Listings for opted-in servers are cached
+/// by backend and bearer fingerprint.
+/// This setting does not change credentials for proxied tool calls.
+/// See [the caller-bearer example](../../../examples/configs/mcp-caller-bearer-discovery.yaml).
+///
+/// A `tool_overrides` entry replaces a listed tool's description or hides it
 /// (`hidden: true`), and never adds a tool. A listing older than
 /// `discovery.max_age_ms` is rediscovered before it is used; a failure keeps
 /// it for at most 30 seconds more, and a backend `401` or `403` drops it.
@@ -368,7 +392,8 @@ impl McpBrokerFilter {
                 let Some(binding) = binding else {
                     return Err("mcp: backend_sessions requires chain-binding registration".into());
                 };
-                let (pipeline, clusters) = bind_backend_chain(BACKEND_CHAIN_NAME, &servers_cfg, filters, binding)?;
+                let (pipeline, clusters) =
+                    bind_backend_chain(BACKEND_CHAIN_NAME, &servers_cfg, None, filters, binding)?;
                 let client = Arc::new(FilteredMcpBackendClient::new(
                     pipeline,
                     clusters,
@@ -396,7 +421,7 @@ impl McpBrokerFilter {
                             return Err("mcp: discover requires chain-binding registration".into());
                         };
                         let (pipeline, clusters) =
-                            bind_backend_chain(DISCOVERY_CHAIN_NAME, &servers_cfg, discovery_filters, binding)?;
+                            bind_backend_chain(DISCOVERY_CHAIN_NAME, &servers_cfg, None, discovery_filters, binding)?;
                         let pages: Arc<dyn McpToolPages> = Arc::new(FilteredMcpBackendClient::new(
                             pipeline,
                             clusters,
@@ -407,7 +432,48 @@ impl McpBrokerFilter {
                     },
                     (false, None) => return Err("mcp: discover requires backend_sessions".into()),
                 };
-                Some(Discovery::new(settings, stateless_pages, fallback_client))
+                let caller_bearer = servers_cfg
+                    .iter()
+                    .any(|server| server.discovery_auth == DiscoveryAuth::CallerBearer);
+                let caller_bearer_pages = match (caller_bearer, settings.stateless.as_ref()) {
+                    (false, _) => None,
+                    (true, Some(stateless)) => {
+                        let Some(binding) = binding else {
+                            return Err("mcp: discovery_auth: caller_bearer requires chain-binding registration".into());
+                        };
+                        // No operator outbound_filters: the caller's bearer
+                        // must reach the backend unreplaced by credential
+                        // injection or any other outbound mutation.
+                        let (pipeline, clusters) = bind_backend_chain(
+                            CALLER_BEARER_CHAIN_NAME,
+                            &servers_cfg,
+                            Some(DiscoveryAuth::CallerBearer),
+                            Vec::new(),
+                            binding,
+                        )?;
+                        let pages: Arc<dyn McpToolPages> = Arc::new(FilteredMcpBackendClient::new(
+                            pipeline,
+                            clusters,
+                            stateless.max_response_bytes,
+                            settings.timeout,
+                        ));
+                        Some(pages)
+                    },
+                    (true, None) => {
+                        debug_assert!(
+                            false,
+                            "mcp: discovery_auth: caller_bearer requires protocol_profile 'stateless', enforced at \
+                             config validation"
+                        );
+                        None
+                    },
+                };
+                Some(Discovery::new(
+                    settings,
+                    stateless_pages,
+                    caller_bearer_pages,
+                    fallback_client,
+                ))
             },
             None => None,
         };
@@ -458,11 +524,13 @@ impl McpBrokerFilter {
     }
 
     /// The backend chains this broker owns: the session chain, which
-    /// current-profile discovery shares, and the stateless discovery chain.
+    /// current-profile discovery shares, the stateless discovery chain, and
+    /// the `discovery_auth: caller_bearer` discovery chain.
     fn backend_chains(&self) -> impl Iterator<Item = &FilterPipeline> {
         let session = self.backend.as_ref().and_then(|backend| backend.client.chain());
         let discovery = self.discovery.as_ref().and_then(Discovery::stateless_chain);
-        session.into_iter().chain(discovery)
+        let caller_bearer = self.discovery.as_ref().and_then(Discovery::caller_bearer_chain);
+        session.into_iter().chain(discovery).chain(caller_bearer)
     }
 
     // -------------------------------------------------------------------------
@@ -705,30 +773,37 @@ impl McpBrokerFilter {
             (None, None) => return Ok(self.static_catalog.clone()),
         };
         let scope = self.discovery_scope(ctx, envelope)?;
+        let bearer_settings = discovery.caller_bearer_transport();
+        // Policy must authenticate the original bearer for the backend's
+        // audience before discovery. Identity presence alone cannot prove that.
+        if bearer_settings.is_some()
+            && (ctx.extensions.get::<AuthenticatedIdentity>().is_none() || !has_single_bearer(&ctx.request.headers))
+        {
+            return Err(FilterAction::Reject(
+                Rejection::status(401).with_header("www-authenticate", "Bearer"),
+            ));
+        }
+
         let callout = request_callout(ctx, settings.fallback_client, settings.forward_headers, settings.budget);
-        let forwarded = callout.as_ref().map_or_else(
-            || copy_forwarded_headers(settings.forward_headers, &ctx.request.headers),
-            |callout| callout.forwarded_headers.clone(),
-        );
-        let mut listings = discovery.cached(&forwarded);
+        let bearer_callout = bearer_settings.and_then(|settings| {
+            request_callout(ctx, settings.fallback_client, settings.forward_headers, settings.budget)
+        });
+        let shared_key = catalog_caller(ctx, &settings, callout.as_ref());
+        let bearer_key = bearer_settings.map(|settings| catalog_caller(ctx, &settings, bearer_callout.as_ref()));
+        let mut listings = discovery.cached(shared_key, bearer_key);
         if let Some(owner) = wanted.and_then(|name| listings.owner_of(view, name)) {
             listings.only(owner);
         }
-        if listings.needed.is_empty() {
-            return Ok(discovery.catalog(view, &listings, wanted.is_none()));
-        }
-        let Some(callout) = callout else {
-            discovery.fail_needed(
-                view,
-                &mut listings,
-                &DiscoveryError::Backend(McpBackendError::Transport),
-            );
-            return Ok(discovery.catalog(view, &listings, wanted.is_none()));
-        };
-        let run = DiscoveryRun { callout, scope };
-        Box::pin(discovery.discover(view, &run, &mut listings)).await;
-        if let RunScope::Session { backend, .. } = run.scope {
-            backend.retire(&self.servers, &run.callout);
+        if !listings.needed.is_empty() {
+            let run = DiscoveryRun {
+                callout: callout.as_ref(),
+                bearer_callout: bearer_callout.as_ref(),
+                scope,
+            };
+            Box::pin(discovery.discover(view, &run, &mut listings)).await;
+            if let (RunScope::Session { backend, .. }, Some(callout)) = (scope, callout.as_ref()) {
+                backend.retire(&self.servers, callout);
+            }
         }
         Ok(discovery.catalog(view, &listings, wanted.is_none()))
     }
@@ -1620,6 +1695,23 @@ fn request_callout(
     })
 }
 
+/// Fingerprint the request headers used by this discovery transport.
+fn catalog_caller(
+    ctx: &HttpFilterContext<'_>,
+    settings: &CalloutSettings<'_>,
+    callout: Option<&BackendCallout>,
+) -> discovery::CatalogCaller {
+    callout.map_or_else(
+        || {
+            discovery::CatalogCaller::from_forwarded(&copy_forwarded_headers(
+                settings.forward_headers,
+                &ctx.request.headers,
+            ))
+        },
+        |callout| discovery::CatalogCaller::from_forwarded(&callout.forwarded_headers),
+    )
+}
+
 /// Copy the allowlisted client headers onto a backend exchange.
 fn copy_forwarded_headers(names: &[http::HeaderName], request_headers: &http::HeaderMap) -> http::HeaderMap {
     let mut forwarded = http::HeaderMap::new();
@@ -1649,15 +1741,15 @@ fn group_by_server(catalog: Vec<CatalogTool>, server_count: usize) -> Vec<Server
 fn bind_backend_chain(
     name: &str,
     servers: &[McpServerConfig],
+    discovery_auth: Option<DiscoveryAuth>,
     outbound_filters: Vec<FilterEntry>,
     binding: &ChainBindingContext<'_>,
 ) -> Result<(Arc<FilterPipeline>, BackendClusters), FilterError> {
-    if servers.is_empty() {
-        return Err("mcp: backend_sessions requires at least one server".into());
-    }
     let mut clusters = BackendClusters::with_capacity(servers.len());
     for server in servers {
-        if clusters.contains_key(server.cluster.as_str()) {
+        if discovery_auth.is_some_and(|auth| auth != server.discovery_auth)
+            || clusters.contains_key(server.cluster.as_str())
+        {
             continue;
         }
         let cluster = binding.cluster(&server.cluster).map_err(|e| {
@@ -1667,6 +1759,9 @@ fn bind_backend_chain(
             ))
         })?;
         clusters.insert(Arc::from(server.cluster.as_str()), cluster);
+    }
+    if clusters.is_empty() {
+        return Err("mcp: backend_sessions requires at least one server".into());
     }
 
     let pipeline = binding

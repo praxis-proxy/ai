@@ -538,6 +538,7 @@ fn validate_server_paths_rejects_no_leading_slash() {
         cluster: "c".to_owned(),
         path: "no-slash".to_owned(),
         discover: false,
+        discovery_auth: DiscoveryAuth::Shared,
         tool_prefix: None,
         tool_overrides: vec![],
         tools: vec![],
@@ -558,6 +559,7 @@ fn validate_server_paths_rejects_second_server_bad_path() {
             cluster: "c1".to_owned(),
             path: "/valid".to_owned(),
             discover: false,
+            discovery_auth: DiscoveryAuth::Shared,
             tool_prefix: None,
             tool_overrides: vec![],
             tools: vec![],
@@ -567,18 +569,16 @@ fn validate_server_paths_rejects_second_server_bad_path() {
             cluster: "c2".to_owned(),
             path: "missing-slash".to_owned(),
             discover: false,
+            discovery_auth: DiscoveryAuth::Shared,
             tool_prefix: None,
             tool_overrides: vec![],
             tools: vec![],
         },
     ];
-    let result = validate_server_paths(&servers);
+    let error = validate_server_paths(&servers)
+        .expect_err("should reject config when only the second server has an invalid path");
     assert!(
-        result.is_err(),
-        "should reject config when only the second server has an invalid path"
-    );
-    assert!(
-        result.err().unwrap().to_string().contains("must start with /"),
+        error.to_string().contains("must start with /"),
         "error should mention leading slash"
     );
 }
@@ -590,6 +590,7 @@ fn valid_cluster_name_passes() {
         cluster: "my-cluster".to_owned(),
         path: "/mcp".to_owned(),
         discover: false,
+        discovery_auth: DiscoveryAuth::Shared,
         tool_prefix: None,
         tool_overrides: vec![],
         tools: vec![],
