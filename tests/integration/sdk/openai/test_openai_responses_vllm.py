@@ -12144,10 +12144,8 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
     config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
     for endpoint in ("127.0.0.1:3001", "127.0.0.1:8001"):
         config = config.replace(endpoint, f"127.0.0.1:{backend.server_port}")
-    config_dir = tmp_path / "config"
-    config_dir.mkdir()
-    config_path = config_dir / "proxy.yaml"
-    config_path.write_text(config)
+    config_path = _persist_config(config)
+    request.addfinalizer(lambda: os.unlink(config_path))
     log_path = tmp_path / "proxy.log"
     binary = str(Path(_find_binary()).resolve())
     with log_path.open("w") as log:
@@ -12211,6 +12209,59 @@ def test_file_search_nullable_filters(file_search_filters_env, filter_fields, st
             f"{search['path']}: each search must preserve the query and rewrite policy; "
             "null or omitted filters must be absent, and structured filters must remain unchanged"
         )
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize("uid", [0, 1000], ids=["root", "non-root"])
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize("startup_failure", [False, True], ids=["started", "startup-failed"])
+def test_file_search_filters_fixture_inherits_runner_mode(
+    tmp_path, monkeypatch, uid, stream, startup_failure,
+):
+    """The fixture's proxy must start under whichever user runs the harness.
+
+    The ephemeral GPU runner runs as root, where Praxis refuses to start
+    without ``insecure_options.allow_root``; the fixture must inherit that
+    override from the shared config writer on every path.
+    """
+    monkeypatch.setattr(os, "geteuid", lambda: uid)
+    monkeypatch.setattr(sys.modules[__name__], "_find_binary", lambda: "praxis-ai")
+    configs = []
+    finalizers = []
+    fixture_request = Mock()
+    fixture_request.session.testsfailed = 0
+    fixture_request.addfinalizer.side_effect = finalizers.append
+
+    def launch_proxy(argv, **kwargs):
+        config_path = Path(argv[2])
+        configs.append(config_path)
+        config = config_path.read_text()
+        if uid == 0:
+            assert config.count("allow_root: true") == 1, config
+        else:
+            assert "allow_root:" not in config, config
+        return Mock()
+
+    def wait_for_proxy(*args):
+        if startup_failure:
+            raise RuntimeError("simulated proxy startup failure")
+
+    monkeypatch.setattr(subprocess, "Popen", launch_proxy)
+    monkeypatch.setattr(sys.modules[__name__], "_wait_for_proxy", wait_for_proxy)
+    fixture = file_search_filters_env.__wrapped__(tmp_path, fixture_request, stream, False)
+    try:
+        if startup_failure:
+            with pytest.raises(RuntimeError, match="simulated proxy startup failure"):
+                next(fixture)
+        else:
+            next(fixture)
+        assert len(configs) == 1
+        assert configs[0].is_file()
+    finally:
+        fixture.close()
+        for finalizer in reversed(finalizers):
+            finalizer()
+    assert not configs[0].exists(), "the fixture must remove its temporary config after teardown"
 
 
 @pytest.fixture(scope="session")
