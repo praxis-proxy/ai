@@ -56,6 +56,8 @@ struct ScriptedBackend {
     scripts: Mutex<HashMap<String, Script>>,
     /// Pending one-off failures returned before the script, by cluster.
     once: Mutex<HashMap<String, McpBackendError>>,
+    /// Clusters whose next listing carries `notifications/tools/list_changed`.
+    notify: Mutex<Vec<String>>,
 }
 
 impl ScriptedBackend {
@@ -82,6 +84,19 @@ impl ScriptedBackend {
             .lock()
             .unwrap()
             .insert(cluster.to_owned(), Script::Fail(error));
+    }
+
+    /// Fail the cluster's next listing once, then resume its script.
+    fn fail_once(&self, cluster: &str, error: McpBackendError) {
+        self.once.lock().unwrap().insert(cluster.to_owned(), error);
+    }
+
+    /// Announce `notifications/tools/list_changed` during the cluster's next
+    /// listing, as a server does on the exchange's response stream. The hook
+    /// is invoked before the page is returned, matching a notification that
+    /// precedes the reply event.
+    fn notify_list_changed(&self, cluster: &str) {
+        self.notify.lock().unwrap().push(cluster.to_owned());
     }
 
     fn page_requests(&self, cluster: &str) -> Vec<PageRequest> {
@@ -183,6 +198,11 @@ impl McpToolPages for ScriptedBackend {
         let once = self.once.lock().unwrap().remove(&cluster);
         if let Some(error) = once {
             return Err(error);
+        }
+        if self.notify.lock().unwrap().iter().any(|c| c == &cluster)
+            && let Some(on_list_changed) = callout.on_list_changed.as_ref()
+        {
+            on_list_changed();
         }
         let scripts = self.scripts.lock().unwrap();
         match scripts.get(&cluster) {
@@ -688,12 +708,17 @@ servers:
 // -----------------------------------------------------------------------------
 
 fn stateless_request(method: &str, name: Option<&str>) -> praxis_filter::Request {
+    stateless_request_as(method, name, "Bearer alice")
+}
+
+/// [`stateless_request`] presenting `auth` instead of caller `alice`.
+fn stateless_request_as(method: &str, name: Option<&str>, auth: &str) -> praxis_filter::Request {
     let mut req = crate::test_utils::make_request(http::Method::POST, "/mcp");
     req.headers.insert("content-type", "application/json".parse().unwrap());
     req.headers
         .insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
     req.headers.insert("mcp-method", method.parse().unwrap());
-    req.headers.insert("authorization", "Bearer alice".parse().unwrap());
+    req.headers.insert("authorization", auth.parse().unwrap());
     if let Some(name) = name {
         req.headers.insert("mcp-name", name.parse().unwrap());
     }
@@ -869,6 +894,122 @@ async fn an_empty_listing_is_not_an_outage() {
     assert_eq!(
         body["result"]["_meta"]["io.github.praxis-proxy/discoveryFailures"],
         json!([{"server": "maps", "reason": "timeout"}])
+    );
+}
+
+// -----------------------------------------------------------------------------
+// list_changed invalidation (#2382)
+// -----------------------------------------------------------------------------
+
+/// One discoverable weather server, no overrides.
+const LIST_CHANGED_YAML: &str = r#"
+backend_sessions:
+  max_sessions: 16
+servers:
+  - name: weather
+    cluster: weather-mcp
+    tool_prefix: "weather_"
+    discover: true
+"#;
+
+#[tokio::test]
+async fn list_changed_during_a_listing_refreshes_every_callers_catalog() {
+    // A backend `notifications/tools/list_changed` observed on one caller's
+    // discovery marks every caller's cached listing for that server as
+    // needing rediscovery, so each caller's next request sees the new tools
+    // without waiting for the cache's max age.
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve("weather-mcp", &["get_weather"]);
+    let filter = current_broker(&backend, LIST_CHANGED_YAML);
+    let alice = request(Some(&issue(&filter).await), "Bearer alice");
+    let bob = request(Some(&issue(&filter).await), "Bearer bob");
+
+    assert_eq!(
+        listed_names(&filter, &alice).await,
+        ["weather_get_weather"],
+        "caller A caches the old listing"
+    );
+
+    // The backend adds a tool and announces the change during caller B's
+    // discovery exchange.
+    backend.serve("weather-mcp", &["get_weather", "forecast"]);
+    backend.notify_list_changed("weather-mcp");
+    assert_eq!(
+        listed_names(&filter, &bob).await,
+        ["weather_get_weather", "weather_forecast"],
+        "caller B's discovery carries the notification and the new listing"
+    );
+
+    // Caller A's cached listing was staled by B's notification, so A's next
+    // request rediscovers immediately instead of serving its fresh cache.
+    assert_eq!(
+        listed_names(&filter, &alice).await,
+        ["weather_get_weather", "weather_forecast"],
+        "the added tool reaches every caller"
+    );
+}
+
+#[tokio::test]
+async fn list_changed_refreshes_a_removed_tool_out_of_the_catalog() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve("weather-mcp", &["get_weather", "forecast"]);
+    let filter = current_broker(&backend, LIST_CHANGED_YAML);
+    let alice = request(Some(&issue(&filter).await), "Bearer alice");
+    let bob = request(Some(&issue(&filter).await), "Bearer bob");
+
+    assert_eq!(
+        listed_names(&filter, &alice).await,
+        ["weather_get_weather", "weather_forecast"]
+    );
+
+    // The backend removes a tool and announces the change during caller B's
+    // discovery exchange.
+    backend.serve("weather-mcp", &["get_weather"]);
+    backend.notify_list_changed("weather-mcp");
+    assert_eq!(listed_names(&filter, &bob).await, ["weather_get_weather"]);
+
+    // Caller A's next request no longer serves the removed tool.
+    assert_eq!(
+        listed_names(&filter, &alice).await,
+        ["weather_get_weather"],
+        "the removed tool leaves every caller's catalog"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_refresh_after_list_changed_keeps_serving_the_previous_catalog() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve("weather-mcp", &["get_weather"]);
+    let filter = current_broker(&backend, LIST_CHANGED_YAML);
+    let alice = request(Some(&issue(&filter).await), "Bearer alice");
+    let bob = request(Some(&issue(&filter).await), "Bearer bob");
+
+    assert_eq!(listed_names(&filter, &alice).await, ["weather_get_weather"]);
+
+    // Caller B's discovery carries the notification; the backend then fails
+    // before it can serve caller A the new listing.
+    backend.serve("weather-mcp", &["get_weather", "forecast"]);
+    backend.notify_list_changed("weather-mcp");
+    assert_eq!(
+        listed_names(&filter, &bob).await,
+        ["weather_get_weather", "weather_forecast"]
+    );
+    backend.fail_once("weather-mcp", McpBackendError::Transport);
+
+    // Caller A's rediscovery fails, so the previous catalog keeps serving.
+    let (action, ..) = send(&filter, &alice, TOOLS_LIST).await;
+    let (status, body) = json_of(&action);
+    assert_eq!(status, 200, "a failed refresh is not a request error: {body}");
+    let names: Vec<&str> = body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["weather_get_weather"],
+        "the previous catalog keeps serving after a failed refresh: {body}"
     );
 }
 
