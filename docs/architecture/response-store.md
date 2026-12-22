@@ -91,9 +91,10 @@ until request-held pipeline references drain. Identical configurations reuse
 the cached pool; changed configurations retire the previous pool after drain.
 Expanding an active SQLite Responses or Conversations store into a combined
 Responses and Conversations topology requires a restart when its database is
-private to the pool (an in-memory URL, an empty path, or a relative `vfs=memdb`
-name), because a replacement pool would be a different transient database and
-the active store state would be lost.
+private to the pool (an in-memory URL, an empty path, or a `vfs=memdb` name
+that SQLite does not share across connections), because a replacement pool
+would be a different transient database and the active store state would be
+lost.
 
 ## Store provisioning
 

@@ -220,11 +220,22 @@ fn is_in_memory_sqlite(store_ref: &StoreRef) -> bool {
     if database.is_empty() || matches!(database.as_ref(), ":memory:" | "file::memory:") {
         return true;
     }
-    query.split('&').any(|parameter| {
+    // SQLx applies the last `vfs` parameter.
+    let mut memdb = false;
+    for parameter in query.split('&') {
         let parameter = percent_decode_str(parameter).decode_utf8_lossy();
-        parameter.eq_ignore_ascii_case("mode=memory")
-            || (parameter.eq_ignore_ascii_case("vfs=memdb") && !std::path::Path::new(database.as_ref()).is_absolute())
-    })
+        if parameter.eq_ignore_ascii_case("mode=memory") {
+            return true;
+        }
+        if let Some((key, value)) = parameter.split_once('=')
+            && key.eq_ignore_ascii_case("vfs")
+        {
+            memdb = value.eq_ignore_ascii_case("memdb");
+        }
+    }
+    // SQLite's memdb VFS shares a database across connections only when its
+    // name is longer than one byte and starts with `/` or `\`.
+    memdb && !(database.len() > 1 && database.starts_with(['/', '\\']))
 }
 
 /// Preserve exact active cache keys for logically unchanged filter stores.
@@ -2575,10 +2586,22 @@ filter_chains:
             backend_id: Arc::from("sqlite"),
             config: json!({ "database_url": database_url }),
         };
-        for url in ["sqlite://", "sqlite://?mode=rwc", "sqlite://private?vfs=memdb"] {
+        for url in [
+            "sqlite://",
+            "sqlite://?mode=rwc",
+            "sqlite://private?vfs=memdb",
+            "sqlite://%2F?vfs=memdb",
+            "sqlite://%5C?vfs=memdb",
+            "sqlite://private?vfs=unix&vfs=memdb",
+        ] {
             assert!(is_in_memory_sqlite(&store_ref(url)), "private URL: {url}");
         }
-        for url in ["sqlite:///tmp/shared?vfs=memdb", "sqlite:///tmp/store.db?mode=rwc"] {
+        for url in [
+            "sqlite:///tmp/shared?vfs=memdb",
+            "sqlite://%5Cshared?vfs=memdb",
+            "sqlite://store.db?vfs=memdb&vfs=unix",
+            "sqlite:///tmp/store.db?mode=rwc",
+        ] {
             assert!(!is_in_memory_sqlite(&store_ref(url)), "shared URL: {url}");
         }
     }
