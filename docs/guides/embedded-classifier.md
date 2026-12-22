@@ -41,6 +41,15 @@ cannot start, construction closes the unpublished queue, joins any workers
 already started, releases the candidate model and returns an error. The last
 healthy pipeline remains usable and enabling classification can be retried.
 
+Before touching the tokenizer or model, Praxis constructs a private Rayon pool
+fallibly. Loading, warmup, tokenization and inference enter that same pool; the
+classifier does not initialize Rayon's process-global pool. `RAYON_NUM_THREADS`
+sets this pool's width. Budget its threads in addition to the native workers.
+This shared width also limits model work executing across those workers; changing
+the execution layout requires fresh performance evidence for the chosen load.
+Failure to create the pool rejects the candidate, leaving the old pipeline
+serving; restoring thread capacity allows a later enable to retry.
+
 The 128-KiB raw-body cap is checked before admission. JSON extraction then runs
 on the same bounded workers as inference, retaining the 16-KiB extracted-text
 limit. One absolute deadline covers queue wait, extraction and inference.
@@ -48,6 +57,14 @@ If a caller stops waiting during a started parse, admission stays held until
 that parse finishes; a subsequent native forward is skipped. A request rejected
 at admission receives overload evidence before its JSON is inspected. Request
 bytes are shared immutably with the worker and forwarded unchanged.
+
+The same request deadline and receiver-closure signal cross Rayon's scheduling
+wait. Embedding and ranking recheck both when their Rayon closure starts;
+embedding checks again after tokenization before starting the model forward.
+A forward already running keeps admission until completion.
+If single-flight shares an expired leader result, a still-live follower retries
+within its own original deadline and admission slot. Other runtime errors do
+not retry; expired or disconnected followers stop.
 
 See the [filter reference](../filters/routing/semantic_classifier.md) for
 configuration and the supported `chat-text-v1` input profile.
@@ -85,9 +102,16 @@ snapshot. Queued depth includes canceled jobs awaiting worker discard;
 
 Run `make test-embedded-classifier` for the named producer and native scheduler
 suites. For real-model filter checks, set `EMBEDDED_CLASSIFIER_MODEL_DIR` to
-the verified fixture and run the ignored `real_model_filter_and_reload` test
+an absolute path to the verified fixture, for example
+`"$PWD/target/classifier-model"` from the repository root. Cargo runs unit tests
+from the package directory, so a repository-relative value would not resolve.
+Run the ignored `real_model_` tests
 with `RAYON_NUM_THREADS=1`. Fresh performance receipts must identify the exact
 source, lockfile, binary, model digest, cutoff, cache state and offered load.
+The Linux startup regression needs Python 3 and an unprivileged user so that
+`RLIMIT_NPROC` actually denies thread creation. It pauses a fresh child before
+first model load, denies new threads, checks rejection and the old response,
+then restores capacity and checks retry plus real classification.
 
 Keep the original 50 ms spike results, higher-load failures, dependency audit,
 server-free library split, target-image/FIPS qualification, and any unmeasured

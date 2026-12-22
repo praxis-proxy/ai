@@ -547,3 +547,5 @@ fn model_info_exposes_one_bounded_qualified_identity_series() {
         assert!(matches!(observed, metrics_util::debugging::DebugValue::Gauge(gauge) if f64::from(*gauge) == value));
     }
 }
+#[cfg(target_os = "linux")]
+mod startup;

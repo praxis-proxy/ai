@@ -24,12 +24,12 @@ use std::{
 
 use bytes::Bytes;
 use llm_d_sc::{
-    classify::{ClassifierRuntime, ContextCompleteness, RuntimeMetadata},
+    classify::{ClassifierRuntime, ClassifyError, ContextCompleteness, RuntimeMetadata},
     metrics::{LatencyStage, Metrics},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-use super::{checked_extraction, input, resident, result};
+use super::{checked_extraction, execution::Control, input, resident, result};
 use crate::inference::complexity_policy::{
     ClassificationCause, ClassificationFailure, ComplexityEvidence, NotAttemptedReason,
 };
@@ -112,12 +112,10 @@ struct Job {
     body: Bytes,
     /// The caller's supported conversation-history contract.
     completeness: ContextCompleteness,
-    /// One absolute cutoff for queueing, extraction and native work.
-    deadline: Instant,
     /// Admission time for the existing native queue-wait histogram.
     queued_at: Instant,
-    /// Closing this receiver cancels work that has not started.
-    respond: oneshot::Sender<ComplexityEvidence>,
+    /// One deadline and reply-closure signal survive internal Rayon scheduling.
+    control: Control,
     /// Released only after this job's started work finishes.
     admission: Admission,
 }
@@ -125,9 +123,9 @@ struct Job {
 impl Job {
     /// Work is finished before publishing its result and admitting the next job.
     fn complete(self, evidence: ComplexityEvidence) {
-        let Self { respond, admission, .. } = self;
+        let Self { control, admission, .. } = self;
         drop(admission);
-        let _discarded = respond.send(evidence);
+        control.complete(evidence);
     }
 }
 
@@ -189,14 +187,13 @@ impl Executor {
         deadline: Instant,
     ) -> Result<oneshot::Receiver<ComplexityEvidence>, Full> {
         let admission = Admission::acquire(&self.permits, &self.counters)?;
-        let (respond, receiver) = oneshot::channel();
+        let (control, receiver) = Control::new(deadline);
         self.sender
             .try_send(Job {
                 body,
                 completeness,
-                deadline,
                 queued_at: Instant::now(),
-                respond,
+                control,
                 admission,
             })
             .map_err(|_closed| Full)?;
@@ -308,15 +305,15 @@ where
 
     /// Canceled or expired queued work never starts parsing or model execution.
     fn run(&self, job: Job) {
-        if job.respond.is_closed() {
-            if Instant::now() >= job.deadline {
+        if job.control.is_closed() {
+            if Instant::now() >= job.control.deadline() {
                 self.metrics.record_queued_expired();
             } else {
                 self.metrics.record_queued_cancelled();
             }
             return;
         }
-        if Instant::now() >= job.deadline {
+        if Instant::now() >= job.control.deadline() {
             self.metrics.record_queued_expired();
             job.complete(expired());
             return;
@@ -329,22 +326,32 @@ where
 
     /// A started parse retains admission; cancellation prevents a later forward.
     fn evaluate(&self, job: &Job) -> Option<ComplexityEvidence> {
-        let extracted = (self.extract)(&job.body);
-        if job.respond.is_closed() {
-            return None;
+        loop {
+            if !job.control.is_live() {
+                return (!job.control.is_closed()).then(expired);
+            }
+            let extracted = (self.extract)(&job.body);
+            if job.control.is_closed() {
+                return None;
+            }
+            let text = match checked_extraction(extracted, job.control.deadline()) {
+                std::ops::ControlFlow::Break(evidence) => return Some(evidence),
+                std::ops::ControlFlow::Continue(text) => text,
+            };
+            let answer = job
+                .control
+                .scope(|| self.service.classify(resident::input(text, job.completeness)));
+            if matches!(answer, Err(ClassifyError::RequestExpired)) && job.control.is_live() {
+                // Only shared expiry retries: re-extract immutable bytes rather than clone every request's text.
+                thread::yield_now();
+                continue;
+            }
+            return Some(if Instant::now() >= job.control.deadline() {
+                expired()
+            } else {
+                result::from_runtime(answer, &self.metadata)
+            });
         }
-        let evidence = match checked_extraction(extracted, job.deadline) {
-            std::ops::ControlFlow::Break(evidence) => evidence,
-            std::ops::ControlFlow::Continue(text) => result::from_runtime(
-                self.service.classify(resident::input(text, job.completeness)),
-                &self.metadata,
-            ),
-        };
-        Some(if Instant::now() >= job.deadline {
-            expired()
-        } else {
-            evidence
-        })
     }
 }
 

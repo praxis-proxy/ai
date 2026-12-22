@@ -3,18 +3,18 @@
 
 //! In-process complexity producer. Policy and routing remain downstream owners.
 
+mod execution;
 mod executor;
 mod input;
 mod resident;
 mod result;
 #[cfg(test)]
-#[expect(clippy::allow_attributes, reason = "test assertion conveniences")]
-#[allow(
+#[expect(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,
     clippy::panic,
-    reason = "tests"
+    reason = "native producer assertions cover malformed inputs, configuration and real-model failures"
 )]
 mod tests;
 

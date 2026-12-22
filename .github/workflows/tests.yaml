@@ -343,7 +343,7 @@ jobs:
         env:
           RAYON_NUM_THREADS: "1"
           EMBEDDED_CLASSIFIER_MODEL_DIR: ${{ github.workspace }}/target/classifier-model
-        run: cargo test --locked -p praxis-ai-filters --no-default-features --features llmd-semantic-classifier --lib real_model_filter_and_reload -- --ignored --nocapture
+        run: cargo test --locked -p praxis-ai-filters --no-default-features --features llmd-semantic-classifier --lib real_model_ -- --ignored --nocapture
       - name: Lint experimental native integration
         run: cargo clippy --locked -p praxis-ai-filters --no-default-features --features llmd-semantic-classifier --all-targets -- -D warnings
       - name: Published example with real native evidence and existing policy

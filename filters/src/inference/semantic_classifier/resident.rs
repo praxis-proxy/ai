@@ -21,7 +21,7 @@ use llm_d_sc::{
 use praxis_ai_apis::RecordAiMetadata as _;
 use praxis_filter::{FilterError, HttpFilterContext};
 
-use super::{Config, executor::Executor, result};
+use super::{Config, execution, executor::Executor, result};
 use crate::inference::complexity_policy::{ClassificationCause, ClassificationFailure, ComplexityEvidence};
 
 /// Pipelines own residency; a rejected candidate cannot retain a global commitment.
@@ -203,6 +203,8 @@ struct Preflight {
     tokenizer: tokenizers::Tokenizer,
     /// Maximum including special tokens, read from the artifact tokenizer.
     max_tokens: usize,
+    /// Fallibly initialized before loading; all tokenizer/model work uses it.
+    parallel: rayon::ThreadPool,
     /// Dropped last, after the old model and every detached forward are released.
     _lease: Arc<()>,
 }
@@ -210,6 +212,22 @@ struct Preflight {
 impl Preflight {
     /// Preserve the tokenizer's declared cap while disabling silent truncation.
     fn load(cfg: &Config, lease: Arc<()>) -> Result<Self, FilterError> {
+        let parallel = rayon::ThreadPoolBuilder::new()
+            .thread_name(|index| format!("classifier-rayon-{index}"))
+            .build()
+            .map_err(|error| FilterError::from(format!("semantic_classifier: cannot start Rayon pool: {error}")))?;
+        let (classifier, tokenizer, max_tokens) = parallel.install(|| Self::load_model(cfg))?;
+        Ok(Self {
+            _lease: lease,
+            classifier,
+            tokenizer,
+            max_tokens,
+            parallel,
+        })
+    }
+
+    /// This entire loader runs inside the private Rayon registry, including warmup.
+    fn load_model(cfg: &Config) -> Result<(Box<CandleClassifier>, tokenizers::Tokenizer, usize), FilterError> {
         let classifier = load_classifier(cfg)?;
         let dir = &cfg.model_dir;
         let mut tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))
@@ -222,21 +240,11 @@ impl Preflight {
         tokenizer
             .with_truncation(None)
             .map_err(|e| FilterError::from(e.to_string()))?;
-        Ok(Self {
-            _lease: lease,
-            classifier,
-            tokenizer,
-            max_tokens,
-        })
-    }
-}
-
-impl ClassifierRuntime for Preflight {
-    fn metadata(&self) -> RuntimeMetadata {
-        self.classifier.metadata()
+        Ok((classifier, tokenizer, max_tokens))
     }
 
-    fn embed(&self, input: &ClassificationInput) -> Result<Embedding, ClassifyError> {
+    /// Preflight and native forward share the same fallibly initialized registry.
+    fn embed_in_pool(&self, input: &ClassificationInput) -> Result<Embedding, ClassifyError> {
         let encoded = self
             .tokenizer
             .encode(input.text.as_str(), true)
@@ -252,11 +260,22 @@ impl ClassifierRuntime for Preflight {
                 release.wait();
             }
         }
+        execution::check()?;
         self.classifier.embed(input)
+    }
+}
+
+impl ClassifierRuntime for Preflight {
+    fn metadata(&self) -> RuntimeMetadata {
+        self.classifier.metadata()
+    }
+
+    fn embed(&self, input: &ClassificationInput) -> Result<Embedding, ClassifyError> {
+        execution::run(&self.parallel, || self.embed_in_pool(input))
     }
 
     fn rank(&self, embedding: &Embedding, input: &ClassificationInput) -> Result<ClassificationResult, ClassifyError> {
-        self.classifier.rank(embedding, input)
+        execution::run(&self.parallel, || self.classifier.rank(embedding, input))
     }
 }
 

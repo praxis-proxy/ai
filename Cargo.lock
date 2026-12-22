@@ -4277,6 +4277,7 @@ dependencies = [
  "praxis-proxy-filter",
  "praxis-proxy-tls",
  "rand 0.10.4",
+ "rayon",
  "rcgen",
  "redis",
  "rustls",

@@ -3,13 +3,12 @@
 
 //! Controlled extraction, inference and startup failures in the actual AI pool.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     clippy::panic,
     clippy::too_many_lines,
     clippy::indexing_slicing,
-    reason = "tests"
+    reason = "controlled native pool failures and request-boundary assertions"
 )]
 
 use std::{sync::Barrier, time::Duration};
@@ -18,6 +17,8 @@ use llm_d_sc::classify::{ClassificationInput, ClassificationResult, ClassifyErro
 
 use super::*;
 use crate::inference::semantic_classifier::tests::{answer, metadata};
+
+mod boundaries;
 
 /// A controlled model forward, independent of the caller and async executor.
 struct Runtime {
@@ -378,9 +379,8 @@ impl praxis_filter::HttpFilter for Previous {
 }
 
 /// The real-model regression uses the real registry/pipeline builder and runtime.
-pub(in crate::inference::semantic_classifier) async fn assert_failed_enable_preserves_pipeline(
-    cfg: &serde_yaml::Value,
-) {
+pub(in crate::inference::semantic_classifier) fn previous_pipeline()
+-> (praxis_filter::FilterRegistry, praxis_filter::FilterPipeline) {
     use praxis_filter::{FilterEntry, FilterFactory, FilterPipeline, FilterRegistry};
     let mut registry = FilterRegistry::with_builtins();
     registry
@@ -397,6 +397,30 @@ pub(in crate::inference::semantic_classifier) async fn assert_failed_enable_pres
         .unwrap();
     let mut previous: Vec<FilterEntry> = serde_yaml::from_str("- filter: test_previous").unwrap();
     let previous = FilterPipeline::build(&mut previous, &registry).unwrap();
+    (registry, previous)
+}
+
+/// A rejected candidate must leave the previously built pipeline usable.
+pub(in crate::inference::semantic_classifier) async fn assert_previous_serves(
+    previous: &praxis_filter::FilterPipeline,
+) {
+    let request = crate::test_utils::make_request(http::Method::GET, "/ordinary");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    let praxis_filter::FilterAction::TerminalResponse(response) =
+        previous.execute_http_request(&mut ctx).await.unwrap()
+    else {
+        panic!("previous pipeline stopped serving")
+    };
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body.as_deref(), Some(b"previous".as_slice()));
+}
+
+/// The real-model regression rejects partial workers and retries pipeline enable.
+pub(in crate::inference::semantic_classifier) async fn assert_failed_enable_preserves_pipeline(
+    cfg: &serde_yaml::Value,
+) {
+    use praxis_filter::{FilterEntry, FilterPipeline};
+    let (registry, previous) = previous_pipeline();
     let mut candidate = cfg.clone();
     candidate["filter"] = "semantic_classifier".into();
     let mut candidate: Vec<FilterEntry> = vec![serde_yaml::from_value(candidate).unwrap()];
@@ -408,15 +432,7 @@ pub(in crate::inference::semantic_classifier) async fn assert_failed_enable_pres
         error.contains("cannot start workers") && error.contains("injected worker startup failure"),
         "{error}"
     );
-    let request = crate::test_utils::make_request(http::Method::GET, "/ordinary");
-    let mut ctx = crate::test_utils::make_filter_context(&request);
-    let praxis_filter::FilterAction::TerminalResponse(response) =
-        previous.execute_http_request(&mut ctx).await.unwrap()
-    else {
-        panic!("previous pipeline stopped serving")
-    };
-    assert_eq!(response.status, 200);
-    assert_eq!(response.body.as_deref(), Some(b"previous".as_slice()));
+    assert_previous_serves(&previous).await;
     {
         let slot = resident::RESIDENT.lock().unwrap();
         assert!(slot.0.upgrade().is_none() && slot.1.upgrade().is_none());
