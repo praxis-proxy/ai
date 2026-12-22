@@ -328,7 +328,9 @@ test-anthropic-sdk-v2:
 # apis/tests/s3_file_store.rs, which `openai-files-s3` (needed here for the
 # in-memory byte store) would otherwise build; they need RUSTFS_S3_* and run in
 # test-s3-file-store-e2e. Keep every other ignored test out of apis/src.
-# Backend history regressions run the same way with only PostgreSQL enabled.
+# Backend tests run the same way with only PostgreSQL enabled. Set
+# PGVECTOR_DATABASE_URL for an independent pgvector instance; otherwise
+# DATABASE_URL must also support CREATE EXTENSION vector.
 test-postgres-unit:
 	cargo test -p praxis-ai-apis --no-default-features --features openai-all,openai-files-s3,store-all --lib -- --ignored $(if $(V),--nocapture)
 	cargo test -p praxis-ai-store-backends --no-default-features --features postgres \

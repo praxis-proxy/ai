@@ -60,11 +60,11 @@ pub use praxis_ai_store::{
     vector_stores::{
         AttachmentKey, AttachmentState, AttributeFilter, AttributeValue, Attributes, Candidate, CatalogError, Change,
         Chunk, ChunkSizes, ComparisonOp, ContentManifest, CursorSide, DependencyError, EmbeddedChunk, EmbeddingProfile,
-        EmbeddingVector, ExpirationPolicy, FileCounts, FileId, FileStatus, GenerationKey, IndexError, IndexResult,
-        IndexedUsage, IngestionFailure, IngestionFailureCode, IntegerIn, LimitKind, ListOptions, MembershipOp,
-        MembershipValue, Metadata, ModelId, NewAttachment, PositiveSeconds, ProfileId, ReportedChunking,
-        SafeClientMessage, Score, SearchFileInfo, SearchScope, StoreStatus, Stream, TokenizerId, VectorIndex,
-        VectorStoreCatalog, VectorStoreId,
+        EmbeddingVector, ExpirationPolicy, FileCounts, FileId, FileStatus, GenerationKey, GenerationSource,
+        GenerationStream, IndexError, IndexResult, IndexedUsage, IngestionFailure, IngestionFailureCode, IntegerIn,
+        LimitKind, ListOptions, MembershipOp, MembershipValue, Metadata, ModelId, NewAttachment, OnRevisionChange,
+        PositiveSeconds, PreparedSearch, ProfileId, ReportedChunking, SafeClientMessage, Score, SearchFileInfo,
+        SearchFiles, StoreStatus, Stream, TokenizerId, VectorIndex, VectorStoreCatalog, VectorStoreId,
     },
 };
 #[cfg(feature = "openai-vector-stores")]
@@ -72,7 +72,7 @@ pub use reaper::Reaper;
 #[cfg(feature = "openai-vector-stores")]
 pub use search::{
     DefaultSearcher, NonEmptyList, Ranker, RerankError, RerankResult, Reranker, RewriteError, RewriteResult, Rewriter,
-    SearchMatch, SearchPage, SearchRequest, Searcher,
+    SearchLimits, SearchMatch, SearchPage, SearchRequest, Searcher,
 };
 #[cfg(feature = "openai-vector-stores")]
 pub use service::VectorStoreService;

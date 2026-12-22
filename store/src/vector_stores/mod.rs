@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Vector store persistence contracts. The catalog and its compatible index
-//! share generation keys and search scopes. Only the catalog can publish a
-//! generation or authorize its cleanup.
+//! Vector store persistence contracts. For each search attempt the catalog
+//! supplies a generation source for the index and a finalizer for the searcher.
+//! Only the catalog can publish a generation or authorize its cleanup.
 
 mod catalog;
 mod error;
@@ -24,15 +24,15 @@ pub use index::{
 };
 pub use records::{
     AttachmentListQuery, AttachmentRecord, CleanupClaim, ContentManifest, IngestionClaim, IngestionInput,
-    IngestionOutcome, NewAttachment, NewStoreSettings, OnRevisionChange, PreparedSearch, PublishedContent, RecordPage,
-    StoreChanges, StoreListQuery, StoreRecord,
+    IngestionOutcome, NewAttachment, NewStoreSettings, PublishedContent, RecordPage, StoreChanges, StoreListQuery,
+    StoreRecord,
 };
 pub use search::{
-    AttributeFilter, ComparisonOp, EmbeddingProfile, MembershipOp, MembershipValue, ModelId, ProfileId, Score,
-    SearchFileInfo, TokenizerId,
+    AttributeFilter, ComparisonOp, EmbeddingProfile, GenerationSource, GenerationStream, MembershipOp, MembershipValue,
+    ModelId, OnRevisionChange, PreparedSearch, ProfileId, Score, SearchFileInfo, SearchFiles, TokenizerId,
 };
 pub use types::{
     AttachmentKey, AttachmentPolicy, AttachmentState, AttributeValue, Attributes, Change, ChunkSizes, ExpirationPolicy,
     FileCounts, FileId, FileStatus, GenerationKey, IntegerIn, LeaseToken, ListOptions, Metadata, ReportedChunking,
-    SearchScope, StoreStatus, VectorStoreId,
+    StoreStatus, VectorStoreId,
 };

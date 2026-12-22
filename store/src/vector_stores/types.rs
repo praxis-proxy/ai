@@ -45,11 +45,6 @@ identifier!(
     /// Fences a single ingestion or cleanup lease.
     LeaseToken
 );
-identifier!(
-    /// Catalog-issued handle binding the tenant, store, filter and revision.
-    /// Only a compatible catalog and index interpret its representation.
-    SearchScope
-);
 
 /// Public identifier of a Files resource.
 pub type FileId = String;

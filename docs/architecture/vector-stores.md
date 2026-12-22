@@ -196,7 +196,6 @@ types, just as Files does. [Files mapping](../../apis/src/openai/files/mapping.r
 ```text
 opaque GenerationKey        // tenant, store, attachment instance, unique attempt
 opaque LeaseToken
-opaque SearchScope          // shared by the catalog and its compatible index backend
 
 struct EmbeddingProfile { id: ProfileId, model: ModelId, dimensions: UInt, tokenizer: TokenizerId }
 struct NewAttachment { file_id: FileId, filename: String, attributes: Option<Attributes>, chunking: ChunkSizes }
@@ -210,9 +209,17 @@ enum IngestionOutcome {
     Fail(IngestionFailure)
 }
 struct PublishedContent { generation: GenerationKey, manifest: ContentManifest }
-struct PreparedSearch { scope: SearchScope, profile: EmbeddingProfile }
 enum OnRevisionChange { Retry, ReturnCurrentlyEligible }
 
+object GenerationSource {
+    open(&self) -> CatalogResult<Stream<GenerationKey, CatalogError>>
+}
+object PreparedSearch {
+    profile: EmbeddingProfile
+    generations(&self) -> &GenerationSource
+    finish(self, hits: Set<GenerationKey>, on_change: OnRevisionChange)
+        -> CatalogResult<Map<GenerationKey, SearchFileInfo>>
+}
 trait VectorStoreCatalog {
     create_with_files(owner, store, settings: NewStoreSettings, profile: EmbeddingProfile,
                       files: List<NewAttachment>) -> CatalogResult<StoreRecord>
@@ -233,8 +240,6 @@ trait VectorStoreCatalog {
     published_content(owner, key) -> CatalogResult<PublishedContent>
 
     prepare_search(owner, store, filter: Option<&AttributeFilter>) -> CatalogResult<PreparedSearch>
-    finish_search(owner, scope: &SearchScope, hits: Set<GenerationKey>, on_change: OnRevisionChange)
-        -> CatalogResult<Map<GenerationKey, SearchFileInfo>>
 
     expire_due_stores(limit: UInt) -> CatalogResult<UInt>
     sweep_due_attachments(limit: UInt) -> CatalogResult<UInt>
@@ -379,7 +384,7 @@ status and deadline after locking the store, in the same transaction as its writ
   policy uses the existing activity anchor. If the new deadline is already due,
   the catalog commits the changes and expiry together and returns the updated
   `expired` store.
-- `finish_search` rejects an expired store. Only a successful search updates
+- `PreparedSearch::finish` rejects an expired store. Only a successful search updates
   `last_active_at` and recomputes the deadline, even with zero matches.
 - `expire_due_stores(limit)` rechecks each candidate, skips stores already
   marked `expired` or no longer due, and returns the number newly expired, up
@@ -420,7 +425,7 @@ trait VectorIndex {
     put_chunks(generation: &GenerationKey, chunks: List<EmbeddedChunk>) -> IndexResult<()>
     seal(generation: &GenerationKey) -> IndexResult<IndexedUsage>
     open_chunks(generation: &GenerationKey) -> IndexResult<Stream<Chunk, IndexError>>
-    nearest(scope: &SearchScope, query: &EmbeddingVector, limit: UInt) -> IndexResult<List<Candidate>>
+    nearest(source: &GenerationSource, query: &EmbeddingVector, limit: UInt) -> IndexResult<List<Candidate>>
     discard(generation: &GenerationKey) -> IndexResult<()>
 }
 struct IndexedUsage { bytes: UInt64 }
@@ -586,13 +591,14 @@ struct DefaultSearcher {
     embedder: Shared<Embedder>
     index: Shared<VectorIndex>
     reranker: Option<Shared<Reranker>>
+    limits: SearchLimits
 }
 trait Rewriter {
     rewrite(queries: &NonEmptyList<String>) -> RewriteResult<NonEmptyList<String>>
 }
 trait Reranker {
-    rerank(queries: &NonEmptyList<String>, ranker: Ranker, candidates: List<Candidate>)
-        -> RerankResult<List<Candidate>>
+    rerank(queries: &NonEmptyList<String>, ranker: Ranker, candidates: &[Candidate])
+        -> RerankResult<List<Score>>
 }
 ```
 
@@ -612,37 +618,74 @@ into the recursive filter and `max_num_results` into `max_results`. Defaults are
 
 A deployment that rejects a documented option provides partial search compatibility.
 
+`DefaultSearcher.limits` defaults to 64 queries, 1,024 candidate retrievals per
+attempt, and a 2× overfetch multiplier. Each index lookup requests `max_results`
+chunks, multiplied by `overfetch_multiplier` only when a reranker will run.
+Before preparation and again after rewriting, reject the request if the query
+count exceeds `max_queries` or the count times the per-query limit exceeds
+`max_candidate_retrievals`. Count duplicates against the budget. A revision
+retry reuses the same limits and queries.
+
 1. **Prepare the search.** `DefaultSearcher` calls `VectorStoreCatalog::prepare_search`
-   with the owner, store ID, and filter. The catalog returns the store's embedding
-   profile and an opaque scope bound to the tenant, store, filter, and revision.
-   The catalog and index agree on how to execute that scope. For example, a SQL-backed
-   index can join chunks to live, published attachments and apply the attribute filter
-   before selecting the nearest candidates. The searcher never needs a set containing
-   every eligible generation.
+   with the owner, store ID, and filter. The catalog returns a request-local
+   `PreparedSearch` with the store's embedding profile. It binds the trusted
+   tenant, store, filter, and revision privately to the handle without enumerating
+   files, recording activity, or holding a transaction open across queries.
 2. **Retrieve candidates.** If `rewrite_query` is true, use `Rewriter::rewrite` to
    produce `queries_used`. Otherwise use the original queries. Call `Embedder::embed`
-   with the store's profile and those queries, then `VectorIndex::nearest` for each
-   vector in the prepared scope. The bounded candidate budget can exceed the final
-   result limit. [Query rewriting and filters](https://developers.openai.com/api/docs/guides/retrieval#query-rewriting)
+   with the store's profile and those queries, then pass `prepared.generations()`
+   to `VectorIndex::nearest` for each vector. The index gets only a read-only
+   `GenerationSource`. Each `open()` streams matching published generations from
+   a fresh snapshot. The merged candidate count can exceed the final result limit. [Query rewriting and filters](https://developers.openai.com/api/docs/guides/retrieval#query-rewriting)
 3. **Rank candidates.** Merge duplicates by `(generation, chunk.ordinal)`, retaining
    the best score. When reranking is enabled, pass `queries_used`, the selected ranker,
-   and the merged candidates to `Reranker::rerank`. Apply the threshold to final
-   scores and order by descending score with a stable tie-breaker.
-4. **Finalize the search.** `DefaultSearcher` passes the scope and bounded set of
-   hit generations to `VectorStoreCatalog::finish_search`. The catalog checks the
-   store deadline, live membership, publication and filter for each hit. It returns
+   and a read-only slice of the merged candidates to `Reranker::rerank`. It must
+   return one score per candidate in input order. A count mismatch fails the search
+   before finalization. Apply the threshold to final scores and order by descending
+   score with a stable tie-breaker.
+4. **Finalize the search.** `DefaultSearcher` consumes the handle with
+   `prepared.finish(hit_ids, on_change)`. The catalog uses the original tenant and
+   store to recheck the deadline, membership, publication and filter. It returns
    the filename saved at attachment and the current attributes. Neither search
    preparation nor finalization calls Files to recheck source visibility.
    Changes to membership, publication, or filterable attributes advance the revision.
-   Updating activity does not advance it. On the first revision change, `DefaultSearcher`
-   retries once with a fresh scope. If the revision changes again, `ReturnCurrentlyEligible`
-   returns only hits still published and matching the filter. A busy store can therefore
-   return fewer hits. The catalog records activity only in the successful finish
-   transaction. An attribute replacement takes effect without re-embedding a file.
+   Updating activity does not advance it. If `finish` reports `SearchRevisionChanged`
+   in `Retry` mode, the searcher prepares a new handle and repeats retrieval and
+   ranking once. On that attempt `ReturnCurrentlyEligible` returns only hits still
+   published and matching the filter, even if the revision changes again. A busy
+   store can return fewer hits. The catalog records activity only in the successful
+   finish transaction. Attribute changes take effect without re-embedding a file.
 5. **Build the page.** `DefaultSearcher` joins the surviving candidates to the
    attachment metadata, applies `max_results`, and returns the matches and `queries_used`
    in `SearchPage`. Each match retains its full chunk text, including any overlap
    with other hits. The handler maps `queries_used` to `search_query`.
+
+### pgvector index
+
+[`PgVectorIndex`](../../store-backends/src/pgvector/mod.rs) uses its own PostgreSQL
+pool, TLS settings and versioned tables. Construct it with
+`PgVectorIndex::new(index_url, table, tls, pool_config)`. The index borrows a
+`GenerationSource` per query, not a catalog or a connection to the catalog database.
+The catalog must never reuse generation keys, even after cleanup. Only the index
+needs pgvector (with `l2_normalize`); provision the `vector` extension in advance
+or allow the index to create it at initialization.
+
+The generation row serializes writes, seals and discards. A seal records the sum of
+UTF-8 chunk bytes (including overlap) and four bytes per embedding component. Discard
+deletes the chunks and keeps a write fence. An open reader uses a repeatable-read
+cursor so that subsequent cleanup cannot truncate its stream.
+
+Each `nearest` call starts with `source.open()`. The catalog checks store liveness
+and applies tenant, publication and attribute predicates **before** ranking. The
+index checks each batch of generation keys in the same snapshot it uses for ranking.
+A missing or not-yet-sealed generation fails the search. Empty seals and concurrent
+discards contribute no hits. The index ranks only sealed chunks and merges the exact
+top results of bounded batches, breaking ties by generation key and ordinal. The
+score is `1 - cosine_distance / 2` (zero for a zero-norm vector). Neither side needs
+to buffer the entire set of eligible generations. If the stream fails, the index
+returns an error instead of partial results. The two databases need no shared
+transaction: sealing precedes publication, and `PreparedSearch::finish` checks
+the revision and current eligibility before recording activity.
 
 ## Errors
 
@@ -792,7 +835,16 @@ classDiagram
     class VectorStoreCatalog {
         <<interface>>
         +prepare_search(owner, store, filter)
-        +finish_search(owner, scope, hits, on_change)
+    }
+
+    class PreparedSearch {
+        +profile
+        +generations()
+        +finish(hits, on_change)
+    }
+
+    class GenerationSource {
+        +open()
     }
 
     class Rewriter {
@@ -807,7 +859,7 @@ classDiagram
 
     class VectorIndex {
         <<interface>>
-        +nearest(scope, query, limit)
+        +nearest(source, query, limit)
     }
 
     class Reranker {
@@ -816,10 +868,15 @@ classDiagram
     }
 
     Searcher <|.. DefaultSearcher
-    DefaultSearcher ..> VectorStoreCatalog : scope and eligibility
+    VectorStoreCatalog ..> PreparedSearch : creates
+    PreparedSearch *-- GenerationSource
+    VectorIndex <|.. PgVectorIndex
+    PgVectorIndex ..> GenerationSource : opens per query
+    DefaultSearcher ..> VectorStoreCatalog : prepare attempt
+    DefaultSearcher ..> PreparedSearch : finish once
     DefaultSearcher ..> Rewriter : optional query rewriting
     DefaultSearcher ..> Embedder : query embeddings
-    DefaultSearcher ..> VectorIndex : scoped candidates
+    DefaultSearcher ..> VectorIndex : eligible candidates
     DefaultSearcher ..> Reranker : optional reranking
 ```
 
@@ -1108,7 +1165,7 @@ sequenceDiagram
 
 `VectorStoreService` calls `Searcher::search` once per request. `DefaultSearcher`
 handles any retry and repeats [candidate retrieval and ranking](#candidate-retrieval-and-ranking)
-with the new scope.
+with a new `PreparedSearch`.
 
 ```mermaid
 sequenceDiagram
@@ -1124,12 +1181,12 @@ sequenceDiagram
     loop First attempt and one retry if the revision changes
         Q->>D: prepare_search(owner, store, filter)
         D->>D: Check store deadline and read search revision
-        D-->>Q: Scope bound to filter and revision,<br/>plus embedding profile
-        Q->>Q: Retrieve and rank candidates in scope
-        Q->>D: finish_search with owner, scope, hit generations<br/>and revision policy for this attempt
+        D-->>Q: PreparedSearch with profile, generation source and finalizer
+        Q->>Q: Retrieve and rank using prepared.generations()
+        Q->>D: prepared.finish(hit_ids, on_change)
         D->>D: Check deadline and compare search revisions
         alt Revision changed on the first attempt
-            D-->>Q: SearchRevisionChanged<br/>retry with a fresh scope
+            D-->>Q: SearchRevisionChanged<br/>prepare a new handle
         else Revision matches or this is the retry
             D->>D: Recheck membership, publication and filter<br/>for the candidate generations
             D->>D: Commit last_active_at and recompute deadline<br/>even when zero matches survive
@@ -1142,8 +1199,8 @@ sequenceDiagram
     H-->>C: 200 vector_store.search_results.page<br/>with search_query, data, has_more false and next_page null
 ```
 
-An expired store yields a 400 during preparation or finalization. Only a
-successful finalization records activity. [Search semantics](#search)
+An expired store yields a 400 at preparation, stream open, or finalization.
+Only successful finalization records activity. [Search semantics](#search)
 
 #### Candidate retrieval and ranking
 
@@ -1156,22 +1213,27 @@ sequenceDiagram
     participant W as Rewriter
     participant E as Embedder
     participant I as VectorIndex
+    participant G as GenerationSource
     participant R as Reranker
 
+    Q->>Q: Select reranker and check query count and retrieval budget
     opt rewrite_query is true
         Q->>W: rewrite(queries)
         W-->>Q: Rewritten queries
+        Q->>Q: Recheck both limits
     end
     Q->>E: embed(profile, queries_used)
     E-->>Q: Query vectors
     loop Each query vector
-        Q->>I: nearest(scope, vector, candidate limit)
+        Q->>I: nearest(prepared.generations(), vector, candidate limit)
+        I->>G: open()
+        G-->>I: Eligible generations from a fresh snapshot
         I-->>Q: Candidates from eligible published generations
     end
     Q->>Q: Deduplicate by generation and chunk ordinal<br/>and keep the best score
     opt Named ranker or auto with a configured Reranker
         Q->>R: rerank(queries_used, ranker, candidates)
-        R-->>Q: Reranked candidates
+        R-->>Q: One score per candidate in input order
     end
     Q->>Q: Apply score threshold and order by final score<br/>with a stable tie-breaker
 ```

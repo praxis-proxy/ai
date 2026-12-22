@@ -1,24 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! A search scope is an internal value shared with the compatible index, not
-//! an authorization credential. Finalization always checks the trusted tenant,
-//! current store and actual published generations.
+//! Each search attempt shares one private, immutable context between the
+//! generation stream opener and the final eligibility check.
 
-use std::collections::{HashMap, HashSet};
+use std::{collections::HashSet, sync::Arc};
 
+use futures::StreamExt as _;
 use praxis_ai_store::vector_stores::{
-    AttributeFilter, AttributeValue, CatalogError, ComparisonOp, GenerationKey, MembershipOp, OnRevisionChange,
-    PreparedSearch, SearchFileInfo, SearchScope,
+    AttributeFilter, AttributeValue, CatalogError, ComparisonOp, GenerationKey, GenerationSource, GenerationStream,
+    MembershipOp, OnRevisionChange, PreparedSearch, SearchFileInfo, SearchFiles,
 };
-use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, Postgres, QueryBuilder, Row as _, types::Json};
 
-use super::{NOW, PostgresVectorStoreCatalog as Catalog, Result, Tx, attributes};
+use super::{NOW, PostgresVectorStoreCatalog as Catalog, Result, Tx, attributes, backend};
+use crate::{postgres_retry::classify, postgres_transaction};
 
-/// No eligible generation list or mutable process-local state in a scope.
-#[derive(Deserialize, Serialize)]
-struct Scope {
+/// Bound at preparation, without holding a transaction open across queries.
+struct Search {
+    /// Shared pool and tables of the issuing catalog.
+    catalog: Catalog,
     /// Tenant from the trusted owner.
     tenant: String,
     /// Store within that tenant.
@@ -46,16 +47,23 @@ pub(super) async fn prepare(
         .fetch_one(&mut *tx)
         .await?;
     tx.commit().await?;
-    let scope = Scope {
+    let search = Arc::new(Search {
+        catalog: c.clone(),
         tenant: tenant.to_owned(),
         store: store.to_owned(),
         revision,
         filter: filter.cloned(),
-    };
-    Ok(PreparedSearch {
-        scope: SearchScope::new(serde_json::to_string(&scope)?),
-        profile: serde_json::from_str(&profile)?,
-    })
+    });
+    let reader = Arc::clone(&search);
+    let source = GenerationSource::new(move || {
+        let reader = Arc::clone(&reader);
+        async move { reader.catalog.finish(generations(&reader).await) }
+    });
+    Ok(PreparedSearch::new(
+        serde_json::from_str(&profile)?,
+        source,
+        move |hits, on_change| async move { search.catalog.finish(finalize(&search, hits, on_change).await) },
+    ))
 }
 
 /// Only these fixed SQL operators are interpolated. Both keys and operands
@@ -117,38 +125,58 @@ fn predicate(sql: &mut QueryBuilder<Postgres>, filter: &AttributeFilter) {
     sql.push(")");
 }
 
-/// Intersect the supplied hits with the current publication set and predicate.
-async fn eligible(
-    c: &Catalog,
-    tx: &mut Tx<'_>,
-    scope: &Scope,
-    hits: HashSet<GenerationKey>,
-) -> Result<HashMap<GenerationKey, SearchFileInfo>> {
-    if hits.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut sql = QueryBuilder::new(format!(
-        "SELECT generation, file_id, filename, attributes FROM {}_attachments
-        WHERE status='completed' AND tenant_id=",
-        c.stores
-    ));
-    sql.push_bind(&scope.tenant)
+/// Both the index's input and finalization use exactly this publication set.
+fn published(sql: &mut QueryBuilder<Postgres>, search: &Search) {
+    sql.push(" FROM ")
+        .push(&search.catalog.stores)
+        .push("_attachments WHERE status='completed' AND tenant_id=")
+        .push_bind(&search.tenant)
         .push(" AND store_id=")
-        .push_bind(&scope.store)
-        .push(" AND generation=ANY(")
+        .push_bind(&search.store);
+    if let Some(filter) = &search.filter {
+        sql.push(" AND ");
+        predicate(sql, filter);
+    }
+}
+
+/// Check liveness in the cursor's snapshot, without recording activity or
+/// consuming the searcher's revision retry.
+async fn generations(search: &Search) -> Result<GenerationStream> {
+    let c = &search.catalog;
+    let mut tx = c.snapshot().await?;
+    c.live(&mut tx, &search.tenant, &search.store).await?;
+    let rows = postgres_transaction::cursor(tx, |sql| {
+        sql.push("SELECT generation");
+        published(sql, search);
+    })
+    .await?;
+    let url = Arc::clone(&c.redact_url);
+    Ok(rows
+        .map(move |row| {
+            row.and_then(|r| r.try_get::<String, _>("generation"))
+                .map(GenerationKey::new)
+                .map_err(|e| CatalogError::Backend(Box::new(backend(&url, classify(&e), &e))))
+        })
+        .boxed())
+}
+
+/// Intersect the supplied hits with the current publication set and predicate.
+async fn eligible(tx: &mut Tx<'_>, search: &Search, hits: HashSet<GenerationKey>) -> Result<SearchFiles> {
+    if hits.is_empty() {
+        return Ok(SearchFiles::new());
+    }
+    let mut sql = QueryBuilder::new("SELECT generation, file_id, filename, attributes");
+    published(&mut sql, search);
+    sql.push(" AND generation=ANY(")
         .push_bind(hits.iter().map(GenerationKey::as_str).collect::<Vec<_>>())
         .push(")");
-    if let Some(filter) = &scope.filter {
-        sql.push(" AND ");
-        predicate(&mut sql, filter);
-    }
     let rows = sql.build().fetch_all(&mut **tx).await?;
     project(&rows)
 }
 
 /// Return the saved filename and current attributes, never source metadata.
-fn project(rows: &[sqlx::postgres::PgRow]) -> Result<HashMap<GenerationKey, SearchFileInfo>> {
-    let mut result = HashMap::with_capacity(rows.len());
+fn project(rows: &[sqlx::postgres::PgRow]) -> Result<SearchFiles> {
+    let mut result = SearchFiles::with_capacity(rows.len());
     for row in rows {
         let key = GenerationKey::new(row.try_get::<String, _>("generation")?);
         result.insert(
@@ -164,25 +192,16 @@ fn project(rows: &[sqlx::postgres::PgRow]) -> Result<HashMap<GenerationKey, Sear
 }
 
 /// Check the deadline again when recording activity, including for zero hits.
-pub(super) async fn finish(
-    c: &Catalog,
-    tenant: &str,
-    scope: &SearchScope,
-    hits: HashSet<GenerationKey>,
-    on_change: OnRevisionChange,
-) -> Result<HashMap<GenerationKey, SearchFileInfo>> {
-    let scope: Scope = serde_json::from_str(scope.as_str())?;
-    if scope.tenant != tenant {
-        return Err(CatalogError::StoreMissing.into());
-    }
-    attributes::validate_filter(scope.filter.as_ref())?;
+async fn finalize(search: &Search, hits: HashSet<GenerationKey>, on_change: OnRevisionChange) -> Result<SearchFiles> {
+    let c = &search.catalog;
+    let tenant = &search.tenant;
     let mut tx = c.write().await?;
-    c.lock(&mut tx, tenant, &scope.store).await?;
-    let revision = c.live(&mut tx, tenant, &scope.store).await?;
-    if revision != scope.revision && on_change == OnRevisionChange::Retry {
+    c.lock(&mut tx, tenant, &search.store).await?;
+    let revision = c.live(&mut tx, tenant, &search.store).await?;
+    if revision != search.revision && on_change == OnRevisionChange::Retry {
         return Err(CatalogError::SearchRevisionChanged.into());
     }
-    let result = eligible(c, &mut tx, &scope, hits).await?;
+    let result = eligible(&mut tx, search, hits).await?;
     let sql = format!(
         "UPDATE {} SET last_active_at={NOW} WHERE tenant_id=$1 AND id=$2
         AND NOT expired AND (expires_at IS NULL OR expires_at > {NOW})",
@@ -190,7 +209,7 @@ pub(super) async fn finish(
     );
     let updated = sqlx::query(AssertSqlSafe(sql))
         .bind(tenant)
-        .bind(&scope.store)
+        .bind(&search.store)
         .execute(&mut *tx)
         .await?;
     if updated.rows_affected() == 0 {

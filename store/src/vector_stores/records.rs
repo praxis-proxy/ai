@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::{
     AttachmentKey, AttachmentState, Attributes, Change, ChunkSizes, EmbeddingProfile, ExpirationPolicy, FileCounts,
     FileId, FileStatus, GenerationKey, IngestionFailure, LeaseToken, ListOptions, Metadata, ReportedChunking,
-    SearchScope, StoreStatus, VectorStoreId,
+    StoreStatus, VectorStoreId,
 };
 use crate::StateOwner;
 
@@ -169,24 +169,6 @@ pub struct PublishedContent {
     pub generation: GenerationKey,
     /// Expected totals for this generation.
     pub manifest: ContentManifest,
-}
-
-/// Inputs for one search attempt.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PreparedSearch {
-    /// Binds the tenant, store, filter and search revision.
-    pub scope: SearchScope,
-    /// Profile to use when embedding the queries.
-    pub profile: EmbeddingProfile,
-}
-
-/// How to finalize hits when the search revision has changed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OnRevisionChange {
-    /// Report the revision change so the caller can prepare a fresh scope.
-    Retry,
-    /// On the second attempt, keep only hits that remain eligible.
-    ReturnCurrentlyEligible,
 }
 
 /// Lease to discard one retired generation.

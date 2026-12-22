@@ -71,7 +71,7 @@ pub enum CatalogError {
         /// Suggested delay when supplied by a migration.
         retry_after: Option<PositiveSeconds>,
     },
-    /// Eligibility changed since preparation. Retry with a fresh scope.
+    /// Eligibility changed since preparation. Prepare a new search for the retry.
     #[error("search revision changed")]
     SearchRevisionChanged,
     /// An ingestion or cleanup claim is stale.

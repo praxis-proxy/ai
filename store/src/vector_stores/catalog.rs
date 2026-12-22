@@ -3,18 +3,14 @@
 
 //! Durable vector store membership, publication and lifecycle operations.
 
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
 use super::{
     AttachmentKey, AttachmentListQuery, AttachmentRecord, AttributeFilter, Attributes, CatalogResult, CleanupClaim,
-    EmbeddingProfile, GenerationKey, IngestionClaim, IngestionOutcome, NewAttachment, NewStoreSettings,
-    OnRevisionChange, PreparedSearch, PublishedContent, RecordPage, SearchFileInfo, SearchScope, StoreChanges,
-    StoreListQuery, StoreRecord, VectorStoreId,
+    EmbeddingProfile, IngestionClaim, IngestionOutcome, NewAttachment, NewStoreSettings, PreparedSearch,
+    PublishedContent, RecordPage, StoreChanges, StoreListQuery, StoreRecord, VectorStoreId,
 };
 use crate::StateOwner;
 
@@ -199,8 +195,9 @@ pub trait VectorStoreCatalog: Send + Sync {
     /// `ContentNotReady` with the current status for an unpublished attachment.
     async fn published_content(&self, owner: &StateOwner, key: &AttachmentKey) -> CatalogResult<PublishedContent>;
 
-    /// Bind a scope to the current store revision and filter without recording
-    /// activity or enumerating every eligible generation.
+    /// Bind the trusted tenant, store, filter and revision to one search attempt.
+    /// Preparation neither records activity nor enumerates eligible generations.
+    /// Only [finishing the attempt](PreparedSearch::finish) can record activity.
     ///
     /// # Errors
     ///
@@ -211,23 +208,6 @@ pub trait VectorStoreCatalog: Send + Sync {
         store: &VectorStoreId,
         filter: Option<&AttributeFilter>,
     ) -> CatalogResult<PreparedSearch>;
-
-    /// Recheck membership, publication and the scope's filter for the supplied
-    /// hits. Return the saved filename and current attributes for eligible hits.
-    /// Only a successful finish records activity and resets the deadline, even
-    /// for zero hits. Activity alone leaves the search revision unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Fails for a missing or expired store. On a revision mismatch,
-    /// [retry mode](OnRevisionChange::Retry) returns `SearchRevisionChanged`.
-    async fn finish_search(
-        &self,
-        owner: &StateOwner,
-        scope: &SearchScope,
-        hits: HashSet<GenerationKey>,
-        on_change: OnRevisionChange,
-    ) -> CatalogResult<HashMap<GenerationKey, SearchFileInfo>>;
 
     /// Recheck deadlines under lock and expire up to `limit` due stores.
     /// Return the number newly expired.

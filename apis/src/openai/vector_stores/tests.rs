@@ -6,6 +6,9 @@
 //! Each `conformance_vector_stores_*` test ends with the sentinel line that
 //! `cargo xtask openai-conformance` requires in its output.
 
+#[cfg(feature = "_store-postgres")]
+mod search;
+
 use std::{collections::BTreeMap, error::Error as _};
 
 use http::StatusCode;

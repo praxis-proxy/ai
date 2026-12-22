@@ -3,16 +3,17 @@
 
 //! Run the database tests with `DATABASE_URL` set to a disposable `PostgreSQL`.
 
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
+use futures::TryStreamExt as _;
 use praxis_ai_store::{
-    SortDirection, StateOwner,
+    SortDirection, StateOwner, VectorIndex as _, VectorStoreCatalog,
     vector_stores::{
         AttachmentKey, AttachmentListQuery, AttachmentPolicy, AttachmentState, AttributeFilter, AttributeValue,
-        Attributes, CatalogError, Change, ChunkSizes, ComparisonOp, ContentManifest, CursorSide, EmbeddingProfile,
-        ExpirationPolicy, FileStatus, IngestionFailure, IngestionFailureCode, IngestionOutcome, IntegerIn, LimitKind,
-        ListOptions, MembershipOp, MembershipValue, ModelId, NewAttachment, NewStoreSettings, OnRevisionChange,
-        ProfileId, SafeClientMessage, StoreChanges, StoreListQuery, StoreStatus, TokenizerId, VectorStoreCatalog as _,
+        Attributes, CatalogError, Change, Chunk, ChunkSizes, ComparisonOp, ContentManifest, CursorSide, EmbeddedChunk,
+        EmbeddingProfile, ExpirationPolicy, FileStatus, IngestionFailure, IngestionFailureCode, IngestionOutcome,
+        IntegerIn, LimitKind, ListOptions, MembershipOp, MembershipValue, ModelId, NewAttachment, NewStoreSettings,
+        OnRevisionChange, ProfileId, SafeClientMessage, StoreChanges, StoreListQuery, StoreStatus, TokenizerId,
         VectorStoreId,
     },
 };
@@ -20,7 +21,7 @@ use praxis_core::{id::IdGenerator, time::SystemTimeSource};
 use sqlx::{AssertSqlSafe, types::Json};
 
 use super::{Failure, NOW, PostgresVectorStoreCatalog as Catalog, attributes, schema};
-use crate::{PgTlsConfig, SslMode};
+use crate::{PgTlsConfig, PgVectorIndex, SslMode};
 
 const LEASE: Duration = Duration::from_secs(60);
 const MANIFEST: ContentManifest = ContentManifest {
@@ -506,12 +507,12 @@ fn nested_and(leaf: AttributeFilter, levels: usize) -> AttributeFilter {
 }
 
 #[test]
-fn filter_depth_accounts_for_scope_and_membership_values() {
+fn filter_depth_accounts_for_request_and_membership_values() {
     let [compare, membership] = filter_leaves("color", "red");
     for (leaf, levels) in [(compare, 62), (membership, 61)] {
         let filter = nested_and(leaf, levels);
         attributes::validate_filter(Some(&filter)).unwrap();
-        // One enclosing container, as in the serialized search scope.
+        // One enclosing container, as in a JSON request.
         let json = serde_json::to_string(&[&filter]).unwrap();
         let [decoded] = serde_json::from_str::<[AttributeFilter; 1]>(&json).unwrap();
         assert_eq!(decoded, filter);
@@ -583,10 +584,7 @@ async fn decimal_attributes_survive_retrieval_and_match_equality_search() {
     let ready = c.prepare_search(&user, &store, Some(&filter)).await.unwrap();
     c.replace_attributes(&user, &attached.key, Some(attrs)).await.unwrap();
     let hits = [job.generation.clone()].into();
-    let found = c
-        .finish_search(&user, &ready.scope, hits, OnRevisionChange::Retry)
-        .await
-        .unwrap();
+    let found = ready.finish(hits, OnRevisionChange::Retry).await.unwrap();
     assert_eq!(found[&job.generation].attributes, attached.attributes);
 }
 
@@ -673,20 +671,18 @@ async fn numeric_replacements_use_the_same_equality_as_search() {
         c.replace_attributes(&user, key, Some(attrs.clone())).await.unwrap(),
         saved
     );
-    let search = || {
-        c.finish_search(
-            &user,
-            &ready.scope,
-            [job.generation.clone()].into(),
-            OnRevisionChange::Retry,
-        )
-    };
-    assert_eq!(search().await.unwrap()[&job.generation].attributes, saved.attributes);
+    let hits = || [job.generation.clone()].into();
+    let found = ready.finish(hits(), OnRevisionChange::Retry).await.unwrap();
+    assert_eq!(found[&job.generation].attributes, saved.attributes);
 
     // Adjacent integers at this magnitude would compare equal as f64.
+    let prepared = c.prepare_search(&user, &store, Some(&filter)).await.unwrap();
     attrs.insert("n".into(), AttributeValue::Number((large + 1).into()));
     c.replace_attributes(&user, key, Some(attrs)).await.unwrap();
-    assert!(matches!(search().await, Err(CatalogError::SearchRevisionChanged)));
+    assert!(matches!(
+        prepared.finish(hits(), OnRevisionChange::Retry).await,
+        Err(CatalogError::SearchRevisionChanged)
+    ));
 }
 
 #[tokio::test]
@@ -729,10 +725,7 @@ async fn invalid_attributes_never_poison_unrelated_searches() {
         Err(CatalogError::InvalidAttributes)
     ));
     let hits = [job.generation.clone()].into();
-    let found = c
-        .finish_search(&user, &ready.scope, hits, OnRevisionChange::Retry)
-        .await
-        .unwrap();
+    let found = ready.finish(hits, OnRevisionChange::Retry).await.unwrap();
     assert_eq!(
         found[&job.generation].attributes.as_ref().unwrap()["other"],
         AttributeValue::Text(r"\u0000".into())
@@ -762,12 +755,12 @@ async fn preparation_rejects_nul_in_nested_filter_keys_and_operands() {
 async fn preparation_rejects_oversized_filters_before_database_access() {
     let c = Catalog {
         pool: sqlx::PgPool::connect_lazy_with(sqlx::postgres::PgConnectOptions::new()),
-        stores: String::new(),
+        stores: Arc::default(),
         capacity: 0,
         lifetime: 0,
         retention: 0,
-        messages: std::sync::RwLock::default(),
-        redact_url: String::new(),
+        messages: Arc::default(),
+        redact_url: Arc::default(),
     };
     c.close().await; // Any attempt to open a snapshot would return a backend error.
     let user = owner("tenant");
@@ -819,6 +812,7 @@ async fn publication_search_detach_and_replay() {
     let prepare = || c.prepare_search(&user, &store, Some(&filter));
     let stale = prepare().await.unwrap();
     let job = c.claim_ingestion(LEASE).await.unwrap().unwrap();
+    let mut pending = stale.generations().open().await.unwrap();
     c.renew_ingestion(&job, LEASE).await.unwrap();
     c.finish_ingestion(&job, PUBLICATION).await.unwrap();
     c.finish_ingestion(&job, PUBLICATION).await.unwrap();
@@ -830,34 +824,41 @@ async fn publication_search_detach_and_replay() {
     let content = c.published_content(&user, &key).await.unwrap();
     assert_eq!(content.generation, job.generation);
     assert_eq!(content.manifest, MANIFEST);
+    // A second open sees the publication, but the first keeps its snapshot.
+    let mut eligible = stale.generations().open().await.unwrap();
+    assert_eq!(pending.try_next().await.unwrap(), None);
+    assert_eq!(eligible.try_next().await.unwrap().as_ref(), Some(&job.generation));
+    assert_eq!(eligible.try_next().await.unwrap(), None);
     assert!(matches!(
-        c.finish_search(&user, &stale.scope, HashSet::new(), OnRevisionChange::Retry)
-            .await,
+        stale.finish(HashSet::new(), OnRevisionChange::Retry).await,
         Err(CatalogError::SearchRevisionChanged)
     ));
     let published = c.get_store(&user, &store).await.unwrap();
     assert_eq!(published.last_active_at, None);
     assert_eq!(published.usage_bytes, 101);
     assert_eq!(published.file_counts.completed, 1);
-    let ready = prepare().await.unwrap();
-    assert_eq!(ready.profile, profile());
-    let hits = || [job.generation.clone()].into();
     assert!(matches!(
-        c.finish_search(&owner("another"), &ready.scope, hits(), OnRevisionChange::Retry)
-            .await,
+        c.prepare_search(&owner("another"), &store, Some(&filter)).await,
         Err(CatalogError::StoreMissing)
     ));
+    let ready = prepare().await.unwrap();
+    assert_eq!(ready.profile, profile());
+    let concurrent = prepare().await.unwrap();
+    let hits = || [job.generation.clone()].into();
     c.replace_attributes(&user, &key, Some(attrs.clone())).await.unwrap();
-    let found = c
-        .finish_search(&user, &ready.scope, hits(), OnRevisionChange::Retry)
-        .await
-        .unwrap();
+    let found = ready.finish(hits(), OnRevisionChange::Retry).await.unwrap();
     assert_eq!(found[&job.generation].filename, "doc.txt");
     assert_eq!(found[&job.generation].attributes, Some(attrs));
-    assert_eq!(prepare().await.unwrap(), ready);
+    // A successful finish updates activity, not the search revision.
+    assert_eq!(concurrent.finish(hits(), OnRevisionChange::Retry).await.unwrap(), found);
+
+    let retry = prepare().await.unwrap();
     c.replace_attributes(&user, &key, None).await.unwrap();
+    let mut filtered = retry.generations().open().await.unwrap();
+    assert_eq!(filtered.try_next().await.unwrap(), None);
     assert!(
-        c.finish_search(&user, &ready.scope, hits(), OnRevisionChange::ReturnCurrentlyEligible)
+        retry
+            .finish(hits(), OnRevisionChange::ReturnCurrentlyEligible)
             .await
             .unwrap()
             .is_empty()
@@ -878,6 +879,98 @@ async fn publication_search_detach_and_replay() {
     assert_eq!(
         c.attach_pending(&user, &store, file("doc")).await.unwrap().state,
         AttachmentState::InProgress
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and pgvector"]
+async fn pgvector_filters_before_ranking_with_independent_databases() {
+    // Neither database needs access to the other's pool or schema.
+    let c: Arc<dyn VectorStoreCatalog> = Arc::new(catalog(2).await);
+    let name = format!("vi_{}", IdGenerator::new().generate(&SystemTimeSource));
+    let index = PgVectorIndex::for_test(&name).await;
+    let user = owner("tenant");
+    let store = VectorStoreId::new("store");
+    let mut eligible = file("eligible");
+    eligible.attributes = Some([("include".into(), AttributeValue::Boolean(true))].into());
+    let profile = EmbeddingProfile {
+        dimensions: 2,
+        ..profile()
+    };
+    for (tenant, id) in [
+        (&user, &store),
+        (&user, &VectorStoreId::new("other")),
+        (&owner("other"), &store),
+    ] {
+        c.create_with_files(
+            tenant,
+            id,
+            settings(),
+            profile.clone(),
+            vec![eligible.clone(), file("excluded")],
+        )
+        .await
+        .unwrap();
+    }
+    let key = AttachmentKey {
+        store_id: store.clone(),
+        file_id: eligible.file_id,
+    };
+    let query = vec![1.0, 0.0];
+    let mut all_generations = HashSet::new();
+    while let Some(job) = c.claim_ingestion(LEASE).await.unwrap() {
+        all_generations.insert(job.generation.clone());
+        // Every ineligible chunk is a better match than the only eligible one.
+        let target = job.input.owner == user && job.input.key == key;
+        let item = EmbeddedChunk {
+            chunk: Chunk {
+                ordinal: 0,
+                start_byte: 0,
+                text: "x".into(),
+            },
+            vector: if target { vec![0.0, 1.0] } else { query.clone() },
+        };
+        index.put_chunks(&job.generation, vec![item]).await.unwrap();
+        let usage = index.seal(&job.generation).await.unwrap();
+        let outcome = IngestionOutcome::Publish {
+            usage_bytes: usage.bytes,
+            manifest: ContentManifest {
+                chunk_count: 1,
+                parsed_text_bytes: 1,
+            },
+        };
+        c.finish_ingestion(&job, outcome).await.unwrap();
+    }
+    let filter = AttributeFilter::Compare {
+        key: "include".into(),
+        op: ComparisonOp::Eq,
+        value: AttributeValue::Boolean(true),
+    };
+    let prepared = c.prepare_search(&user, &store, Some(&filter)).await.unwrap();
+    let hit = index.nearest(prepared.generations(), &query, 1).await.unwrap();
+    assert_eq!(hit.len(), 1);
+    let content = c.published_content(&user, &key).await.unwrap();
+    assert_eq!(hit[0].generation, content.generation);
+    assert_eq!(hit[0].score.get(), 0.5);
+    let second = index.nearest(prepared.generations(), &vec![0.0, 1.0], 1).await.unwrap();
+    assert_eq!(second[0].generation, content.generation);
+    assert_eq!(second[0].score.get(), 1.0);
+    // Even if given unrelated hits, the bound finalizer cannot disclose them.
+    let found = prepared.finish(all_generations, OnRevisionChange::Retry).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[&content.generation].file_id, key.file_id);
+    let next = c.prepare_search(&user, &store, Some(&filter)).await.unwrap();
+    c.replace_attributes(&user, &key, None).await.unwrap();
+    assert!(index.nearest(next.generations(), &query, 1).await.unwrap().is_empty());
+    assert_eq!(
+        index
+            .open_chunks(&content.generation)
+            .await
+            .unwrap()
+            .try_next()
+            .await
+            .unwrap(),
+        Some(hit[0].chunk.clone())
     );
 }
 
@@ -909,7 +1002,8 @@ async fn publication_rejects_store_usage_overflow_atomically() {
     assert_eq!(record.file_counts.in_progress, 1);
     let page = c.list_stores(&user, StoreListQuery::default()).await.unwrap();
     assert_eq!(page.items, [record]);
-    assert_eq!(c.prepare_search(&user, &store, None).await.unwrap(), ready);
+    // The failed publication did not advance the search revision.
+    ready.finish(HashSet::new(), OnRevisionChange::Retry).await.unwrap();
 
     // No receipt was committed, so the same lease can publish a fitting outcome.
     c.finish_ingestion(&second, publish(0)).await.unwrap();
@@ -1073,16 +1167,23 @@ async fn expiry_masks_memberships_and_blocks_activity_before_sweep() {
     c.finish_ingestion(&published, PUBLICATION).await.unwrap();
     let pending = c.claim_ingestion(LEASE).await.unwrap().unwrap();
     let prepared = c.prepare_search(&user, &store, None).await.unwrap();
-    let search = || c.finish_search(&user, &prepared.scope, HashSet::new(), OnRevisionChange::Retry);
-    search().await.unwrap();
+    prepared.finish(HashSet::new(), OnRevisionChange::Retry).await.unwrap();
     let active = c.get_store(&user, &store).await.unwrap();
     assert_eq!(active.expires_at, Some(active.last_active_at.unwrap() + 86400));
+    let in_flight = c.prepare_search(&user, &store, None).await.unwrap();
     execute(&c, "UPDATE {s} SET last_active_at=1").await;
     let overdue = c.get_store(&user, &store).await.unwrap();
     assert_eq!(overdue.status, StoreStatus::Expired);
     assert_eq!(overdue.usage_bytes, 0);
     assert_eq!(overdue.file_counts.total, 0);
-    assert!(matches!(search().await, Err(CatalogError::StoreExpired)));
+    assert!(matches!(
+        in_flight.generations().open().await,
+        Err(CatalogError::StoreExpired)
+    ));
+    assert!(matches!(
+        in_flight.finish(HashSet::new(), OnRevisionChange::Retry).await,
+        Err(CatalogError::StoreExpired)
+    ));
     assert!(matches!(
         c.published_content(&user, &published.input.key).await,
         Err(CatalogError::StoreExpired)

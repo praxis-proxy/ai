@@ -4,20 +4,16 @@
 //! Vector store catalog dispatch. Only the durable outcome receipt makes
 //! ingestion completion safe to repeat after an ambiguous commit.
 
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::time::Duration;
 
 use async_trait::async_trait;
-
 use praxis_ai_store::{
     StateOwner,
     vector_stores::{
         AttachmentKey, AttachmentListQuery, AttachmentRecord, AttributeFilter, Attributes, CatalogError, CatalogResult,
-        Change, CleanupClaim, EmbeddingProfile, GenerationKey, IngestionClaim, IngestionOutcome, NewAttachment,
-        NewStoreSettings, OnRevisionChange, PreparedSearch, PublishedContent, RecordPage, SearchFileInfo, SearchScope,
-        StoreChanges, StoreListQuery, StoreRecord, VectorStoreCatalog, VectorStoreId,
+        Change, CleanupClaim, EmbeddingProfile, IngestionClaim, IngestionOutcome, NewAttachment, NewStoreSettings,
+        PreparedSearch, PublishedContent, RecordPage, StoreChanges, StoreListQuery, StoreRecord, VectorStoreCatalog,
+        VectorStoreId,
     },
 };
 
@@ -124,16 +120,6 @@ impl VectorStoreCatalog for PostgresVectorStoreCatalog {
         filter: Option<&AttributeFilter>,
     ) -> CatalogResult<PreparedSearch> {
         self.finish(search::prepare(self, owner.tenant_id(), store.as_str(), filter).await)
-    }
-
-    async fn finish_search(
-        &self,
-        owner: &StateOwner,
-        scope: &SearchScope,
-        hits: HashSet<GenerationKey>,
-        on_change: OnRevisionChange,
-    ) -> CatalogResult<HashMap<GenerationKey, SearchFileInfo>> {
-        self.finish(search::finish(self, owner.tenant_id(), scope, hits, on_change).await)
     }
 
     async fn expire_due_stores(&self, limit: u32) -> CatalogResult<u32> {

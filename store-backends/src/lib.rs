@@ -15,6 +15,8 @@
 //! [`ResponseStore`]: praxis_ai_store::ResponseStore
 //! [`StoreBackendFactory`]: praxis_ai_store::StoreBackendFactory
 
+#[cfg(feature = "_postgres")]
+mod pgvector;
 #[cfg(any(feature = "sqlite", feature = "_postgres"))]
 mod pool;
 #[cfg(feature = "_postgres")]
@@ -25,6 +27,8 @@ mod postgres_files;
 mod postgres_retry;
 #[cfg(feature = "_postgres")]
 mod postgres_tls;
+#[cfg(feature = "_postgres")]
+mod postgres_transaction;
 #[cfg(feature = "_postgres")]
 pub mod postgres_url;
 #[cfg(feature = "_postgres")]
@@ -38,6 +42,8 @@ mod sqlite;
 
 // Pool tuning, TLS mode, and the compression codec live in the SQL-free
 // praxis-ai-store crate; aliased here so the backends reach them through `super`.
+#[cfg(feature = "_postgres")]
+pub use pgvector::PgVectorIndex;
 #[cfg(feature = "_postgres")]
 pub use postgres::PostgresResponseStore;
 #[cfg(feature = "_postgres")]

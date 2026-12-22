@@ -16,7 +16,11 @@ mod schema;
 mod search;
 mod stores;
 
-use std::{collections::HashSet, sync::RwLock, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use praxis_ai_store::{
     PoolConfig,
@@ -31,7 +35,7 @@ use crate::{
     pool::apply_pool_config,
     postgres::pg_connect_options,
     postgres_retry::{PgBackendError, PgFailure, classify},
-    redact_connection_error,
+    postgres_transaction, redact_connection_error,
 };
 
 /// Durable, tenant-scoped vector store catalog backed by `PostgreSQL`.
@@ -40,11 +44,14 @@ use crate::{
 /// `_attempts` and `_schema_version` tables. Workers and readers must share the
 /// same tables, attachment policy and capacity. Register any custom static
 /// failure messages on every reader via [`Self::register_failure_message`].
+/// Clones, including those held by prepared searches, share the same pool
+/// and registry of approved failure messages.
+#[derive(Clone)]
 pub struct PostgresVectorStoreCatalog {
     /// Connection pool shared by request and worker transactions.
     pool: sqlx::PgPool,
     /// Validated table name; auxiliary names derive from this one.
-    stores: String,
+    stores: Arc<str>,
     /// Maximum number of visible memberships per store.
     capacity: i64,
     /// Maximum lifetime from admission, in seconds.
@@ -52,9 +59,9 @@ pub struct PostgresVectorStoreCatalog {
     /// Time from failure to automatic detach, in seconds.
     retention: i64,
     /// Only statically approved messages may be restored from the database.
-    messages: RwLock<HashSet<&'static str>>,
+    messages: Arc<RwLock<HashSet<&'static str>>>,
     /// Used only to redact backend errors.
-    redact_url: String,
+    redact_url: Arc<str>,
 }
 
 /// SQL clock for public timestamps and second-granularity deadlines. Unlike
@@ -174,12 +181,12 @@ impl PostgresVectorStoreCatalog {
             .map_err(config_error)?;
         Ok(Self {
             pool,
-            stores: stores_table.to_owned(),
+            stores: stores_table.into(),
             capacity: i64::from(max_files),
             lifetime,
             retention,
-            messages: RwLock::new(HashSet::from([IngestionFailure::TIMEOUT.message.0])),
-            redact_url: database_url.to_owned(),
+            messages: Arc::new(RwLock::new(HashSet::from([IngestionFailure::TIMEOUT.message.0]))),
+            redact_url: database_url.into(),
         })
     }
 
@@ -199,23 +206,13 @@ impl PostgresVectorStoreCatalog {
     }
 
     /// Writes take fresh snapshots after locking.
-    async fn write(&self) -> Result<Tx<'_>> {
-        self.begin("BEGIN ISOLATION LEVEL READ COMMITTED").await
+    async fn write(&self) -> Result<Tx<'static>> {
+        Ok(postgres_transaction::write(&self.pool).await?)
     }
 
     /// Store visibility, cursors, and the requested records share a snapshot.
-    async fn snapshot(&self) -> Result<Tx<'_>> {
-        self.begin("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY").await
-    }
-
-    /// Use the same bounded lock and statement waits as the Files catalog.
-    async fn begin(&self, statement: &'static str) -> Result<Tx<'_>> {
-        let mut tx = Box::pin(self.pool.begin_with(statement)).await?;
-        sqlx::query("SET LOCAL lock_timeout = '1s'").execute(&mut *tx).await?;
-        sqlx::query("SET LOCAL statement_timeout = '30s'")
-            .execute(&mut *tx)
-            .await?;
-        Ok(tx)
+    async fn snapshot(&self) -> Result<Tx<'static>> {
+        Ok(postgres_transaction::snapshot(&self.pool).await?)
     }
 
     /// Lock before checking the deadline in a separate statement. Keep hidden

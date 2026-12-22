@@ -33,7 +33,7 @@ pub(super) fn decode(row: &PgRow) -> Result<Option<Attributes>> {
         .map(|Json(attrs)| attrs))
 }
 
-/// `serde_json` accepts at most 127 nested containers. The scope object uses one.
+/// Keep the filter within the `serde_json` nesting limit, including the enclosing request.
 const FILTER_JSON_DEPTH: u8 = 127 - 1;
 
 /// `search::eligible` reserves three parameters for tenant, store and the generation array.
@@ -66,7 +66,7 @@ fn remaining_binds(filter: &AttributeFilter, depth: u8, binds: u16) -> Option<u1
     }
 }
 
-/// Apply the same checks when issuing a scope and when reading it back.
+/// Validate the filter once before capturing it in a prepared search.
 pub(super) fn validate_filter(filter: Option<&AttributeFilter>) -> Result<()> {
     if filter.is_some_and(|filter| remaining_binds(filter, FILTER_JSON_DEPTH, FILTER_BINDS).is_none()) {
         return Err(CatalogError::InvalidFilter.into());

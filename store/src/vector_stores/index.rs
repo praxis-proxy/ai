@@ -3,10 +3,12 @@
 
 //! Generation-scoped chunk storage and retrieval.
 
+use std::cmp::Ordering;
+
 use async_trait::async_trait;
 use futures_core::stream::BoxStream;
 
-use super::{DependencyError, GenerationKey, Score, SearchScope};
+use super::{CatalogError, DependencyError, GenerationKey, GenerationSource, Score};
 
 /// An owned, backpressured stream that may fail after opening.
 pub type Stream<T, E> = BoxStream<'static, Result<T, E>>;
@@ -44,12 +46,26 @@ pub struct IndexedUsage {
 /// A scored chunk identified by generation and ordinal.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Candidate {
-    /// Generation in the search scope.
+    /// Eligible generation returned by the catalog.
     pub generation: GenerationKey,
     /// Retrieved chunk, including any overlap.
     pub chunk: Chunk,
     /// Similarity or reranking score.
     pub score: Score,
+}
+
+impl Candidate {
+    /// Sort highest scores first, breaking ties by generation and chunk ordinal
+    /// both across index batches and after merging multiple queries.
+    #[must_use]
+    pub fn rank_order(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .get()
+            .total_cmp(&self.score.get())
+            .then_with(|| self.generation.cmp(&other.generation))
+            .then_with(|| self.chunk.ordinal.cmp(&other.chunk.ordinal))
+    }
 }
 
 /// Result of an index operation.
@@ -59,12 +75,16 @@ pub type IndexResult<T> = Result<T, IndexError>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum IndexError {
-    /// The generation disappeared before open. Recheck catalog visibility.
+    /// The index snapshot lacks the generation or its seal.
+    /// For content reads, recheck catalog visibility.
     #[error("generation not found")]
     GenerationMissing,
     /// A write conflicts with a previous write, seal or discard.
     #[error("generation conflict")]
     Conflict,
+    /// Opening or reading the catalog's generation stream failed.
+    #[error("vector search eligibility check failed")]
+    Eligibility(#[from] CatalogError),
     /// Temporary failure that can be retried within the job budget.
     #[error("vector index temporarily unavailable")]
     Transient(#[source] DependencyError),
@@ -103,13 +123,21 @@ pub trait VectorIndex: Send + Sync {
     /// yield an error. Truncation must never produce a clean EOF.
     async fn open_chunks(&self, generation: &GenerationKey) -> IndexResult<Stream<Chunk, IndexError>>;
 
-    /// Return at most `limit` candidates after restricting eligibility to the
-    /// supplied catalog scope, including its attribute filter.
+    /// Open the [generation stream](GenerationSource::open) for this query.
+    /// Restrict ranking to those generations before applying `limit`.
+    /// Empty seals and concurrent discards contribute no candidates.
     ///
     /// # Errors
     ///
-    /// Fails if the scope or query cannot be used or retrieval fails.
-    async fn nearest(&self, scope: &SearchScope, query: &EmbeddingVector, limit: u32) -> IndexResult<Vec<Candidate>>;
+    /// Fail on an invalid query, a [missing or unsealed generation](IndexError::GenerationMissing),
+    /// a retrieval error or any error opening or reading the stream. Never
+    /// return partial results.
+    async fn nearest(
+        &self,
+        source: &GenerationSource,
+        query: &EmbeddingVector,
+        limit: u32,
+    ) -> IndexResult<Vec<Candidate>>;
 
     /// Idempotently discard a retired generation and fence future writes
     /// and seals, even if no chunks have arrived yet.

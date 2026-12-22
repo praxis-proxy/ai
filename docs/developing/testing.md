@@ -41,12 +41,17 @@ its `paths:` filter or its `changes` job.
 | Real EPP | Proxy against a real llm-d endpoint picker | `make test-environment-real-epp` | `real-epp.yaml` | PR (scoped) |
 | OpenAI conformance | Proxy against the OpenAI conformance suite and its reference report | `make openai-conformance` | `openai-conformance.yaml` | PR (scoped), push, merge queue |
 | OpenResponses conformance | Responses translation and acceptance | `make test-responses-conformance` | `openresponses-conformance.yaml` | PR (scoped), push, merge queue |
-| PostgreSQL store | Response and Conversations stores against PostgreSQL containers, including mTLS | `make test-postgres-unit`, `make test-postgres-integration` | `postgres.yaml` | PR (scoped), push, merge queue |
+| PostgreSQL store | PostgreSQL stores, including mTLS and a separate pgvector index | `make test-postgres-unit`, `make test-postgres-integration` | `postgres.yaml` | PR (scoped), push, merge queue |
 | RustFS S3 | Files API store against a RustFS S3 container | `make test-s3-file-store` | `rustfs.yaml` | PR (scoped), push, merge queue |
 | Valkey | Token rate limit budgets shared across gateway replicas through Valkey | `make test-token-rate-limit-valkey-unit`, `make test-token-rate-limit-valkey-integration` | `valkey.yaml` | PR (scoped), push, merge queue |
 | Sentinel | Token rate limit failover through a Valkey or Redis Sentinel topology | `make test-token-rate-limit-sentinel-integration` | `token-rate-limit-sentinel.yaml` | PR (scoped), push |
 | Kuadrant | Per-user MCP authorization through the Kuadrant MCP Gateway | `make test-kuadrant-acceptance` | `kuadrant.yaml` | PR (scoped), push, merge queue |
 | vLLM containers | Proxy against vLLM CPU and GPU containers | none | `vllm-cpu-container.yaml`, `vllm-gpu-container.yaml` | PR (scoped), push, merge queue |
+
+For `make test-postgres-unit`, set `DATABASE_URL` to a disposable PostgreSQL
+database. Set `PGVECTOR_DATABASE_URL` to a separate disposable database with
+pgvector, as in CI, or omit it to use `DATABASE_URL` for both. The index database
+must have the `vector` extension installed or permit `CREATE EXTENSION vector`.
 
 ## Scheduled lanes
 
