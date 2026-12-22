@@ -55,6 +55,57 @@ fn respond_finite(context: &mut HttpFilterContext<'_>, finite: FiniteResponse) {
 }
 
 #[tokio::test]
+async fn finite_logprob_bytes_errors_include_retry_guidance_and_skip_persistence() {
+    for (token_bytes, alternative_bytes) in [
+        (json!(null), json!([72])),
+        (json!([72]), json!(null)),
+        (json!(null), json!(null)),
+        (json!(["invalid"]), json!([72])),
+        (json!([72]), json!([1.5])),
+    ] {
+        let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+        let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+        let mut context = filter_context(&request);
+        let mut state = ResponsesState::from_request_body(json!({"model":"m", "input":"Hi"}));
+        state.response_id = Some("resp_logprob_bytes".to_owned());
+        state.response_created_at = Some(0);
+        context.extensions.insert(state);
+        arm(&mut context);
+        respond_finite(&mut context, FiniteResponse::Success);
+        let chat = json!({
+            "id":"chatcmpl-logprobs", "object":"chat.completion", "model":"m", "created":0,
+            "choices":[{"index":0, "finish_reason":"stop",
+                "message":{"role":"assistant", "content":"unsafe-token"},
+                "logprobs":{"content":[{"token":"unsafe-token", "logprob":-0.1,
+                    "bytes":token_bytes, "top_logprobs":[{
+                        "token":"unsafe-token", "logprob":-0.2, "bytes":alternative_bytes
+                    }]}]}}]
+        });
+        let mut body = Some(Bytes::from(serde_json::to_vec(&chat).unwrap()));
+        let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
+        let FilterAction::Reject(rejection) = action else {
+            panic!("unrepresentable logprobs must produce a client-visible rejection");
+        };
+        assert_eq!(rejection.status, 500);
+        assert!(
+            rejection
+                .headers
+                .iter()
+                .any(|(name, value)| name == "content-type" && value == "application/json")
+        );
+        let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            error,
+            json!({"error": {
+                "message": super::LOGPROB_BYTES_ERROR, "type":"server_error", "code":"server_error", "param":null
+            }})
+        );
+        assert!(body.is_none(), "the upstream token records must be discarded");
+        assert_eq!(context.filter_metadata.get("responses.skip_persist"), Some("true"));
+    }
+}
+
+#[tokio::test]
 async fn budgeted_buffered_text_translates_with_shared_request_reservation() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
