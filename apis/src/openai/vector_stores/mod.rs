@@ -8,6 +8,8 @@
 pub(crate) mod routes;
 
 #[cfg(feature = "openai-vector-stores")]
+mod chunker;
+#[cfg(feature = "openai-vector-stores")]
 pub(crate) mod contracts;
 #[cfg(feature = "openai-vector-stores")]
 mod error;
@@ -38,6 +40,8 @@ mod service;
 )]
 mod tests;
 
+#[cfg(feature = "openai-vector-stores")]
+pub use chunker::DefaultChunker;
 #[cfg(feature = "openai-vector-stores")]
 pub use error::{FieldPath, Operation, ServiceError, ServiceResult, ValidationProblem};
 #[cfg(feature = "openai-vector-stores")]
