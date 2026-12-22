@@ -46,9 +46,9 @@ use crate::openai::{
     translation::{
         chat_completions::{
             LOGPROB_BYTES_ERROR, ResponseContext, chat_logprobs_content, chat_response_to_response_resource,
-            function_call_output_item_from_parts, in_progress_response_resource_with_service_tier, message_item_id,
-            message_output_item, output_text_item, refusal_item, tools_have_web_search, validate_logprob_bytes,
-            web_search_call_output_item_from_parts,
+            chat_url_citation_annotations, function_call_output_item_from_parts,
+            in_progress_response_resource_with_service_tier, message_item_id, message_output_item, output_text_item,
+            refusal_item, tools_have_web_search, validate_logprob_bytes, web_search_call_output_item_from_parts,
         },
         reasoning::{ReasoningOptions, reasoning_item_id},
     },
@@ -246,6 +246,8 @@ struct MessageState {
     text: String,
     /// Accumulated text token logprobs.
     logprobs: Vec<Value>,
+    /// Citation annotations retained until the complete message text is known.
+    annotations: Vec<Value>,
     /// Whether the refusal content part was opened.
     refusal_part_open: bool,
     /// Content index assigned to the refusal part.
@@ -267,6 +269,7 @@ impl MessageState {
             text_content_index: None,
             text: String::new(),
             logprobs: Vec::new(),
+            annotations: Vec::new(),
             refusal_part_open: false,
             refusal_content_index: None,
             refusal: String::new(),
@@ -769,6 +772,11 @@ impl StreamConverter {
                         || delta.reasoning_content.is_some()
                         || delta.content.as_deref().is_some_and(|content| !content.is_empty())
                         || delta.refusal.as_deref().is_some_and(|refusal| !refusal.is_empty())
+                        || delta
+                            .annotations
+                            .as_ref()
+                            .and_then(Value::as_array)
+                            .is_some_and(|annotations| !annotations.is_empty())
                         || !delta.tool_calls.is_empty()
                         || delta.function_call.is_some()
                 })
@@ -805,6 +813,7 @@ impl StreamConverter {
             for fragment in &delta.tool_calls {
                 self.process_tool_call_fragment(fragment, inputs, out)?;
             }
+            self.process_annotations(delta.annotations.as_ref(), inputs, out)?;
         }
         if let Some(finish) = choice.finish_reason.as_deref() {
             self.process_finish_reason(finish)?;
@@ -974,6 +983,29 @@ impl StreamConverter {
             ),
             out,
         )
+    }
+
+    /// Retain citations until the complete message text makes their offsets verifiable.
+    fn process_annotations(
+        &mut self,
+        annotations: Option<&Value>,
+        inputs: &SnapshotInputs<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ConvertError> {
+        let Some(annotations) = annotations.and_then(Value::as_array).filter(|items| !items.is_empty()) else {
+            return Ok(());
+        };
+        let mut byte_cost = annotations.len().saturating_add(1);
+        for annotation in annotations {
+            byte_cost = byte_cost.saturating_add(serialized_json_len(annotation)?);
+        }
+        self.charge_bytes(byte_cost)?;
+        self.ensure_message_item(inputs, out)?;
+        self.ensure_text_part(out)?;
+        if let Some(message) = self.message.as_mut() {
+            message.annotations.extend(annotations.iter().cloned());
+        }
+        Ok(())
     }
 
     /// Translate one assistant refusal delta.
@@ -1295,6 +1327,7 @@ impl StreamConverter {
         {
             if message.text_part_open {
                 needed += 2;
+                needed += chat_url_citation_annotations(&message.annotations, Some(&message.text)).len();
             }
             if message.refusal_part_open {
                 needed += 2;
@@ -1371,6 +1404,26 @@ impl StreamConverter {
             return Ok(());
         }
         let status = self.terminal_item_status();
+        if let Some(message) = self.message.as_ref()
+            && let Some(content_index) = message.text_content_index
+        {
+            let annotations = chat_url_citation_annotations(&message.annotations, Some(&message.text));
+            for (annotation_index, annotation) in annotations.iter().enumerate() {
+                emit_event(
+                    &mut self.emit,
+                    &self.limits,
+                    true,
+                    events::output_text_annotation_added(
+                        &message.item_id,
+                        message.output_index,
+                        content_index,
+                        annotation_index,
+                        annotation,
+                    ),
+                    out,
+                )?;
+            }
+        }
         if self.message.as_ref().expect("present").text_part_open {
             let message = self.message.as_ref().expect("present");
             let logprobs = Value::Array(message.logprobs.clone());
@@ -1389,16 +1442,18 @@ impl StreamConverter {
                 out,
             )?;
             let message = self.message.as_ref().expect("present");
+            let mut text_item = output_text_item(&message.text, &message.logprobs);
+            let annotations = chat_url_citation_annotations(&message.annotations, Some(&message.text));
+            if !annotations.is_empty()
+                && let Some(text_item) = text_item.as_object_mut()
+            {
+                text_item.insert("annotations".to_owned(), Value::Array(annotations));
+            }
             emit_event(
                 &mut self.emit,
                 &self.limits,
                 true,
-                events::content_part_done(
-                    &message.item_id,
-                    message.output_index,
-                    content_index,
-                    &output_text_item(&message.text, &message.logprobs),
-                ),
+                events::content_part_done(&message.item_id, message.output_index, content_index, &text_item),
                 out,
             )?;
         }
@@ -1765,6 +1820,11 @@ impl StreamConverter {
         if !tool_calls.is_empty() {
             message.insert("tool_calls".to_owned(), Value::Array(tool_calls));
         }
+        if let Some(state) = &self.message
+            && !state.annotations.is_empty()
+        {
+            message.insert("annotations".to_owned(), Value::Array(state.annotations.clone()));
+        }
 
         let mut choice = Map::new();
         choice.insert("index".to_owned(), json!(0));
@@ -1775,7 +1835,6 @@ impl StreamConverter {
         {
             choice.insert("logprobs".to_owned(), json!({"content": state.logprobs.clone()}));
         }
-
         let mut completion = Map::new();
         if let Some(id) = &self.chat_id {
             completion.insert("id".to_owned(), Value::String(id.clone()));
@@ -1881,7 +1940,14 @@ impl StreamConverter {
         };
         let mut parts: Vec<(usize, Value)> = Vec::new();
         if let Some(index) = message.text_content_index {
-            parts.push((index, output_text_item(&message.text, &message.logprobs)));
+            let mut text_item = output_text_item(&message.text, &message.logprobs);
+            let annotations = chat_url_citation_annotations(&message.annotations, Some(&message.text));
+            if !annotations.is_empty()
+                && let Some(text_item) = text_item.as_object_mut()
+            {
+                text_item.insert("annotations".to_owned(), Value::Array(annotations));
+            }
+            parts.push((index, text_item));
         }
         if let Some(index) = message.refusal_content_index {
             parts.push((index, refusal_item(&message.refusal)));

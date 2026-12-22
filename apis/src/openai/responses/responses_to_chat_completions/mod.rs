@@ -127,18 +127,20 @@ struct ChatStreamOutputHandoff(usize);
 /// The filter consumes the classification metadata and `ResponsesState`
 /// produced by `openai_responses_request`.
 /// It converts the enriched request to Chat Completions wire format, converts
-/// finite successful Chat responses back to Responses resources while
-/// preserving valid URL citations on assistant text, and normalizes finite
-/// provider errors while preserving their HTTP status. Integral non-negative
-/// citation offsets are emitted as unsigned integers, citations must identify
-/// a non-empty span within the message text, unknown citation fields are
-/// preserved, and null annotations are treated as empty.
+/// successful Chat responses back to Responses resources while preserving
+/// well-formed URL citations on assistant text and normalizing finite provider
+/// errors while preserving their HTTP status.
+///
+/// Citation offsets follow the Chat schema's character indexes, with an
+/// inclusive end index. Unsupported or malformed annotations are skipped
+/// individually, and unknown fields on valid citations are preserved.
+///
 /// Supported hosted web-search tools are exposed to the Chat backend as a
 /// private, bounded `web_search` function. Returned calls are restored to
 /// canonical `web_search_call` output before downstream agentic filters run.
-/// Streaming Chat Completions SSE responses are translated incrementally into
-/// Responses SSE events by an internal state machine that reuses the finite
-/// translation builders for the terminal snapshot.
+/// Streaming Chat Completions SSE responses, including citation annotations,
+/// are translated incrementally into Responses SSE events by an internal state
+/// machine that reuses the finite translation builders for the terminal snapshot.
 /// A token or content-filter limit preserves the response's `incomplete`
 /// status even when search arguments are unfinished. The interrupted search
 /// item has status `failed` and no action, and is never dispatched.

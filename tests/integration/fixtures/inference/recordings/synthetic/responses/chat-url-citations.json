@@ -113,7 +113,7 @@
                           "type": "url_citation",
                           "url": "https://example.com/source",
                           "start_index": 0,
-                          "end_index": 1,
+                          "end_index": 0,
                           "title": "Example source"
                         }
                       ],
@@ -227,7 +227,7 @@
                         "type": "url_citation",
                         "url_citation": {
                           "start_index": 0.0,
-                          "end_index": 1.0,
+                          "end_index": 0.0,
                           "url": "https://example.com/source",
                           "title": "Example source"
                         }

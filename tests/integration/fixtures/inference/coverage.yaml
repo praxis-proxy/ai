@@ -447,6 +447,16 @@ features:
     status: synthetic_only
     scenarios:
       - responses/chat-url-citations
+      - responses/chat-url-citations-stream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.chat.response.annotations.streaming
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-url-citations-stream
     providers:
       synthetic:
         status: synthetic_only

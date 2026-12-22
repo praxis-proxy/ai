@@ -1,6 +1,6 @@
 version: 1
 id: responses/chat-url-citations
-description: Finite Chat responses preserve URL citations and treat null annotations as empty.
+description: Finite Chat responses preserve valid URL citations, skip malformed annotations, and treat null annotations as empty.
 protocol: openai_responses
 example_config: openai/responses/responses-to-chat-completions.yaml
 upstream_authority: 127.0.0.1:3001

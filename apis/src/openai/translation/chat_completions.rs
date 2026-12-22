@@ -2280,7 +2280,7 @@ fn build_output_items(
         output.push(reasoning_item);
     }
     let logprobs = chat_logprobs_content(choice.get("logprobs"));
-    let content_items = message_content_items(message, logprobs)?;
+    let content_items = message_content_items(message, logprobs);
     if !content_items.is_empty() {
         output.push(message_output_item(context, status, content_items, chat_completion_id));
     }
@@ -2314,17 +2314,19 @@ pub(crate) fn message_output_item(
 }
 
 /// Convert Chat assistant message content into `Responses` message content items.
-fn message_content_items(message: Option<&Value>, logprobs: &[Value]) -> Result<Vec<Value>, TranslationError> {
+fn message_content_items(message: Option<&Value>, logprobs: &[Value]) -> Vec<Value> {
     let content = message.and_then(|message| message.get("content"));
     let mut content_items = output_text_items(content, logprobs);
-    let annotations = chat_url_citation_annotations(message, content)?;
-    if !annotations.is_empty() {
-        let Some(output_text) = content_items.first_mut() else {
-            return Err(TranslationError::InvalidChatResponse(
-                "message URL citations have no output text",
-            ));
-        };
-        output_text["annotations"] = Value::Array(annotations);
+    let annotations = message
+        .and_then(|message| message.get("annotations"))
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let annotations = chat_url_citation_annotations(annotations, content.and_then(Value::as_str));
+    if !annotations.is_empty()
+        && let Some(output_text) = content_items.first_mut()
+        && let Some(output_text) = output_text.as_object_mut()
+    {
+        output_text.insert("annotations".to_owned(), Value::Array(annotations));
     }
 
     if let Some(refusal) = message
@@ -2335,72 +2337,46 @@ fn message_content_items(message: Option<&Value>, logprobs: &[Value]) -> Result<
         content_items.push(refusal_item(refusal));
     }
 
-    Ok(content_items)
+    content_items
 }
 
 /// Translate valid Chat URL citations to the flattened Responses annotation shape.
-fn chat_url_citation_annotations(
-    message: Option<&Value>,
-    content: Option<&Value>,
-) -> Result<Vec<Value>, TranslationError> {
-    let Some(annotations) = message.and_then(|message| message.get("annotations")) else {
-        return Ok(Vec::new());
+///
+/// The Chat response schema defines offsets as the indexes of the first and last
+/// characters in the message (`docs/conformance/specs/openai-openapi.yaml`), so
+/// the end index is inclusive. Unsupported or malformed annotations are omitted
+/// individually; annotation metadata must not turn a successful completion into
+/// a failed response.
+pub(crate) fn chat_url_citation_annotations(annotations: &[Value], content: Option<&str>) -> Vec<Value> {
+    let Some(content) = content.filter(|text| !text.is_empty()) else {
+        return Vec::new();
     };
-    if annotations.is_null() {
-        return Ok(Vec::new());
-    }
-    let Some(annotations) = annotations.as_array() else {
-        return Err(TranslationError::InvalidChatResponse(
-            "message annotations must be an array",
-        ));
+    let Ok(content_char_count) = u64::try_from(content.chars().count()) else {
+        return Vec::new();
     };
-
-    if annotations.is_empty() {
-        return Ok(Vec::new());
-    }
-    let Some(content) = content.and_then(Value::as_str).filter(|text| !text.is_empty()) else {
-        return Err(TranslationError::InvalidChatResponse(
-            "message URL citations require non-empty string content",
-        ));
-    };
-    let content_char_count = u64::try_from(content.chars().count())
-        .map_err(|_error| TranslationError::InvalidChatResponse("message URL citation content is too long to index"))?;
 
     annotations
         .iter()
-        .map(|annotation| chat_url_citation_annotation(annotation, content_char_count))
+        .filter_map(|annotation| chat_url_citation_annotation(annotation, content_char_count))
         .collect()
 }
 
 /// Translate one Chat URL citation to the flattened Responses shape.
-fn chat_url_citation_annotation(annotation: &Value, content_char_count: u64) -> Result<Value, TranslationError> {
+fn chat_url_citation_annotation(annotation: &Value, content_char_count: u64) -> Option<Value> {
     if annotation.get("type").and_then(Value::as_str) != Some("url_citation") {
-        return Err(TranslationError::InvalidChatResponse(
-            "message contains an unsupported annotation type",
-        ));
+        return None;
     }
-    let Some(citation) = annotation.get("url_citation").filter(|value| value.is_object()) else {
-        return Err(TranslationError::InvalidChatResponse(
-            "message URL citation is missing its citation object",
-        ));
-    };
+    let citation = annotation.get("url_citation").filter(|value| value.is_object())?;
     let start_index = required_citation_integer(citation, "start_index")?;
     let end_index = required_citation_integer(citation, "end_index")?;
-    if start_index >= end_index || end_index > content_char_count {
-        return Err(TranslationError::InvalidChatResponse(
-            "message URL citation offsets must identify a non-empty span within the message content",
-        ));
+    if start_index > end_index || end_index >= content_char_count {
+        return None;
     }
     flatten_chat_url_citation(annotation, citation, start_index, end_index)
 }
 
 /// Flatten a validated Chat citation while preserving provider extensions.
-fn flatten_chat_url_citation(
-    annotation: &Value,
-    citation: &Value,
-    start_index: u64,
-    end_index: u64,
-) -> Result<Value, TranslationError> {
+fn flatten_chat_url_citation(annotation: &Value, citation: &Value, start_index: u64, end_index: u64) -> Option<Value> {
     let url = required_citation_string(citation, "url")?;
     let title = required_citation_string(citation, "title")?;
     // The Responses shape flattens Chat's nested `url_citation` object. Copy
@@ -2426,66 +2402,33 @@ fn flatten_chat_url_citation(
     flattened.insert("start_index".to_owned(), Value::from(start_index));
     flattened.insert("end_index".to_owned(), Value::from(end_index));
     flattened.insert("title".to_owned(), Value::String(title.to_owned()));
-    Ok(Value::Object(flattened))
+    Some(Value::Object(flattened))
 }
 
 /// Return a required string field from a Chat URL citation.
-fn required_citation_string<'a>(citation: &'a Value, field: &'static str) -> Result<&'a str, TranslationError> {
-    citation
-        .get(field)
-        .and_then(Value::as_str)
-        .ok_or(TranslationError::InvalidChatResponse(match field {
-            "url" => "message URL citation url must be a string",
-            _ => "message URL citation title must be a string",
-        }))
+fn required_citation_string<'a>(citation: &'a Value, field: &str) -> Option<&'a str> {
+    citation.get(field).and_then(Value::as_str)
 }
 
 /// Return a required non-negative integer field from a Chat URL citation.
-fn required_citation_integer(citation: &Value, field: &'static str) -> Result<u64, TranslationError> {
-    citation
-        .get(field)
-        .and_then(|value| {
-            let number = value.as_number()?;
-            number
-                .as_u64()
-                .or_else(|| number.as_f64().and_then(integral_float_to_u64))
-        })
-        .ok_or(TranslationError::InvalidChatResponse(match field {
-            "start_index" => "message URL citation start_index must be a non-negative integer",
-            _ => "message URL citation end_index must be a non-negative integer",
-        }))
+fn required_citation_integer(citation: &Value, field: &str) -> Option<u64> {
+    citation.get(field).and_then(|value| {
+        let number = value.as_number()?;
+        number
+            .as_u64()
+            .or_else(|| number.as_f64().and_then(integral_float_to_u64))
+    })
 }
 
-/// Convert a finite, integral, non-negative `f64` into `u64` without a lossy cast.
+/// Convert an in-range, integral, non-negative `f64` to `u64`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the finite non-negative range check and integral check prove this conversion is exact"
+)]
 fn integral_float_to_u64(value: f64) -> Option<u64> {
-    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 {
-        return None;
-    }
-
-    // Decode the exponent and significand so values at or above 2^64 are
-    // rejected and no fractional bits are discarded during conversion.
-    let bits = value.to_bits();
-    let exponent = i32::try_from((bits >> 52) & 0x7FF).ok()?.checked_sub(1023)?;
-    if exponent < 0 {
-        return Some(0);
-    }
-    if exponent > 63 {
-        return None;
-    }
-
-    let significand = (1_u64 << 52) | (bits & ((1_u64 << 52) - 1));
-    if exponent < 52 {
-        let shift = u32::try_from(52 - exponent).ok()?;
-        let fractional_mask = (1_u64 << shift) - 1;
-        if significand & fractional_mask != 0 {
-            return None;
-        }
-        return Some(significand >> shift);
-    }
-
-    let shift = u32::try_from(exponent - 52).ok()?;
-    let result = significand.checked_shl(shift)?;
-    (result.checked_shr(shift) == Some(significand)).then_some(result)
+    const U64_UPPER_BOUND: f64 = 18_446_744_073_709_552_000.0;
+    (value.is_finite() && (0.0..U64_UPPER_BOUND).contains(&value) && value.fract() == 0.0).then_some(value as u64)
 }
 
 /// Convert Chat assistant content into `Responses` output text items.

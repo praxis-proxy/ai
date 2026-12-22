@@ -187,6 +187,48 @@ fn text_path_emits_canonical_sequence() {
 }
 
 #[test]
+fn streaming_chat_citations_appear_in_annotation_events_and_terminal_item() {
+    let events = run_stream(
+        &[
+            r#"{"id":"chatcmpl_citation","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#,
+            r#"{"id":"chatcmpl_citation","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"Source"}}]}"#,
+            r#"{"id":"chatcmpl_citation","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"annotations":[{"type":"url_citation","url_citation":{"start_index":0,"end_index":5,"url":"https://example.com","title":"Example"}}]},"finish_reason":"stop"}]}"#,
+        ],
+        wide_limits(),
+    );
+
+    let annotation_events: Vec<_> = events
+        .iter()
+        .filter(|(name, _)| name == "response.output_text.annotation.added")
+        .collect();
+    assert_eq!(annotation_events.len(), 1);
+    assert_eq!(annotation_events[0].1["annotation_index"], 0);
+    assert_eq!(annotation_events[0].1["annotation"]["url"], "https://example.com");
+
+    let expected = json!([{
+        "type": "url_citation",
+        "url": "https://example.com",
+        "start_index": 0,
+        "end_index": 5,
+        "title": "Example"
+    }]);
+    let content_part_done = events
+        .iter()
+        .find(|(name, _)| name == "response.content_part.done")
+        .expect("stream should complete the text content part");
+    assert_eq!(content_part_done.1["part"]["annotations"], expected);
+
+    let terminal = events
+        .iter()
+        .find(|(name, _)| name == "response.completed")
+        .expect("stream should complete");
+    assert_eq!(
+        terminal.1["response"]["output"][0]["content"][0]["annotations"],
+        expected
+    );
+}
+
+#[test]
 fn streaming_translation_follows_six_case_usage_contract() {
     let cases = [
         ("absent usage", None, 0, 0, 0),
