@@ -2848,6 +2848,12 @@ pub(super) fn canonicalize_logical_response(
     state: &mut ResponsesState,
     restore_previous_response_id: bool,
 ) -> Result<(), SseParseError> {
+    let rewritten = &state.streamed_file_citation_rewrites;
+    let needs_citation_rewrite = |item: &Value| {
+        item.get("id")
+            .and_then(Value::as_str)
+            .is_none_or(|id| !rewritten.contains(id))
+    };
     let logical_id = state.logical_stream_response_id.clone();
     let restored_previous_response_id = restore_previous_response_id
         .then(|| state.previous_response_id.clone())
@@ -2862,7 +2868,7 @@ pub(super) fn canonicalize_logical_response(
             .map_err(|_error| SseParseError::RetainedPayloadLimitExceeded)?
             .ok_or(SseParseError::RetainedPayloadLimitExceeded)?;
         let citation_staging = crate::openai::responses::file_search_dispatch::citations::annotation_staging_bytes(
-            output,
+            output.iter().filter(|item| needs_citation_rewrite(item)),
             &state.citation_files,
         )
         .map_err(|_error| SseParseError::RetainedPayloadLimitExceeded)?;
@@ -2893,8 +2899,8 @@ pub(super) fn canonicalize_logical_response(
     // Rewrite file_search citation markers into typed annotations on the final
     // assistant message, mirroring the buffered `annotate_response` finalize
     // path. In streaming the dispatcher reconciled `citation_files` during a
-    // prior request-phase round, but the model's citing answer only arrives in
-    // the terminal round — so this is the single point where both are present.
+    // prior request-phase round. Skip messages the Chat converter already
+    // rewrote before emitting annotation and item closeout events.
     // No-op when no dispatcher recorded citation files. Best-effort: the logical
     // stream is already committed here, so a malformed marker degrades to
     // un-annotated text rather than aborting the terminal.
@@ -2904,9 +2910,10 @@ pub(super) fn canonicalize_logical_response(
         .and_then(Value::as_array_mut)
         .map(Vec::as_mut_slice)
         .unwrap_or_default();
-    if let Err(error) =
-        crate::openai::responses::file_search_dispatch::citations::annotate_output_items(output, &state.citation_files)
-    {
+    if let Err(error) = crate::openai::responses::file_search_dispatch::citations::annotate_output_items(
+        output.iter_mut().filter(|item| needs_citation_rewrite(item)),
+        &state.citation_files,
+    ) {
         tracing::warn!(%error, "failed to annotate logical stream response citations");
     }
     if let Some(response) = state.response_object.as_object_mut() {

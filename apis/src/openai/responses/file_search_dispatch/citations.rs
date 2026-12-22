@@ -151,8 +151,9 @@ fn vec_growth_peak_bytes<T>(len: usize) -> Option<usize> {
     clippy::too_many_lines,
     reason = "allocation-free mirror of the bounded citation scanner"
 )]
-pub(crate) fn annotation_staging_bytes(
-    output: &[Value],
+#[expect(single_use_lifetimes, reason = "iterator item references require named lifetimes")]
+pub(crate) fn annotation_staging_bytes<'a>(
+    output: impl IntoIterator<Item = &'a Value>,
     citation_files: &HashMap<String, String>,
 ) -> Result<usize, CitationRewriteError> {
     if citation_files.is_empty() {
@@ -435,8 +436,9 @@ pub(crate) fn annotate_response(
 }
 
 /// Replace citation markers in response output items.
-pub(crate) fn annotate_output_items(
-    output: &mut [Value],
+#[expect(single_use_lifetimes, reason = "iterator item references require named lifetimes")]
+pub(crate) fn annotate_output_items<'a>(
+    output: impl IntoIterator<Item = &'a mut Value>,
     citation_files: &HashMap<String, String>,
 ) -> Result<bool, CitationRewriteError> {
     if citation_files.is_empty() {
@@ -446,8 +448,9 @@ pub(crate) fn annotate_output_items(
 }
 
 /// Replace markers while sharing one response-wide allocation budget.
-fn annotate_output_items_with_budget(
-    output: &mut [Value],
+#[expect(single_use_lifetimes, reason = "iterator item references require named lifetimes")]
+fn annotate_output_items_with_budget<'a>(
+    output: impl IntoIterator<Item = &'a mut Value>,
     citation_files: &HashMap<String, String>,
     budget: &mut CitationBudget,
 ) -> Result<bool, CitationRewriteError> {

@@ -133,9 +133,11 @@ struct ChatStreamOutputHandoff(usize);
 ///
 /// Citation offsets follow the [Chat Completions message annotation
 /// schema](https://platform.openai.com/docs/api-reference/chat/object#chat/object-message)'s
-/// character indexes, with an inclusive end index. Unsupported or malformed
-/// annotations are skipped individually, and unknown fields on valid citations
-/// are preserved.
+/// character indexes, which describes an inclusive end index. The filter also
+/// accepts an end equal to the text length for providers that use exclusive
+/// ends and forwards either form without shifting the offsets. Unsupported or
+/// malformed annotations are skipped individually, and unknown fields on valid
+/// citations are preserved.
 ///
 /// Supported hosted web-search tools are exposed to the Chat backend as a
 /// private, bounded `web_search` function. Returned calls are restored to
@@ -523,6 +525,8 @@ impl ResponsesToChatCompletionsFilter {
             // hosted form even after openai_file_search_dispatch lowers
             // request_body for the backend.
             original_tool_choice: state.original_tool_choice.as_ref().or(Some(&state.tool_choice)),
+            citation_files: Some(&state.citation_files),
+            citation_staging_limit: state.simple_budget.map(|budget| budget.remaining_bytes().unwrap_or(0)),
             now,
         };
 
@@ -588,6 +592,11 @@ impl ResponsesToChatCompletionsFilter {
             }
         }
 
+        if let Some(item_id) = converter.take_file_citation_rewrite_id()
+            && let Some(state) = ctx.extensions.get_mut::<ResponsesState>()
+        {
+            state.streamed_file_citation_rewrites.insert(item_id);
+        }
         *body = (!out.is_empty()).then(|| Bytes::from(out));
         if !end_of_stream {
             resume_stream(ctx, converter);

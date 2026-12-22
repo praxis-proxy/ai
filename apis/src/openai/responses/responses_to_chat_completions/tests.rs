@@ -2887,6 +2887,7 @@ async fn successful_sse_chunks_translate_to_responses_events() {
         "stream": true,
         "tool_choice": "auto"
     }));
+    state.citation_files.insert("file-q4".to_owned(), "q4.txt".to_owned());
     state.original_tool_choice = Some(json!({"type": "web_search"}));
     state.simple_budget = SimpleBudget::new_with_store(8_388_608, 2_000, false);
     context.extensions.insert(state);
@@ -2920,11 +2921,11 @@ async fn successful_sse_chunks_translate_to_responses_events() {
 
     let chunks: [(&[u8], bool); 3] = [
         (
-            b"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+            b"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<|file-q4|>Hello\"}}]}\n\n",
             false,
         ),
         (
-            b"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            b"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"start_index\":11,\"end_index\":16,\"url\":\"https://example.com\",\"title\":\"Example\"}}]},\"finish_reason\":\"stop\"}]}\n\n",
             false,
         ),
         (b"data: [DONE]\n\n", true),
@@ -2981,7 +2982,23 @@ async fn successful_sse_chunks_translate_to_responses_events() {
     let data = completed.lines().nth(1).unwrap().strip_prefix("data: ").unwrap();
     let parsed: serde_json::Value = serde_json::from_str(data).unwrap();
     assert_eq!(parsed["response"]["status"], "completed");
-    assert_eq!(parsed["response"]["output"][0]["content"][0]["text"], "Hello");
+    let part = &parsed["response"]["output"][0]["content"][0];
+    assert_eq!(part["text"], "Hello");
+    let citation_event = text
+        .split("\n\n")
+        .find(|frame| frame.starts_with("event: response.output_text.annotation.added\n"))
+        .unwrap();
+    let data = citation_event.lines().nth(1).unwrap().strip_prefix("data: ").unwrap();
+    let citation: serde_json::Value = serde_json::from_str(data).unwrap();
+    assert_eq!(citation["annotation"], part["annotations"][0]);
+    assert_eq!(citation["annotation"]["start_index"], 0);
+    assert_eq!(citation["annotation"]["end_index"], 5);
+    let state = context.extensions.get::<ResponsesState>().unwrap();
+    assert!(
+        state
+            .streamed_file_citation_rewrites
+            .contains("msg_resp_stream_chatcmpl_1")
+    );
     assert_eq!(
         parsed["response"]["tool_choice"],
         json!({"type": "web_search"}),

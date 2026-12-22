@@ -51,6 +51,8 @@ fn push(conv: &mut StreamConverter, body: &Value, chunk: &[u8], raw: &mut Vec<u8
         request_body: body,
         tools: tools_of(body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv.push(chunk, &inputs).unwrap() {
@@ -64,6 +66,8 @@ fn finish(conv: &mut StreamConverter, body: &Value, raw: &mut Vec<u8>) {
         request_body: body,
         tools: tools_of(body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv.finish(&inputs).unwrap() {
@@ -293,6 +297,60 @@ fn streaming_chat_citations_survive_split_annotation_frames_and_closeout() {
     );
     finish(&mut conv, &body, &mut raw);
     assert_eq!(parse_events(&raw).len(), events.len());
+}
+
+#[test]
+fn streamed_url_citation_matches_cleaned_file_search_closeout() {
+    let body = request_body();
+    let files = std::collections::HashMap::from([("file-q4".to_owned(), "q4.txt".to_owned())]);
+    let wire = provider_stream(&[
+        r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"<|file-"}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"content":"q4|>Source","annotations":[{"type":"url_citation","url_citation":{"start_index":11,"end_index":17,"url":"https://example.com","title":"Source"}}]},"finish_reason":"stop"}]}"#,
+    ]);
+    for (limit, expected_terminal) in [(None, "response.completed"), (Some(0), "response.failed")] {
+        let mut conv = converter(wide_limits());
+        let inputs = SnapshotInputs {
+            request_body: &body,
+            tools: &[],
+            original_tool_choice: None,
+            citation_files: Some(&files),
+            citation_staging_limit: limit,
+            now: NOW,
+        };
+        let raw = conv.push(&wire, &inputs).unwrap().unwrap();
+        let events = parse_events(&raw);
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal.0, expected_terminal);
+        if limit.is_some() {
+            assert!(conv.take_file_citation_rewrite_id().is_none());
+            assert!(!types(&events).contains(&"response.output_text.annotation.added"));
+            continue;
+        }
+        let part = &terminal.1["response"]["output"][0]["content"][0];
+        assert_eq!(part["text"], "Source");
+        assert_eq!(part["annotations"][0]["start_index"], 0);
+        assert_eq!(part["annotations"][0]["end_index"], 6);
+        assert_eq!(part["annotations"][1]["type"], "file_citation");
+        for (index, (_, event)) in events
+            .iter()
+            .filter(|(name, _)| name == "response.output_text.annotation.added")
+            .enumerate()
+        {
+            assert_eq!(event["annotation_index"], index);
+            assert_eq!(event["annotation"], part["annotations"][index]);
+        }
+        let matching = |kind: &str| events.iter().find(|(name, _)| name == kind).unwrap();
+        assert_eq!(matching("response.output_text.done").1["text"], part["text"]);
+        assert_eq!(matching("response.content_part.done").1["part"], *part);
+        assert_eq!(
+            matching("response.output_item.done").1["item"],
+            terminal.1["response"]["output"][0]
+        );
+        assert_eq!(
+            conv.take_file_citation_rewrite_id().as_deref(),
+            Some("msg_resp_test_c1")
+        );
+    }
 }
 
 #[test]
@@ -877,6 +935,8 @@ fn streaming_file_search_echo_uses_hosted_tools_after_backend_lowering() {
         request_body: &lowered_request_body,
         tools: &hosted_tools,
         original_tool_choice: Some(&hosted_tool_choice),
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
 
@@ -1253,6 +1313,8 @@ fn partial_frame_after_terminal_fails_at_eof() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     // A partial trailing frame (no blank line) buffers but yields no complete
@@ -1827,6 +1889,8 @@ fn trailing_frame_after_terminal_in_later_callback_fails() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     let result = conv.push(
@@ -1849,6 +1913,8 @@ fn trailing_frame_after_terminal_in_same_callback_fails() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     let mut chunk = provider_stream(&[
@@ -1883,6 +1949,8 @@ fn empty_callback_after_terminal_is_tolerated() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     let result = conv
@@ -1976,6 +2044,8 @@ fn empty_stream_with_tiny_event_budget_still_emits_failed() {
             request_body: &body,
             tools: tools_of(&body),
             original_tool_choice: None,
+            citation_files: None,
+            citation_staging_limit: None,
             now: NOW,
         };
         let raw = conv
@@ -2084,6 +2154,8 @@ fn timeout_emits_failed() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: 100,
     };
     if let Some(bytes) = conv
@@ -2100,6 +2172,8 @@ fn timeout_emits_failed() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: 200,
     };
     if let Some(bytes) = conv
@@ -2221,6 +2295,8 @@ fn failed_terminal_does_not_echo_unbounded_request_fields() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     // Tiny output passes the incremental charge, but echoing the large request
@@ -2303,6 +2379,8 @@ fn failed_terminal_fallback_is_schema_complete() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -2374,6 +2452,8 @@ fn failed_terminal_fallback_is_bounded_by_request_fields() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -2431,6 +2511,8 @@ fn bounded_failure_has_null_completed_at() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -2479,6 +2561,8 @@ fn finish_after_timeout_emits_failed() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: 100,
     };
     if let Some(bytes) = conv
@@ -2495,6 +2579,8 @@ fn finish_after_timeout_emits_failed() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: 200,
     };
     if let Some(bytes) = conv.finish(&elapsed).unwrap() {
@@ -2698,6 +2784,8 @@ fn large_lifecycle_frame_needs_accumulator_headroom() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -2805,6 +2893,8 @@ fn lifecycle_frame_overflow_rolls_back_the_pair() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     let first_frame = b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"service_tier\":\"scale\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
@@ -2954,6 +3044,8 @@ fn terminal_over_byte_limit_fails_without_committed_items() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -3015,6 +3107,8 @@ fn oversized_lifecycle_frame_fails_closed_with_minimal_snapshot() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -3104,6 +3198,8 @@ fn minimal_failed_frame_persists_under_default_accumulator() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -3278,6 +3374,8 @@ fn minimal_terminal_fits_at_floor_ceiling() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv

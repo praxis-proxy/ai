@@ -174,6 +174,9 @@ struct Summarization {
 ///   contract. A schema-valid empty conversation is not rejected: no callout is made and a no-op compaction is
 ///   persisted (issue #1139).
 ///
+/// Explicit and reactive compaction summarize cited output text. URL citation
+/// metadata is omitted from the summarization request and the replacement summary.
+///
 /// Direct input requests (full conversation in `input` with no stored history) skip reactive compaction because
 /// `state.input == state.messages` - there is no separable "current turn" to preserve after summarization.
 /// Requests without rehydrated history are released without compaction.

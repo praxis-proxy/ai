@@ -42,14 +42,16 @@ use self::{
     reasoning::ReasoningState,
 };
 use crate::openai::{
-    responses::state::ResponsesState,
+    responses::{
+        file_search_dispatch::citations::{annotate_response, annotation_staging_bytes},
+        state::ResponsesState,
+    },
     translation::{
         chat_completions::{
             LOGPROB_BYTES_ERROR, ResponseContext, chat_logprobs_content, chat_response_to_response_resource,
-            chat_url_citation_annotation_count, chat_url_citation_annotations, function_call_output_item_from_parts,
-            in_progress_response_resource_with_service_tier, is_well_formed_chat_url_citation, message_item_id,
-            message_output_item, output_text_item, refusal_item, tools_have_web_search, validate_logprob_bytes,
-            web_search_call_output_item_from_parts,
+            function_call_output_item_from_parts, in_progress_response_resource_with_service_tier,
+            is_well_formed_chat_url_citation, message_item_id, message_output_item, output_text_item,
+            tools_have_web_search, validate_logprob_bytes, web_search_call_output_item_from_parts,
         },
         reasoning::{ReasoningOptions, reasoning_item_id},
     },
@@ -91,6 +93,10 @@ pub(super) struct SnapshotInputs<'a> {
     pub(super) tools: &'a [Value],
     /// Client-visible tool choice preserved across internal agentic rounds.
     pub(super) original_tool_choice: Option<&'a Value>,
+    /// File names resolved by earlier hosted file-search rounds.
+    pub(super) citation_files: Option<&'a std::collections::HashMap<String, String>>,
+    /// Remaining request budget available for synchronous citation staging.
+    pub(super) citation_staging_limit: Option<usize>,
     /// Current wall-clock time in seconds.
     pub(super) now: u64,
 }
@@ -389,6 +395,8 @@ pub(super) struct StreamConverter {
     message: Option<MessageState>,
     /// Structurally valid citations held until closeout can validate their offsets.
     annotations: Vec<Value>,
+    /// Whether this round already rewrote its message's file markers at closeout.
+    file_citation_rewrite_id: Option<String>,
     /// Tool-call states in first-appearance order.
     tool_calls: Vec<ToolCallState>,
     /// Total accumulated semantic bytes.
@@ -448,6 +456,7 @@ impl StreamConverter {
             reasoning: None,
             message: None,
             annotations: Vec::new(),
+            file_citation_rewrite_id: None,
             tool_calls: Vec::new(),
             accumulated_bytes: 0,
             budget_retained_charge: 0,
@@ -467,6 +476,11 @@ impl StreamConverter {
         if matches!(self.echoed_input, EchoedInput::Pending) {
             self.echoed_input = EchoedInput::Ready(crate::openai::responses::request_input::input_echo_value(state));
         }
+    }
+
+    /// Move the rewritten item's id to the shared finalizer after closeout.
+    pub(super) fn take_file_citation_rewrite_id(&mut self) -> Option<String> {
+        self.file_citation_rewrite_id.take()
     }
 
     /// Take the late reasoning position for this completed Chat turn. Earlier
@@ -1274,12 +1288,7 @@ impl StreamConverter {
     /// Called from [`emit_terminal`](Self::emit_terminal) — not when the finish
     /// reason arrives — so an item's `response.output_item.done` is committed to
     /// the client atomically with the terminal event.
-    fn close_open_items(
-        &mut self,
-        resource: &Value,
-        inputs: &SnapshotInputs<'_>,
-        out: &mut Vec<u8>,
-    ) -> Result<(), ConvertError> {
+    fn close_open_items(&mut self, resource: &Value, out: &mut Vec<u8>) -> Result<(), ConvertError> {
         // Validate every started tool call's identity before emitting any done
         // events. `close_message` below streams the message's
         // `response.output_item.done`; if a later tool call is missing its id or
@@ -1296,14 +1305,14 @@ impl StreamConverter {
         // closeout atomic: either every closeout event *and* the terminal fit, or
         // none is emitted. The trailing `+ 1` reserves the terminal slot, matching
         // `emit_event`'s reservation.
-        let needed = self.closeout_event_budget();
+        let needed = self.closeout_event_budget(resource);
         if self.emit.events_emitted.saturating_add(needed).saturating_add(1) > self.limits.max_stream_events {
             return Err(ConvertError::EventLimit);
         }
         if let Some(state) = &self.reasoning {
             state.close(resource, &mut self.emit, &self.limits, out)?;
         }
-        self.close_message(inputs, out)?;
+        self.close_message(resource, out)?;
         self.close_tool_calls(out)
     }
 
@@ -1315,7 +1324,7 @@ impl StreamConverter {
     /// [`close_open_items`](Self::close_open_items) neither over- nor
     /// under-reserves the event budget. Keep the arithmetic here in lockstep with
     /// those closeout functions.
-    fn closeout_event_budget(&self) -> usize {
+    fn closeout_event_budget(&self, resource: &Value) -> usize {
         // Reasoning closes its text, content part, and output item.
         let mut needed = if self.reasoning.is_some() { 3 } else { 0 };
         // Message close: `output_text`/`refusal` done + their `content_part.done`,
@@ -1327,7 +1336,10 @@ impl StreamConverter {
         {
             if message.text_part_open {
                 needed += 2;
-                needed += chat_url_citation_annotation_count(&self.annotations, Some(&message.text));
+                needed += message
+                    .text_content_index
+                    .and_then(|index| Self::message_part(resource, message, index).ok())
+                    .map_or(0, |part| Self::text_annotations(part).len());
             }
             if message.refusal_part_open {
                 needed += 2;
@@ -1386,117 +1398,72 @@ impl StreamConverter {
         self.next_output_index = next_output_index;
     }
 
-    /// Close the assistant message item.
+    /// Borrow the canonical closeout item by the already announced position.
+    fn resource_message<'a>(resource: &'a Value, message: &MessageState) -> Result<&'a Value, ConvertError> {
+        resource
+            .get("output")
+            .and_then(|output| output.get(message.output_index))
+            .filter(|item| item.get("id").and_then(Value::as_str) == Some(message.item_id.as_str()))
+            .ok_or(ConvertError::InvalidTerminalResource)
+    }
+
+    /// Borrow a content part using its announced index.
+    fn message_part<'a>(resource: &'a Value, message: &MessageState, index: usize) -> Result<&'a Value, ConvertError> {
+        Self::resource_message(resource, message)?
+            .get("content")
+            .and_then(|content| content.get(index))
+            .ok_or(ConvertError::InvalidTerminalResource)
+    }
+
+    /// Borrow annotations without rebuilding their flattened JSON objects.
+    fn text_annotations(part: &Value) -> &[Value] {
+        part.get("annotations")
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Close the assistant message item using the same parts as the terminal response.
     #[expect(
         clippy::too_many_lines,
-        reason = "single cohesive message-close sequence (text done, refusal done, item done) that reads clearer as one function"
+        reason = "atomic closeout of the message and each open content part"
     )]
-    #[expect(
-        clippy::expect_used,
-        reason = "the guard above returns early unless the message item was added, so message is present and its open parts have their content indices set; their absence is an unreachable invariant"
-    )]
-    fn close_message(&mut self, inputs: &SnapshotInputs<'_>, out: &mut Vec<u8>) -> Result<(), ConvertError> {
-        if self
+    fn close_message(&mut self, resource: &Value, out: &mut Vec<u8>) -> Result<(), ConvertError> {
+        let Some(message) = self
             .message
-            .as_ref()
-            .is_none_or(|message| !message.item_added || message.closed)
-        {
+            .as_mut()
+            .filter(|message| message.item_added && !message.closed)
+        else {
             return Ok(());
-        }
-        let status = self.terminal_item_status();
-        if let Some(message) = self.message.as_ref()
-            && let Some(content_index) = message.text_content_index
-        {
-            let annotations = chat_url_citation_annotations(&self.annotations, Some(&message.text));
-            for (annotation_index, annotation) in annotations.iter().enumerate() {
-                emit_event(
-                    &mut self.emit,
-                    &self.limits,
-                    true,
-                    events::output_text_annotation_added(
-                        &message.item_id,
-                        message.output_index,
-                        content_index,
-                        annotation_index,
-                        annotation,
-                    ),
-                    out,
-                )?;
-            }
-        }
-        if self.message.as_ref().expect("present").text_part_open {
-            let message = self.message.as_ref().expect("present");
-            let logprobs = Value::Array(message.logprobs.clone());
-            let content_index = message.text_content_index.expect("text index");
-            emit_event(
-                &mut self.emit,
-                &self.limits,
-                true,
-                events::output_text_done(
-                    &message.item_id,
-                    message.output_index,
-                    content_index,
-                    &message.text,
-                    &logprobs,
-                ),
-                out,
-            )?;
-            let message = self.message.as_ref().expect("present");
-            let mut text_item = output_text_item(&message.text, &message.logprobs);
-            let annotations = chat_url_citation_annotations(&self.annotations, Some(&message.text));
-            if !annotations.is_empty()
-                && let Some(text_item) = text_item.as_object_mut()
-            {
-                text_item.insert("annotations".to_owned(), Value::Array(annotations));
-            }
-            emit_event(
-                &mut self.emit,
-                &self.limits,
-                true,
-                events::content_part_done(&message.item_id, message.output_index, content_index, &text_item),
-                out,
-            )?;
-        }
-        if self.message.as_ref().expect("present").refusal_part_open {
-            let message = self.message.as_ref().expect("present");
-            let content_index = message.refusal_content_index.expect("refusal index");
-            emit_event(
-                &mut self.emit,
-                &self.limits,
-                true,
-                events::refusal_done(&message.item_id, message.output_index, content_index, &message.refusal),
-                out,
-            )?;
-            let message = self.message.as_ref().expect("present");
-            emit_event(
-                &mut self.emit,
-                &self.limits,
-                true,
-                events::content_part_done(
-                    &message.item_id,
-                    message.output_index,
-                    content_index,
-                    &refusal_item(&message.refusal),
-                ),
-                out,
-            )?;
-        }
-        let content_items = self.build_message_content_items();
-        let output_index = self.message.as_ref().expect("present").output_index;
-        // Build the item (which borrows the echoed input via the context) before
-        // mutating `self.emit`, so the context's `&self` borrow is released first.
-        let item = {
-            let context = self.response_context(inputs, None);
-            message_output_item(&context, status, content_items, self.chat_id.as_deref())
         };
+        if let Some(index) = message.text_content_index {
+            let part = Self::message_part(resource, message, index)?;
+            emit_completed_text(&mut self.emit, &self.limits, message, part, out)?;
+        }
+        if let Some(index) = message.refusal_content_index {
+            let part = Self::message_part(resource, message, index)?;
+            emit_event(
+                &mut self.emit,
+                &self.limits,
+                true,
+                events::refusal_done(&message.item_id, message.output_index, index, &message.refusal),
+                out,
+            )?;
+            emit_event(
+                &mut self.emit,
+                &self.limits,
+                true,
+                events::content_part_done(&message.item_id, message.output_index, index, part),
+                out,
+            )?;
+        }
         emit_event(
             &mut self.emit,
             &self.limits,
             true,
-            events::output_item_done(output_index, &item),
+            events::output_item_done(message.output_index, Self::resource_message(resource, message)?),
             out,
         )?;
-        self.message.as_mut().expect("present").closed = true;
+        message.closed = true;
         Ok(())
     }
 
@@ -1604,6 +1571,7 @@ impl StreamConverter {
         self.prepare_closeout_tool_items();
         self.order_output_by_stream_index(&mut resource);
         self.order_message_content_by_stream_index(&mut resource);
+        let rewrote_citations = Self::rewrite_closeout_citations(self.message.as_ref(), &mut resource, inputs)?;
         // The finite path rejects a serialized response exceeding `max_body_bytes`
         // before sending it; bound the streamed terminal resource the same way so
         // both paths enforce an identical response-size ceiling. This runs *before*
@@ -1633,11 +1601,12 @@ impl StreamConverter {
         // immediately afterward and never emits from that state again.
         let out_checkpoint = out.len();
         let emit_checkpoint = self.emit;
-        if let Err(error) = self.commit_terminal(&finish, &resource, inputs, out) {
+        if let Err(error) = self.commit_terminal(&finish, &resource, out) {
             out.truncate(out_checkpoint);
             self.emit = emit_checkpoint;
             return Err(error);
         }
+        self.remember_citation_rewrite(rewrote_citations);
         self.phase = Phase::EmittedTerminal;
         self.replay_reasoning_index = self
             .reasoning
@@ -1645,6 +1614,13 @@ impl StreamConverter {
             .map(|reasoning| reasoning.output_index)
             .filter(|&index| index > 0);
         Ok(())
+    }
+
+    /// Transfer the completed message id to the logical stream finalizer.
+    fn remember_citation_rewrite(&mut self, rewritten: bool) {
+        if rewritten && let Some(message) = self.message.as_mut() {
+            self.file_citation_rewrite_id = Some(std::mem::take(&mut message.item_id));
+        }
     }
 
     /// Transfer the completed reasoning buffer to the finite translation boundary.
@@ -1670,14 +1646,8 @@ impl StreamConverter {
     /// and roll back the output buffer and sequence counters around the whole
     /// closeout: this either emits every `output_item.done` *and* the terminal, or
     /// (on any error, including a per-frame size trip) leaves nothing on the wire.
-    fn commit_terminal(
-        &mut self,
-        finish: &str,
-        resource: &Value,
-        inputs: &SnapshotInputs<'_>,
-        out: &mut Vec<u8>,
-    ) -> Result<(), ConvertError> {
-        self.close_open_items(resource, inputs, out)?;
+    fn commit_terminal(&mut self, finish: &str, resource: &Value, out: &mut Vec<u8>) -> Result<(), ConvertError> {
+        self.close_open_items(resource, out)?;
         let event = match finish {
             "length" | "content_filter" => events::response_incomplete(resource),
             _ => events::response_completed(resource),
@@ -1931,27 +1901,37 @@ impl StreamConverter {
             .unwrap_or(usize::MAX)
     }
 
-    /// Build the message content items in content-index order.
-    fn build_message_content_items(&self) -> Vec<Value> {
-        let Some(message) = self.message.as_ref() else {
-            return Vec::new();
+    /// Resolve file markers before publishing any closeout citation offsets.
+    fn rewrite_closeout_citations(
+        message: Option<&MessageState>,
+        resource: &mut Value,
+        inputs: &SnapshotInputs<'_>,
+    ) -> Result<bool, ConvertError> {
+        let Some(files) = inputs.citation_files.filter(|files| !files.is_empty()) else {
+            return Ok(false);
         };
-        let mut parts: Vec<(usize, Value)> = Vec::new();
-        if let Some(index) = message.text_content_index {
-            let mut text_item = output_text_item(&message.text, &message.logprobs);
-            let annotations = chat_url_citation_annotations(&self.annotations, Some(&message.text));
-            if !annotations.is_empty()
-                && let Some(text_item) = text_item.as_object_mut()
-            {
-                text_item.insert("annotations".to_owned(), Value::Array(annotations));
+        let Some(message) = message else {
+            return Ok(false);
+        };
+        let Some(index) = message.text_content_index else {
+            return Ok(false);
+        };
+        let part = Self::message_part(resource, message, index)?;
+        if Self::text_annotations(part).is_empty() || !message.text.contains("<|file-") {
+            return Ok(false);
+        }
+        if let Some(remaining) = inputs.citation_staging_limit {
+            let output = resource
+                .get("output")
+                .and_then(Value::as_array)
+                .ok_or(ConvertError::InvalidTerminalResource)?;
+            let staging = annotation_staging_bytes(output, files).map_err(|_error| ConvertError::ByteLimit)?;
+            // Allow max escaping and repeated annotation bytes in closeout frames.
+            if staging.saturating_mul(32) > remaining {
+                return Err(ConvertError::ByteLimit);
             }
-            parts.push((index, text_item));
         }
-        if let Some(index) = message.refusal_content_index {
-            parts.push((index, refusal_item(&message.refusal)));
-        }
-        parts.sort_by_key(|(index, _)| *index);
-        parts.into_iter().map(|(_, part)| part).collect()
+        annotate_response(resource, files).map_err(|_error| ConvertError::ByteLimit)
     }
 
     /// Build a response context borrowing the request body.
@@ -2068,6 +2048,57 @@ fn emit_event(
 /// Whether a frame is the Chat Completions `[DONE]` sentinel.
 fn is_done_sentinel(frame: &framing::Frame) -> bool {
     frame.data.as_slice().trim_ascii() == b"[DONE]"
+}
+
+/// Emit completed text details from the canonical part in protocol order.
+#[expect(
+    clippy::too_many_lines,
+    reason = "write annotations and the two text completion events in one place"
+)]
+fn emit_completed_text(
+    emit: &mut EmitState,
+    limits: &StreamLimits,
+    message: &MessageState,
+    part: &Value,
+    out: &mut Vec<u8>,
+) -> Result<(), ConvertError> {
+    let index = message
+        .text_content_index
+        .ok_or(ConvertError::InvalidTerminalResource)?;
+    let text = part
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or(ConvertError::InvalidTerminalResource)?;
+    let logprobs = part.get("logprobs").ok_or(ConvertError::InvalidTerminalResource)?;
+    for (annotation_index, annotation) in StreamConverter::text_annotations(part).iter().enumerate() {
+        emit_event(
+            emit,
+            limits,
+            true,
+            events::output_text_annotation_added(
+                &message.item_id,
+                message.output_index,
+                index,
+                annotation_index,
+                annotation,
+            ),
+            out,
+        )?;
+    }
+    emit_event(
+        emit,
+        limits,
+        true,
+        events::output_text_done(&message.item_id, message.output_index, index, text, logprobs),
+        out,
+    )?;
+    emit_event(
+        emit,
+        limits,
+        true,
+        events::content_part_done(&message.item_id, message.output_index, index, part),
+        out,
+    )
 }
 
 /// Serialized byte cost of retained logprobs, used for aggregate accounting.

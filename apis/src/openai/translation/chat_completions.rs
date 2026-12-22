@@ -2353,12 +2353,7 @@ pub(crate) fn chat_url_citation_annotations(annotations: &[Value], content: Opti
         .collect()
 }
 
-/// Count citations that will be emitted without constructing flattened copies.
-pub(crate) fn chat_url_citation_annotation_count(annotations: &[Value], content: Option<&str>) -> usize {
-    chat_url_citations_in_text(annotations, content).count()
-}
-
-/// Validate citation offsets against the completed text for both counting and emitting.
+/// Validate citation offsets against the completed text before emitting.
 fn chat_url_citations_in_text<'a>(
     annotations: &'a [Value],
     content: Option<&str>,
