@@ -215,6 +215,7 @@ mod responses_routing;
 #[cfg(feature = "store-sqlite")]
 mod session_replay;
 mod stream_usage_inject;
+mod telemetry_otlp;
 #[cfg(feature = "openai-responses")]
 mod time_to_first_token;
 #[cfg(feature = "token-ceiling-filter")]

@@ -57,8 +57,10 @@ openai-compact = ["store", "praxis-ai-filters/openai-compact"]
 openai-mcp-tools = ["store", "praxis-ai-filters/openai-mcp-tools"]
 # Every OpenAI group, including experimental capabilities, without a backend.
 openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-files", "openai-compact", "openai-mcp-tools"]
-# Every non-experimental filter. Experimental OpenAI groups stay opt-in.
-full = ["standard"]
+# Every non-experimental filter plus the OpenTelemetry feature, so tracing
+# ships in default builds and release images. Experimental OpenAI groups stay
+# opt-in.
+full = ["standard", "opentelemetry"]
 # Experimental: the generic http_callout filter (see praxis-ai-filters).
 http-callout-filter = ["praxis-ai-filters/http-callout-filter", "experimental"]
 # Experimental: the azure_ad (Entra ID) auth filter (see praxis-ai-filters).
@@ -83,7 +85,14 @@ inflight-tracker-filter = ["praxis-ai-filters/inflight-tracker-filter", "experim
 model-catalog-filter = ["praxis-ai-filters/model-catalog-filter", "experimental"]
 # Marker feature activated transitively by any experimental feature.
 experimental = ["praxis-ai-filters/experimental"]
-opentelemetry = ["praxis-ai-filters/opentelemetry"]
+# OpenTelemetry: enables praxis core's OTLP exporter and subscriber layer
+# (praxis-filter/otel, praxis-protocol/otel, and transitively
+# praxis-core/otel) plus the AI routing/decision spans from
+# praxis-ai-filters. Compiled into `full`, so it ships in the standard
+# binary and release image; it stays inert until a Collector endpoint is
+# configured via `telemetry.otlp_endpoint` or `OTEL_EXPORTER_OTLP_ENDPOINT`
+# (see docs/architecture/opentelemetry.md).
+opentelemetry = ["praxis-ai-filters/opentelemetry", "praxis-filter/otel", "praxis-protocol/otel"]
 llmd-ext-proc = ["dep:praxis-ai-llmd-ext-proc"]
 praxis-main = ["praxis-ai-filters/praxis-main"]
 
