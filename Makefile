@@ -468,8 +468,9 @@ setup-lint-toolchains:
 	rustup toolchain install $(LINT_RUST_VERSION) --profile minimal --component clippy --no-self-update
 	rustup toolchain install nightly --profile minimal --component rustfmt --allow-downgrade --no-self-update
 
-# xtask-driven meta lints (dep semver, separators, filter/example docs, markdown
-# links, README/registry/coverage sync checks) plus the FIPS dependency guard.
+# xtask-driven meta lints (dep semver and single Praxis copies, separators,
+# filter/example docs, markdown links, README/registry/coverage sync checks)
+# plus the FIPS dependency guard.
 # The first `cargo xtask` builds the full product tree once; grouping these
 # isolates that build from the clippy passes so the two halves run in parallel.
 lint-xtask: lint-license-headers

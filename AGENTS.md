@@ -213,6 +213,18 @@ New capabilities require:
 4. Functional integration test for the example config
 5. Generated example and filter documentation kept in sync
 
+Bug fixes require a regression test that fails without the fix:
+
+- Test at the lowest level that reproduces the bug. When clients could see
+  the bug, also cover it through the client-facing entry point.
+- Before submitting, revert the fix locally and confirm the test fails.
+- When the bug is in a test harness, CI workflow, or build input such as a
+  fixture or dependency pin, guard the whole class, not only the instance
+  that broke: route the cases through one shared helper, or add a lint or
+  check. Prefer guards that run on pull requests; a scheduled job finds the
+  next regression only after it merges.
+- If no test can reproduce the bug, explain why in the PR description.
+
 When you add, rename, or remove a test lane, a `test-*` Make target, or a
 workflow under `.github/workflows/` that runs tests, update
 `docs/developing/testing.md` in the same PR so its lane tables keep matching
