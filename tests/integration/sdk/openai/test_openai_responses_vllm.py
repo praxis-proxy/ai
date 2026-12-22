@@ -6860,7 +6860,9 @@ class TestResponsesToChatCompletionsVLLM:
         self, reasoning_capture_client, streaming
     ):
         """The Responses include flag requests chosen-token probabilities from Chat."""
-        logprobs = [{"token": "Hi", "logprob": -0.1, "bytes": [72, 105], "top_logprobs": []}]
+        first = {"token": "H", "logprob": -0.1, "bytes": [72], "top_logprobs": []}
+        trailing = {"token": "i", "logprob": -0.2, "bytes": [105], "top_logprobs": []}
+        logprobs = [first, trailing]
         ChatCaptureHandler.finite_choices = [
             {
                 "index": 0,
@@ -6879,7 +6881,7 @@ class TestResponsesToChatCompletionsVLLM:
                         {
                             "index": 0,
                             "delta": {},
-                            "logprobs": {"content": logprobs},
+                            "logprobs": {"content": [first]},
                         }
                     ],
                 },
@@ -6893,7 +6895,10 @@ class TestResponsesToChatCompletionsVLLM:
                     "id": "chatcmpl_include_logprobs",
                     "object": "chat.completion.chunk",
                     "model": VLLM_MODEL,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "choices": [{
+                        "index": 0, "delta": {}, "finish_reason": "stop",
+                        "logprobs": {"content": [trailing]},
+                    }],
                 },
             ]
             ChatCaptureHandler.raw_stream = b"".join(
@@ -6912,12 +6917,12 @@ class TestResponsesToChatCompletionsVLLM:
             events = _collect_stream(result)
             completed = next(event for event in events if event.type == "response.completed")
             response_message = next(item for item in completed.response.output if item.type == "message")
+            text_done = next(event for event in events if event.type == "response.output_text.done")
+            assert [entry.token for entry in text_done.logprobs] == ["H", "i"]
         else:
             response_message = next(item for item in result.output if item.type == "message")
 
-        assert response_message.content[0].logprobs[0].token == "Hi", (
-            "the terminal Responses snapshot should retain probabilities from a textless Chat chunk"
-        )
+        assert [entry.token for entry in response_message.content[0].logprobs] == ["H", "i"]
         assert captured[-1]["logprobs"] is True, "include must enable Chat chosen-token probabilities"
         assert "top_logprobs" not in captured[-1], "include must not invent an alternatives count"
 

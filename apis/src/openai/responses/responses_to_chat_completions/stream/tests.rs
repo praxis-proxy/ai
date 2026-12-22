@@ -1474,6 +1474,14 @@ fn detached_unrepresentable_logprob_bytes_fail_before_any_text_event() -> Result
                 push(&mut conv, &body, chunk, &mut raw);
             }
 
+            assert!(raw.is_empty(), "detached logprobs must wait for text before failing");
+            push(
+                &mut conv,
+                &body,
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                &mut raw,
+            );
+
             let events = parse_events(&raw);
             assert_eq!(events.last().map(|(name, _)| name.as_str()), Some("response.failed"));
             assert_eq!(
@@ -1555,6 +1563,50 @@ fn integer_logprob_bytes_survive_delta_done_and_terminal_events() -> Result<(), 
     assert_eq!(terminal["status"], "completed");
     assert_eq!(terminal["output"][0]["content"][0]["logprobs"], logprobs);
     Ok(())
+}
+
+#[test]
+fn trailing_detached_logprobs_reach_done_and_terminal_events() {
+    let events = run_stream(
+        &[
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"Hi"},"logprobs":{"content":[{"token":"H","bytes":[72],"logprob":-0.1,"top_logprobs":[]}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"logprobs":{"content":[{"token":"i","bytes":[105],"logprob":-0.2,"top_logprobs":[]}]},"finish_reason":"stop"}]}"#,
+        ],
+        wide_limits(),
+    );
+
+    let expected = json!([
+        {"token":"H","bytes":[72],"logprob":-0.1,"top_logprobs":[]},
+        {"token":"i","bytes":[105],"logprob":-0.2,"top_logprobs":[]},
+    ]);
+    let done = events
+        .iter()
+        .find(|(name, _)| name == "response.output_text.done")
+        .unwrap();
+    let terminal = events.last().unwrap();
+    assert_eq!(done.1["logprobs"], expected);
+    assert_eq!(terminal.0, "response.completed");
+    assert_eq!(terminal.1["response"]["output"][0]["content"][0]["logprobs"], expected);
+}
+
+#[test]
+fn tool_only_stream_ignores_detached_unrepresentable_logprobs() {
+    let events = run_stream(
+        &[
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"logprobs":{"content":[{"token":"unused","bytes":null,"logprob":-0.1,"top_logprobs":[]}]},"finish_reason":"tool_calls"}]}"#,
+        ],
+        wide_limits(),
+    );
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal.0, "response.completed");
+    let output = terminal.1["response"]["output"].as_array().unwrap();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0]["type"], "function_call");
+    assert!(
+        events
+            .iter()
+            .all(|(name, _)| !name.starts_with("response.output_text."))
+    );
 }
 
 #[test]

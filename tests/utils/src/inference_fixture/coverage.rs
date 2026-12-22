@@ -1919,7 +1919,10 @@ mod tests {
                 ),
                 (
                     &"responses.chat.request.include_logprobs".to_owned(),
-                    &vec!["responses/chat-basic-nonstream".to_owned()]
+                    &vec![
+                        "responses/chat-basic-nonstream".to_owned(),
+                        "responses/chat-basic-stream".to_owned()
+                    ]
                 ),
                 (
                     &"responses.chat.tools.nullable_fields".to_owned(),
@@ -3012,6 +3015,7 @@ mod tests {
             responses_chat_stream.features,
             [
                 "responses.chat.request",
+                "responses.chat.request.include_logprobs",
                 "responses.chat.response.text",
                 "responses.chat.usage.missing_total",
             ]
@@ -3032,7 +3036,8 @@ mod tests {
         assert_eq!(value["input"], "Say hello in one sentence.");
         assert_eq!(value["store"], false);
         assert_eq!(value["stream"], true);
-        assert_eq!(value.as_object().map(serde_json::Map::len), Some(4));
+        assert_eq!(value["include"], json!(["message.output_text.logprobs"]));
+        assert_eq!(value.as_object().map(serde_json::Map::len), Some(5));
         assert_eq!(
             turn.expect.client_sse_events,
             [

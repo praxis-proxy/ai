@@ -785,12 +785,6 @@ impl StreamConverter {
     fn chunk_requires_lifecycle(chunk: &ChatChunk<'_>) -> bool {
         chunk.choices.iter().any(|choice| {
             choice.finish_reason.is_some()
-                || choice
-                    .logprobs
-                    .as_ref()
-                    .and_then(|logprobs| logprobs.get("content"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|logprobs| !logprobs.is_empty())
                 || choice.delta.as_ref().is_some_and(|delta| {
                     delta.reasoning.is_some()
                         || delta.reasoning_content.is_some()
@@ -990,7 +984,8 @@ impl StreamConverter {
         inputs: &SnapshotInputs<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), ConvertError> {
-        validate_logprob_bytes(chat_logprobs_content(logprobs))
+        validate_logprob_bytes(&self.pending_text_logprobs)
+            .and_then(|()| validate_logprob_bytes(chat_logprobs_content(logprobs)))
             .map_err(|_error| ConvertError::UnsupportedLogprobBytes)?;
         self.charge_bytes(delta.len())?;
         let current_logprobs = chat::logprobs_content(logprobs);
@@ -1063,22 +1058,25 @@ impl StreamConverter {
 
     /// Retain text token probabilities from a chunk that carries no text.
     ///
-    /// Choice logprobs can arrive separately from `delta.content`. Validate and
-    /// retain them until text arrives, so they neither announce an empty text
-    /// part nor escape validation on the terminal-only path.
+    /// Once text exists, retain detached entries in its completed logprob list.
+    /// Before text arrives, retain them without validating bytes. A tool-only
+    /// or refusal-only response never exposes them, matching finite translation.
     fn process_text_logprobs(&mut self, logprobs: Option<&Value>) -> Result<(), ConvertError> {
-        let items = chat_logprobs_content(logprobs);
-        validate_logprob_bytes(items).map_err(|_error| ConvertError::UnsupportedLogprobBytes)?;
-        let Value::Array(items) = chat::logprobs_content(logprobs) else {
+        let Some(content @ Value::Array(items)) = logprobs.and_then(|logprobs| logprobs.get("content")) else {
             return Ok(());
         };
         if items.is_empty() {
             return Ok(());
         }
-        let values = Value::Array(items);
-        self.charge_bytes(logprobs_byte_cost(&values))?;
-        if let Value::Array(items) = values {
-            self.pending_text_logprobs.extend(items);
+        let has_text = self.message.as_ref().is_some_and(|message| message.text_part_open);
+        if has_text {
+            validate_logprob_bytes(items).map_err(|_error| ConvertError::UnsupportedLogprobBytes)?;
+        }
+        self.charge_bytes(logprobs_byte_cost(content))?;
+        if let Some(message) = self.message.as_mut().filter(|message| message.text_part_open) {
+            message.logprobs.extend_from_slice(items);
+        } else {
+            self.pending_text_logprobs.extend_from_slice(items);
         }
         Ok(())
     }
