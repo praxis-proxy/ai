@@ -202,13 +202,7 @@ async fn purge(
             .map(|claim| purge_one(catalog, store, policy, claim, cancel, deadline));
         let mut catalog_failed = false;
         for outcome in join_all(deletes).await {
-            match outcome {
-                PurgeOutcome::NotStarted => {},
-                PurgeOutcome::Purged => stats.purged += 1,
-                PurgeOutcome::Skipped => stats.skipped += 1,
-                PurgeOutcome::StoreFailed => stats.store_failures += 1,
-                PurgeOutcome::CatalogFailed => catalog_failed = true,
-            }
+            catalog_failed |= outcome.record(stats);
         }
         if catalog_failed {
             return false;
@@ -226,16 +220,39 @@ async fn purge(
 
 /// Outcome of processing one claim in a batch.
 enum PurgeOutcome {
+    /// The sweep ended or the delete window closed before the delete began.
     NotStarted,
+    /// The bytes were deleted and the row released.
     Purged,
+    /// The row was already gone or its claim was superseded.
     Skipped,
+    /// The byte store failed or timed out; the row keeps its claim until the lease expires.
     StoreFailed,
+    /// The catalog failed while releasing the row.
     CatalogFailed,
+}
+
+impl PurgeOutcome {
+    /// Add this outcome to `stats`. Returns `true` if the catalog failed.
+    fn record(self, stats: &mut CleanupStats) -> bool {
+        match self {
+            Self::NotStarted => {},
+            Self::Purged => stats.purged += 1,
+            Self::Skipped => stats.skipped += 1,
+            Self::StoreFailed => stats.store_failures += 1,
+            Self::CatalogFailed => return true,
+        }
+        false
+    }
 }
 
 /// Start a deletion if the sweep is still active, then release the row on
 /// success. An unstarted or failed deletion keeps the claim until its lease
 /// expires.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent borrow of the sweep"
+)]
 async fn purge_one(
     catalog: &dyn FileCatalog,
     store: &dyn FileStore,
@@ -669,6 +686,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+    #[expect(clippy::too_many_lines, reason = "one scenario across two gated batches")]
     async fn claims_only_one_batch_of_concurrent_deletes_at_a_time() {
         let f = Fixture::new().await;
         for i in 0..10 {

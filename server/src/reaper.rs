@@ -192,37 +192,57 @@ impl ReaperHandle {
     pub(crate) fn spawn(desired: DesiredReaper, shutdown: &ShutdownWatch) -> Self {
         let cancel = CancellationToken::new();
         let (join, job) = match desired {
-            DesiredReaper::Ttl { policy, backend } => {
-                let join = tokio::spawn(run_reaper(
-                    Arc::clone(&backend),
-                    policy,
-                    cancel.clone(),
-                    shutdown.clone(),
-                ));
-                (join, ReaperJob::Ttl { policy, backend })
-            },
+            DesiredReaper::Ttl { policy, backend } => spawn_ttl(policy, backend, &cancel, shutdown),
             #[cfg(feature = "openai-files")]
             DesiredReaper::FileCleanup { policy, catalog, store } => {
-                let (sender, receiver) = watch::channel(store);
-                let join = tokio::spawn(run_file_cleanup_reaper(
-                    Arc::clone(&catalog),
-                    receiver,
-                    policy,
-                    cancel.clone(),
-                    shutdown.clone(),
-                ));
-                (
-                    join,
-                    ReaperJob::FileCleanup {
-                        policy,
-                        catalog,
-                        store: sender,
-                    },
-                )
+                spawn_file_cleanup(policy, catalog, store, &cancel, shutdown)
             },
         };
         Self { cancel, join, job }
     }
+}
+
+/// Spawn a TTL reaper over `backend`.
+fn spawn_ttl(
+    policy: ReaperPolicy,
+    backend: Arc<dyn PersistedStateBackend>,
+    cancel: &CancellationToken,
+    shutdown: &ShutdownWatch,
+) -> (JoinHandle<()>, ReaperJob) {
+    let join = tokio::spawn(run_reaper(
+        Arc::clone(&backend),
+        policy,
+        cancel.clone(),
+        shutdown.clone(),
+    ));
+    (join, ReaperJob::Ttl { policy, backend })
+}
+
+/// Spawn a files cleanup reaper over `catalog`, deleting through `store`.
+#[cfg(feature = "openai-files")]
+fn spawn_file_cleanup(
+    policy: FileCleanupPolicy,
+    catalog: Arc<dyn FileCatalog>,
+    store: Arc<dyn FileStore>,
+    cancel: &CancellationToken,
+    shutdown: &ShutdownWatch,
+) -> (JoinHandle<()>, ReaperJob) {
+    let (sender, receiver) = watch::channel(store);
+    let join = tokio::spawn(run_file_cleanup_reaper(
+        Arc::clone(&catalog),
+        receiver,
+        policy,
+        cancel.clone(),
+        shutdown.clone(),
+    ));
+    (
+        join,
+        ReaperJob::FileCleanup {
+            policy,
+            catalog,
+            store: sender,
+        },
+    )
 }
 
 /// Current wall-clock time as whole seconds since the Unix epoch.

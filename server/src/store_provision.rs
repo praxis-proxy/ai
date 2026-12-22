@@ -13,6 +13,8 @@
 
 #[cfg(feature = "openai-conversations")]
 use std::collections::HashSet;
+#[cfg(feature = "openai-files")]
+use std::num::NonZeroU32;
 use std::{
     collections::HashMap,
     sync::{Arc, Weak, mpsc as std_mpsc},
@@ -339,48 +341,75 @@ fn store_filter_chains(config: &Config) -> HashMap<&str, &[FilterEntry]> {
 /// files filter's byte store cannot be built.
 fn build_listener_store_plans(
     config: &Config,
+    subrequest_client: &SubRequestClient,
+) -> Result<Vec<ListenerStorePlan>, ProvisionError> {
+    let chains = store_filter_chains(config);
+    let mut plans = Vec::new();
+    for listener in &config.listeners {
+        let declarations = plan::discover_store_declarations_permissive(&listener.filter_chains, &chains)?;
+        if !declarations.is_empty() {
+            plans.push(listener_store_plan(
+                &listener.name,
+                declarations,
+                config,
+                subrequest_client,
+            )?);
+        }
+    }
+    Ok(plans)
+}
+
+/// Plan one listener's stores and the reapers their declarations ask for.
+fn listener_store_plan(
+    listener: &str,
+    declarations: Vec<plan::StoreDeclaration>,
+    #[cfg_attr(
+        not(feature = "openai-files"),
+        expect(unused_variables, reason = "only a files cleanup builds a store")
+    )]
+    config: &Config,
     #[cfg_attr(
         not(feature = "openai-files"),
         expect(unused_variables, reason = "only a files cleanup builds a store")
     )]
     subrequest_client: &SubRequestClient,
-) -> Result<Vec<ListenerStorePlan>, ProvisionError> {
-    let chains = store_filter_chains(config);
-
-    let mut plans = Vec::new();
-    for listener in &config.listeners {
-        let declarations = plan::discover_store_declarations_permissive(&listener.filter_chains, &chains)?;
-        if declarations.is_empty() {
-            continue;
+) -> Result<ListenerStorePlan, ProvisionError> {
+    validate_within_listener_declarations(listener, &declarations)?;
+    let mut refs = Vec::with_capacity(declarations.len());
+    let mut reaper_bindings = Vec::new();
+    for (store_ref, reaper) in declarations {
+        let name = Arc::clone(&store_ref.name);
+        refs.push(store_ref);
+        match reaper {
+            None => {},
+            Some(ReaperDeclaration::Ttl(policy)) => reaper_bindings.push((name, ReaperSpec::Ttl(policy))),
+            #[cfg(feature = "openai-files")]
+            Some(ReaperDeclaration::FileCleanup { policy, filter_config }) => {
+                let store = cleanup_store(&name, &filter_config, &config.clusters, subrequest_client)?;
+                reaper_bindings.push((name, ReaperSpec::FileCleanup { policy, store }));
+            },
         }
-        validate_within_listener_declarations(&listener.name, &declarations)?;
-        let mut refs = Vec::with_capacity(declarations.len());
-        let mut reaper_bindings = Vec::new();
-        for (store_ref, reaper) in declarations {
-            let name = Arc::clone(&store_ref.name);
-            refs.push(store_ref);
-            match reaper {
-                None => {},
-                Some(ReaperDeclaration::Ttl(policy)) => reaper_bindings.push((name, ReaperSpec::Ttl(policy))),
-                #[cfg(feature = "openai-files")]
-                Some(ReaperDeclaration::FileCleanup { policy, filter_config }) => {
-                    let store = build_cleanup_store(&filter_config, &config.clusters, subrequest_client.clone())
-                        .map_err(|error| ProvisionError::Backend {
-                            name: Arc::clone(&name),
-                            source: BackendError::Config(error.to_string()),
-                        })?;
-                    reaper_bindings.push((name, ReaperSpec::FileCleanup { policy, store }));
-                },
-            }
-        }
-        plans.push(ListenerStorePlan {
-            listener: listener.name.clone(),
-            registry: StoreRegistry::new(),
-            refs,
-            reaper_bindings,
-        });
     }
-    Ok(plans)
+    Ok(ListenerStorePlan {
+        listener: listener.to_owned(),
+        registry: StoreRegistry::new(),
+        refs,
+        reaper_bindings,
+    })
+}
+
+/// Build the byte store a files cleanup deletes through, naming `store_name` on failure.
+#[cfg(feature = "openai-files")]
+fn cleanup_store(
+    store_name: &Arc<str>,
+    filter_config: &serde_yaml::Value,
+    clusters: &[praxis_core::config::Cluster],
+    subrequest_client: &SubRequestClient,
+) -> Result<Arc<dyn FileStore>, ProvisionError> {
+    build_cleanup_store(filter_config, clusters, subrequest_client.clone()).map_err(|error| ProvisionError::Backend {
+        name: Arc::clone(store_name),
+        source: BackendError::Config(error.to_string()),
+    })
 }
 
 /// Whether any listener reaches a persisted-state store filter.
@@ -465,6 +494,10 @@ fn validate_and_deduplicate_refs(
 
 /// Reject files filters that share one catalog but sweep differently.
 ///
+/// A catalog is one physical `(database namespace, files_table)`, claimed with
+/// [`claim_table`] like the TTL check, so differing pool settings do not hide a
+/// conflict.
+///
 /// `sweep_interval` and `sweep_batch_size` must agree for predictable timing.
 /// The abandonment cutoff is shared by all files reapers. This check runs on
 /// all bindings, including those whose refs were deduplicated.
@@ -473,15 +506,18 @@ fn validate_file_cleanup_conflicts(
     plans: &[ListenerStorePlan],
     factories: &HashMap<&str, &dyn StoreBackendFactory>,
 ) -> Result<(), ProvisionError> {
-    let mut by_key: HashMap<EffectiveConfigKey, (&FileCleanupPolicy, &str)> = HashMap::new();
+    let mut by_table: TableOwners<SweepSettings, &str> = HashMap::new();
     for plan in plans {
         for (store_name, spec) in &plan.reaper_bindings {
             let ReaperSpec::FileCleanup { policy, .. } = spec else {
                 continue;
             };
-            let key = binding_effective_key(plan, store_name, factories)?;
-            let (first, first_listener) = *by_key.entry(key).or_insert((policy, &plan.listener));
-            if (first.sweep_interval, first.batch_size) != (policy.sweep_interval, policy.batch_size) {
+            let settings = (policy.sweep_interval, policy.batch_size);
+            let store_ref = binding_store_ref(plan, store_name)?;
+            let (namespace, table) = file_catalog_table(binding_factory(store_ref, factories)?, store_ref)?;
+            if let Some((_, first_listener)) =
+                claim_table(&mut by_table, &namespace, table, settings, &plan.listener.as_str())
+            {
                 return Err(ProvisionError::Backend {
                     name: Arc::from(FILE_CATALOG_NAME),
                     source: BackendError::Config(format!(
@@ -495,6 +531,39 @@ fn validate_file_cleanup_conflicts(
         }
     }
     Ok(())
+}
+
+/// The database namespace and `files_table` of a files catalog ref.
+///
+/// Every files catalog is persistent, so a missing namespace or table is a
+/// backend bug, not a case to skip.
+#[cfg(feature = "openai-files")]
+fn file_catalog_table<'ref_>(
+    factory: &dyn StoreBackendFactory,
+    store_ref: &'ref_ StoreRef,
+) -> Result<(BackendNamespaceKey, &'ref_ str), ProvisionError> {
+    let backend_error = |source| ProvisionError::Backend {
+        name: Arc::clone(&store_ref.name),
+        source,
+    };
+    let namespace = factory
+        .namespace_key(&store_ref.config)
+        .map_err(backend_error)?
+        .ok_or_else(|| {
+            backend_error(BackendError::Config(
+                "files catalog reports no database namespace".to_owned(),
+            ))
+        })?;
+    let table = store_ref
+        .config
+        .get("files_table")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            backend_error(BackendError::Config(
+                "files catalog config has no files_table".to_owned(),
+            ))
+        })?;
+    Ok((namespace, table))
 }
 
 /// Reject one listener whose paired store declarations disagree on retention for
@@ -649,11 +718,37 @@ fn validate_reaper_policy_conflicts(
     Ok(())
 }
 
-/// Maps each `(physical database, folded physical table)` to the reaper policy and
-/// the store that first claimed it, so a later binding assigning a different policy
-/// to a shared table can be rejected by name. `None` marks a TTL-disabled store, so
-/// an enabled-vs-disabled overlap is caught like any other policy mismatch.
-type ReaperTableOwners = HashMap<(BackendNamespaceKey, String), (Option<ReaperPolicy>, Arc<str>)>;
+/// The TTL policy and store that first claimed each physical table, so a later
+/// binding assigning a different policy can be rejected by name. `None` marks a
+/// TTL-disabled store, so an enabled-vs-disabled overlap is caught like any other
+/// policy mismatch.
+type ReaperTableOwners = TableOwners<Option<ReaperPolicy>, Arc<str>>;
+
+/// Maps each `(physical database, folded physical table)` to the settings and the
+/// owner that first claimed it. Shared by the TTL and files sweep checks so both
+/// identify a table the same way, whatever pool reaches it.
+type TableOwners<Settings, Owner> = HashMap<(BackendNamespaceKey, String), (Settings, Owner)>;
+
+/// Claim `table` in `namespace` for `owner` with `settings`.
+///
+/// Returns the first claimant's settings and owner when they differ from
+/// `settings`; `None` when the table was free or the settings match. Table names
+/// fold to lower case to match both backends' identifier folding.
+fn claim_table<Settings: Copy + PartialEq, Owner: Clone>(
+    owners: &mut TableOwners<Settings, Owner>,
+    namespace: &BackendNamespaceKey,
+    table: &str,
+    settings: Settings,
+    owner: &Owner,
+) -> Option<(Settings, Owner)> {
+    let key = (namespace.clone(), table.to_ascii_lowercase());
+    let (first, first_owner) = owners.entry(key).or_insert_with(|| (settings, owner.clone()));
+    (*first != settings).then(|| (*first, first_owner.clone()))
+}
+
+/// Sweep interval and batch size a files catalog is swept with.
+#[cfg(feature = "openai-files")]
+type SweepSettings = (Duration, NonZeroU32);
 
 /// Record a store's swept tables, rejecting a different policy on any physical table
 /// another store in the same database already claimed. A `None` policy (no `ttl`)
@@ -666,24 +761,17 @@ fn check_shared_table_policies(
     policy: Option<ReaperPolicy>,
 ) -> Result<(), ProvisionError> {
     for table in swept_physical_tables(&store_ref.config) {
-        let key = (namespace.clone(), table.to_ascii_lowercase());
-        match by_table.get(&key) {
-            Some((existing_policy, existing_store)) if *existing_policy != policy => {
-                return Err(ProvisionError::Backend {
-                    name: Arc::clone(store_name),
-                    source: BackendError::Config(reaper_policy_conflict_message(
-                        *existing_policy,
-                        existing_store,
-                        policy,
-                        store_name,
-                        Some(&table),
-                    )),
-                });
-            },
-            Some(_) => {},
-            None => {
-                by_table.insert(key, (policy, Arc::clone(store_name)));
-            },
+        if let Some((existing_policy, existing_store)) = claim_table(by_table, namespace, &table, policy, store_name) {
+            return Err(ProvisionError::Backend {
+                name: Arc::clone(store_name),
+                source: BackendError::Config(reaper_policy_conflict_message(
+                    existing_policy,
+                    &existing_store,
+                    policy,
+                    store_name,
+                    Some(&table),
+                )),
+            });
         }
     }
     Ok(())
@@ -4737,8 +4825,11 @@ filter_chains:
             )))
         }
 
-        fn namespace_key(&self, _config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
-            Ok(None)
+        fn namespace_key(&self, config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
+            Ok(config
+                .get("database_url")
+                .and_then(serde_json::Value::as_str)
+                .map(BackendNamespaceKey::new))
         }
 
         fn schema_objects(
@@ -4788,7 +4879,7 @@ listeners:
     filter_chains: [main]
 clusters:
   - name: s3
-    endpoints: ["127.0.0.1:9000"]
+    endpoints: ["8.8.8.8:9000"]
 filter_chains:
   - name: main
     filters:
@@ -4921,7 +5012,6 @@ filter_chains:
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
     async fn provisioning_registers_the_files_backend_and_marks_ready() {
         let mut harness = Harness::start(&files_config("openai_files"));
         harness.wait_ready().await;
@@ -4936,7 +5026,6 @@ filter_chains:
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
     async fn unchanged_reload_reuses_the_backend() {
         let config = files_config("openai_files");
         let mut harness = Harness::start(&config);
@@ -4958,7 +5047,6 @@ filter_chains:
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
     async fn changed_files_table_builds_a_new_backend_and_retires_the_old_after_drain() {
         let mut harness = Harness::start(&files_config("openai_files"));
         harness.wait_ready().await;
@@ -4975,7 +5063,6 @@ filter_chains:
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
     async fn changed_bucket_aborts_the_reload_and_the_active_generation_keeps_serving() {
         let mut harness = Harness::start(&files_config("openai_files"));
         harness.wait_ready().await;
@@ -5008,7 +5095,6 @@ filter_chains:
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     #[test]
-    #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
     fn files_table_colliding_with_a_responses_table_is_rejected() {
         let config = Config::from_yaml(
             r#"
@@ -5018,7 +5104,7 @@ listeners:
     filter_chains: [main]
 clusters:
   - name: s3
-    endpoints: ["127.0.0.1:9000"]
+    endpoints: ["8.8.8.8:9000"]
 filter_chains:
   - name: main
     filters:
@@ -5054,7 +5140,6 @@ filter_chains:
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     #[test]
-    #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
     fn missing_catalog_factory_is_rejected_at_wiring() {
         // A build without a catalog factory, such as one lacking `_store-postgres`.
         let factories: Vec<Arc<dyn StoreBackendFactory>> = Vec::new();
@@ -5068,9 +5153,7 @@ filter_chains:
     /// stores so no database or object store is needed.
     ///
     /// Plans are built from config, then each plan's byte store is replaced by a
-    /// tagged fake. Building the real store needs a public `ClusterRef::resolve`
-    /// (PLAN-delete-reaper.md, Part B), so the tests that build plans are ignored
-    /// until that lands.
+    /// tagged fake.
     #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     mod files_reaper {
         use std::{num::NonZeroU32, sync::Mutex};
@@ -5111,7 +5194,7 @@ filter_chains:
             }
 
             fn namespace_key(&self, _config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
-                Ok(None)
+                Ok(Some(BackendNamespaceKey::new("test-database")))
             }
 
             fn schema_objects(
@@ -5251,7 +5334,7 @@ filter_chains:
         }
 
         fn base_config() -> Config {
-            config_with("openai_files", "127.0.0.1:9000", "20ms", "5m")
+            config_with("openai_files", "8.8.8.8:9000", "20ms", "5m")
         }
 
         struct Fixture {
@@ -5355,7 +5438,6 @@ filter_chains:
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
         async fn starts_when_a_catalog_is_provisioned() {
             let fixture = Fixture::start(&base_config()).await;
             let key = fixture.reapers.keys().next().expect("reaper").clone();
@@ -5365,7 +5447,6 @@ filter_chains:
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
         async fn unchanged_reload_keeps_the_task_and_swaps_the_store() {
             let mut fixture = Fixture::start(&base_config()).await;
             let task = fixture.only_task();
@@ -5381,13 +5462,12 @@ filter_chains:
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
         async fn hands_off_on_a_policy_change() {
             let mut fixture = Fixture::start(&base_config()).await;
             let task = fixture.only_task();
             let old = fixture.reapers.values().next().expect("reaper").cancel.clone();
             fixture
-                .reload(&config_with("openai_files", "127.0.0.1:9000", "30ms", "5m"))
+                .reload(&config_with("openai_files", "8.8.8.8:9000", "30ms", "5m"))
                 .await;
             assert_ne!(fixture.only_task(), task, "a new interval restarts the task");
             assert!(old.is_cancelled(), "the old task was stopped first");
@@ -5395,12 +5475,11 @@ filter_chains:
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
         async fn hands_off_when_the_catalog_is_replaced() {
             let mut fixture = Fixture::start(&base_config()).await;
             let task = fixture.only_task();
             fixture
-                .reload(&config_with("other_files", "127.0.0.1:9000", "20ms", "5m"))
+                .reload(&config_with("other_files", "8.8.8.8:9000", "20ms", "5m"))
                 .await;
             assert_ne!(fixture.only_task(), task, "a new catalog restarts the task");
             assert_eq!(fixture.purge_one().await.len(), 1, "the new catalog is purged");
@@ -5408,7 +5487,6 @@ filter_chains:
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
         async fn stops_when_the_filter_is_removed() {
             let mut fixture = Fixture::start(&base_config()).await;
             let cancel = fixture.reapers.values().next().expect("reaper").cancel.clone();
@@ -5420,7 +5498,6 @@ filter_chains:
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
         async fn shutdown_awaits_the_reaper() {
             let catalogs = Arc::new(Mutex::new(Vec::new()));
             let factories: Vec<Arc<dyn StoreBackendFactory>> = vec![Arc::new(RecordingCatalogFactory {
@@ -5467,7 +5544,7 @@ filter_chains:
         #[test]
         fn unknown_store_cluster_fails_the_plan() {
             let yaml =
-                config_yaml("openai_files", "127.0.0.1:9000", "20ms", "5m").replace("- name: s3", "- name: elsewhere");
+                config_yaml("openai_files", "8.8.8.8:9000", "20ms", "5m").replace("- name: s3", "- name: elsewhere");
             let config = Config::from_yaml(&yaml).expect("config");
             let message = store_plans(&config).err().expect("unknown cluster").to_string();
             assert!(message.contains("'s3' is not defined"), "{message}");
@@ -5495,7 +5572,8 @@ filter_chains:
             let factory = RecordingCatalogFactory {
                 catalogs: Arc::default(),
             };
-            let factories = HashMap::from([(factory.backend_id(), &factory as &dyn StoreBackendFactory)]);
+            let factory_ref: &dyn StoreBackendFactory = &factory;
+            let factories = HashMap::from([(factory.backend_id(), factory_ref)]);
             let plans = [files_plan("a", policy(20)), files_plan("b", policy(30))];
             let message = validate_file_cleanup_conflicts(&plans, &factories)
                 .expect_err("different sweep settings on one catalog")
@@ -5503,6 +5581,100 @@ filter_chains:
             assert!(message.contains("sweep_interval"), "{message}");
             assert!(message.contains("sweep_batch_size"), "{message}");
             assert!(!message.contains("ttl"), "{message}");
+        }
+
+        /// Catalog factory whose effective key covers the whole config (pool
+        /// included) while its namespace is the database URL, as the real
+        /// Postgres catalog factory does.
+        struct PooledCatalogFactory;
+
+        #[async_trait]
+        impl StoreBackendFactory for PooledCatalogFactory {
+            fn backend_id(&self) -> &str {
+                POSTGRES_FILE_CATALOG_BACKEND_ID
+            }
+
+            fn effective_key(&self, config: &serde_json::Value) -> Result<EffectiveConfigKey, BackendError> {
+                Ok(EffectiveConfigKey::new(config.to_string()))
+            }
+
+            fn namespace_key(&self, config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
+                Ok(config
+                    .get("database_url")
+                    .and_then(serde_json::Value::as_str)
+                    .map(BackendNamespaceKey::new))
+            }
+
+            async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
+                Err(BackendError::Config("not built in this test".to_owned()))
+            }
+        }
+
+        /// A plan whose catalog sits at `database` and `table` with `max_connections`.
+        fn pooled_plan(
+            listener: &str,
+            database: &str,
+            table: &str,
+            max_connections: u32,
+            policy: FileCleanupPolicy,
+        ) -> ListenerStorePlan {
+            let mut plan = files_plan(listener, policy);
+            plan.refs.first_mut().expect("files plan has one ref").config = json!({
+                "database_url": database,
+                "files_table": table,
+                "pool": {"max_connections": max_connections},
+            });
+            plan
+        }
+
+        /// Run the sweep conflict check over `plans` with [`PooledCatalogFactory`].
+        fn check_pooled(plans: &[ListenerStorePlan]) -> Result<(), ProvisionError> {
+            let factory = PooledCatalogFactory;
+            let factory_ref: &dyn StoreBackendFactory = &factory;
+            let factories = HashMap::from([(factory.backend_id(), factory_ref)]);
+            validate_file_cleanup_conflicts(plans, &factories)
+        }
+
+        #[test]
+        fn differing_sweep_on_one_table_is_rejected_despite_different_pools() {
+            let plans = [
+                pooled_plan("a", "postgresql://db/one", "Files", 5, policy(20)),
+                pooled_plan("b", "postgresql://db/one", "files", 10, policy(30)),
+            ];
+            let message = check_pooled(&plans)
+                .expect_err("one table swept on two schedules")
+                .to_string();
+            assert!(message.contains("sweep_interval"), "{message}");
+        }
+
+        #[test]
+        fn files_catalog_without_a_namespace_is_a_config_error() {
+            let plans = [files_plan("a", policy(20))];
+            let message = check_pooled(&plans).expect_err("no database namespace").to_string();
+            assert!(message.contains("no database namespace"), "{message}");
+        }
+
+        #[test]
+        fn matching_sweep_on_one_table_with_different_pools_is_accepted() {
+            let plans = [
+                pooled_plan("a", "postgresql://db/one", "files", 5, policy(20)),
+                pooled_plan("b", "postgresql://db/one", "files", 10, policy(20)),
+            ];
+            check_pooled(&plans).expect("same schedule on a shared table");
+        }
+
+        #[test]
+        fn differing_sweep_on_independent_tables_is_accepted() {
+            let other_table = [
+                pooled_plan("a", "postgresql://db/one", "files_a", 5, policy(20)),
+                pooled_plan("b", "postgresql://db/one", "files_b", 5, policy(30)),
+            ];
+            check_pooled(&other_table).expect("distinct tables in one database");
+            let other_database = [
+                pooled_plan("a", "postgresql://db/one", "files", 5, policy(20)),
+                pooled_plan("b", "postgresql://db/two", "files", 5, policy(30)),
+            ];
+            check_pooled(&other_database).expect("same table name in distinct databases");
         }
 
         #[test]

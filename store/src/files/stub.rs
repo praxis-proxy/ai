@@ -45,7 +45,9 @@ struct Sweep {
 /// side. Tests that need other call recording or fault injection keep their
 /// own catalog.
 pub struct StubCatalog {
+    /// Scripted answers for the read side.
     reads: Reads,
+    /// Cleanup-side answers; `None` unless built with [`sweeping`](Self::sweeping).
     sweep: Option<Sweep>,
 }
 

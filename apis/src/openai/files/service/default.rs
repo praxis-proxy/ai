@@ -209,6 +209,17 @@ mod tests {
         table: String,
     }
 
+    /// A catalog table name unique to this process, instant and call.
+    fn unique_table_name() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sequence = NEXT_TABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        format!("files_svc_{pid:x}_{nanos:x}_{sequence:x}")
+    }
+
     impl Fixture {
         async fn new() -> Self {
             Self::with_max_file_bytes(512 * 1024 * 1024).await
@@ -216,13 +227,7 @@ mod tests {
 
         async fn with_max_file_bytes(max_file_bytes: u64) -> Self {
             let url = std::env::var("DATABASE_URL").expect("disposable test database");
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let sequence = NEXT_TABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let pid = std::process::id();
-            let table = format!("files_svc_{pid:x}_{nanos:x}_{sequence:x}");
+            let table = unique_table_name();
             let tls = PgTlsConfig {
                 ssl_mode: Some(SslMode::Disable),
                 ..PgTlsConfig::default()
