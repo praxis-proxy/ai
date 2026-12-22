@@ -1385,46 +1385,18 @@ async fn compact_explicit_endpoint_rejects_non_text_content_before_callout() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compact_explicit_endpoint_includes_url_citations_in_summary_context() {
-    let backend =
-        StatefulCapturingBackend::new(vec![(200, CHAT_COMPLETIONS_RESPONSE.to_owned())]).start_with_shutdown();
-    let proxy_port = free_port();
-    let db = TempSqlite::new("compact_url_citations");
-    let yaml = std::fs::read_to_string(example_config_path("openai/responses/compact.yaml"))
-        .expect("example config should exist");
-    let config = load_compact_config(&yaml, db.url(), proxy_port, backend.port());
-    let proxy = start_proxy(&config);
-    let raw = http_send(
-        proxy.addr(),
-        &json_post(
-            "/v1/responses/compact",
-            r#"{"model":"gpt-4.1","input":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Source","annotations":[{"type":"url_citation","url":"https://example.test/source","title":"Example source","start_index":0,"end_index":6,"provider_metadata":{"source_id":"search-1"}}]}]}]}"#,
-        ),
-    );
-
+async fn compact_explicit_endpoint_rejects_output_text_annotations_before_callout() {
+    let (raw, callouts, rows) = run_inline_compact(
+        "compact_reject_output_annotations",
+        r#"{"model":"gpt-4.1","input":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"source","annotations":[{"type":"url_citation","url":"https://example.test"}]}]}]}"#,
+    )
+    .await;
+    assert_rejected_400(&raw, "annotations");
     assert_eq!(
-        parse_status(&raw),
-        200,
-        "valid URL citations should remain compactable: {raw}"
+        callouts, 0,
+        "annotated text must not trigger a lossy summarization callout"
     );
-    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("response should be JSON");
-    assert_eq!(response["object"], "response.compaction");
-    let requests = backend.requests();
-    let callouts: Vec<_> = requests.iter().filter(|request| request.method == "POST").collect();
-    assert_eq!(callouts.len(), 1, "one summary callout should be made");
-    let forwarded: serde_json::Value = serde_json::from_str(&callouts[0].body).expect("callout should be JSON");
-    let prompt = forwarded["messages"][1]["content"]
-        .as_str()
-        .expect("user prompt should be text");
-    assert!(prompt.contains("\"quoted_text\":\"Source\""), "{prompt}");
-    assert!(prompt.contains("https://example.test/source"), "{prompt}");
-    assert!(prompt.contains("Example source"), "{prompt}");
-    assert!(prompt.contains("search-1"), "{prompt}");
-    assert_eq!(
-        count_response_rows(db.url()).await,
-        1,
-        "successful compaction should persist"
-    );
+    assert_eq!(rows, 0, "rejected annotated text must not be persisted");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

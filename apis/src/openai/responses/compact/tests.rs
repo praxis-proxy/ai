@@ -1192,62 +1192,6 @@ fn compaction_source_rejects_text_part_semantic_metadata() {
 }
 
 #[test]
-fn compaction_source_renders_url_citations_with_their_text_and_metadata() {
-    let messages = [json!({
-        "type": "message",
-        "role": "assistant",
-        "content": [{
-            "type": "output_text",
-            "text": "A Source here",
-            "annotations": [{
-                "type": "url_citation",
-                "url": "https://example.test/source",
-                "title": "Example source",
-                "start_index": 2,
-                "end_index": 8,
-                "provider_metadata": {"source_id": "search-1"}
-            }]
-        }]
-    })];
-
-    validate_compaction_source(messages.iter()).expect("valid URL citations must remain compactable");
-    let rendered = build_conversation_text(messages.iter());
-    assert!(rendered.contains("assistant: A Source here"), "{rendered}");
-    assert!(rendered.contains("assistant citations:"), "{rendered}");
-    assert!(rendered.contains("\"quoted_text\":\"Source\""), "{rendered}");
-    assert!(rendered.contains("https://example.test/source"), "{rendered}");
-    assert!(rendered.contains("Example source"), "{rendered}");
-    assert!(rendered.contains("search-1"), "{rendered}");
-}
-
-#[test]
-fn compaction_source_rejects_invalid_url_citation_spans() {
-    for (start_index, end_index) in [(6, 6), (5, 4), (0, 7)] {
-        let messages = [json!({
-            "type": "message",
-            "role": "assistant",
-            "content": [{
-                "type": "output_text",
-                "text": "Source",
-                "annotations": [{
-                    "type": "url_citation",
-                    "url": "https://example.test/source",
-                    "title": "Example source",
-                    "start_index": start_index,
-                    "end_index": end_index
-                }]
-            }]
-        })];
-        let Err(FilterAction::Reject(rejection)) = validate_compaction_source(messages.iter()) else {
-            panic!("invalid citation span {start_index}..{end_index} must be rejected");
-        };
-        assert_eq!(rejection.status, 400);
-        let body = String::from_utf8_lossy(rejection.body.as_deref().unwrap_or_default());
-        assert!(body.contains("annotations"), "{body}");
-    }
-}
-
-#[test]
 fn reactive_source_validation_checks_only_replaced_history() {
     let image = json!({
         "type": "message",
@@ -1271,29 +1215,9 @@ fn reactive_source_validation_checks_only_replaced_history() {
             "content": [{"type": "input_image", "image_url": "https://example.test/image.png"}]
         }]
     }));
-    accepted.messages = vec![text.clone(), image].into();
+    accepted.messages = vec![text, image].into();
     validate_reactive_compaction_source(&accepted)
         .expect("multimodal current-turn tail is preserved and must remain accepted");
-
-    let citation = json!({
-        "type": "message",
-        "role": "assistant",
-        "content": [{
-            "type": "output_text",
-            "text": "Source",
-            "annotations": [{
-                "type": "url_citation",
-                "url": "https://example.test/source",
-                "title": "Example source",
-                "start_index": 0,
-                "end_index": 6
-            }]
-        }]
-    });
-    let mut annotated_history = ResponsesState::from_request_body(json!({"model": "gpt-4o", "input": "new turn"}));
-    annotated_history.messages = vec![citation, text].into();
-    validate_reactive_compaction_source(&annotated_history)
-        .expect("valid URL citations in replaced history must remain compactable");
 }
 
 #[tokio::test]

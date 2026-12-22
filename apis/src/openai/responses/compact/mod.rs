@@ -110,7 +110,7 @@ const MIN_COMPACT_THRESHOLD: u64 = 1_000; // 1,000 tokens
 const SUMMARIZATION_SYSTEM_PROMPT: &str = "\
 Summarize the following conversation concisely. \
 Preserve all key facts, decisions, code snippets, \
-user preferences, important context, and citations with their cited text, titles, and URLs. The summary \
+user preferences, and important context. The summary \
 will replace the full conversation history, so it must \
 capture everything needed to continue coherently.";
 
@@ -173,9 +173,6 @@ struct Summarization {
 ///   combined conversation, and returns a `response.compaction` object (with `output` and `usage`) per the OpenAI
 ///   contract. A schema-valid empty conversation is not rejected: no callout is made and a no-op compaction is
 ///   persisted (issue #1139).
-///
-/// Assistant URL citations remain compactable: the summarization input includes the cited text and the complete
-/// citation object so the summary can retain the source link and provider extensions.
 ///
 /// Direct input requests (full conversation in `input` with no stored history) skip reactive compaction because
 /// `state.input == state.messages` - there is no separable "current turn" to preserve after summarization.
@@ -1512,16 +1509,20 @@ fn validate_representable_text_field(item_idx: usize, field: &str, value: Option
     match value {
         Some(Value::String(_)) => Ok(()),
         Some(Value::Array(parts)) => {
-            let full_text = collect_compaction_text(item_idx, field, parts)?;
             for (part_idx, part) in parts.iter().enumerate() {
                 let kind = part.get("type").and_then(Value::as_str).unwrap_or("unknown");
-                validate_text_part_metadata(item_idx, field, part_idx, kind, part)?;
-                if field == "content"
-                    && kind == "output_text"
-                    && let Some(annotations) = part.get("annotations")
+                if !matches!(kind, "input_text" | "output_text" | "text")
+                    || !matches!(part.get("text"), Some(Value::String(_)))
                 {
-                    validate_compaction_annotations(item_idx, field, part_idx, annotations, &full_text)?;
+                    return Err(reject_compact(
+                        400,
+                        "invalid_request_error",
+                        &format!(
+                            "compaction cannot replace source item {item_idx}: {field}[{part_idx}] has non-text type `{kind}` that cannot be represented in the summary"
+                        ),
+                    ));
                 }
+                validate_text_part_metadata(item_idx, field, part_idx, kind, part)?;
             }
             Ok(())
         },
@@ -1533,34 +1534,12 @@ fn validate_representable_text_field(item_idx: usize, field: &str, value: Option
     }
 }
 
-/// Validate text parts and join their text for message-wide citation offsets.
-fn collect_compaction_text(item_idx: usize, field: &str, parts: &[Value]) -> Result<String, FilterAction> {
-    let mut full_text = String::new();
-    for (part_idx, part) in parts.iter().enumerate() {
-        let kind = part.get("type").and_then(Value::as_str).unwrap_or("unknown");
-        if !matches!(kind, "input_text" | "output_text" | "text") || !matches!(part.get("text"), Some(Value::String(_)))
-        {
-            return Err(reject_compact(
-                400,
-                "invalid_request_error",
-                &format!(
-                    "compaction cannot replace source item {item_idx}: {field}[{part_idx}] has non-text type `{kind}` that cannot be represented in the summary"
-                ),
-            ));
-        }
-        if let Some(text) = part.get("text").and_then(Value::as_str) {
-            full_text.push_str(text);
-        }
-    }
-    Ok(full_text)
-}
-
 /// Reject text-part fields that the summary renderer would silently omit.
 ///
 /// OpenAI output text commonly carries empty `annotations` and `logprobs`
 /// arrays, which contain no information and remain safe to collapse to text.
-/// Valid URL citations on assistant output are rendered separately; other
-/// non-empty metadata and unknown text-part fields remain unrepresentable.
+/// Non-empty values and unknown extension fields are semantic metadata and
+/// therefore make the source unrepresentable.
 fn validate_text_part_metadata(
     item_idx: usize,
     field: &str,
@@ -1578,54 +1557,11 @@ fn validate_text_part_metadata(
     };
     for (key, value) in object {
         let represented = matches!(key.as_str(), "type" | "text");
-        if key == "annotations" && field == "content" && kind == "output_text" {
-            continue;
-        }
         let empty_output_metadata = kind == "output_text"
             && matches!(key.as_str(), "annotations" | "logprobs")
             && (value.is_null() || value.as_array().is_some_and(Vec::is_empty));
         if !represented && !empty_output_metadata {
             return Err(reject_unrepresentable_part_metadata(item_idx, field, part_idx, key));
-        }
-    }
-    Ok(())
-}
-
-/// Validate URL citations that the compaction prompt renders alongside their text.
-fn validate_compaction_annotations(
-    item_idx: usize,
-    field: &str,
-    part_idx: usize,
-    value: &Value,
-    full_text: &str,
-) -> Result<(), FilterAction> {
-    if value.is_null() {
-        return Ok(());
-    }
-    let Some(annotations) = value.as_array() else {
-        return Err(reject_unrepresentable_part_metadata(
-            item_idx,
-            field,
-            part_idx,
-            "annotations",
-        ));
-    };
-    let text_char_count = u64::try_from(full_text.chars().count()).unwrap_or(u64::MAX);
-    for annotation in annotations {
-        let valid_url_citation = annotation.get("type").and_then(Value::as_str) == Some("url_citation")
-            && annotation.get("url").is_some_and(Value::is_string)
-            && annotation.get("title").is_some_and(Value::is_string);
-        let start_index = annotation.get("start_index").and_then(Value::as_u64);
-        let end_index = annotation.get("end_index").and_then(Value::as_u64);
-        if !valid_url_citation
-            || !matches!((start_index, end_index), (Some(start), Some(end)) if start < end && end <= text_char_count)
-        {
-            return Err(reject_unrepresentable_part_metadata(
-                item_idx,
-                field,
-                part_idx,
-                "annotations",
-            ));
         }
     }
     Ok(())
@@ -2117,51 +2053,9 @@ fn append_item(buf: &mut String, msg: &Value) {
             let content = extract_content(msg);
             if !content.is_empty() {
                 append_line(buf, role, &content);
-                append_message_citations(buf, msg, &content);
             }
         },
     }
-}
-
-/// Include URL citations as explicit source context for the text-only summarizer.
-fn append_message_citations(buf: &mut String, msg: &Value, content: &str) {
-    let Some(parts) = msg.get("content").and_then(Value::as_array) else {
-        return;
-    };
-
-    let mut citations = Vec::new();
-    for part in parts {
-        let Some(annotations) = part.get("annotations").and_then(Value::as_array) else {
-            continue;
-        };
-        citations.extend(
-            annotations
-                .iter()
-                .filter_map(|annotation| render_citation_prompt_entry(annotation, content)),
-        );
-    }
-    if !citations.is_empty() {
-        let serialized = serde_json::to_string(&citations).unwrap_or_default();
-        append_line(buf, "assistant citations", &serialized);
-    }
-}
-
-/// Render one validated citation with the text span it refers to.
-fn render_citation_prompt_entry(annotation: &Value, content: &str) -> Option<Value> {
-    let start_index = usize::try_from(annotation.get("start_index")?.as_u64()?).ok()?;
-    let end_index = usize::try_from(annotation.get("end_index")?.as_u64()?).ok()?;
-    if start_index >= end_index {
-        return None;
-    }
-    let quoted_text: String = content
-        .chars()
-        .skip(start_index)
-        .take(end_index.saturating_sub(start_index))
-        .collect();
-    Some(serde_json::json!({
-        "quoted_text": quoted_text,
-        "annotation": annotation
-    }))
 }
 
 /// Append only the safe summary from a reasoning item, never raw reasoning text.
