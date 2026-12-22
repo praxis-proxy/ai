@@ -620,33 +620,34 @@ surfaces:
       function-tools:
         status: translated-lossy
         note: >-
-          parameters JSON Schema is copied verbatim with no conversion to
-          Gemini's OpenAPI subset, so unsupported keywords reach Vertex
-          unchanged and fail upstream rather than at the edge. function.strict
-          true is rejected 400.
-        evidence: apis/src/vertex/gemini/request.rs:1005-1060
+          Parameters are forwarded unchanged through Vertex's
+          parametersJsonSchema field, but Vertex may ignore unsupported JSON
+          Schema keywords such as allOf, const, and type arrays.
+          function.strict true is rejected 400.
+        evidence: apis/src/vertex/gemini/request.rs:1051-1053; apis/src/vertex/gemini/request.rs:1060-1065
       tool-choice:
         status: translated
-        evidence: apis/src/vertex/gemini/request.rs:1072-1101
+        evidence: apis/src/vertex/gemini/request.rs:1093-1121
       parallel-tool-calls:
         status: rejected
         note: Only the default true is accepted and discarded; false is rejected 400.
         evidence: apis/src/vertex/gemini/request.rs:119-127
       hosted-tools:
         status: rejected
-        evidence: apis/src/vertex/gemini/request.rs:1016-1019
+        evidence: apis/src/vertex/gemini/request.rs:1031-1035
       structured-output:
-        status: dropped
-        blocker: https://github.com/praxis-proxy/ai/issues/1754
+        status: translated-lossy
         note: >-
-          Maps json_schema.schema to responseSchema. Requests with
-          json_schema.strict set to true are rejected with HTTP 400 because
-          the translator cannot preserve strictness. The administrator can opt in
-          with allow_lossy_features: [strict_json_schema]. Malformed strict
-          values are rejected even with the opt-in. The cell is dropped because
-          name and description are silently omitted. Some JSON Schema shapes, such as
-          nullable type unions, are incompatible with Vertex responseSchema.
-        evidence: apis/src/vertex/gemini/request.rs:148-172
+          Maps json_schema.schema to responseJsonSchema with
+          responseMimeType application/json. Praxis forwards JSON Schema
+          unchanged, but Vertex may ignore unsupported keywords such as allOf,
+          const, and type arrays. Requests with json_schema.strict set to true
+          are rejected with HTTP 400 by default; the administrator can opt in
+          with allow_lossy_features: [strict_json_schema], which forwards the
+          schema without a strictness guarantee. Malformed strict values are
+          rejected even with the opt-in. json_schema.name and description are
+          omitted.
+        evidence: apis/src/vertex/gemini/request.rs:148-172; apis/src/vertex/gemini/request.rs:971-1000
       streaming:
         status: translated
         evidence: apis/src/vertex/gemini/response.rs:622-649; apis/src/vertex/gemini/response.rs:762-804; apis/src/vertex/gemini/mod.rs:405-455
@@ -707,14 +708,14 @@ surfaces:
         evidence: apis/src/vertex/gemini/request.rs:99-127
       stop-sequences:
         status: translated
-        evidence: apis/src/vertex/gemini/request.rs:129-136; apis/src/vertex/gemini/request.rs:923-933
+        evidence: apis/src/vertex/gemini/request.rs:129-136; apis/src/vertex/gemini/request.rs:958-969
       sampling-params:
         status: translated-lossy
         note: >-
           Values are copied verbatim with no range validation. top_logprobs is
           copied even when logprobs is absent or false, which OpenAI forbids;
           there is no coupling check.
-        evidence: apis/src/vertex/gemini/request.rs:902-920
+        evidence: apis/src/vertex/gemini/request.rs:938-956
       logprobs:
         status: translated
         evidence: apis/src/vertex/gemini/response.rs:549-584

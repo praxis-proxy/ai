@@ -1323,6 +1323,7 @@ mod tests {
                 vec!["openai_chat_completions_to_azureai_chat_completions"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
+                vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["chat_completions_to_bedrock_converse"],
@@ -1505,6 +1506,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
             ]
         );
         assert_eq!(
@@ -1623,6 +1625,7 @@ mod tests {
                 "vertex/cached-usage",
                 "vertex/fallback-response-id",
                 "vertex/invalid-content",
+                "vertex/json-schema-wire-fields",
                 "vertex/no-argument-tool-call",
                 "vertex/thought-usage",
             ]
@@ -2038,6 +2041,10 @@ mod tests {
                 (
                     &"vertex.gemini.request.strict_json_schema".to_owned(),
                     &vec!["vertex/invalid-content".to_owned()]
+                ),
+                (
+                    &"vertex.gemini.request.json_schema_fields".to_owned(),
+                    &vec!["vertex/json-schema-wire-fields".to_owned()]
                 ),
                 (
                     &"bedrock.converse.request.invalid_content".to_owned(),
