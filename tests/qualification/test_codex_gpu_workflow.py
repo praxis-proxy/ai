@@ -331,7 +331,8 @@ class CodexGpuDispatchTest(unittest.TestCase):
             self.assertIn("always()", condition)
             self.assertIn(f"needs.{start_job}.result != 'skipped'", condition)
             self.assertIn("uses: ./.github/actions/stop-ec2-runner", stop)
-            self.assertIn(expected_tag, normalized_stop)
+            # Stop reuses the exact start tag so rerunning only the stop job keeps the original attempt.
+            self.assertIn(f"run-tag: ${{{{ needs.{start_job}.outputs.run-tag }}}}", normalized_stop)
 
     def test_gpu_runner_falls_back_across_instance_profiles(self):
         start = " ".join(job_body("gpu-start-runner").split())
