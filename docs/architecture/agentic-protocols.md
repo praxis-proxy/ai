@@ -165,10 +165,15 @@ cache.
 
 Concurrent requests from the same caller share one background discovery per
 server. The broker admits at most 128 discovery jobs at a time, or one per
-discovering server if the configuration has more than 128. At capacity, a
-request can still join a running job. A new discovery reports
-`discovery_capacity` and can be retried on the next request. The broker logs
-and counts each rejected admission with that reason.
+discovering server if the configuration has more than 128. Each running
+discovery of one server for one caller holds one slot. Cache hits and requests
+that join a running discovery use no slot, so they still work at capacity. The
+slots fill when many callers miss the cache at once, for example right after a
+reload. A request that needs a new discovery then gets reason
+`discovery_capacity` for that server and can retry on the next request. The
+broker logs and counts each rejected admission. Watch
+`praxis_ai_mcp_broker_discovery_failures_total{reason="discovery_capacity"}` to
+see when the cap is reached.
 If capacity prevents a `tools/call` from resolving a name, the broker returns
 JSON-RPC `-32603` with `error.data.reason: discovery_capacity`. The current
 profile uses HTTP `200` and the stateless profile uses HTTP `503`.
