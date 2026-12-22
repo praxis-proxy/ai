@@ -5145,8 +5145,10 @@ mod tests {
                     "start_index": 0,
                     "end_index": 6,
                     "url": "https://example.com/a",
-                    "title": "First source"
-                }
+                    "title": "First source",
+                    "provider_metadata": {"source_id": "search-1"}
+                },
+                "provider_extension": "retained"
             },
             {
                 "type": "url_citation",
@@ -5169,7 +5171,9 @@ mod tests {
                     "url": "https://example.com/a",
                     "start_index": 0,
                     "end_index": 6,
-                    "title": "First source"
+                    "title": "First source",
+                    "provider_metadata": {"source_id": "search-1"},
+                    "provider_extension": "retained"
                 },
                 {
                     "type": "url_citation",
@@ -5230,6 +5234,53 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn chat_url_citation_offsets_must_identify_a_span_within_message_text() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+
+        for (start_index, end_index) in [(6, 6), (5, 4), (0, 7)] {
+            let mut response = simple_chat_response("stop", "Source");
+            response["choices"][0]["message"]["annotations"] = json!([{
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": start_index,
+                    "end_index": end_index,
+                    "url": "https://example.com",
+                    "title": "Example"
+                }
+            }]);
+
+            let error = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("must identify a non-empty span within the message content"),
+                "{start_index}..{end_index}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_url_citation_offsets_count_unicode_characters() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "éx");
+        response["choices"][0]["message"]["annotations"] = json!([{
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": 1,
+                "end_index": 2,
+                "url": "https://example.com",
+                "title": "Example"
+            }
+        }]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+        assert_eq!(mapped["output"][0]["content"][0]["annotations"][0]["start_index"], 1);
+        assert_eq!(mapped["output"][0]["content"][0]["annotations"][0]["end_index"], 2);
     }
 
     #[test]

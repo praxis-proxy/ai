@@ -1742,6 +1742,7 @@ class SimulatorBackendHandler(BaseHTTPRequestHandler):
                         "end_index": 6.0,
                         "url": "https://example.com/source",
                         "title": "Example source",
+                        "provider_metadata": {"source_id": "search-1"},
                     },
                 }
             ]
@@ -6552,6 +6553,7 @@ class TestResponsesToChatCompletionsVLLM:
                 "start_index": 0,
                 "end_index": 6,
                 "title": "Example source",
+                "provider_metadata": {"source_id": "search-1"},
             }
         ]
 

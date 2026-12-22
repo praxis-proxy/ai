@@ -2286,13 +2286,8 @@ pub(crate) fn message_output_item(
 fn message_content_items(message: Option<&Value>, logprobs: &[Value]) -> Result<Vec<Value>, TranslationError> {
     let content = message.and_then(|message| message.get("content"));
     let mut content_items = output_text_items(content, logprobs);
-    let annotations = chat_url_citation_annotations(message)?;
+    let annotations = chat_url_citation_annotations(message, content)?;
     if !annotations.is_empty() {
-        if !matches!(content, Some(Value::String(text)) if !text.is_empty()) {
-            return Err(TranslationError::InvalidChatResponse(
-                "message URL citations require non-empty string content",
-            ));
-        }
         let Some(output_text) = content_items.first_mut() else {
             return Err(TranslationError::InvalidChatResponse(
                 "message URL citations have no output text",
@@ -2313,7 +2308,10 @@ fn message_content_items(message: Option<&Value>, logprobs: &[Value]) -> Result<
 }
 
 /// Translate valid Chat URL citations to the flattened Responses annotation shape.
-fn chat_url_citation_annotations(message: Option<&Value>) -> Result<Vec<Value>, TranslationError> {
+fn chat_url_citation_annotations(
+    message: Option<&Value>,
+    content: Option<&Value>,
+) -> Result<Vec<Value>, TranslationError> {
     let Some(annotations) = message.and_then(|message| message.get("annotations")) else {
         return Ok(Vec::new());
     };
@@ -2326,11 +2324,25 @@ fn chat_url_citation_annotations(message: Option<&Value>) -> Result<Vec<Value>, 
         ));
     };
 
-    annotations.iter().map(chat_url_citation_annotation).collect()
+    if annotations.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(content) = content.and_then(Value::as_str).filter(|text| !text.is_empty()) else {
+        return Err(TranslationError::InvalidChatResponse(
+            "message URL citations require non-empty string content",
+        ));
+    };
+    let content_char_count = u64::try_from(content.chars().count())
+        .map_err(|_error| TranslationError::InvalidChatResponse("message URL citation content is too long to index"))?;
+
+    annotations
+        .iter()
+        .map(|annotation| chat_url_citation_annotation(annotation, content_char_count))
+        .collect()
 }
 
 /// Translate one Chat URL citation to the flattened Responses shape.
-fn chat_url_citation_annotation(annotation: &Value) -> Result<Value, TranslationError> {
+fn chat_url_citation_annotation(annotation: &Value, content_char_count: u64) -> Result<Value, TranslationError> {
     if annotation.get("type").and_then(Value::as_str) != Some("url_citation") {
         return Err(TranslationError::InvalidChatResponse(
             "message contains an unsupported annotation type",
@@ -2341,13 +2353,49 @@ fn chat_url_citation_annotation(annotation: &Value) -> Result<Value, Translation
             "message URL citation is missing its citation object",
         ));
     };
-    Ok(json!({
-        "type": "url_citation",
-        "url": required_citation_string(citation, "url")?,
-        "start_index": required_citation_integer(citation, "start_index")?,
-        "end_index": required_citation_integer(citation, "end_index")?,
-        "title": required_citation_string(citation, "title")?
-    }))
+    let start_index = required_citation_integer(citation, "start_index")?;
+    let end_index = required_citation_integer(citation, "end_index")?;
+    if start_index >= end_index || end_index > content_char_count {
+        return Err(TranslationError::InvalidChatResponse(
+            "message URL citation offsets must identify a non-empty span within the message content",
+        ));
+    }
+    flatten_chat_url_citation(annotation, citation, start_index, end_index)
+}
+
+/// Flatten a validated Chat citation while preserving provider extensions.
+fn flatten_chat_url_citation(
+    annotation: &Value,
+    citation: &Value,
+    start_index: u64,
+    end_index: u64,
+) -> Result<Value, TranslationError> {
+    let url = required_citation_string(citation, "url")?;
+    let title = required_citation_string(citation, "title")?;
+    // The Responses shape flattens Chat's nested `url_citation` object. Copy
+    // its extension members before writing the canonical fields so provider
+    // metadata survives while normalized offsets and type remain authoritative.
+    let mut flattened = Map::new();
+    if let Some(citation_fields) = citation.as_object() {
+        for (key, value) in citation_fields {
+            if !matches!(key.as_str(), "url" | "title" | "start_index" | "end_index") {
+                flattened.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if let Some(annotation_fields) = annotation.as_object() {
+        for (key, value) in annotation_fields {
+            if !matches!(key.as_str(), "type" | "url_citation") {
+                flattened.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+    }
+    flattened.insert("type".to_owned(), Value::String("url_citation".to_owned()));
+    flattened.insert("url".to_owned(), Value::String(url.to_owned()));
+    flattened.insert("start_index".to_owned(), Value::from(start_index));
+    flattened.insert("end_index".to_owned(), Value::from(end_index));
+    flattened.insert("title".to_owned(), Value::String(title.to_owned()));
+    Ok(Value::Object(flattened))
 }
 
 /// Return a required string field from a Chat URL citation.

@@ -127,8 +127,9 @@ struct ChatStreamOutputHandoff(usize);
 /// finite successful Chat responses back to Responses resources while
 /// preserving valid URL citations on assistant text, and normalizes finite
 /// provider errors while preserving their HTTP status. Integral non-negative
-/// citation offsets are emitted as unsigned integers, and null annotations
-/// are treated as empty.
+/// citation offsets are emitted as unsigned integers, citations must identify
+/// a non-empty span within the message text, unknown citation fields are
+/// preserved, and null annotations are treated as empty.
 /// Supported hosted web-search tools are exposed to the Chat backend as a
 /// private, bounded `web_search` function. Returned calls are restored to
 /// canonical `web_search_call` output before downstream agentic filters run.
