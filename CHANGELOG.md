@@ -21,6 +21,10 @@
 
 ### Added
 
+- The stateless `mcp` broker federates prompts. A server with
+  `discover_prompts: true` contributes its `prompts/list` under its
+  `tool_prefix`, and `prompts/get` routes to the server listing the prompt
+  (#2329).
 - `intelligent_route` and `provider_route` publish a typed route decision: the
   cluster, the candidate, the credential it needs and the overlay revision. A
   `policy` filter after them can bind that provider's key. The

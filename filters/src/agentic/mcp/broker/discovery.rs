@@ -138,29 +138,8 @@ impl CallerCatalog {
     /// A server exposing a name an earlier server already exposes is left
     /// out, and the collision is logged with both server names and counted.
     pub(crate) fn assemble(listings: &[ServerTools]) -> Self {
-        let mut exposed: HashMap<&str, &str> = HashMap::new();
-        let mut kept = Vec::with_capacity(listings.len());
-        for listing in listings {
-            let collision = listing
-                .iter()
-                .find_map(|tool| exposed.get(tool.exposed_name.as_str()).map(|owner| (*owner, tool)));
-            if let Some((earlier, tool)) = collision {
-                warn!(
-                    server = %tool.server_name,
-                    conflicting_server = %earlier,
-                    "mcp discovered tool name already exposed by another server; server left out of the catalog"
-                );
-                count_failure(&tool.server_name, "name_collision");
-                continue;
-            }
-            for tool in listing.iter() {
-                exposed.insert(tool.exposed_name.as_str(), tool.server_name.as_str());
-            }
-            kept.push(Arc::clone(listing));
-        }
-        drop(exposed);
         Self {
-            servers: kept,
+            servers: without_collisions(listings, "tool"),
             stale: false,
             discovery_failures: Vec::new(),
             outage: false,
@@ -208,13 +187,189 @@ impl CallerCatalog {
     }
 }
 
+/// A listed item exposed to clients under a server-prefixed name.
+pub(crate) trait Exposed {
+    /// The name clients use.
+    fn exposed_name(&self) -> &str;
+    /// The configured name of the owning server.
+    fn server_name(&self) -> &str;
+}
+
+impl Exposed for CatalogTool {
+    fn exposed_name(&self) -> &str {
+        &self.exposed_name
+    }
+
+    fn server_name(&self) -> &str {
+        &self.server_name
+    }
+}
+
+/// Keep the listings, in configuration order, whose names no earlier kept
+/// listing exposes. A colliding server is left out whole, and the collision
+/// is logged with both server names and counted.
+fn without_collisions<T: Exposed>(listings: &[Arc<[T]>], kind: &'static str) -> Vec<Arc<[T]>> {
+    let mut exposed: HashMap<&str, &str> = HashMap::new();
+    let mut kept = Vec::with_capacity(listings.len());
+    for listing in listings {
+        let collision = listing
+            .iter()
+            .find_map(|item| exposed.get(item.exposed_name()).map(|owner| (*owner, item)));
+        if let Some((earlier, item)) = collision {
+            warn!(
+                server = %item.server_name(),
+                conflicting_server = %earlier,
+                kind,
+                "mcp discovered name already exposed by another server; server left out of the catalog"
+            );
+            count_failure(item.server_name(), "name_collision");
+            continue;
+        }
+        for item in listing.iter() {
+            exposed.insert(item.exposed_name(), item.server_name());
+        }
+        kept.push(Arc::clone(listing));
+    }
+    kept
+}
+
+// -----------------------------------------------------------------------------
+// Prompts
+// -----------------------------------------------------------------------------
+
+/// One server's prompts as one caller sees them, in listing order.
+pub(crate) type ServerPrompts = Arc<[CatalogPrompt]>;
+
+/// A prompt discovered from a server's `prompts/list`.
+#[derive(Clone, Debug)]
+pub(crate) struct CatalogPrompt {
+    /// Backend MCP endpoint path.
+    pub backend_path: String,
+    /// Backend cluster name.
+    pub cluster: String,
+    /// Exposed (prefixed) prompt name visible to clients.
+    pub exposed_name: String,
+    /// Other fields of the prompt definition (`title`, `description`,
+    /// `arguments`, ...), served unchanged.
+    pub fields: serde_json::Map<String, serde_json::Value>,
+    /// Original prompt name on the backend.
+    pub original_name: String,
+    /// Backend server name from config.
+    pub server_name: String,
+}
+
+impl Exposed for CatalogPrompt {
+    fn exposed_name(&self) -> &str {
+        &self.exposed_name
+    }
+
+    fn server_name(&self) -> &str {
+        &self.server_name
+    }
+}
+
+impl CatalogPrompt {
+    /// The prompt as a `prompts/list` entry, under its exposed name.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let mut definition = self.fields.clone();
+        definition.insert("name".to_owned(), serde_json::Value::String(self.exposed_name.clone()));
+        serde_json::Value::Object(definition)
+    }
+}
+
+/// The prompts one caller sees, grouped by server in configuration order.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PromptCatalog {
+    /// Each contributing server's listing.
+    servers: Vec<ServerPrompts>,
+    /// Whether a listing is older than `max_age`, served while its
+    /// rediscovery fails.
+    pub stale: bool,
+    /// Servers whose most recent discovery for the caller failed.
+    pub failures: Vec<ServerFailure>,
+}
+
+impl PromptCatalog {
+    /// Every prompt, server by server.
+    pub(crate) fn prompts(&self) -> impl Iterator<Item = &CatalogPrompt> {
+        self.servers.iter().flat_map(|listing| listing.iter())
+    }
+
+    /// The prompt exposed as `name`.
+    pub(crate) fn find(&self, name: &str) -> Option<&CatalogPrompt> {
+        self.prompts().find(|prompt| prompt.exposed_name == name)
+    }
+
+    /// Whether no server contributed a listing and at least one failed.
+    pub(crate) fn is_outage(&self) -> bool {
+        self.servers.is_empty() && !self.failures.is_empty()
+    }
+}
+
+/// Build the caller-visible prompts of one server from its listing.
+///
+/// A prompt without a non-empty string `name`, or with a `description` that
+/// is not a string or `arguments` that is not an array of objects, is left
+/// out; a name listed twice fails the listing.
+///
+/// # Errors
+///
+/// Returns [`DiscoveryError::DuplicateTool`] for a name listed twice.
+pub(crate) fn build_server_prompts(
+    server: ListedServer<'_>,
+    listing: Vec<serde_json::Value>,
+) -> Result<ServerPrompts, DiscoveryError> {
+    let mut seen = HashSet::with_capacity(listing.len());
+    let mut prompts = Vec::with_capacity(listing.len());
+    for definition in listing {
+        let Some(prompt) = vet_prompt(server, definition) else {
+            debug!(server = %server.name, "mcp discovered prompt left out: invalid definition");
+            continue;
+        };
+        if !seen.insert(prompt.original_name.clone()) {
+            return Err(DiscoveryError::DuplicateTool);
+        }
+        prompts.push(prompt);
+    }
+    Ok(Arc::from(prompts))
+}
+
+/// Vet one listed prompt and turn it into a catalog entry.
+fn vet_prompt(server: ListedServer<'_>, definition: serde_json::Value) -> Option<CatalogPrompt> {
+    let serde_json::Value::Object(mut fields) = definition else {
+        return None;
+    };
+    let serde_json::Value::String(name) = fields.remove("name")? else {
+        return None;
+    };
+    let valid_description = fields.get("description").is_none_or(serde_json::Value::is_string);
+    let valid_arguments = fields.get("arguments").is_none_or(|arguments| {
+        arguments
+            .as_array()
+            .is_some_and(|arguments| arguments.iter().all(serde_json::Value::is_object))
+    });
+    if name.is_empty() || !valid_description || !valid_arguments {
+        return None;
+    }
+    Some(CatalogPrompt {
+        backend_path: server.path.to_owned(),
+        cluster: server.cluster.to_owned(),
+        exposed_name: server
+            .tool_prefix
+            .map_or_else(|| name.clone(), |prefix| format!("{prefix}{name}")),
+        fields,
+        original_name: name,
+        server_name: server.name.to_owned(),
+    })
+}
+
 // -----------------------------------------------------------------------------
 // DiscoveryCache
 // -----------------------------------------------------------------------------
 
-/// One cached listing.
+/// One cached listing of `T` items.
 #[derive(Debug)]
-struct CacheEntry {
+struct CacheEntry<T> {
     /// When the listing was discovered.
     discovered_at: Instant,
     /// Last time a request read it, for eviction when the cache is full.
@@ -223,24 +378,24 @@ struct CacheEntry {
     retry_at: Option<Instant>,
     /// The last good listing; `None` when no discovery has succeeded or a
     /// backend refused the caller.
-    tools: Option<ServerTools>,
+    tools: Option<Arc<[T]>>,
     /// Reason the last discovery failed; `None` after a success.
     failure: Option<&'static str>,
 }
 
 /// State behind the cache lock.
 #[derive(Debug)]
-struct CacheInner {
+struct CacheInner<T> {
     /// Listings by caller and server index.
-    entries: HashMap<(CatalogCaller, usize), CacheEntry>,
+    entries: HashMap<(CatalogCaller, usize), CacheEntry<T>>,
     /// Last sweep of unusable entries.
     last_sweep: Instant,
 }
 
 /// A cached listing and whether it needs rediscovery.
-pub(crate) struct Cached {
+pub(crate) struct Cached<T = CatalogTool> {
     /// The listing, while it may still be served.
-    pub tools: Option<ServerTools>,
+    pub tools: Option<Arc<[T]>>,
     /// Whether it was discovered less than `max_age` ago, or a recent
     /// failure defers the next attempt.
     pub fresh: bool,
@@ -262,16 +417,16 @@ pub(crate) struct Cached {
 /// recently read listing. The cache is per filter instance, so a reload
 /// starts empty.
 #[derive(Debug)]
-pub(crate) struct DiscoveryCache {
+pub(crate) struct DiscoveryCache<T = CatalogTool> {
     /// Entries and sweep bookkeeping.
-    inner: Mutex<CacheInner>,
+    inner: Mutex<CacheInner<T>>,
     /// Rediscovery age.
     max_age: Duration,
     /// Maximum number of entries.
     max_entries: usize,
 }
 
-impl DiscoveryCache {
+impl<T> DiscoveryCache<T> {
     /// Create an empty cache.
     pub(crate) fn new(max_entries: usize, max_age: Duration) -> Self {
         Self {
@@ -285,7 +440,7 @@ impl DiscoveryCache {
     }
 
     /// The caller's listing for `server`, marking it used.
-    pub(crate) fn get(&self, caller: CatalogCaller, server: usize, now: Instant) -> Option<Cached> {
+    pub(crate) fn get(&self, caller: CatalogCaller, server: usize, now: Instant) -> Option<Cached<T>> {
         let mut inner = self.lock();
         self.sweep(&mut inner, now);
         let entry = inner.entries.get_mut(&(caller, server))?;
@@ -311,7 +466,7 @@ impl DiscoveryCache {
     }
 
     /// Replace the caller's listing for `server`.
-    pub(crate) fn store(&self, caller: CatalogCaller, server: usize, tools: ServerTools, now: Instant) {
+    pub(crate) fn store(&self, caller: CatalogCaller, server: usize, tools: Arc<[T]>, now: Instant) {
         let mut inner = self.lock();
         self.make_room(&mut inner, (caller, server), now);
         inner.entries.insert(
@@ -351,7 +506,7 @@ impl DiscoveryCache {
 
     /// Sweep unusable entries, then free one entry when `key` is new and the
     /// cache is full, dropping the least recently read listing.
-    fn make_room(&self, inner: &mut CacheInner, key: (CatalogCaller, usize), now: Instant) {
+    fn make_room(&self, inner: &mut CacheInner<T>, key: (CatalogCaller, usize), now: Instant) {
         self.sweep(inner, now);
         if inner.entries.contains_key(&key) || inner.entries.len() < self.max_entries {
             return;
@@ -374,7 +529,7 @@ impl DiscoveryCache {
 
     /// Drop entries that can no longer be served and defer no retry, at
     /// most once per `max_age`.
-    fn sweep(&self, inner: &mut CacheInner, now: Instant) {
+    fn sweep(&self, inner: &mut CacheInner<T>, now: Instant) {
         if now.saturating_duration_since(inner.last_sweep) < self.max_age {
             return;
         }
@@ -388,7 +543,7 @@ impl DiscoveryCache {
 
     /// Lock the entries, recovering from a poisoned lock: every mutation
     /// completes before any fallible step.
-    fn lock(&self) -> MutexGuard<'_, CacheInner> {
+    fn lock(&self) -> MutexGuard<'_, CacheInner<T>> {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
@@ -496,6 +651,16 @@ pub(crate) trait McpToolPages: Send + Sync {
         callout: &BackendCallout,
     ) -> Result<McpToolPage<serde_json::Value>, McpBackendError>;
 
+    /// Request the `prompts/list` page at `cursor` (`None` for the first
+    /// page). Each prompt is returned as its JSON object in `tools`.
+    async fn list_prompts_page(
+        &self,
+        target: BackendTarget<'_>,
+        scope: ListingScope<'_>,
+        cursor: Option<String>,
+        callout: &BackendCallout,
+    ) -> Result<McpToolPage<serde_json::Value>, McpBackendError>;
+
     /// The outbound chain the pages are fetched through; `None` for a
     /// transport without one.
     fn chain(&self) -> Option<&FilterPipeline> {
@@ -516,6 +681,20 @@ pub(crate) async fn list_server_tools(
     limits: McpListingLimits,
 ) -> Result<Vec<serde_json::Value>, DiscoveryError> {
     let fetch_page = |cursor| pages.list_tools_page(target, scope, cursor, callout);
+    Box::pin(paginate_tools(limits, fetch_page))
+        .await
+        .map_err(DiscoveryError::from)
+}
+
+/// Fetch a server's complete `prompts/list` listing within `limits`.
+pub(crate) async fn list_server_prompts(
+    pages: &dyn McpToolPages,
+    target: BackendTarget<'_>,
+    scope: ListingScope<'_>,
+    callout: &BackendCallout,
+    limits: McpListingLimits,
+) -> Result<Vec<serde_json::Value>, DiscoveryError> {
+    let fetch_page = |cursor| pages.list_prompts_page(target, scope, cursor, callout);
     Box::pin(paginate_tools(limits, fetch_page))
         .await
         .map_err(DiscoveryError::from)
@@ -676,6 +855,8 @@ fn vet_tool(
 pub(crate) struct Discovery {
     /// Cached listings.
     cache: DiscoveryCache,
+    /// Cached prompt listings, for servers with `discover_prompts`.
+    prompt_cache: DiscoveryCache<CatalogPrompt>,
     /// Bounds on one server's listing.
     limits: McpListingLimits,
     /// Per-server settings in configuration order; `None` without discovery.
@@ -770,6 +951,7 @@ impl Discovery {
     ) -> Self {
         Self {
             cache: DiscoveryCache::new(settings.max_entries, settings.max_age),
+            prompt_cache: DiscoveryCache::new(settings.max_entries, settings.max_age),
             limits: McpListingLimits {
                 max_tools: settings.max_tools,
                 max_bytes: MAX_LISTING_RESPONSE_BYTES,
@@ -956,6 +1138,122 @@ impl Discovery {
         }
     }
 
+    /// Whether any server discovers its prompts.
+    pub(crate) fn lists_prompts(&self) -> bool {
+        self.servers.iter().flatten().any(|settings| settings.prompts)
+    }
+
+    /// The prompts the caller of `run` sees.
+    ///
+    /// Servers with `discover_prompts` whose listing for the caller is
+    /// missing or older than `max_age` are discovered first, all at once.
+    /// With `wanted`, only the server exposing that name is refreshed when
+    /// the cached prompts expose it. A failed rediscovery keeps the previous
+    /// listing for the cache's grace, unless the backend refused the caller.
+    pub(crate) async fn prompts(
+        &self,
+        view: BrokerView<'_>,
+        run: &PromptRun<'_>,
+        wanted: Option<&str>,
+    ) -> PromptCatalog {
+        let mut listings = self.cached_prompts(view, run.caller);
+        if let Some(owner) = wanted.and_then(|name| listings.owner_of(name)) {
+            listings.needed.retain(|index| *index == owner);
+        }
+        let needed = std::mem::take(&mut listings.needed);
+        let results = discover_concurrently(needed, |index| self.discover_prompts(view, run, index)).await;
+        for (index, result) in results {
+            self.record_prompts(view, &mut listings, index, result);
+        }
+        listings.catalog()
+    }
+
+    /// Cache and apply the outcome of discovering the prompts of `index`.
+    fn record_prompts(
+        &self,
+        view: BrokerView<'_>,
+        listings: &mut PromptListings,
+        index: usize,
+        result: Result<Vec<serde_json::Value>, DiscoveryError>,
+    ) {
+        let (caller, now) = (listings.caller, Instant::now());
+        let server = view.servers.get(index).map(|server| server.name.as_str());
+        listings
+            .failures
+            .retain(|earlier| server != Some(earlier.server.as_str()));
+        match result.and_then(|listing| vet_prompts(view, index, listing)) {
+            Ok(prompts) => {
+                self.prompt_cache.store(caller, index, Arc::clone(&prompts), now);
+                listings.set(index, Some(prompts));
+            },
+            Err(error) => {
+                self.prompt_cache.defer(caller, index, &error, now);
+                if error.revokes() {
+                    listings.set(index, None);
+                }
+                let failure = server_failure(view, index, error.reason());
+                warn!(server = %failure.server, reason = failure.reason, "mcp prompt discovery failed");
+                count_failure(&failure.server, failure.reason);
+                listings.failures.push(failure);
+            },
+        }
+    }
+
+    /// The caller's cached prompt listings and the servers needing discovery.
+    fn cached_prompts(&self, view: BrokerView<'_>, caller: CatalogCaller) -> PromptListings {
+        let now = Instant::now();
+        let mut listings = PromptListings {
+            caller,
+            listings: vec![None; self.servers.len()],
+            stale: vec![false; self.servers.len()],
+            failures: Vec::new(),
+            needed: Vec::new(),
+        };
+        let prompt_servers = self
+            .servers
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.as_ref().is_some_and(|s| s.prompts));
+        for (index, _) in prompt_servers {
+            let cached = self.prompt_cache.get(caller, index, now);
+            if let Some(cached) = &cached {
+                listings.set(index, cached.tools.clone());
+                if let Some(stale) = listings.stale.get_mut(index) {
+                    *stale = cached.stale;
+                }
+                listings
+                    .failures
+                    .extend(cached.failure.map(|reason| server_failure(view, index, reason)));
+            }
+            if !cached.is_some_and(|cached| cached.fresh) {
+                listings.needed.push(index);
+            }
+        }
+        listings
+    }
+
+    /// Fetch the `prompts/list` listing of server `index`.
+    async fn discover_prompts(
+        &self,
+        view: BrokerView<'_>,
+        run: &PromptRun<'_>,
+        index: usize,
+    ) -> Result<Vec<serde_json::Value>, DiscoveryError> {
+        let (Some(callout), Some(server), Some(stateless)) =
+            (run.callout, view.servers.get(index), self.stateless.as_ref())
+        else {
+            return Err(DiscoveryError::Backend(McpBackendError::Transport));
+        };
+        let target = BackendTarget {
+            cluster: &server.cluster,
+            path: &server.path,
+        };
+        let scope = ListingScope::Stateless {
+            protocol_version: run.version,
+        };
+        list_server_prompts(&*stateless.pages, target, scope, callout, self.limits).await
+    }
+
     /// Vet a server's listing into its caller-visible tools.
     fn vet_listing(
         &self,
@@ -1061,6 +1359,94 @@ impl CallerListings {
     }
 }
 
+/// Request-scoped facts a prompt discovery runs with.
+pub(crate) struct PromptRun<'a> {
+    /// Whose listings these are.
+    pub caller: CatalogCaller,
+    /// Callout carrying the caller's forwarded headers and the deadline;
+    /// `None` when no transport is available.
+    pub callout: Option<&'a BackendCallout>,
+    /// Protocol version the request declares.
+    pub version: &'a str,
+}
+
+/// A caller's prompt listings during one request, in configuration order.
+struct PromptListings {
+    /// Whose listings these are.
+    caller: CatalogCaller,
+    /// Each server's listing, while it may be served.
+    listings: Vec<Option<ServerPrompts>>,
+    /// Whether each server's listing is older than `max_age`.
+    stale: Vec<bool>,
+    /// Servers whose latest discovery failed.
+    failures: Vec<ServerFailure>,
+    /// Servers to discover.
+    needed: Vec<usize>,
+}
+
+impl PromptListings {
+    /// Replace the listing of `server`; a new listing is fresh.
+    fn set(&mut self, server: usize, listing: Option<ServerPrompts>) {
+        if let (Some(slot), Some(stale)) = (self.listings.get_mut(server), self.stale.get_mut(server)) {
+            *slot = listing;
+            *stale = false;
+        }
+    }
+
+    /// The first server whose listing exposes `name`.
+    fn owner_of(&self, name: &str) -> Option<usize> {
+        self.listings
+            .iter()
+            .position(|listing| listing.iter().flat_map(|l| l.iter()).any(|p| p.exposed_name == name))
+    }
+
+    /// The catalog from these listings.
+    fn catalog(self) -> PromptCatalog {
+        let stale = self
+            .listings
+            .iter()
+            .zip(&self.stale)
+            .any(|(listing, stale)| listing.is_some() && *stale);
+        let listings: Vec<ServerPrompts> = self.listings.into_iter().flatten().collect();
+        PromptCatalog {
+            servers: without_collisions(&listings, "prompt"),
+            stale,
+            failures: self.failures,
+        }
+    }
+}
+
+/// Vet the prompt listing of server `index` into its caller-visible prompts.
+fn vet_prompts(
+    view: BrokerView<'_>,
+    index: usize,
+    listing: Vec<serde_json::Value>,
+) -> Result<ServerPrompts, DiscoveryError> {
+    let server = view
+        .servers
+        .get(index)
+        .ok_or(DiscoveryError::Backend(McpBackendError::Transport))?;
+    let listed = ListedServer {
+        index,
+        name: &server.name,
+        cluster: &server.cluster,
+        path: &server.path,
+        tool_prefix: server.tool_prefix.as_deref(),
+    };
+    build_server_prompts(listed, listing)
+}
+
+/// A failure of server `index` for a discovery response.
+fn server_failure(view: BrokerView<'_>, index: usize, reason: &'static str) -> ServerFailure {
+    ServerFailure {
+        server: view
+            .servers
+            .get(index)
+            .map_or_else(String::new, |server| server.name.clone()),
+        reason,
+    }
+}
+
 /// Log and count a failed discovery of server `index`.
 fn record_server_failure(view: BrokerView<'_>, index: usize, error: &DiscoveryError) {
     let name = view.servers.get(index).map_or("", |server| server.name.as_str());
@@ -1147,6 +1533,7 @@ mod tests {
         ServerDiscovery {
             invalid_tool_policy: InvalidToolPolicy::FilterOut,
             overrides: HashMap::new(),
+            prompts: false,
         }
     }
 
@@ -1414,7 +1801,7 @@ mod tests {
             .unwrap();
         assert!(past.tools.is_none(), "a deferred retry does not extend the grace");
 
-        let short = DiscoveryCache::new(8, Duration::from_secs(5));
+        let short: DiscoveryCache = DiscoveryCache::new(8, Duration::from_secs(5));
         short.defer(
             caller("Bearer a"),
             0,
@@ -1510,6 +1897,16 @@ mod tests {
             assert!(matches!(scope, ListingScope::Stateless { protocol_version: "v" }));
             self.cursors.lock().unwrap().push(cursor);
             self.pages.lock().unwrap().remove(0)
+        }
+
+        async fn list_prompts_page(
+            &self,
+            target: BackendTarget<'_>,
+            scope: ListingScope<'_>,
+            cursor: Option<String>,
+            callout: &BackendCallout,
+        ) -> Result<McpToolPage<serde_json::Value>, McpBackendError> {
+            self.list_tools_page(target, scope, cursor, callout).await
         }
     }
 

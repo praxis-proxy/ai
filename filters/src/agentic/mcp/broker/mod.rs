@@ -84,8 +84,8 @@ use self::{
     },
     config::{CacheScope, CatalogTool, McpBrokerConfig, McpServerConfig, ValidatedBackendSessions, build_config},
     discovery::{
-        BrokerView, CallerCatalog, CalloutSettings, Discovery, DiscoveryError, DiscoveryRun, McpToolPages, RunScope,
-        ServerFailure, ServerTools,
+        BrokerView, CallerCatalog, CalloutSettings, CatalogCaller, Discovery, DiscoveryError, DiscoveryRun,
+        McpToolPages, PromptCatalog, RunScope, ServerFailure, ServerTools,
     },
     gateway::GatewaySessions,
     sessions::{
@@ -547,7 +547,7 @@ impl McpBrokerFilter {
             return invalid_request_action(envelope);
         }
 
-        if method_str == "tools/call"
+        if matches!(method_str, "tools/call" | "prompts/get")
             && let Err(detail) = extract_tool_name(value)
         {
             return invalid_params_action(envelope, detail);
@@ -561,6 +561,10 @@ impl McpBrokerFilter {
             "server/discover" => self.handle_server_discover(envelope),
             "tools/list" => self.handle_stateless_tools_list(ctx, envelope).await,
             "tools/call" => self.handle_stateless_tools_call(ctx, value, envelope, body).await,
+            "prompts/list" if self.lists_prompts() => self.handle_stateless_prompts_list(ctx, envelope).await,
+            "prompts/get" if self.lists_prompts() => {
+                self.handle_stateless_prompts_get(ctx, value, envelope, body).await
+            },
             "initialize" => json_rpc_error_action_with_status(
                 envelope,
                 404,
@@ -1049,9 +1053,7 @@ impl McpBrokerFilter {
             "id": id_value(envelope),
             "result": {
                 "cacheScope": self.cache_scope.as_str(),
-                "capabilities": {
-                    "tools": { "listChanged": false },
-                },
+                "capabilities": self.capabilities(),
                 "resultType": "complete",
                 "serverInfo": {
                     "name": SERVER_NAME,
@@ -1084,19 +1086,7 @@ impl McpBrokerFilter {
             Err(action) => return action,
         };
 
-        ctx.cluster = Some(Arc::from(tool.cluster.as_str()));
-        ctx.rewritten_path = Some(tool.backend_path.clone());
-
-        let mut mutated = value.clone();
-        if let Some(p) = mutated.get_mut("params").and_then(|p| p.as_object_mut()) {
-            p.insert("name".to_owned(), serde_json::Value::String(tool.original_name.clone()));
-        }
-        *body = Some(Bytes::from(mutated.to_string()));
-
-        ctx.request_headers_to_set.push((
-            http::header::HeaderName::from_static("mcp-name"),
-            encode_mcp_name(&tool.original_name),
-        ));
+        route_named_request(ctx, value, body, &tool.cluster, &tool.backend_path, &tool.original_name);
 
         trace!(
             exposed = tool.exposed_name,
@@ -1144,6 +1134,147 @@ impl McpBrokerFilter {
                 .with_body(Bytes::from(response.to_string())),
         )
     }
+
+    // -------------------------------------------------------------------------
+    // Stateless Prompts
+    // -------------------------------------------------------------------------
+
+    /// Whether any server discovers its prompts.
+    fn lists_prompts(&self) -> bool {
+        self.discovery.as_ref().is_some_and(Discovery::lists_prompts)
+    }
+
+    /// Capabilities advertised by `server/discover`.
+    fn capabilities(&self) -> serde_json::Value {
+        let unchanging = serde_json::json!({ "listChanged": false });
+        if self.lists_prompts() {
+            serde_json::json!({ "tools": unchanging, "prompts": unchanging })
+        } else {
+            serde_json::json!({ "tools": unchanging })
+        }
+    }
+
+    /// The prompts the caller sees, refreshing only the owner of `wanted`
+    /// when the cached prompts expose it.
+    async fn caller_prompts(&self, ctx: &HttpFilterContext<'_>, wanted: Option<&str>) -> PromptCatalog {
+        let Some((discovery, settings)) = self
+            .discovery
+            .as_ref()
+            .and_then(|discovery| Some((discovery, discovery.stateless_transport()?)))
+        else {
+            return PromptCatalog::default();
+        };
+        let view = BrokerView {
+            servers: &self.servers,
+            static_tools: &self.static_tools,
+        };
+        // Stateless dispatch has validated the header.
+        let version = header_str(&ctx.request.headers, "mcp-protocol-version").unwrap_or(&self.default_version);
+        let callout = request_callout(ctx, settings.fallback_client, settings.forward_headers, settings.budget);
+        let caller = callout.as_ref().map_or_else(
+            || CatalogCaller::from_forwarded(&copy_forwarded_headers(settings.forward_headers, &ctx.request.headers)),
+            |callout| CatalogCaller::from_forwarded(&callout.forwarded_headers),
+        );
+        let run = discovery::PromptRun {
+            caller,
+            callout: callout.as_ref(),
+            version,
+        };
+        Box::pin(discovery.prompts(view, &run, wanted)).await
+    }
+
+    /// `prompts/list` response for the stateless profile with cache metadata.
+    async fn handle_stateless_prompts_list(
+        &self,
+        ctx: &HttpFilterContext<'_>,
+        envelope: &JsonRpcEnvelope,
+    ) -> FilterAction {
+        let catalog = self.caller_prompts(ctx, None).await;
+        if catalog.is_outage() {
+            return discovery_outage_action(envelope, 502, &catalog.failures);
+        }
+        let prompts: Vec<serde_json::Value> = catalog.prompts().map(discovery::CatalogPrompt::to_json).collect();
+        let mut result = serde_json::Map::from_iter([
+            ("prompts".to_owned(), serde_json::Value::Array(prompts)),
+            ("cacheScope".to_owned(), serde_json::json!(self.cache_scope.as_str())),
+            ("resultType".to_owned(), serde_json::json!("complete")),
+            // A catalog served from an aged listing must not be reused.
+            (
+                "ttlMs".to_owned(),
+                serde_json::json!(if catalog.stale { 0 } else { self.cache_ttl_ms }),
+            ),
+        ]);
+        if !catalog.failures.is_empty() {
+            result.insert(
+                "_meta".to_owned(),
+                serde_json::json!({ DISCOVERY_FAILURES_META_KEY: catalog.failures }),
+            );
+        }
+        let response = serde_json::json!({ "jsonrpc": "2.0", "id": id_value(envelope), "result": result });
+        FilterAction::Reject(
+            Rejection::status(200)
+                .with_header("content-type", "application/json")
+                .with_body(Bytes::from(response.to_string())),
+        )
+    }
+
+    /// Route a stateless `prompts/get` to the server that lists the prompt,
+    /// under its backend name.
+    async fn handle_stateless_prompts_get(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        value: &serde_json::Value,
+        envelope: &JsonRpcEnvelope,
+        body: &mut Option<Bytes>,
+    ) -> FilterAction {
+        let name = match extract_tool_name(value) {
+            Ok(name) => name,
+            Err(detail) => return invalid_params_action(envelope, detail),
+        };
+        let catalog = self.caller_prompts(ctx, Some(name)).await;
+        let Some(prompt) = catalog.find(name) else {
+            return invalid_params_action(envelope, "unknown prompt");
+        };
+        route_named_request(
+            ctx,
+            value,
+            body,
+            &prompt.cluster,
+            &prompt.backend_path,
+            &prompt.original_name,
+        );
+        trace!(server = prompt.server_name, "routing stateless prompts/get");
+        FilterAction::Release
+    }
+}
+
+/// Route a stateless request naming `original` on its backend: select the
+/// server's cluster and path, rewrite `params.name`, and set `Mcp-Name`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the request and body, plus the backend's cluster, path, and name"
+)]
+fn route_named_request(
+    ctx: &mut HttpFilterContext<'_>,
+    value: &serde_json::Value,
+    body: &mut Option<Bytes>,
+    cluster: &str,
+    backend_path: &str,
+    original: &str,
+) {
+    ctx.cluster = Some(Arc::from(cluster));
+    ctx.rewritten_path = Some(backend_path.to_owned());
+
+    let mut mutated = value.clone();
+    if let Some(p) = mutated.get_mut("params").and_then(|p| p.as_object_mut()) {
+        p.insert("name".to_owned(), serde_json::Value::String(original.to_owned()));
+    }
+    *body = Some(Bytes::from(mutated.to_string()));
+
+    ctx.request_headers_to_set.push((
+        http::header::HeaderName::from_static("mcp-name"),
+        encode_mcp_name(original),
+    ));
 }
 
 #[async_trait]

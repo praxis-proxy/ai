@@ -1895,9 +1895,7 @@ async fn listing_errors_keep_their_class() {
     .await;
     assert_eq!(
         list_via(&url, McpListingScope::Session(&session), None).await,
-        Err(McpSessionError::Malformed(
-            "tools/list reply is not a tools/list result"
-        )),
+        Err(McpSessionError::Malformed("listing reply is not a result of its kind")),
         "a tool without an input schema is not an MCP tool"
     );
 
@@ -1907,7 +1905,7 @@ async fn listing_errors_keep_their_class() {
     .await;
     assert_eq!(
         list_via(&url, McpListingScope::Session(&session), None).await,
-        Err(McpSessionError::Malformed("tools/list reply id does not match"))
+        Err(McpSessionError::Malformed("listing reply id does not match"))
     );
 }
 

@@ -161,7 +161,11 @@ pub(super) struct McpServerConfig {
     /// `tools`.
     #[serde(default)]
     pub discover: bool,
-    /// Tool prefix for this server.
+    /// Also discover this server's prompts from its `prompts/list`, exposed
+    /// under `tool_prefix`. Requires `discover` and the stateless profile.
+    #[serde(default)]
+    pub discover_prompts: bool,
+    /// Prefix for this server's exposed tool and prompt names.
     pub tool_prefix: Option<String>,
     /// Changes to tools the server lists. Requires `discover`.
     #[serde(default)]
@@ -240,6 +244,8 @@ pub(crate) struct ServerDiscovery {
     pub invalid_tool_policy: InvalidToolPolicy,
     /// Overrides by backend tool name.
     pub overrides: HashMap<String, ToolOverride>,
+    /// Whether the server's prompts are discovered too.
+    pub prompts: bool,
 }
 
 /// Override applied to the listed tool of the same name.
@@ -642,6 +648,7 @@ fn validate_discovery(
     cfg: &McpBrokerConfig,
 ) -> Result<Option<ValidatedDiscovery>, FilterError> {
     validate_server_discovery_fields(&cfg.servers)?;
+    validate_discover_prompts(profile, &cfg.servers)?;
     let any_discovers = cfg.servers.iter().any(|server| server.discover);
     if !any_discovers {
         if cfg.discovery.is_some() {
@@ -678,6 +685,7 @@ fn validate_discovery(
         .map(|server| {
             server.discover.then(|| ServerDiscovery {
                 invalid_tool_policy: cfg.invalid_tool_policy,
+                prompts: server.discover_prompts,
                 overrides: server
                     .tool_overrides
                     .iter()
@@ -731,6 +739,24 @@ fn validate_server_discovery_fields(servers: &[McpServerConfig]) -> Result<(), F
                 )
                 .into());
             }
+        }
+    }
+    Ok(())
+}
+
+/// Prompt discovery rides on a server's stateless tool discovery: it needs
+/// `discover` for the transport and the stateless profile for its routing.
+fn validate_discover_prompts(profile: ProtocolProfile, servers: &[McpServerConfig]) -> Result<(), FilterError> {
+    for server in servers.iter().filter(|server| server.discover_prompts) {
+        if !server.discover {
+            return Err(format!("mcp: server '{}' discover_prompts requires discover: true", server.name).into());
+        }
+        if profile != ProtocolProfile::Stateless {
+            return Err(format!(
+                "mcp: server '{}' discover_prompts requires protocol_profile 'stateless'",
+                server.name
+            )
+            .into());
         }
     }
     Ok(())
@@ -1244,6 +1270,7 @@ schema:
             cluster: "c".into(),
             path: "/backend".into(),
             discover: false,
+            discover_prompts: false,
             tool_prefix: None,
             tool_overrides: vec![],
             tools: vec![],
@@ -1272,6 +1299,7 @@ schema:
             cluster: "c".into(),
             path: "/mcp".into(),
             discover: false,
+            discover_prompts: false,
             tool_prefix: Some("ns_".into()),
             tool_overrides: vec![],
             tools: vec![],
@@ -1354,6 +1382,7 @@ schema:
                 cluster: "c".into(),
                 path: "/mcp".into(),
                 discover: false,
+                discover_prompts: false,
                 tool_prefix: None,
                 tool_overrides: vec![],
                 tools: vec![],
@@ -1363,6 +1392,7 @@ schema:
                 cluster: "c".into(),
                 path: "/mcp".into(),
                 discover: false,
+                discover_prompts: false,
                 tool_prefix: None,
                 tool_overrides: vec![],
                 tools: vec![],
@@ -1379,6 +1409,7 @@ schema:
                 cluster: "c".into(),
                 path: "/mcp".into(),
                 discover: false,
+                discover_prompts: false,
                 tool_prefix: None,
                 tool_overrides: vec![],
                 tools: vec![],
@@ -1388,6 +1419,7 @@ schema:
                 cluster: "c2".into(),
                 path: "/mcp".into(),
                 discover: false,
+                discover_prompts: false,
                 tool_prefix: None,
                 tool_overrides: vec![],
                 tools: vec![],
@@ -1404,6 +1436,7 @@ schema:
             cluster: "c".into(),
             path: "/mcp".into(),
             discover: false,
+            discover_prompts: false,
             tool_prefix: None,
             tool_overrides: vec![],
             tools: vec![],
@@ -1424,6 +1457,7 @@ schema:
             cluster: String::new(),
             path: "/mcp".into(),
             discover: false,
+            discover_prompts: false,
             tool_prefix: None,
             tool_overrides: vec![],
             tools: vec![],
@@ -1439,6 +1473,7 @@ schema:
             cluster: "c".into(),
             path: "/mcp".into(),
             discover: false,
+            discover_prompts: false,
             tool_prefix: None,
             tool_overrides: vec![],
             tools: vec![ToolConfig {
@@ -1459,6 +1494,7 @@ schema:
             cluster: "c".into(),
             path: "/mcp".into(),
             discover: false,
+            discover_prompts: false,
             tool_prefix: None,
             tool_overrides: vec![],
             tools: vec![
