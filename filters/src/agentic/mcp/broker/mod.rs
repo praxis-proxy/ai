@@ -261,10 +261,8 @@ struct ForwardedCall {
 /// backend sessions expire.
 ///
 /// A server with `discover: true` contributes the tools its own `tools/list`
-/// returns instead of `tools:`. An empty outbound filter chain lets discovery
-/// share results and cache listings per caller. With outbound filters each
-/// request runs discovery through its own chain. In the current profile the
-/// listing runs inside the caller's backend session (which needs
+/// returns instead of `tools:`, cached per caller. In the current profile
+/// the listing runs inside the caller's backend session (which needs
 /// `backend_sessions`); the stateless profile forwards no client header. A
 /// `tool_overrides` entry replaces a listed tool's description or hides it
 /// (`hidden: true`), and never adds a tool. A listing older than
@@ -685,10 +683,9 @@ impl McpBrokerFilter {
     /// For each missing or aged listing, the request joins or starts a
     /// discovery and waits until its own deadline. In the current profile
     /// discovery runs in the starting request's backend session. With
-    /// `wanted` and reusable discovery, if the catalog exposes the name,
-    /// the request waits only for discovery of the server that owns it.
-    /// A failure keeps the previous listing for a short grace, unless the
-    /// backend refused the caller.
+    /// `wanted`, if the cached catalog exposes the name, the request waits
+    /// only for discovery of the server that owns it. A failure keeps the
+    /// previous listing for a short grace, unless the backend refused the caller.
     ///
     /// # Errors
     ///
@@ -723,16 +720,14 @@ impl McpBrokerFilter {
         };
         let scope = self.discovery_scope(ctx, envelope)?;
         let callout = request_callout(ctx, settings.fallback_client, settings.forward_headers, settings.budget);
-        let caller = self.reuses_discovery().then(|| match callout.as_ref() {
+        let caller = match callout.as_ref() {
             Some(callout) => CatalogCaller::from_forwarded(&callout.forwarded_headers),
             None => {
                 CatalogCaller::from_forwarded(&copy_forwarded_headers(settings.forward_headers, &ctx.request.headers))
             },
-        });
+        };
         let mut listings = discovery.cached(caller);
-        if caller.is_some()
-            && let Some(owner) = wanted.and_then(|name| listings.owner_of(view, name))
-        {
+        if let Some(owner) = wanted.and_then(|name| listings.owner_of(view, name)) {
             listings.only(owner);
         }
         if listings.needed.is_empty() {
@@ -748,12 +743,6 @@ impl McpBrokerFilter {
         };
         Box::pin(discovery.discover(view, scope, callout, &mut listings)).await;
         Ok(discovery.catalog(view, &listings, wanted.is_none()))
-    }
-
-    /// An outbound filter can make a request-specific decision, so each
-    /// request must run that chain before using its discovery result.
-    fn reuses_discovery(&self) -> bool {
-        self.backend_chains().all(FilterPipeline::is_empty)
     }
 
     /// Where this request's discoveries run, or the action rejecting it.
@@ -1155,11 +1144,7 @@ impl McpBrokerFilter {
         let mut result = tools_list_result(&catalog);
         result.insert("cacheScope".to_owned(), serde_json::json!(self.cache_scope.as_str()));
         result.insert("resultType".to_owned(), serde_json::json!("complete"));
-        let ttl_ms = if self.reuses_discovery() && catalog.is_cacheable() {
-            self.cache_ttl_ms
-        } else {
-            0
-        };
+        let ttl_ms = if catalog.is_cacheable() { self.cache_ttl_ms } else { 0 };
         result.insert("ttlMs".to_owned(), serde_json::json!(ttl_ms));
         let response = serde_json::Value::Object(serde_json::Map::from_iter([
             ("jsonrpc".to_owned(), serde_json::json!("2.0")),

@@ -16,7 +16,7 @@ use futures::FutureExt as _;
 use http::HeaderValue;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use praxis_ai_apis::mcp_session::McpToolPage;
-use praxis_filter::{FilterAction, FilterPipeline, FilterRegistry, HttpFilter as _};
+use praxis_filter::{FilterAction, HttpFilter as _};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 
@@ -52,7 +52,6 @@ struct PageRequest {
     cursor: Option<String>,
     /// Backend session id, or `stateless:<version>`.
     scope: String,
-    deadline: Instant,
 }
 
 /// A backend session the broker tried to terminate.
@@ -77,7 +76,6 @@ struct ScriptedBackend {
     initialized_error: Option<McpBackendError>,
     cleanup_gate: Option<(Notify, Notify)>,
     cleanup_requests: Mutex<Vec<CleanupRequest>>,
-    outbound_chain: Option<FilterPipeline>,
 }
 
 impl ScriptedBackend {
@@ -218,10 +216,6 @@ impl McpBackendClient for ScriptedBackend {
 
 #[async_trait]
 impl McpToolPages for ScriptedBackend {
-    fn chain(&self) -> Option<&FilterPipeline> {
-        self.outbound_chain.as_ref()
-    }
-
     async fn list_tools_page(
         &self,
         target: BackendTarget<'_>,
@@ -239,7 +233,6 @@ impl McpToolPages for ScriptedBackend {
             authorization: authorization(callout),
             cursor: cursor.clone(),
             scope,
-            deadline: callout.deadline,
         });
         self.page_requested.notify_one();
         if let Some(gate) = &self.page_gate {
@@ -424,16 +417,9 @@ fn list_names(action: &FilterAction) -> Vec<String> {
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
-async fn concurrent_requests_share_discovery_only_without_outbound_filters() {
-    for (stateless, outbound) in [(false, false), (true, false), (false, true), (true, true)] {
-        let backend = Arc::new(ScriptedBackend {
-            outbound_chain: outbound.then(|| {
-                let mut config: Vec<praxis_core::config::FilterEntry> =
-                    serde_yaml::from_str("- filter: trace_context").unwrap();
-                FilterPipeline::build(&mut config, &FilterRegistry::with_builtins()).unwrap()
-            }),
-            ..ScriptedBackend::gated()
-        });
+async fn concurrent_requests_share_one_discovery() {
+    for stateless in [false, true] {
+        let backend = Arc::new(ScriptedBackend::gated());
         backend.serve("weather-mcp", &["radar"]);
         let (filter, req, body) = if stateless {
             (
@@ -459,64 +445,7 @@ async fn concurrent_requests_share_discovery_only_without_outbound_filters() {
         for (action, ..) in requests.await {
             assert_eq!(list_names(&action), expected);
         }
-        let (action, ..) = send(&filter, &req, &body).await;
-        assert_eq!(list_names(&action), expected);
-        assert_eq!(backend.page_requests("weather-mcp").len(), if outbound { 6 } else { 1 });
-    }
-}
-
-#[tokio::test]
-async fn calls_use_the_listed_tool_when_discovery_has_outbound_filters() {
-    const SERVERS: &str = "
-servers:
-  - name: weather
-    cluster: weather-mcp
-    discover: true
-  - name: fallback
-    cluster: fallback-mcp
-    tools:
-      - name: forecast
-        description: static forecast
-";
-
-    for stateless in [true, false] {
-        let mut config: Vec<praxis_core::config::FilterEntry> =
-            serde_yaml::from_str("- filter: trace_context").unwrap();
-        let backend = Arc::new(ScriptedBackend {
-            outbound_chain: Some(FilterPipeline::build(&mut config, &FilterRegistry::with_builtins()).unwrap()),
-            ..ScriptedBackend::default()
-        });
-        backend.serve("weather-mcp", &["forecast"]);
-        let (filter, mut req, list_body) = if stateless {
-            (
-                stateless_broker(&backend, &format!("protocol_profile: stateless\n{SERVERS}")),
-                stateless_request("tools/list", None),
-                stateless_body("tools/list", ""),
-            )
-        } else {
-            let filter = current_broker(&backend, &format!("backend_sessions: {{}}\n{SERVERS}"));
-            let gateway = issue(&filter).await;
-            (filter, request(Some(&gateway), "Bearer alice"), TOOLS_LIST.to_owned())
-        };
-
-        let (action, ..) = send(&filter, &req, &list_body).await;
-        let (status, body) = json_of(&action);
-        assert_eq!(status, 200, "{body}");
-        assert_eq!(
-            body["result"]["tools"],
-            json!([{"name": "forecast", "description": "forecast from weather-mcp", "inputSchema": {"type": "object"}}])
-        );
-
-        let call_body = if stateless {
-            req = stateless_request("tools/call", Some("forecast"));
-            stateless_body("tools/call", r#""name":"forecast","arguments":{},"#)
-        } else {
-            call("forecast")
-        };
-        let (action, _, cluster, _) = send(&filter, &req, &call_body).await;
-        assert!(matches!(action, FilterAction::Release));
-        assert_eq!(cluster.as_deref(), Some("weather-mcp"));
-        assert_eq!(backend.page_requests("weather-mcp").len(), 2);
+        assert_eq!(backend.page_requests("weather-mcp").len(), 1);
     }
 }
 
@@ -723,7 +652,7 @@ async fn a_discovery_finishes_after_every_waiter_leaves() {
     backend.release_pages();
 
     let discovery = filter.discovery.as_ref().unwrap();
-    let caller = Some(CatalogCaller::from_forwarded(&http::HeaderMap::new()));
+    let caller = CatalogCaller::from_forwarded(&http::HeaderMap::new());
     tokio::time::timeout(Duration::from_secs(1), async {
         while !discovery.cached(caller).needed.is_empty() {
             tokio::task::yield_now().await;
@@ -758,7 +687,7 @@ async fn a_waiter_stops_at_its_own_deadline() {
         servers: &filter.servers,
         static_tools: &filter.static_tools,
     };
-    let caller = Some(CatalogCaller::from_forwarded(&callout.forwarded_headers));
+    let caller = CatalogCaller::from_forwarded(&callout.forwarded_headers);
     let mut listings = discovery.cached(caller);
     discovery
         .discover(
@@ -783,41 +712,6 @@ async fn a_waiter_stops_at_its_own_deadline() {
     let (action, ..) = send(&filter, &req, &body).await;
     assert_eq!(list_names(&action), ["weather_radar"]);
     assert_eq!(backend.page_requests("weather-mcp").len(), 1);
-}
-
-#[tokio::test]
-async fn request_specific_discovery_keeps_the_callout_deadline() {
-    let backend = Arc::new(ScriptedBackend::default());
-    backend.serve("weather-mcp", &["radar"]);
-    let filter = stateless_broker(&backend, STATELESS_YAML);
-    let req = stateless_request("tools/list", None);
-    let ctx = crate::test_utils::make_filter_context(&req);
-    let discovery = filter.discovery.as_ref().unwrap();
-    let settings = discovery.stateless_transport().unwrap();
-    let callout = request_callout(
-        &ctx,
-        settings.fallback_client,
-        settings.forward_headers,
-        Duration::from_secs(1),
-    )
-    .unwrap();
-    let deadline = callout.deadline;
-    let mut listings = discovery.cached(None);
-    discovery
-        .discover(
-            BrokerView {
-                servers: &filter.servers,
-                static_tools: &filter.static_tools,
-            },
-            RunScope::Stateless { version: "2026-07-28" },
-            callout,
-            &mut listings,
-        )
-        .await;
-
-    let pages = backend.page_requests("weather-mcp");
-    assert_eq!(pages.len(), 1);
-    assert_eq!(pages[0].deadline, deadline);
 }
 
 #[tokio::test]

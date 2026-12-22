@@ -119,20 +119,18 @@ different callers, so the catalog is per caller:
   `Mcp-Method` header and `params._meta` the profile requires. It forwards no
   client header: the server sees what its cluster and
   `discovery.outbound_filters` add. The result is `cacheScope: private`.
-- With an empty outbound filter chain, a listing is cached per caller and
-  server, keyed on the fingerprint of the forwarded headers. A refreshed
-  token is a new caller until #2191 binds callers to a verified identity.
-  With outbound filters configured, both `tools/list` and `tools/call`
-  discover through that chain using the current request's context. In the
-  stateless profile the list response includes `ttlMs: 0`.
+- A listing is cached per caller and server, keyed on the fingerprint of the
+  forwarded headers, so a refreshed token is a new caller until #2191 binds
+  callers to a verified identity.
 - The broker follows `nextCursor` for at most 100 pages,
   `discovery.max_tools` tools, and 4 MiB of tool definitions. A server `ping`
   on a listing's response stream is answered as during the handshake.
 - Servers that need a listing are discovered at once, and the request waits at
   most `discovery.timeout_ms` for all of them.
-- When cached tools identify the server that owns a `tools/call` name, the
-  call waits only for that server's discovery. A name that left the listing
-  gets `unknown tool`.
+- A `tools/call` waits only on the server that owns the name: it rediscovers
+  that server when its listing is missing or older than
+  `discovery.max_age_ms`, so a call never routes on an aged listing. A name
+  that left the listing gets `unknown tool`.
 
 Each listed tool needs a name and an object `inputSchema`; an invalid tool is
 left out, or fails the server's listing under
@@ -165,18 +163,17 @@ the byte limit, the broker serves it to the waiting requests and removes any
 previous entry for that caller and server. Reloading starts with an empty
 cache.
 
-When listings can be cached, concurrent requests from the same caller share
-one background discovery per server. The broker admits at most 128 discovery
-jobs at a time, or one per discovering server if the configuration has more
-than 128. At capacity, a request can still join a running job. A new discovery
-reports `discovery_capacity` and can be retried on the next request. The broker
-logs and counts each rejected admission with that reason.
+Concurrent requests from the same caller share one background discovery per
+server. The broker admits at most 128 discovery jobs at a time, or one per
+discovering server if the configuration has more than 128. At capacity, a
+request can still join a running job. A new discovery reports
+`discovery_capacity` and can be retried on the next request. The broker logs
+and counts each rejected admission with that reason.
 If capacity prevents a `tools/call` from resolving a name, the broker returns
 JSON-RPC `-32603` with `error.data.reason: discovery_capacity`. The current
 profile uses HTTP `200` and the stateless profile uses HTTP `503`.
 
-Each request stops waiting at its own deadline. Discovery through outbound
-filters uses that deadline for backend exchanges. Shared discovery can run for
+Each request stops waiting at its own deadline. Discovery can run for
 `discovery.timeout_ms` even after its waiters leave. When a discovery handshake
 fails, the broker reports the failure while it terminates the abandoned backend
 session in the background. The job keeps its discovery slot until termination

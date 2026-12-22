@@ -4,8 +4,8 @@
 //! Per-caller tool discovery for the `mcp` broker.
 //!
 //! A server with `discover: true` contributes the tools its own `tools/list`
-//! returns. Listings are cached per `(caller, server)` when discovery has no
-//! outbound filters. An outbound chain runs for each request's discovery.
+//! returns, cached per `(caller, server)`. Servers can show different tools
+//! to different callers, so every caller has its own catalog.
 //!
 //! Each listed tool is checked before any client sees it: it needs a name and
 //! an object input schema. Which tools a caller may see and call is a policy
@@ -17,9 +17,8 @@
 //!
 //! A listing older than `max_age` is rediscovered before it is used again,
 //! by `tools/list` and by a `tools/call` naming one of its tools. Concurrent
-//! requests that can reuse a listing share a background discovery.
-//! Each request waits only until its own deadline, and a request-specific job
-//! uses that deadline too. A transient failure keeps
+//! requests for the same caller and server share a background discovery.
+//! Each request waits only until its own deadline. A transient failure keeps
 //! serving the caller's previous listing for at most [`STALE_GRACE`] more;
 //! a backend `401` or `403` drops it at once. Each failed discovery is logged
 //! and counted once. The cache bounds both entry count and serialized bytes
@@ -384,7 +383,7 @@ pub(crate) struct DiscoveryCache {
     /// Per-instance cache time for tests; backend deadlines keep their real clock.
     #[cfg(test)]
     cache_clock: Mutex<Option<Instant>>,
-    /// Admission for jobs with and without a cache key.
+    /// Admission for discovery jobs.
     admission: Arc<Semaphore>,
     /// Rediscovery age.
     max_age: Duration,
@@ -458,31 +457,27 @@ impl DiscoveryCache {
         clippy::too_many_lines,
         reason = "the cache decision and job registration share one lock"
     )]
-    fn join_or_start(self: &Arc<Self>, key: Option<CacheKey>, job: impl FnOnce() -> DiscoveryJob) -> DiscoveryLookup {
+    fn join_or_start(self: &Arc<Self>, key: CacheKey, job: impl FnOnce() -> DiscoveryJob) -> DiscoveryLookup {
         let mut inner = self.lock();
-        if let Some(key) = key {
-            if let Some(job) = inner.in_flight.get(&key) {
-                return DiscoveryLookup::InFlight(job.outcome.clone());
-            }
-            // A job may have finished since the request read the cache.
-            if let Some(cached) = self.read(&mut inner, key, self.cache_time()).filter(|cached| cached.fresh) {
-                return DiscoveryLookup::Cached(cached);
-            }
+        if let Some(job) = inner.in_flight.get(&key) {
+            return DiscoveryLookup::InFlight(job.outcome.clone());
+        }
+        // Another discovery may have finished since the request read the cache.
+        if let Some(cached) = self.read(&mut inner, key, self.cache_time()).filter(|cached| cached.fresh) {
+            return DiscoveryLookup::Cached(cached);
         }
         let Ok(permit) = Arc::clone(&self.admission).try_acquire_owned() else {
             return DiscoveryLookup::AtCapacity;
         };
 
-        let registered = key.map(|key| (key, inner.begin()));
+        let generation = inner.begin();
         let job = job();
         let cache = Arc::clone(self);
         let task = tokio::spawn(
             async move {
                 let mut abandoned = None;
                 let result = job.run(&mut abandoned).await;
-                if let Some((key, generation)) = registered {
-                    cache.finish(key, generation, result.as_ref().map(Arc::clone), cache.cache_time());
-                }
+                cache.finish(key, generation, result.as_ref().map(Arc::clone), cache.cache_time());
                 if let Err(error) = &result {
                     record_server_failure(&job.servers, job.index, error);
                 }
@@ -508,12 +503,11 @@ impl DiscoveryCache {
         let cache = Arc::downgrade(self);
         let outcome = async move {
             task.await.unwrap_or_else(|error| {
-                if let Some((key, generation)) = registered
-                    && let Some(cache) = cache.upgrade()
-                {
+                if let Some(cache) = cache.upgrade() {
                     cache.lock().remove_in_flight(key, generation);
                 }
                 debug!(
+                    server_index = key.1,
                     cancelled = error.is_cancelled(),
                     "mcp discovery task ended without an outcome"
                 );
@@ -522,15 +516,13 @@ impl DiscoveryCache {
         }
         .boxed()
         .shared();
-        if let Some((key, generation)) = registered {
-            inner.in_flight.insert(
-                key,
-                InFlight {
-                    generation,
-                    outcome: outcome.clone(),
-                },
-            );
-        }
+        inner.in_flight.insert(
+            key,
+            InFlight {
+                generation,
+                outcome: outcome.clone(),
+            },
+        );
         drop(inner);
         DiscoveryLookup::InFlight(outcome)
     }
@@ -1137,8 +1129,8 @@ struct DiscoveryJob {
 
 /// The caller's current listings and the servers that need discovery.
 pub(crate) struct CallerListings {
-    /// Whose listings these are, when discovery results can be reused.
-    caller: Option<CatalogCaller>,
+    /// Whose listings these are.
+    caller: CatalogCaller,
     /// Each server's cached listing, in configuration order.
     listings: Vec<Option<ServerTools>>,
     /// Discovering servers with no listing younger than `max_age`.
@@ -1228,9 +1220,8 @@ impl Discovery {
         })
     }
 
-    /// The caller's cached listings, marking them used. No caller means the
-    /// request runs discovery through its own outbound chain.
-    pub(crate) fn cached(&self, caller: Option<CatalogCaller>) -> CallerListings {
+    /// The caller's cached listings, marking them used.
+    pub(crate) fn cached(&self, caller: CatalogCaller) -> CallerListings {
         let now = self.cache.cache_time();
         let mut listings = Vec::with_capacity(self.servers.len());
         let mut failures = Vec::with_capacity(self.servers.len());
@@ -1238,7 +1229,7 @@ impl Discovery {
         let mut needed = Vec::new();
         let mut stale = Vec::new();
         for (index, settings) in self.servers.iter().enumerate() {
-            let cached = settings.as_ref().and_then(|_| self.cache.get(caller?, index, now));
+            let cached = settings.as_ref().and_then(|_| self.cache.get(caller, index, now));
             if settings.is_some() && !cached.as_ref().is_some_and(|cached| cached.fresh) {
                 needed.push(index);
             }
@@ -1294,12 +1285,10 @@ impl Discovery {
             },
         };
         let wait_deadline = callout.deadline;
-        if listings.caller.is_some() {
-            let now = Instant::now();
-            callout.deadline = now.checked_add(self.timeout).unwrap_or(now);
-        }
+        let now = Instant::now();
+        callout.deadline = now.checked_add(self.timeout).unwrap_or(now);
         // Move the credential headers already copied from the request. The
-        // background jobs share this owned callout.
+        // background jobs share this owned callout and can outlive the request.
         let run = Arc::new(DiscoveryRun { callout, scope });
         let mut waiting = Vec::new();
         let mut at_capacity = Vec::new();
@@ -1310,15 +1299,13 @@ impl Discovery {
                 record_server_failure(view.servers, index, &error);
                 continue;
             };
-            let lookup = self
-                .cache
-                .join_or_start(listings.caller.map(|caller| (caller, index)), || DiscoveryJob {
-                    servers: Arc::clone(view.servers),
-                    index,
-                    settings: Arc::clone(settings),
-                    limits: self.limits,
-                    run: Arc::clone(&run),
-                });
+            let lookup = self.cache.join_or_start((listings.caller, index), || DiscoveryJob {
+                servers: Arc::clone(view.servers),
+                index,
+                settings: Arc::clone(settings),
+                limits: self.limits,
+                run: Arc::clone(&run),
+            });
             match lookup {
                 DiscoveryLookup::InFlight(outcome) => {
                     waiting.push((index, tokio::time::timeout_at(wait_deadline.into(), outcome)));
@@ -1353,10 +1340,8 @@ impl Discovery {
     pub(crate) fn fail_needed(&self, view: BrokerView<'_>, listings: &mut CallerListings, error: &DiscoveryError) {
         let now = self.cache.cache_time();
         for index in std::mem::take(&mut listings.needed) {
-            if let Some(caller) = listings.caller {
-                let generation = self.cache.begin();
-                self.cache.finish((caller, index), generation, Err(error), now);
-            }
+            let generation = self.cache.begin();
+            self.cache.finish((listings.caller, index), generation, Err(error), now);
             listings.apply_failure(index, error, now);
             record_server_failure(view.servers, index, error);
         }
@@ -1939,7 +1924,7 @@ mod tests {
         let cached = cache.get(caller("Bearer a"), 0, read_at).unwrap();
         assert!(cached.tools.is_some(), "the empty listing is still served when read");
         let listings = CallerListings {
-            caller: Some(caller("Bearer a")),
+            caller: caller("Bearer a"),
             listings: vec![cached.tools],
             needed: Vec::new(),
             stale: vec![0],
@@ -2248,29 +2233,26 @@ mod tests {
                 },
             }),
         };
-        let key = Some((caller("Bearer a"), 0));
+        let key = (caller("Bearer a"), 0);
         let DiscoveryLookup::InFlight(first) = cache.join_or_start(key, make_job) else {
             panic!("the first job has a slot");
         };
         let DiscoveryLookup::InFlight(waiter) = cache.join_or_start(key, || panic!("start only once")) else {
             panic!("a waiter can join at capacity");
         };
+        let other = (caller("Bearer b"), 0);
         assert!(matches!(
-            cache.join_or_start(Some((caller("Bearer b"), 0)), || panic!("no second slot")),
-            DiscoveryLookup::AtCapacity
-        ));
-        assert!(matches!(
-            cache.join_or_start(None, || panic!("no uncached slot")),
+            cache.join_or_start(other, || panic!("no second slot")),
             DiscoveryLookup::AtCapacity
         ));
 
         let (first, waiter) = tokio::join!(first, waiter);
         assert!(Arc::ptr_eq(&first.unwrap(), &waiter.unwrap()));
-        let DiscoveryLookup::InFlight(uncached) = cache.join_or_start(None, make_job) else {
+        let DiscoveryLookup::InFlight(second) = cache.join_or_start(other, make_job) else {
             panic!("a finished job releases its slot");
         };
-        uncached.await.unwrap();
-        assert_eq!(cache.len(), 1, "the uncached listing stays out of the cache");
+        second.await.unwrap();
+        assert_eq!(cache.len(), 2);
         assert_eq!(pages.cursors.lock().unwrap().len(), 2);
     }
 
