@@ -32,13 +32,11 @@
 #     the next non-assistant item or at the end of input.
 #   - Reasoning input requires an enabled dialect and non-empty raw reasoning_text
 #     content. Encrypted, summary-only, and malformed items are rejected with 400.
-#   - Every explicit reasoning.mode string, including standard, is rejected
-#     because this adapter cannot set it. current_turn is rejected because the
-#     adapter cannot restrict replay; all_turns requires an enabled dialect.
-#     An operator can explicitly permit either loss with
-#     allow_lossy_features: [reasoning_mode] or
-#     allow_lossy_features: [reasoning_context]. The latter can still replay all
-#     stored reasoning for current_turn, or ignore all_turns with dialect none.
+#   - reasoning.mode: standard leaves the backend default in place. Other modes
+#     are rejected unless allow_lossy_features: [reasoning_mode] is enabled.
+#   - current_turn replay is rejected unless allow_lossy_features:
+#     [reasoning_context] is enabled. This dialect reports all_turns in responses
+#     to explicit context requests, including current_turn with that opt-in.
 #
 # Streaming requests use the same dialect and limits. delta.reasoning (or the
 # deprecated delta.reasoning_content) becomes response.reasoning_text.delta,

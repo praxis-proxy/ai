@@ -49,7 +49,7 @@ pub(crate) enum ReasoningDialect {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ReasoningLossyFeature {
-    /// Drops an explicitly requested `reasoning.mode` value.
+    /// Drops an explicitly requested non-default `reasoning.mode` value.
     ReasoningMode,
     /// Drops a replay policy the configured dialect cannot honor.
     ReasoningContext,
@@ -258,9 +258,9 @@ fn validate_reasoning_mode(
 ) -> Result<(), TranslationError> {
     match reasoning.get("mode") {
         None | Some(Value::Null) => Ok(()),
-        // Even `standard` is explicit intent. This adapter cannot distinguish
-        // it from a backend's default, so accepting it implicitly would make
-        // this contract depend on backend-specific defaults.
+        // Treat the standard control as a request for ordinary backend behavior.
+        // Chat does not confirm an effective mode, so neither response path echoes it.
+        Some(Value::String(mode)) if mode == "standard" => Ok(()),
         Some(Value::String(_)) => {
             require_opt_in(
                 allow_lossy_features,
@@ -299,6 +299,17 @@ fn validate_reasoning_context(
             field: "context",
             actual: json_type_name(other).to_owned(),
         }),
+    }
+}
+
+/// Report the adapter's replay policy when the caller asked about context.
+pub(crate) fn effective_reasoning_context(
+    reasoning: &Map<String, Value>,
+    dialect: ReasoningDialect,
+) -> Option<&'static str> {
+    match (dialect, reasoning.get("context").and_then(Value::as_str)) {
+        (ReasoningDialect::Vllm, Some("auto" | "all_turns" | "current_turn")) => Some("all_turns"),
+        _ => None,
     }
 }
 

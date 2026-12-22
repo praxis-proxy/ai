@@ -41,6 +41,7 @@ turns:
           input: "Now answer."
           reasoning:
             context: all_turns
+            mode: standard
           store: false
           stream: false
           previous_response_id: "${PREVIOUS_RESPONSE_ID}"

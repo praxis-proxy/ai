@@ -2618,7 +2618,7 @@ def _reasoning_capture_session(
         feature_list = ", ".join(allow_lossy_features)
         config = config.replace(
             reasoning_anchor,
-            reasoning_anchor + f"                allow_lossy_features: [{feature_list}]\n",
+            f"                allow_lossy_features: [{feature_list}]\n" + reasoning_anchor,
         )
         with open(config_path, "w") as config_file:
             config_file.write(config)
@@ -6057,7 +6057,7 @@ class TestResponsesReasoningVLLM:
         assert f"`reasoning.{field}`" in exc_info.value.response.json()["error"]["message"]
         assert forwarded[before:] == [], "a rejected summary must not reach the backend"
 
-    @pytest.mark.parametrize("mode", ["standard", "pro"])
+    @pytest.mark.parametrize("mode", ["pro", "future"])
     def test_explicit_reasoning_mode_is_rejected_before_inference(
         self, reasoning_capture_client, mode,
     ):
@@ -6074,24 +6074,52 @@ class TestResponsesReasoningVLLM:
         assert "cannot honor an explicit" in exc_info.value.response.json()["error"]["message"]
         assert forwarded == [], "an unsupported execution mode must fail before inference"
 
-    @pytest.mark.parametrize("mode", ["standard", "pro"])
+    @pytest.mark.parametrize("streaming", [False, True], ids=["finite", "streaming"])
+    def test_standard_reasoning_mode_uses_backend_default(self, reasoning_capture_client, streaming):
+        client, forwarded = reasoning_capture_client
+        result = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="What is 2+2?",
+            extra_body={"reasoning": {"mode": "standard"}},
+            store=False,
+            stream=streaming,
+        )
+        resource = result
+        if streaming:
+            resource = next(
+                event.response for event in _collect_stream(result)
+                if event.type == "response.completed"
+            )
+        assert resource.status == "completed"
+        assert "mode" not in resource.reasoning.model_dump(exclude_unset=True)
+        assert len(forwarded) == 1
+        assert "reasoning" not in forwarded[0]
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["finite", "streaming"])
     @pytest.mark.parametrize(
         "reasoning_capture_client",
         [{"dialect": "vllm", "allow_lossy_features": ["reasoning_mode"]}],
         indirect=True,
     )
     def test_reasoning_mode_can_be_discarded_only_with_operator_opt_in(
-        self, reasoning_capture_client, mode,
+        self, reasoning_capture_client, streaming,
     ):
         client, forwarded = reasoning_capture_client
-        response = client.responses.create(
+        result = client.responses.create(
             model=CHAT_TRANSLATION_MODEL,
             input="What is 2+2?",
-            extra_body={"reasoning": {"mode": mode}},
+            extra_body={"reasoning": {"mode": "pro"}},
             store=False,
-            stream=False,
+            stream=streaming,
         )
-        assert response.status == "completed"
+        resource = result
+        if streaming:
+            resource = next(
+                event.response for event in _collect_stream(result)
+                if event.type == "response.completed"
+            )
+        assert resource.status == "completed"
+        assert "mode" not in resource.reasoning.model_dump(exclude_unset=True)
         assert len(forwarded) == 1
         assert "reasoning" not in forwarded[0]
 
@@ -6105,6 +6133,7 @@ class TestResponsesReasoningVLLM:
             stream=False,
         )
         assert response.status == "completed"
+        assert response.reasoning.context == "all_turns"
         assert len(forwarded) == 1
         assert "reasoning" not in forwarded[0]
 
@@ -6153,11 +6182,35 @@ class TestResponsesReasoningVLLM:
 
     @pytest.mark.parametrize(
         "reasoning_capture_client",
+        [{"dialect": "none", "allow_lossy_features": ["reasoning_context"]}],
+        indirect=True,
+    )
+    def test_ignored_all_turns_context_is_not_echoed(self, reasoning_capture_client):
+        client, forwarded = reasoning_capture_client
+        ChatCaptureHandler.finite_choices = [{
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "42"},
+        }]
+        result = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="Answer with a number.",
+            extra_body={"reasoning": {"context": "all_turns"}},
+            store=False,
+        )
+        assert result.status == "completed"
+        assert "context" not in result.reasoning.model_dump(exclude_unset=True)
+        assert len(forwarded) == 1
+        assert "reasoning" not in forwarded[0]
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["finite", "streaming"])
+    @pytest.mark.parametrize(
+        "reasoning_capture_client",
         [{"dialect": "vllm", "allow_lossy_features": ["reasoning_context"]}],
         indirect=True,
     )
     def test_current_turn_opt_in_still_replays_stored_reasoning(
-        self, reasoning_capture_client,
+        self, reasoning_capture_client, streaming,
     ):
         client, forwarded = reasoning_capture_client
         first = client.responses.create(
@@ -6166,15 +6219,21 @@ class TestResponsesReasoningVLLM:
             store=True,
             stream=False,
         )
-        response = client.responses.create(
+        result = client.responses.create(
             model=CHAT_TRANSLATION_MODEL,
             previous_response_id=first.id,
             input="Now answer.",
             extra_body={"reasoning": {"context": "current_turn"}},
             store=False,
-            stream=False,
+            stream=streaming,
         )
-        assert response.status == "completed"
+        if streaming:
+            events = _collect_stream(result)
+            for name in ("response.created", "response.in_progress", "response.completed"):
+                assert next(event.response for event in events if event.type == name).reasoning.context == "all_turns"
+        else:
+            assert result.status == "completed"
+            assert result.reasoning.context == "all_turns"
         assert len(forwarded) == 2
         prior_reasoning = [
             message.get("reasoning")

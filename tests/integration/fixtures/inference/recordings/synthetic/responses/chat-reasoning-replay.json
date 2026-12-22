@@ -195,7 +195,8 @@
               "model": "synthetic-reasoning-replay-model",
               "previous_response_id": "resp_recorded_0001",
               "reasoning": {
-                "context": "all_turns"
+                "context": "all_turns",
+                "mode": "standard"
               },
               "store": false,
               "stream": false
@@ -248,6 +249,7 @@
               "previous_response_id": "resp_recorded_0001",
               "prompt_cache_key": null,
               "reasoning": {
+                "context": "all_turns",
                 "effort": null,
                 "summary": null
               },

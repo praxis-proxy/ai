@@ -3727,14 +3727,26 @@ mod tests {
     }
 
     #[test]
-    fn every_explicit_reasoning_mode_requires_the_named_opt_in() {
-        for mode in ["standard", "pro"] {
+    fn nondefault_reasoning_mode_requires_the_named_opt_in() {
+        for mode in ["pro", "future"] {
             let request = json!({"model": "m", "input": "hi", "reasoning": {"mode": mode}});
             let error = validate_reasoning(&request, &vllm_options()).unwrap_err();
             assert!(error.contains("cannot honor an explicit"), "{error}");
 
             validate_reasoning_with_features(&request, &vllm_options(), &[ReasoningLossyFeature::ReasoningMode])
                 .expect("the operator explicitly permits dropping the mode");
+        }
+    }
+
+    #[test]
+    fn standard_reasoning_mode_leaves_the_chat_request_unchanged() {
+        let default = json!({"model": "m", "input": "hi", "reasoning": {"effort": "high"}});
+        let mut standard = default.clone();
+        standard["reasoning"]["mode"] = json!("standard");
+        for options in [ReasoningOptions::default(), vllm_options()] {
+            let translate =
+                |request| super::chat_completions::responses_request_to_chat_request(request, &options).unwrap();
+            assert_eq!(translate(&standard), translate(&default));
         }
     }
 
@@ -4087,6 +4099,31 @@ mod tests {
 
         assert_eq!(mapped["reasoning"]["effort"], "high");
         assert_eq!(mapped["reasoning"]["summary"], Value::Null);
+    }
+
+    #[test]
+    fn response_reasoning_reports_effective_context_without_echoing_mode() {
+        use super::chat_completions::{
+            chat_response_to_response_resource, in_progress_response_resource_with_service_tier,
+        };
+
+        let response = simple_chat_response("stop", "answer");
+        for options in [ReasoningOptions::default(), vllm_options()] {
+            for context in [Value::Null, json!("auto"), json!("all_turns"), json!("current_turn")] {
+                let request = json!({
+                    "model": "m", "input": "hi", "reasoning": {"context": context, "mode": "pro"},
+                });
+                let ctx = make_response_context(&request).with_reasoning_options(options);
+                let expected = (options.dialect.is_enabled() && !context.is_null()).then(|| json!("all_turns"));
+                for resource in [
+                    in_progress_response_resource_with_service_tier(&ctx, None).unwrap(),
+                    chat_response_to_response_resource(&response, &ctx).unwrap(),
+                ] {
+                    assert_eq!(resource["reasoning"].get("context"), expected.as_ref());
+                    assert!(resource["reasoning"].get("mode").is_none());
+                }
+            }
+        }
     }
 
     #[test]

@@ -146,10 +146,9 @@ pub(super) struct ResponsesToChatCompletionsConfig {
     pub reasoning: ReasoningOptions,
     /// Explicit exceptions for Responses reasoning controls this adapter cannot honor.
     ///
-    /// Empty by default, which rejects explicit reasoning modes and context
-    /// policies the configured dialect cannot honor. `reasoning_mode` discards
-    /// an explicit mode; `reasoning_context` permits replay behavior that differs
-    /// from the requested context, including `all_turns` with dialect `none`.
+    /// Empty by default. `reasoning_mode` permits discarding a mode other than
+    /// `standard`. `reasoning_context` permits replay behavior that differs from
+    /// the requested context, including `all_turns` with dialect `none`.
     #[serde(default)]
     pub allow_lossy_features: Vec<ReasoningLossyFeature>,
 }

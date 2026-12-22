@@ -10,8 +10,8 @@ use serde_json::{Map, Number, Value, json};
 use thiserror::Error;
 
 use super::reasoning::{
-    ReasoningOptions, ReasoningTranslationOptions, ReplayBuffer, extract_reasoning_item, message_has_reasoning,
-    reasoning_item_id, requested_summary, validate_requested_reasoning,
+    ReasoningOptions, ReasoningTranslationOptions, ReplayBuffer, effective_reasoning_context, extract_reasoning_item,
+    message_has_reasoning, reasoning_item_id, requested_summary, validate_requested_reasoning,
 };
 use crate::web_search::is_web_search_tool_type;
 
@@ -2212,10 +2212,16 @@ fn reasoning_value(context: &ResponseContext<'_>) -> Result<Value, TranslationEr
         return Ok(Value::Null);
     };
     let summary = requested_summary(reasoning)?.map_or(Value::Null, |summary| Value::String(summary.to_owned()));
-    Ok(json!({
-        "effort": reasoning.get("effort").cloned().unwrap_or(Value::Null),
-        "summary": summary,
-    }))
+    let mut result = Map::new();
+    result.insert(
+        "effort".to_owned(),
+        reasoning.get("effort").cloned().unwrap_or(Value::Null),
+    );
+    result.insert("summary".to_owned(), summary);
+    if let Some(context) = effective_reasoning_context(reasoning, context.reasoning_options.dialect) {
+        result.insert("context".to_owned(), Value::from(context));
+    }
+    Ok(Value::Object(result))
 }
 
 /// Build the `tool_choice` response field.

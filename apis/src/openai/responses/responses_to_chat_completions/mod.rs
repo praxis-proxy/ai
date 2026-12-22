@@ -190,16 +190,17 @@ struct ChatStreamOutputHandoff(usize);
 /// an enabled dialect and non-empty raw `reasoning_text` content; encrypted,
 /// summary-only, and malformed items are rejected before forwarding.
 ///
-/// The Chat Completions translation cannot set `reasoning.mode`; every explicit
-/// string value, including `standard`, is rejected before inference. It also
-/// cannot select `current_turn` replay. `all_turns` requires an enabled reasoning
-/// dialect, which replays stored raw reasoning; with dialect `none`, `all_turns`
-/// is rejected. Operators may explicitly accept either loss with
-/// `allow_lossy_features: [reasoning_mode]` or
-/// `allow_lossy_features: [reasoning_context]`. The first discards an explicit
-/// mode. The second permits replay behavior that differs from the requested
-/// context, including replaying all stored reasoning for `current_turn` or
-/// ignoring `all_turns` when dialect `none` is configured.
+/// The Chat Completions translation treats `reasoning.mode: "standard"` like an
+/// omitted mode. Other explicit modes are rejected unless the operator enables
+/// `allow_lossy_features: [reasoning_mode]`, which discards them. The adapter
+/// does not report an effective mode because the backend does not confirm one.
+///
+/// The vLLM dialect replays available reasoning from all turns. When a request
+/// specifies a context, finite and streaming responses report `all_turns` with
+/// that dialect. The adapter rejects `current_turn` and rejects `all_turns` with
+/// dialect `none` unless the operator enables
+/// `allow_lossy_features: [reasoning_context]`. With dialect `none` the response
+/// omits the effective context because reasoning replay is disabled.
 ///
 /// To emit translated SSE events incrementally, this filter forces the
 /// reconciled response body mode to `Stream` for the entire filter chain. The
