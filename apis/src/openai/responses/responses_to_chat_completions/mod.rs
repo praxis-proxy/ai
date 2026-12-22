@@ -53,7 +53,10 @@ use crate::{
     openai::{
         responses::routes::{self as responses_routes, ResponsesOperation},
         translation::{
-            chat_completions::{ResponseContext, chat_response_to_response_resource, responses_state_to_chat_request},
+            chat_completions::{
+                LOGPROB_BYTES_ERROR, ResponseContext, TranslationError, chat_response_to_response_resource,
+                responses_state_to_chat_request,
+            },
             reasoning::{ReasoningOptions, validate_requested_reasoning},
         },
     },
@@ -136,6 +139,12 @@ struct ChatStreamOutputHandoff(usize);
 /// status even when search arguments are unfinished. The interrupted search
 /// item has status `failed` and no action, and is never dispatched.
 ///
+/// Token logprobs require integer arrays for `bytes` on both the token and
+/// every top alternative. Chat's nullable byte representation cannot be carried
+/// faithfully into Responses: finite translation fails closed, and streaming
+/// translation emits `response.failed` before emitting the unsupported token.
+/// Retry without requesting logprobs when the backend cannot provide byte arrays.
+///
 /// Only `createResponse` has a Chat Completions translation. Any other
 /// Responses HTTP operation that reaches this filter (compact, count input
 /// tokens, cancel, get, delete, list input items) is rejected with a 400
@@ -147,6 +156,10 @@ struct ChatStreamOutputHandoff(usize);
 ///
 /// Configure `path_rewrite` after this filter when the upstream endpoint must
 /// change from `/v1/responses` to `/v1/chat/completions`.
+///
+/// Function tools omit null `description` and `parameters` fields from the
+/// outgoing Chat definition. Supplied strings and parameter objects, including
+/// empty values and nulls inside a parameter schema, are preserved.
 ///
 /// Requests using `previous_response_id` require
 /// `openai_responses_store` and `openai_responses_rehydrate` earlier in the
@@ -294,14 +307,14 @@ impl ResponsesToChatCompletionsFilter {
     /// Transform one fully buffered finite provider response.
     fn transform_finite_response(
         &self,
-        ctx: &HttpFilterContext<'_>,
+        ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
         finite: FiniteResponse,
-    ) -> Result<(), FilterError> {
+    ) -> Result<FilterAction, FilterError> {
         match finite {
             FiniteResponse::Error(status) => {
                 transform_provider_error(status, body, self.config.max_rewritten_body_bytes)?;
-                Ok(())
+                Ok(FilterAction::Continue)
             },
             FiniteResponse::Success => self.transform_success_response(ctx, body),
         }
@@ -324,20 +337,19 @@ impl ResponsesToChatCompletionsFilter {
                 CHAT_RESPONSE_OVERFLOW,
             )));
         }
-        self.transform_finite_response(ctx, body, finite)?;
-        Ok(FilterAction::Continue)
+        self.transform_finite_response(ctx, body, finite)
     }
 
     /// Convert and size-check a successful finite Chat response.
     fn transform_success_response(
         &self,
-        ctx: &HttpFilterContext<'_>,
+        ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
-    ) -> Result<(), FilterError> {
+    ) -> Result<FilterAction, FilterError> {
         match translate_success_response(ctx, body.as_deref().unwrap_or_default(), &self.config.reasoning) {
             Ok(translated) if translated.len() <= self.config.max_rewritten_body_bytes => {
                 *body = Some(translated);
-                Ok(())
+                Ok(FilterAction::Continue)
             },
             Ok(translated) => {
                 debug!(
@@ -347,10 +359,7 @@ impl ResponsesToChatCompletionsFilter {
                 );
                 Err("openai_responses_to_chat_completions: translated response exceeds maximum size".into())
             },
-            Err(error) => {
-                warn!(error = %error, "upstream provider returned an invalid Chat Completions response");
-                Err(format!("openai_responses_to_chat_completions: invalid Chat Completions response: {error}").into())
-            },
+            Err(error) => reject_finite_translation_error(ctx, body, error.as_ref()),
         }
     }
 
@@ -1199,11 +1208,33 @@ fn translate_success_response(
     }
     let provider_response: serde_json::Value = serde_json::from_slice(body)
         .map_err(|error| -> FilterError { format!("openai_responses_to_chat_completions: {error}").into() })?;
-    let translated = chat_response_to_response_resource(&provider_response, &response_context)
-        .map_err(|error| -> FilterError { format!("openai_responses_to_chat_completions: {error}").into() })?;
+    // Keep translation errors typed until the finite handler can classify them.
+    let translated = chat_response_to_response_resource(&provider_response, &response_context)?;
     let serialized = serde_json::to_vec(&translated)
         .map_err(|error| -> FilterError { format!("openai_responses_to_chat_completions: {error}").into() })?;
     Ok(Bytes::from(serialized))
+}
+
+/// Report unrepresentable token bytes without exposing the provider payload.
+fn reject_finite_translation_error(
+    ctx: &mut HttpFilterContext<'_>,
+    body: &mut Option<Bytes>,
+    error: &(dyn std::error::Error + 'static),
+) -> Result<FilterAction, FilterError> {
+    warn!(error = %error, "upstream provider returned an invalid Chat Completions response");
+    if !matches!(
+        error.downcast_ref::<TranslationError>(),
+        Some(TranslationError::UnsupportedLogprobBytes)
+    ) {
+        return Err(format!("openai_responses_to_chat_completions: invalid Chat Completions response: {error}").into());
+    }
+    *body = None;
+    ctx.record_ai_metadata("responses.skip_persist", "true");
+    Ok(FilterAction::Reject(responses_error_rejection(
+        500,
+        "server_error",
+        LOGPROB_BYTES_ERROR,
+    )))
 }
 
 /// Build the fail-closed action for an SSE backend body on a non-streaming

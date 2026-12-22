@@ -404,7 +404,15 @@ async fn append_back_persists_items_after_response() {
 
     let body = serde_json::json!({
         "model": "gpt-4.1",
-        "input": "follow-up turn",
+        "input": [{
+            "type": "function_call_output",
+            "call_id": "call_image",
+            "output": [{
+                "type": "input_image",
+                "image_url": "https://example.com/image.png",
+                "prompt_cache_breakpoint": null
+            }]
+        }],
         "conversation": conv_id,
     });
     let raw = http_send(
@@ -417,7 +425,7 @@ async fn append_back_persists_items_after_response() {
         "responses request should succeed for append-back"
     );
 
-    let mut data_len = 0;
+    let mut stored_items = serde_json::Value::Null;
     for _ in 0..40 {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let raw = http_send(
@@ -428,19 +436,29 @@ async fn append_back_persists_items_after_response() {
         );
         if parse_status(&raw) == 200 {
             let items: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
-            if let Some(arr) = items["data"].as_array() {
-                data_len = arr.len();
-                if data_len >= 2 {
-                    break;
-                }
+            if let Some(arr) = items["data"].as_array()
+                && arr.len() >= 3
+            {
+                stored_items = items;
+                break;
             }
         }
     }
 
-    assert!(
-        data_len >= 2,
-        "conversation should have at least seed + appended items, got {data_len}",
+    let items = stored_items["data"]
+        .as_array()
+        .expect("append-back items should be stored");
+    assert_eq!(
+        items.len(),
+        3,
+        "seed, Responses input, and model output should be stored"
     );
+    let image_output = items
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .expect("the Responses input item should be stored");
+    assert_eq!(image_output["output"][0]["detail"], "auto");
+    assert!(image_output["output"][0].get("prompt_cache_breakpoint").is_none());
 }
 
 // -----------------------------------------------------------------------------

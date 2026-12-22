@@ -232,3 +232,16 @@ cargo fips-check verify-image registry.access.redhat.com/ubi9/ubi@sha256:<new di
 ```
 
 Only update both places once the verification passes.
+
+## Updating the Rust toolchain
+
+`RUST_TOOLSET_VERSION` in `Containerfile.fips` pins Red Hat's `rust-toolset`.
+Raise it when a dependency needs a newer compiler; the build passes
+`--ignore-rust-version`, so a compiler that is too old shows up as errors in
+that dependency, such as "use of unstable library feature". Use a version the
+UBI 9 repositories carry:
+
+```console
+podman run --rm registry.access.redhat.com/ubi9/ubi@sha256:<digest> \
+  dnf list --showduplicates rust-toolset
+```
