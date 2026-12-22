@@ -332,6 +332,126 @@ fn openai_responses_to_chat_completions_drops_out_of_range_url_citations() {
 }
 
 #[test]
+fn openai_responses_to_chat_completions_include_logprobs_enables_finite_chat_logprobs() {
+    let logprobs = serde_json::json!([{
+        "token": "Hi",
+        "logprob": -0.1,
+        "bytes": [72, 105],
+        "top_logprobs": []
+    }]);
+    let chat_response = serde_json::json!({
+        "id": "chatcmpl_include_logprobs",
+        "object": "chat.completion",
+        "model": "gpt-4.1-mini",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "Hi"},
+            "finish_reason": "stop",
+            "logprobs": {"content": logprobs}
+        }]
+    });
+    let backend = StatefulCapturingBackend::new(vec![(200, chat_response.to_string())]).start_with_shutdown();
+    let (config, _db) = load_test_config(
+        "include_logprobs_finite",
+        free_port(),
+        &HashMap::from([("127.0.0.1:3001", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"gpt-4.1-mini","input":"Hello","include":["message.output_text.logprobs"],"stream":false,"store":false}"#,
+        ),
+    );
+
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "finite include-logprobs request should succeed: {raw}"
+    );
+    let requests = backend.requests();
+    let forwarded = requests
+        .iter()
+        .find(|request| request.method == "POST")
+        .expect("Chat backend should receive the translated request");
+    let forwarded: serde_json::Value = serde_json::from_str(&forwarded.body).expect("request should be JSON");
+    assert_eq!(forwarded["logprobs"], true);
+    assert!(forwarded.get("top_logprobs").is_none());
+
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("response should be JSON");
+    assert_eq!(response["output"][0]["content"][0]["logprobs"], logprobs);
+}
+
+#[test]
+fn openai_responses_to_chat_completions_include_logprobs_enables_streaming_chat_logprobs() {
+    let logprobs = serde_json::json!([{
+        "token": "Hi",
+        "logprob": -0.1,
+        "bytes": [72, 105],
+        "top_logprobs": []
+    }]);
+    let first_chunk = serde_json::json!({
+        "id": "chatcmpl_include_logprobs",
+        "object": "chat.completion.chunk",
+        "model": "gpt-4.1-mini",
+        "choices": [{
+            "index": 0,
+            "delta": {"content": "Hi"},
+            "logprobs": {"content": logprobs}
+        }]
+    });
+    let terminal_chunk = serde_json::json!({
+        "id": "chatcmpl_include_logprobs",
+        "object": "chat.completion.chunk",
+        "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+    });
+    let chunks = format!("data: {first_chunk}\n\ndata: {terminal_chunk}\n\ndata: [DONE]\n\n");
+    let backend = StatefulCapturingBackend::new(vec![(200, chunks)]).start_with_shutdown();
+    let (config, _db) = load_test_config(
+        "include_logprobs_streaming",
+        free_port(),
+        &HashMap::from([("127.0.0.1:3001", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"gpt-4.1-mini","input":"Hello","include":["message.output_text.logprobs"],"stream":true,"store":false}"#,
+        ),
+    );
+
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "streaming include-logprobs request should succeed: {raw}"
+    );
+    let requests = backend.requests();
+    let forwarded = requests
+        .iter()
+        .find(|request| request.method == "POST")
+        .expect("Chat backend should receive the translated request");
+    let forwarded: serde_json::Value = serde_json::from_str(&forwarded.body).expect("request should be JSON");
+    assert_eq!(forwarded["logprobs"], true);
+    assert!(forwarded.get("top_logprobs").is_none());
+
+    let body = parse_body(&raw);
+    let completed = body
+        .split("\n\n")
+        .find(|frame| frame.starts_with("event: response.completed\n"))
+        .expect("stream should finish with response.completed");
+    let data = completed
+        .lines()
+        .nth(1)
+        .and_then(|line| line.strip_prefix("data: "))
+        .expect("terminal event should contain JSON data");
+    let response: serde_json::Value = serde_json::from_str(data).expect("terminal data should be JSON");
+    assert_eq!(response["response"]["output"][0]["content"][0]["logprobs"], logprobs);
+}
+
+#[test]
 fn openai_responses_to_chat_completions_rejects_malformed_input_before_upstream() {
     let backend = StatefulCapturingBackend::new(vec![(200, r#"{}"#.to_owned())]).start_with_shutdown();
     let proxy_port = free_port();

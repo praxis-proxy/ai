@@ -6855,6 +6855,64 @@ class TestResponsesToChatCompletionsVLLM:
         parts = response.model_dump()["output"][0]["content"]
         assert [(part["text"], part["annotations"]) for part in parts] == [("First", []), ("Second", [])]
 
+    @pytest.mark.parametrize("streaming", [False, True], ids=["finite", "streaming"])
+    def test_include_logprobs_enables_chat_logprobs_without_top_logprobs(
+        self, reasoning_capture_client, streaming
+    ):
+        """The Responses include flag requests chosen-token probabilities from Chat."""
+        logprobs = [{"token": "Hi", "logprob": -0.1, "bytes": [72, 105], "top_logprobs": []}]
+        ChatCaptureHandler.finite_choices = [
+            {
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Hi"},
+                "logprobs": {"content": logprobs},
+            }
+        ]
+        if streaming:
+            chunks = [
+                {
+                    "id": "chatcmpl_include_logprobs",
+                    "object": "chat.completion.chunk",
+                    "model": VLLM_MODEL,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": "Hi"},
+                            "logprobs": {"content": logprobs},
+                        }
+                    ],
+                },
+                {
+                    "id": "chatcmpl_include_logprobs",
+                    "object": "chat.completion.chunk",
+                    "model": VLLM_MODEL,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                },
+            ]
+            ChatCaptureHandler.raw_stream = b"".join(
+                f"data: {json.dumps(chunk)}\n\n".encode() for chunk in chunks
+            ) + b"data: [DONE]\n\n"
+
+        client, captured = reasoning_capture_client
+        result = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="Say Hi.",
+            include=["message.output_text.logprobs"],
+            stream=streaming,
+            store=False,
+        )
+        if streaming:
+            events = _collect_stream(result)
+            completed = next(event for event in events if event.type == "response.completed")
+            response_message = next(item for item in completed.response.output if item.type == "message")
+        else:
+            response_message = next(item for item in result.output if item.type == "message")
+
+        assert response_message.content[0].logprobs
+        assert captured[-1]["logprobs"] is True
+        assert "top_logprobs" not in captured[-1]
+
     def test_openai_sdk_derives_missing_total_and_preserves_usage_details(
         self, reasoning_capture_client
     ):

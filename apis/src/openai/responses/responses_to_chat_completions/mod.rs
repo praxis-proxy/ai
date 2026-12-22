@@ -140,7 +140,8 @@ struct ChatStreamOutputHandoff(usize);
 /// citations are preserved. Citation offsets are resolved against string
 /// content. For multipart Chat messages, the filter translates the content
 /// parts and omits message-level citations.
-///
+/// Requests that include `message.output_text.logprobs` enable Chat Completions
+/// `logprobs` independently of the optional `top_logprobs` count.
 /// Supported hosted web-search tools are exposed to the Chat backend as a
 /// private, bounded `web_search` function. Returned calls are restored to
 /// canonical `web_search_call` output before downstream agentic filters run.

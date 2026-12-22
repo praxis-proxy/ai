@@ -174,8 +174,9 @@ struct Summarization {
 ///   contract. A schema-valid empty conversation is not rejected: no callout is made and a no-op compaction is
 ///   persisted (issue #1139).
 ///
-/// Explicit and reactive compaction summarize cited output text. URL citation
-/// metadata is omitted from the summarization request and the replacement summary.
+/// Explicit and reactive compaction summarize output text without copying URL
+/// citation metadata or token probabilities into the summarizer request or the
+/// replacement summary.
 ///
 /// Direct input requests (full conversation in `input` with no stored history) skip reactive compaction because
 /// `state.input == state.messages` - there is no separable "current turn" to preserve after summarization.
@@ -1539,9 +1540,10 @@ fn validate_representable_text_field(item_idx: usize, field: &str, value: Option
 
 /// Reject text-part fields that the summary renderer would silently omit.
 ///
-/// URL citations describe the original text and its offsets. Compaction
-/// summarizes the text without copying the citations or quoting their spans.
-/// Other nonempty metadata still makes the source unrepresentable.
+/// OpenAI output text commonly carries `annotations` and `logprobs` arrays.
+/// URL citations and token probabilities describe the original generation,
+/// rather than conversation meaning, so both are omitted from summarization.
+/// Other non-empty metadata and unknown extension fields remain unrepresentable.
 fn validate_text_part_metadata(
     item_idx: usize,
     field: &str,
@@ -1567,7 +1569,12 @@ fn validate_text_part_metadata(
                             .as_array()
                             .is_some_and(|items| items.iter().all(is_compactable_url_citation))
                 },
-                "logprobs" => value.is_null() || value.as_array().is_some_and(Vec::is_empty),
+                "logprobs" => {
+                    value.is_null()
+                        || value.as_array().is_some_and(|items| {
+                            items.is_empty() || (field == "content" && kind == "output_text")
+                        })
+                },
                 _ => false,
             };
         if !represented && !omitted_metadata {

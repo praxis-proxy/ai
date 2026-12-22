@@ -1287,6 +1287,25 @@ mod tests {
     }
 
     #[test]
+    fn responses_include_logprobs_enables_chat_logprobs_without_top_logprobs() {
+        let mapped = map(&json!({
+            "model": "gpt-4o-mini",
+            "input": "hello",
+            "include": ["message.output_text.logprobs"]
+        }));
+
+        assert_eq!(mapped["logprobs"], true);
+        assert!(mapped.get("top_logprobs").is_none());
+
+        let unrelated_include = map(&json!({
+            "model": "gpt-4o-mini",
+            "input": "hello",
+            "include": ["web_search_call.results"]
+        }));
+        assert!(unrelated_include.get("logprobs").is_none());
+    }
+
+    #[test]
     fn responses_text_format_maps_to_chat_response_format() {
         let json_object = map(&json!({
             "model": "gpt-4o-mini",

@@ -1,15 +1,5 @@
 {
-  "version": 1,
-  "scenario_id": "responses/chat-basic-nonstream",
-  "protocol": "openai_responses",
-  "provenance": {
-    "kind": "synthetic",
-    "provider": "synthetic",
-    "model": "synthetic-chat-model",
-    "source_id": "controlled-responses-chat-continuation"
-  },
   "normalization": {
-    "version": 1,
     "linked_ids": {
       "chatcmpl-controlled": "chatcmpl-recorded-0003",
       "chatcmpl-controlled-continuation": "chatcmpl-recorded-0006",
@@ -17,62 +7,67 @@
       "msg_resp_58e042563be4bc2ae2e9000000000002": "msg_recorded_0005",
       "resp_58e042562f6abc2ae2e9000000000000": "resp_recorded_0001",
       "resp_58e042563be4bc2ae2e9000000000002": "resp_recorded_0004"
-    }
+    },
+    "version": 1
   },
+  "protocol": "openai_responses",
+  "provenance": {
+    "kind": "synthetic",
+    "model": "synthetic-chat-model",
+    "provider": "synthetic",
+    "source_id": "controlled-responses-chat-include-logprobs-and-continuation"
+  },
+  "scenario_id": "responses/chat-basic-nonstream",
   "turns": [
     {
-      "name": "initial",
       "client": {
         "request": {
-          "method": "POST",
-          "path": "/v1/responses",
-          "headers": {
-            "content-type": [
-              "application/json"
-            ]
-          },
           "body": {
             "kind": "json",
             "value": {
+              "include": [
+                "message.output_text.logprobs"
+              ],
               "input": [
                 {
-                  "role": "user",
                   "content": [
                     {
-                      "type": "input_text",
-                      "text": "What is 2+2? Reply with just the number.",
                       "prompt_cache_breakpoint": {
                         "mode": "explicit"
-                      }
+                      },
+                      "text": "What is 2+2? Reply with just the number.",
+                      "type": "input_text"
                     }
-                  ]
+                  ],
+                  "role": "user"
                 }
               ],
               "model": "synthetic-chat-model",
+              "prompt_cache_key": "cache-key",
+              "prompt_cache_options": {
+                "mode": "explicit",
+                "ttl": "30m"
+              },
+              "prompt_cache_retention": "24h",
+              "safety_identifier": "tenant-user",
               "store": true,
               "stream": false,
-              "tool_choice": "auto",
-              "safety_identifier": "tenant-user",
-              "user": "legacy-user",
-              "prompt_cache_key": "cache-key",
-              "prompt_cache_retention": "24h",
-              "prompt_cache_options": {
-                "ttl": "30m",
-                "mode": "explicit"
-              },
               "text": {
                 "verbosity": "high"
-              }
+              },
+              "tool_choice": "auto",
+              "user": "legacy-user"
             }
-          }
-        },
-        "response": {
-          "status": 200,
+          },
           "headers": {
             "content-type": [
               "application/json"
             ]
           },
+          "method": "POST",
+          "path": "/v1/responses"
+        },
+        "response": {
           "body": {
             "kind": "json",
             "value": {
@@ -86,16 +81,16 @@
               "incomplete_details": null,
               "input": [
                 {
-                  "role": "user",
                   "content": [
                     {
-                      "type": "input_text",
-                      "text": "What is 2+2? Reply with just the number.",
                       "prompt_cache_breakpoint": {
                         "mode": "explicit"
-                      }
+                      },
+                      "text": "What is 2+2? Reply with just the number.",
+                      "type": "input_text"
                     }
-                  ]
+                  ],
+                  "role": "user"
                 }
               ],
               "instructions": null,
@@ -109,7 +104,16 @@
                   "content": [
                     {
                       "annotations": [],
-                      "logprobs": [],
+                      "logprobs": [
+                        {
+                          "bytes": [
+                            52
+                          ],
+                          "logprob": -0.1,
+                          "token": "4",
+                          "top_logprobs": []
+                        }
+                      ],
                       "text": "4",
                       "type": "output_text"
                     }
@@ -154,56 +158,58 @@
                 "total_tokens": 13
               }
             }
-          }
-        }
-      },
-      "upstream": {
-        "request": {
-          "method": "POST",
-          "path": "/v1/chat/completions",
+          },
           "headers": {
             "content-type": [
               "application/json"
             ]
           },
+          "status": 200
+        }
+      },
+      "name": "initial",
+      "upstream": {
+        "request": {
           "body": {
             "kind": "json",
             "value": {
+              "logprobs": true,
               "messages": [
                 {
                   "content": [
                     {
-                      "type": "text",
-                      "text": "What is 2+2? Reply with just the number.",
                       "prompt_cache_breakpoint": {
                         "mode": "explicit"
-                      }
+                      },
+                      "text": "What is 2+2? Reply with just the number.",
+                      "type": "text"
                     }
                   ],
                   "role": "user"
                 }
               ],
               "model": "synthetic-chat-model",
-              "stream": false,
-              "safety_identifier": "tenant-user",
-              "user": "legacy-user",
               "prompt_cache_key": "cache-key",
-              "prompt_cache_retention": "24h",
               "prompt_cache_options": {
-                "ttl": "30m",
-                "mode": "explicit"
+                "mode": "explicit",
+                "ttl": "30m"
               },
+              "prompt_cache_retention": "24h",
+              "safety_identifier": "tenant-user",
+              "stream": false,
+              "user": "legacy-user",
               "verbosity": "high"
             }
-          }
-        },
-        "response": {
-          "status": 200,
+          },
           "headers": {
             "content-type": [
               "application/json"
             ]
           },
+          "method": "POST",
+          "path": "/v1/chat/completions"
+        },
+        "response": {
           "body": {
             "kind": "json",
             "value": {
@@ -211,6 +217,18 @@
                 {
                   "finish_reason": "stop",
                   "index": 0,
+                  "logprobs": {
+                    "content": [
+                      {
+                        "bytes": [
+                          52
+                        ],
+                        "logprob": -0.1,
+                        "token": "4",
+                        "top_logprobs": []
+                      }
+                    ]
+                  },
                   "message": {
                     "content": "4",
                     "role": "assistant"
@@ -226,21 +244,19 @@
                 "prompt_tokens": 12
               }
             }
-          }
-        }
-      }
-    },
-    {
-      "name": "continuation",
-      "client": {
-        "request": {
-          "method": "POST",
-          "path": "/v1/responses",
+          },
           "headers": {
             "content-type": [
               "application/json"
             ]
           },
+          "status": 200
+        }
+      }
+    },
+    {
+      "client": {
+        "request": {
           "body": {
             "kind": "json",
             "value": {
@@ -250,15 +266,16 @@
               "store": false,
               "stream": false
             }
-          }
-        },
-        "response": {
-          "status": 200,
+          },
           "headers": {
             "content-type": [
               "application/json"
             ]
           },
+          "method": "POST",
+          "path": "/v1/responses"
+        },
+        "response": {
           "body": {
             "kind": "json",
             "value": {
@@ -326,18 +343,18 @@
                 "total_tokens": 29
               }
             }
-          }
-        }
-      },
-      "upstream": {
-        "request": {
-          "method": "POST",
-          "path": "/v1/chat/completions",
+          },
           "headers": {
             "content-type": [
               "application/json"
             ]
           },
+          "status": 200
+        }
+      },
+      "name": "continuation",
+      "upstream": {
+        "request": {
           "body": {
             "kind": "json",
             "value": {
@@ -345,11 +362,11 @@
                 {
                   "content": [
                     {
-                      "type": "text",
-                      "text": "What is 2+2? Reply with just the number.",
                       "prompt_cache_breakpoint": {
                         "mode": "explicit"
-                      }
+                      },
+                      "text": "What is 2+2? Reply with just the number.",
+                      "type": "text"
                     }
                   ],
                   "role": "user"
@@ -366,15 +383,16 @@
               "model": "synthetic-chat-model",
               "stream": false
             }
-          }
-        },
-        "response": {
-          "status": 200,
+          },
           "headers": {
             "content-type": [
               "application/json"
             ]
           },
+          "method": "POST",
+          "path": "/v1/chat/completions"
+        },
+        "response": {
           "body": {
             "kind": "json",
             "value": {
@@ -397,9 +415,16 @@
                 "prompt_tokens": 28
               }
             }
-          }
+          },
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "status": 200
         }
       }
     }
-  ]
+  ],
+  "version": 1
 }

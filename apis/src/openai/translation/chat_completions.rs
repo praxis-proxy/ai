@@ -541,7 +541,7 @@ fn map_request_parameters(obj: &Map<String, Value>, chat: &mut Map<String, Value
     copy_field(obj, chat, "user");
     copy_field(obj, chat, "service_tier");
     copy_field(obj, chat, "extra_body");
-    map_top_logprobs(obj, chat);
+    map_logprobs(obj, chat);
     map_reasoning_effort(obj, chat);
     map_text_format(obj, chat);
     map_text_verbosity(obj, chat);
@@ -648,10 +648,16 @@ fn copy_field(source: &Map<String, Value>, target: &mut Map<String, Value>, key:
     }
 }
 
-/// Map `top_logprobs` and required Chat Completions `logprobs` toggle together.
-fn map_top_logprobs(source: &Map<String, Value>, target: &mut Map<String, Value>) {
+/// Map Responses logprob requests to Chat Completions.
+fn map_logprobs(source: &Map<String, Value>, target: &mut Map<String, Value>) {
     if let Some(top_logprobs) = source.get("top_logprobs") {
         target.insert("top_logprobs".to_owned(), top_logprobs.clone());
+        target.insert("logprobs".to_owned(), Value::Bool(true));
+    } else if source.get("include").and_then(Value::as_array).is_some_and(|include| {
+        include
+            .iter()
+            .any(|item| item.as_str() == Some("message.output_text.logprobs"))
+    }) {
         target.insert("logprobs".to_owned(), Value::Bool(true));
     }
 }

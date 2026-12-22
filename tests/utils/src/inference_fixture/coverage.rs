@@ -1916,6 +1916,10 @@ mod tests {
                     ]
                 ),
                 (
+                    &"responses.chat.request.include_logprobs".to_owned(),
+                    &vec!["responses/chat-basic-nonstream".to_owned()]
+                ),
+                (
                     &"responses.chat.tools.nullable_fields".to_owned(),
                     &vec!["responses/chat-nullable-function-tools".to_owned()]
                 ),
@@ -2768,6 +2772,7 @@ mod tests {
             responses_chat.features,
             [
                 "responses.chat.request",
+                "responses.chat.request.include_logprobs",
                 "responses.chat.response.text",
                 "responses.chat.continuation",
                 "responses.chat.auto_tool_choice_without_tools",
@@ -2802,6 +2807,7 @@ mod tests {
         );
         assert_eq!(value["store"], true);
         assert_eq!(value["stream"], false);
+        assert_eq!(value["include"], serde_json::json!(["message.output_text.logprobs"]));
         assert_eq!(value["tool_choice"], "auto");
         assert_eq!(
             value["safety_identifier"], "tenant-user",
@@ -2827,8 +2833,8 @@ mod tests {
         );
         assert_eq!(
             value.as_object().map(serde_json::Map::len),
-            Some(11),
-            "translated request must carry exactly the expected keys"
+            Some(12),
+            "client request must carry exactly the expected keys"
         );
         assert!(
             turn.expect.client_sse_events.is_empty(),
