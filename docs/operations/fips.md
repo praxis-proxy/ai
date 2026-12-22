@@ -1,14 +1,10 @@
 # FIPS 140-3
 
-Praxis AI performs all of its cryptography in the system OpenSSL library. On
-a Red Hat Enterprise Linux 9 host in FIPS mode that library's provider is the
-validated module (Red Hat Enterprise Linux 9 OpenSSL FIPS Provider, CMVP
-certificate #4857 at the time of writing; Red Hat keeps the current list at
-<https://access.redhat.com/compliance/fips>), so a praxis-ai running there
-does its TLS, hashing and random numbers inside a FIPS 140-3 validated
-boundary. Praxis AI itself is not a validated module and never enables FIPS
-mode on its own: FIPS mode comes from the host, and praxis-ai reports and, on
-request, enforces it.
+The Praxis AI FIPS build routes cryptographic operations through the system
+OpenSSL library. The Red Hat Enterprise Linux 9 host supplies FIPS mode.
+Praxis AI reports that mode and enforces it when `PRAXIS_REQUIRE_FIPS=1` is set.
+CMVP validation applies to a specific OpenSSL FIPS provider build operating
+in an approved environment.
 
 This page is for operators deploying the FIPS build. How the build is checked
 and how the tooling works is in [FIPS Tooling](../developing/fips.md).
@@ -224,26 +220,26 @@ checked, and the startup line above is logged, only when the real workload
 starts, so run it with `PRAXIS_REQUIRE_FIPS=1` too and keep that line as
 evidence.
 
-## What is validated, and what is not
+## Provider validation
 
-FIPS 140-3 validates a cryptographic module, not an application. The checks
-above prove that praxis-ai routes its cryptography through the OpenSSL provider
-the image carries and behaves as a FIPS deployment must. Three facts stay
-outside what this repository can prove:
+Use `make fips-host-check FIPS_HOST_CHECK_ARGS=--require-certified` to require
+an active certificate for the provider builds on the host and in the image.
+The checker matches each build by the version reported by the provider and
+warns about historical or unrecognized builds by default. See the
+[certified-module inventory](https://github.com/praxis-proxy/cargo-fips-check/blob/de65a319a9e6408536a094d645578dabb312a8e1/assets/certified-modules.json).
 
-- **The module build.** A certificate names one exact build of
-  `fips.so`. The pinned UBI 9 images carry a build rebuilt for a CVE fix
-  that is still in validation with NIST; `fips-host-check` says so on every
-  run (a warning, or a failure under `--require-certified`) rather than
-  letting the package name imply a certificate. See
-  the [shared tool's certified-module inventory](https://github.com/praxis-proxy/cargo-fips-check/blob/a8dae23f90eb77e6890cc86df5ec6cf6da4e2e79/assets/certified-modules.json)
-  for the builds and sources.
-- **The operating environment.** The certificate lists tested operating
-  environments; running elsewhere relies on the CMVP porting rules.
-- **The architecture.** rustls performing the TLS handshake over the
-  validated provider is praxis's architecture, documented and tested here;
-  whether a compliance program accepts it is that program's judgment, not a
-  fact this repository can assert.
+CMVP certificate #4857 covers version `3.0.7-395c1a240fbfffd8` and is historical.
+Active certificate #5573 covers version `3.0.7-cda111b5812c30d4`. Its security
+policy identifies RPMs `openssl-fips-provider-3.0.7-11.el9_0` and
+`openssl-fips-provider-3.0.7-11.el9_8` and lists the covered operating
+environments.
+Follow the installation and verification steps in that policy.
+[Certificate #4857](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/4857),
+[certificate #5573](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5573),
+[security policy, Table 2 and section 11](https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/security-policies/140sp5573.pdf).
+
+Use the host and image attestation and the TLS integration results when
+evaluating the deployment against your compliance program's requirements.
 
 ## Scope and exemptions
 

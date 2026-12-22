@@ -301,7 +301,6 @@ impl CompactFilter {
     }
 
     /// Stage the configured cluster before running the outbound filters.
-    #[expect(clippy::large_stack_frames, reason = "the executor future is boxed before polling")]
     async fn execute_summarization_callout(
         &self,
         runtime: SubrequestRuntime,

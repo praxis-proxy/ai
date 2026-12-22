@@ -5,7 +5,7 @@
 //! coordination exercised against the in-memory backend, with no request pipeline
 //! and no SQL database.
 
-use std::{ops::RangeInclusive, sync::Arc};
+use std::{ops::RangeInclusive, slice::from_ref, sync::Arc};
 
 use praxis_ai_store::{
     PendingApprovalRecord, PersistedStateBackend, ResponseRecord, StoreError, StoreRegistry, memory::InMemoryStore,
@@ -407,7 +407,7 @@ async fn pending_approvals_persist_then_consume_and_reject_replay() {
     };
 
     store
-        .persist_response_with_pending_approvals(&sample_record(&alice, "resp_appr"), std::slice::from_ref(&approval))
+        .persist_response_with_pending_approvals(&sample_record(&alice, "resp_appr"), from_ref(&approval))
         .await
         .expect("persist with pending approvals should succeed");
 
@@ -543,7 +543,7 @@ fn trailing_reasoning_after_a_message_moves_ahead_of_its_turn() {
         json!({"type": "message", "role": "assistant", "id": "msg_1"}),
         json!({"type": "reasoning", "id": "rs_1", "content": [{"type": "reasoning_text", "text": "late"}]}),
     ];
-    rotate_trailing_reasoning(&mut items, &[0..=1]);
+    rotate_trailing_reasoning(&mut items, from_ref(&(0..=1)));
     assert_eq!(types(&items), ["reasoning", "message"]);
 }
 
@@ -554,7 +554,7 @@ fn trailing_reasoning_moves_ahead_of_a_message_and_tool_call_turn() {
         json!({"type": "function_call", "id": "fc_1"}),
         json!({"type": "reasoning", "id": "rs_1", "content": [{"type": "reasoning_text", "text": "late"}]}),
     ];
-    rotate_trailing_reasoning(&mut items, &[0..=2]);
+    rotate_trailing_reasoning(&mut items, from_ref(&(0..=2)));
     assert_eq!(types(&items), ["reasoning", "message", "function_call"]);
 }
 
@@ -608,8 +608,14 @@ fn build_record_normalizes_replay_without_changing_the_response_object() {
         {"type": "reasoning", "id": "rs_1", "content": [{"type": "reasoning_text", "text": "late"}]}
     ]);
     let response = json!({"id": "resp_late", "created_at": 1, "model": "m", "output": output});
-    let record = build_record(response, owner("alice"), Some(input), None, replay_plan(&[0..=1]))
-        .expect("translated response should build a record");
+    let record = build_record(
+        response,
+        owner("alice"),
+        Some(input),
+        None,
+        replay_plan(from_ref(&(0..=1))),
+    )
+    .expect("translated response should build a record");
     assert_eq!(
         types(record.response_object["output"].as_array().unwrap()),
         ["message", "reasoning"]
@@ -661,7 +667,7 @@ fn late_reasoning_before_a_tool_call_replays_with_the_answer() {
         {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "thought"}]},
         {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"}
     ]);
-    let input = assemble_stored_messages(json!([]), Some(&output), replay_plan(&[0..=1]));
+    let input = assemble_stored_messages(json!([]), Some(&output), replay_plan(from_ref(&(0..=1))));
     let chat = crate::openai::translation::chat_completions::responses_request_to_chat_request(
         &json!({"model": "m", "input": input}),
         &crate::openai::translation::reasoning::ReasoningOptions {
@@ -744,7 +750,11 @@ fn agentic_reasoning_first_round_is_not_duplicated() {
     ]);
     let rounds = [round(0, 2, 1, 2)];
     let provenance = [(0, 1)];
-    let stored = assemble_stored_messages(history, Some(&output), agentic_plan(&[0..=0], &rounds, &provenance));
+    let stored = assemble_stored_messages(
+        history,
+        Some(&output),
+        agentic_plan(from_ref(&(0..=0)), &rounds, &provenance),
+    );
     assert_eq!(types_of(&stored), ["message", "reasoning", "message"]);
     assert_eq!(stored.as_array().unwrap()[2]["content"], "answer");
 }
@@ -761,7 +771,11 @@ fn agentic_late_reasoning_round_is_reordered_reasoning_first() {
     ]);
     let rounds = [round(0, 2, 1, 2)];
     let provenance = [(1, 1)];
-    let stored = assemble_stored_messages(history, Some(&output), agentic_plan(&[0..=1], &rounds, &provenance));
+    let stored = assemble_stored_messages(
+        history,
+        Some(&output),
+        agentic_plan(from_ref(&(0..=1)), &rounds, &provenance),
+    );
     assert_eq!(types_of(&stored), ["message", "reasoning", "message"]);
     let items = stored.as_array().unwrap();
     assert_eq!(items[1]["content"][0]["text"], "late");
@@ -890,7 +904,11 @@ fn agentic_uncollected_final_round_is_appended() {
     // Final round (output 2..4) never collected; its reasoning arrives late.
     let rounds = [round(0, 2, 1, 3)];
     let provenance = [(0, 1), (1, 2)];
-    let stored = assemble_stored_messages(history, Some(&output), agentic_plan(&[2..=3], &rounds, &provenance));
+    let stored = assemble_stored_messages(
+        history,
+        Some(&output),
+        agentic_plan(from_ref(&(2..=3)), &rounds, &provenance),
+    );
     assert_eq!(
         types_of(&stored),
         [
@@ -954,7 +972,11 @@ fn agentic_reorder_is_a_noop_when_named_item_is_not_reasoning() {
     let rounds = [round(0, 2, 1, 2)];
     let provenance = [(1, 1)];
     // Range names [0..=1] but item 1 is a function_call, not reasoning: no reorder.
-    let stored = assemble_stored_messages(history, Some(&output), agentic_plan(&[0..=1], &rounds, &provenance));
+    let stored = assemble_stored_messages(
+        history,
+        Some(&output),
+        agentic_plan(from_ref(&(0..=1)), &rounds, &provenance),
+    );
     assert_eq!(types_of(&stored), ["message", "message", "function_call"]);
 }
 
@@ -971,7 +993,7 @@ fn non_agentic_dedup_remaps_late_reasoning_after_dropping_echoed_prefix() {
         {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "late"}]},
     ]);
     // Range 1..=2 spans the assistant message and its late reasoning in the output.
-    let stored = assemble_stored_messages(json!([echoed]), Some(&output), replay_plan(&[1..=2]));
+    let stored = assemble_stored_messages(json!([echoed]), Some(&output), replay_plan(from_ref(&(1..=2))));
     assert_eq!(types_of(&stored), ["message", "reasoning", "message"]);
     let items = stored.as_array().unwrap();
     assert_eq!(items[0]["content"], "echo", "echoed prefix is stored once");

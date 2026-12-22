@@ -2,7 +2,8 @@
 
 ## Requirements
 
-- Rust stable 1.96+
+- Rust 1.100.1 for development (pinned in `rust-toolchain.toml`). The
+  minimum supported Rust version is 1.96.
 - Rust nightly
 - CMake 3.31+
 - Docker 29.3.0+ or Podman (for container builds and RustFS S3 integration

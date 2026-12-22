@@ -2869,7 +2869,6 @@ pub(super) fn http_response_script() -> Vec<HttpServerAction> {
 }
 
 /// A single checked-in Responses SSE turn.
-#[expect(clippy::large_stack_frames, reason = "scripted turns are test fixtures")]
 pub(super) fn http_response_turn() -> HttpServerAction {
     let reasoning = serde_json::json!({
         "id": "rs_http_acceptance",
@@ -3156,10 +3155,6 @@ fn developer_mcp_sse_turn(
 /// the remaining turns answer with the marker. The answer turn repeats so a
 /// client retry never exhausts the script.
 #[cfg(feature = "store-sqlite")]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "SSE JSON items for one scripted round trip are bounded fixtures"
-)]
 fn developer_mcp_response_script() -> Vec<HttpServerAction> {
     let search_arguments = serde_json::json!({"query": "verification marker"}).to_string();
     let search_item = serde_json::json!({
@@ -3449,10 +3444,6 @@ fn assert_developer_mcp_codex_jsonl(stdout: &str) {
 }
 
 /// Build two Chat Completions SSE turns: one command call and one summary.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "Chat SSE JSON values are bounded test fixtures"
-)]
 fn chat_coding_response_script() -> Vec<HttpServerAction> {
     let command = r#"expected=$(sed -n 's/.*"expected_content": "\(.*\)".*/\1/p' input.json); test -n "$expected"; printf '%s\n' "$expected" > result.txt; ./verify.sh"#;
     let arguments = serde_json::json!({

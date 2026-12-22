@@ -543,7 +543,6 @@ async fn check_schema_version(pool: &SqlitePool, tables: &TableNames) -> Result<
 #[async_trait]
 #[expect(
     clippy::too_many_lines,
-    clippy::large_stack_frames,
     reason = "owner-scoped SQL methods keep all bindings explicit"
 )]
 impl ResponseStore for SqliteResponseStore {
@@ -2055,13 +2054,6 @@ impl SqliteResponseStore {
     #[expect(
         clippy::too_many_lines,
         reason = "one read transaction keeps charge preflight and reconstruction on the same snapshot"
-    )]
-    #[cfg_attr(
-        feature = "sqlite",
-        expect(
-            clippy::large_stack_frames,
-            reason = "the async_trait boundary boxes this single-snapshot reconstruction future"
-        )
     )]
     async fn conversation_record_budgeted(
         &self,

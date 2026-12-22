@@ -89,7 +89,6 @@ async fn persist_parent_response(backend: &dyn PersistedStateBackend, owner: &St
 ///
 /// Panics if the backend violates the persistence contract.
 #[expect(
-    clippy::large_stack_frames,
     clippy::cognitive_complexity,
     clippy::too_many_lines,
     reason = "sequentially runs the complete backend contract"

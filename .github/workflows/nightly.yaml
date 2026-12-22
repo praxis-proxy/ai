@@ -34,8 +34,15 @@ jobs:
           persist-credentials: false
 
 
+      - name: Install the pinned nightly formatter
+        uses: ./.github/actions/install-nightly-rust
+        with:
+          components: rustfmt
+
       - name: Setup Rust (lint)
-        uses: praxis-proxy/conventions/.github/actions/setup-rust-lint@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@90a2c06c5e77d154178aae9d07844e2003ce5e6d # conventions PR #81
+        with:
+          components: clippy
 
       # 0.10.1 uses Path::is_empty, which is unstable on Rust 1.96.
       - name: Install cargo-machete
@@ -62,7 +69,7 @@ jobs:
 
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@90a2c06c5e77d154178aae9d07844e2003ce5e6d # conventions PR #81
         with:
           cache-suffix: doc
 
@@ -85,7 +92,7 @@ jobs:
 
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@90a2c06c5e77d154178aae9d07844e2003ce5e6d # conventions PR #81
 
       - name: Unit tests
         run: make test-unit
@@ -106,7 +113,7 @@ jobs:
 
 
       - name: Supply chain audit
-        uses: praxis-proxy/conventions/.github/actions/supply-chain-audit@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        uses: praxis-proxy/conventions/.github/actions/supply-chain-audit@90a2c06c5e77d154178aae9d07844e2003ce5e6d # conventions PR #81
 
   # ----------------------------------------------------------------------------
   # Coverage gate
@@ -124,4 +131,4 @@ jobs:
 
 
       - name: Coverage check
-        uses: praxis-proxy/conventions/.github/actions/coverage-check@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        uses: praxis-proxy/conventions/.github/actions/coverage-check@90a2c06c5e77d154178aae9d07844e2003ce5e6d # conventions PR #81

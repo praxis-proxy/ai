@@ -993,7 +993,6 @@ impl McpSubrequestClient {
     }
 
     /// Prepare `uri` and run one exchange through the callout's chain.
-    #[expect(clippy::large_stack_frames, reason = "executor futures are inherently large")]
     #[expect(
         clippy::too_many_arguments,
         reason = "method/uri/body/headers/limit/mode describe one dial call"

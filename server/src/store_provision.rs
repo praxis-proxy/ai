@@ -1118,8 +1118,7 @@ impl StoreProvisionService {
     #[expect(
         clippy::too_many_lines,
         clippy::cognitive_complexity,
-        clippy::large_stack_frames,
-        reason = "startup and reload commands share one serving-runtime lease owner; its one cold long-lived task holds the concurrent provisioning futures"
+        reason = "startup and reload commands share one serving-runtime lease owner"
     )]
     async fn run(&self, mut shutdown: ShutdownWatch, ready_notifier: Option<ServiceReadyNotifier>) {
         let Some(mut commands) = self.commands.lock().await.take() else {

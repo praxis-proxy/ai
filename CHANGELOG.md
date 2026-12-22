@@ -41,6 +41,8 @@
 
 ### Changed
 
+- FIPS host checks recognize active CMVP certificate #5573 for the exact
+  RHEL 9 OpenSSL provider build it covers and report #4857 as historical.
 - **Breaking:** Route Files API callouts through operator-configured clusters
   instead of `files_api_url`. Existing configurations that set `files_api_url`
   must migrate to a named `cluster` and optional `path` (#2490).

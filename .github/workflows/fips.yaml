@@ -75,7 +75,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@90a2c06c5e77d154178aae9d07844e2003ce5e6d # conventions PR #81
         with:
           # The workspace builds inside UBI. Skip caching the host target.
           cache-suffix: fips
@@ -87,7 +87,7 @@ jobs:
 
       - name: Build, report and scan the FIPS image
         id: save
-        uses: praxis-proxy/cargo-fips-check@a8dae23f90eb77e6890cc86df5ec6cf6da4e2e79 # main
+        uses: praxis-proxy/cargo-fips-check@de65a319a9e6408536a094d645578dabb312a8e1 # cargo-fips-check PR #3
         with:
           base-images: ${{ steps.pins.outputs.base-images }}
           image: ${{ steps.pins.outputs.image }}

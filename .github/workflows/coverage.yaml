@@ -35,4 +35,4 @@ jobs:
           persist-credentials: false
 
       - name: Coverage check
-        uses: praxis-proxy/conventions/.github/actions/coverage-check@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        uses: praxis-proxy/conventions/.github/actions/coverage-check@90a2c06c5e77d154178aae9d07844e2003ce5e6d # conventions PR #81

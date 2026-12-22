@@ -1430,13 +1430,10 @@ impl ResponsesState {
     /// Identify opaque provider compaction items already present in a stateless
     /// input array. Locally generated summaries use the `compact_` ID prefix or
     /// carry the private provenance marker and must still be translated.
-    #[expect(
-        single_use_lifetimes,
-        reason = "generic item borrow keeps the signature usable for both contiguous slices and shared history"
-    )]
-    pub(crate) fn provider_compaction_ids_from_messages<'a>(
-        messages: impl IntoIterator<Item = &'a serde_json::Value>,
-    ) -> HashSet<String> {
+    pub(crate) fn provider_compaction_ids_from_messages<'a, Items>(messages: Items) -> HashSet<String>
+    where
+        Items: IntoIterator<Item = &'a serde_json::Value>,
+    {
         messages
             .into_iter()
             .filter(|item| item.get("type").and_then(serde_json::Value::as_str) == Some("compaction"))

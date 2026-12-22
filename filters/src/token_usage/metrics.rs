@@ -349,7 +349,7 @@ fn read_token_meta(ctx: &HttpFilterContext<'_>, key: &str) -> Option<u64> {
 mod tests {
     use bytes::Bytes;
     use praxis_ai_apis::RecordAiMetadata as _;
-    use praxis_filter::{FilterAction, HttpFilter as _};
+    use praxis_filter::FilterAction;
 
     use super::*;
     use crate::test_utils::{make_filter_context, make_request, record_response_metrics};

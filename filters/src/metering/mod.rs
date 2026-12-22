@@ -464,10 +464,6 @@ impl MeteringTarget {
     }
 
     /// Run one buffered call through the pinned billing cluster.
-    #[expect(
-        clippy::large_stack_frames,
-        reason = "the boxed executor future and staged request are assembled here"
-    )]
     async fn send(
         &self,
         executor: FilteredSubrequestExecutor,
