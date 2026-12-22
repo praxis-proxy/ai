@@ -1,0 +1,68 @@
+version: 1
+id: responses/chat-url-citations
+description: Finite Chat responses preserve URL citations and treat null annotations as empty.
+protocol: openai_responses
+example_config: openai/responses/responses-to-chat-completions.yaml
+upstream_authority: 127.0.0.1:3001
+features:
+  - responses.chat.response.annotations
+turns:
+  - name: initial
+    request:
+      method: POST
+      path: /v1/responses
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          input:
+            - role: user
+              content:
+                - type: input_text
+                  text: What is 2+2? Reply with just the number.
+                  prompt_cache_breakpoint:
+                    mode: explicit
+          store: true
+          stream: false
+          tool_choice: auto
+          safety_identifier: tenant-user
+          user: legacy-user
+          prompt_cache_key: cache-key
+          prompt_cache_retention: 24h
+          prompt_cache_options:
+            ttl: 30m
+            mode: explicit
+          text:
+            verbosity: high
+    expect:
+      client_status: 200
+      client_body_kind: json
+      upstream_path: /v1/chat/completions
+      upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []
+  - name: continuation
+    request:
+      method: POST
+      path: /v1/responses
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          input: What was the previous answer? Reply with just the number.
+          previous_response_id: ${PREVIOUS_RESPONSE_ID}
+          store: false
+          stream: false
+    expect:
+      client_status: 200
+      client_body_kind: json
+      upstream_path: /v1/chat/completions
+      upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []

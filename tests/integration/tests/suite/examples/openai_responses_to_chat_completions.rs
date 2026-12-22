@@ -164,6 +164,60 @@ fn openai_responses_to_chat_completions_translates_request_and_response() {
 }
 
 #[test]
+fn openai_responses_to_chat_completions_preserves_finite_url_citations() {
+    let chat_response = serde_json::json!({
+        "id": "chatcmpl_search",
+        "object": "chat.completion",
+        "model": "gpt-5-search-api",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": "Source",
+                "annotations": [{
+                    "type": "url_citation",
+                    "url_citation": {
+                        "start_index": 0,
+                        "end_index": 6,
+                        "url": "https://example.com",
+                        "title": "Example"
+                    }
+                }]
+            },
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    });
+    let backend = StatefulCapturingBackend::new(vec![(200, chat_response.to_string())]).start_with_shutdown();
+    let (config, _db) = load_test_config(
+        "finite_chat_url_citation",
+        free_port(),
+        &HashMap::from([("127.0.0.1:3001", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"gpt-5-search-api","input":"Source","stream":false,"store":false}"#,
+        ),
+    );
+
+    assert_eq!(parse_status(&raw), 200, "finite Chat translation should succeed: {raw}");
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("response should be JSON");
+    assert_eq!(
+        response["output"][0]["content"][0]["annotations"],
+        serde_json::json!([{
+            "type": "url_citation",
+            "url": "https://example.com",
+            "start_index": 0,
+            "end_index": 6,
+            "title": "Example"
+        }])
+    );
+}
+
+#[test]
 fn openai_responses_to_chat_completions_rejects_malformed_input_before_upstream() {
     let backend = StatefulCapturingBackend::new(vec![(200, r#"{}"#.to_owned())]).start_with_shutdown();
     let proxy_port = free_port();
