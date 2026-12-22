@@ -19,7 +19,7 @@ pub(crate) mod reasoning;
 mod tests {
     use serde_json::{Value, json};
 
-    use super::reasoning::ReasoningOptions;
+    use super::reasoning::{ReasoningLossyFeature, ReasoningOptions, ReasoningTranslationOptions};
 
     fn map(request: &Value) -> Value {
         super::chat_completions::responses_request_to_chat_request(request, &ReasoningOptions::default()).unwrap()
@@ -3262,8 +3262,19 @@ mod tests {
     }
 
     fn validate_reasoning(request: &Value, reasoning: &ReasoningOptions) -> Result<(), String> {
-        super::reasoning::validate_requested_reasoning(request.as_object().unwrap(), reasoning)
-            .map_err(|error| error.to_string())
+        validate_reasoning_with_features(request, reasoning, &[])
+    }
+
+    fn validate_reasoning_with_features(
+        request: &Value,
+        reasoning: &ReasoningOptions,
+        allow_lossy_features: &[ReasoningLossyFeature],
+    ) -> Result<(), String> {
+        super::reasoning::validate_requested_reasoning(
+            request.as_object().unwrap(),
+            ReasoningTranslationOptions::new(reasoning, allow_lossy_features),
+        )
+        .map_err(|error| error.to_string())
     }
 
     fn map_with_reasoning(request: &Value, reasoning: &ReasoningOptions) -> Value {
@@ -3713,6 +3724,99 @@ mod tests {
             &vllm_options(),
         )
         .expect("null reasoning block is not a request");
+    }
+
+    #[test]
+    fn every_explicit_reasoning_mode_requires_the_named_opt_in() {
+        for mode in ["standard", "pro"] {
+            let request = json!({"model": "m", "input": "hi", "reasoning": {"mode": mode}});
+            let error = validate_reasoning(&request, &vllm_options()).unwrap_err();
+            assert!(error.contains("cannot honor an explicit"), "{error}");
+
+            validate_reasoning_with_features(&request, &vllm_options(), &[ReasoningLossyFeature::ReasoningMode])
+                .expect("the operator explicitly permits dropping the mode");
+        }
+    }
+
+    #[test]
+    fn omitted_and_null_reasoning_controls_remain_accepted() {
+        for reasoning in [
+            json!({"effort": "medium"}),
+            json!({"mode": Value::Null}),
+            json!({"context": Value::Null}),
+            json!({"mode": Value::Null, "context": Value::Null}),
+        ] {
+            for options in [vllm_options(), ReasoningOptions::default()] {
+                validate_reasoning(&json!({"model": "m", "input": "hi", "reasoning": reasoning}), &options)
+                    .expect("omitted and null controls do not request behavior the adapter cannot honor");
+            }
+        }
+    }
+
+    #[test]
+    fn reasoning_mode_opt_in_does_not_allow_malformed_values() {
+        for mode in [json!(true), json!(1), json!([]), json!({})] {
+            let error = validate_reasoning_with_features(
+                &json!({"model": "m", "input": "hi", "reasoning": {"mode": mode}}),
+                &vllm_options(),
+                &[ReasoningLossyFeature::ReasoningMode],
+            )
+            .unwrap_err();
+            assert!(error.contains("reasoning mode must be a string or null"), "{error}");
+        }
+    }
+
+    #[test]
+    fn replay_context_validation_matches_the_configured_dialect() {
+        let vllm = vllm_options();
+        let disabled = ReasoningOptions::default();
+
+        validate_reasoning(
+            &json!({"model": "m", "input": "hi", "reasoning": {"context": "all_turns"}}),
+            &vllm,
+        )
+        .expect("all-turn replay is honored by an enabled reasoning dialect");
+
+        let current_turn = json!({"model": "m", "input": "hi", "reasoning": {"context": "current_turn"}});
+        let error = validate_reasoning(&current_turn, &vllm).unwrap_err();
+        assert!(error.contains("cannot honor the requested"), "{error}");
+
+        validate_reasoning_with_features(&current_turn, &vllm, &[ReasoningLossyFeature::ReasoningContext])
+            .expect("the operator explicitly permits a different replay policy");
+
+        let all_turns = json!({"model": "m", "input": "hi", "reasoning": {"context": "all_turns"}});
+        assert!(validate_reasoning(&all_turns, &disabled).is_err());
+        validate_reasoning_with_features(&all_turns, &disabled, &[ReasoningLossyFeature::ReasoningContext])
+            .expect("the opt-in permits the disabled dialect to ignore all_turns");
+
+        validate_reasoning(
+            &json!({"model": "m", "input": "hi", "reasoning": {"context": "auto"}}),
+            &disabled,
+        )
+        .expect("auto leaves replay selection to the configured backend behavior");
+    }
+
+    #[test]
+    fn reasoning_context_opt_in_does_not_allow_malformed_or_unknown_values() {
+        for context in [json!(true), json!(1), json!([]), json!({})] {
+            let error = validate_reasoning_with_features(
+                &json!({"model": "m", "input": "hi", "reasoning": {"context": context}}),
+                &vllm_options(),
+                &[ReasoningLossyFeature::ReasoningContext],
+            )
+            .unwrap_err();
+            assert!(error.contains("reasoning context must be a string or null"), "{error}");
+        }
+
+        let error = validate_reasoning(
+            &json!({"model": "m", "input": "hi", "reasoning": {"context": "future"}}),
+            &vllm_options(),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("must be `auto`, `current_turn`, `all_turns`, or null"),
+            "{error}"
+        );
     }
 
     // -------------------------------------------------------------------------

@@ -519,14 +519,22 @@ surfaces:
           dialect reports supports_safe_summary.
         evidence: apis/src/openai/translation/reasoning.rs:57-62; apis/src/openai/translation/reasoning.rs:106-123; apis/src/openai/translation/reasoning.rs:186-212; apis/src/openai/responses/responses_to_chat_completions/stream/mod.rs:755-796
       request-reasoning-cache-controls:
-        status: translated
+        status: translated-lossy
         note: >-
           reasoning.effort maps to reasoning_effort regardless of dialect.
           prompt_cache_key, prompt_cache_retention and prompt_cache_options
           are copied verbatim. reasoning.summary `auto` translates as a
           best-effort request; explicit summary values are rejected 400 (see
-          reasoning-content).
-        evidence: apis/src/openai/translation/chat_completions.rs:577-581; apis/src/openai/translation/chat_completions.rs:473-476
+          reasoning-content). Every explicit string reasoning.mode, including
+          `standard`, is rejected 400 unless allow_lossy_features includes
+          reasoning_mode, which drops the mode. reasoning.context `auto` is
+          accepted; `all_turns` is honored only with an enabled reasoning
+          dialect, and `current_turn` is rejected because the adapter cannot
+          restrict replay. allow_lossy_features: [reasoning_context] permits
+          that mismatch, replaying all stored reasoning for current_turn or
+          ignoring all_turns when dialect is none. Malformed controls remain
+          rejected even with either opt-in.
+        evidence: apis/src/openai/translation/chat_completions.rs:577-581; apis/src/openai/translation/reasoning.rs:200-278
       stop-sequences:
         status: n-a
       sampling-params:

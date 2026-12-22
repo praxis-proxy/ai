@@ -2584,7 +2584,13 @@ def _reasoning_capture_session(
     # openai_responses_to_chat_completions (so the "agentic" param needs no extra
     # wiring). Map that param onto the vLLM dialect; "none" disables it.
     param = getattr(request, "param", "vllm")
-    dialect = reasoning_dialect or ("vllm" if param == "agentic" else param)
+    if isinstance(param, dict):
+        param_dialect = param.get("dialect", "vllm")
+        allow_lossy_features = param.get("allow_lossy_features", [])
+    else:
+        param_dialect = param
+        allow_lossy_features = []
+    dialect = reasoning_dialect or ("vllm" if param_dialect == "agentic" else param_dialect)
     if translation_only:
         config = _load_example_config(
             "examples/configs/openai/responses/responses-to-chat-completions.yaml",
@@ -2604,6 +2610,18 @@ def _reasoning_capture_session(
             chat_translation_model=VLLM_MODEL,
             reasoning_dialect=dialect,
         )
+    if allow_lossy_features:
+        with open(config_path) as config_file:
+            config = config_file.read()
+        reasoning_anchor = f"                reasoning:\n                  dialect: {dialect}\n"
+        assert config.count(reasoning_anchor) == 1, config
+        feature_list = ", ".join(allow_lossy_features)
+        config = config.replace(
+            reasoning_anchor,
+            reasoning_anchor + f"                allow_lossy_features: [{feature_list}]\n",
+        )
+        with open(config_path, "w") as config_file:
+            config_file.write(config)
     if not pre_routing_filter:
         with open(config_path) as config_file:
             config = config_file.read()
@@ -6038,6 +6056,132 @@ class TestResponsesReasoningVLLM:
         assert exc_info.value.status_code == 400
         assert f"`reasoning.{field}`" in exc_info.value.response.json()["error"]["message"]
         assert forwarded[before:] == [], "a rejected summary must not reach the backend"
+
+    @pytest.mark.parametrize("mode", ["standard", "pro"])
+    def test_explicit_reasoning_mode_is_rejected_before_inference(
+        self, reasoning_capture_client, mode,
+    ):
+        client, forwarded = reasoning_capture_client
+        with pytest.raises(BadRequestError) as exc_info:
+            client.responses.create(
+                model=CHAT_TRANSLATION_MODEL,
+                input="What is 2+2?",
+                extra_body={"reasoning": {"mode": mode}},
+                store=False,
+                stream=False,
+            )
+        assert exc_info.value.status_code == 400
+        assert "cannot honor an explicit" in exc_info.value.response.json()["error"]["message"]
+        assert forwarded == [], "an unsupported execution mode must fail before inference"
+
+    @pytest.mark.parametrize("mode", ["standard", "pro"])
+    @pytest.mark.parametrize(
+        "reasoning_capture_client",
+        [{"dialect": "vllm", "allow_lossy_features": ["reasoning_mode"]}],
+        indirect=True,
+    )
+    def test_reasoning_mode_can_be_discarded_only_with_operator_opt_in(
+        self, reasoning_capture_client, mode,
+    ):
+        client, forwarded = reasoning_capture_client
+        response = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="What is 2+2?",
+            extra_body={"reasoning": {"mode": mode}},
+            store=False,
+            stream=False,
+        )
+        assert response.status == "completed"
+        assert len(forwarded) == 1
+        assert "reasoning" not in forwarded[0]
+
+    def test_all_turns_context_is_supported_by_enabled_dialect(self, reasoning_capture_client):
+        client, forwarded = reasoning_capture_client
+        response = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="What is 2+2?",
+            extra_body={"reasoning": {"context": "all_turns"}},
+            store=False,
+            stream=False,
+        )
+        assert response.status == "completed"
+        assert len(forwarded) == 1
+        assert "reasoning" not in forwarded[0]
+
+    def test_current_turn_continuation_is_rejected_before_old_reasoning_replay(
+        self, reasoning_capture_client,
+    ):
+        client, forwarded = reasoning_capture_client
+        first = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="Pick a number.",
+            store=True,
+            stream=False,
+        )
+        assert any(item.type == "reasoning" for item in first.output)
+
+        with pytest.raises(BadRequestError) as exc_info:
+            client.responses.create(
+                model=CHAT_TRANSLATION_MODEL,
+                previous_response_id=first.id,
+                input="Now answer.",
+                extra_body={"reasoning": {"context": "current_turn"}},
+                store=False,
+                stream=False,
+            )
+        assert exc_info.value.status_code == 400
+        assert "cannot honor the requested" in exc_info.value.response.json()["error"]["message"]
+        assert len(forwarded) == 1, "the continuation with an unsupported policy must not reach inference"
+
+    @pytest.mark.parametrize("context", ["current_turn", "all_turns"])
+    @pytest.mark.parametrize("reasoning_capture_client", ["none"], indirect=True)
+    def test_context_policy_without_reasoning_dialect_is_rejected(
+        self, reasoning_capture_client, context,
+    ):
+        client, forwarded = reasoning_capture_client
+        with pytest.raises(BadRequestError) as exc_info:
+            client.responses.create(
+                model=CHAT_TRANSLATION_MODEL,
+                input="What is 2+2?",
+                extra_body={"reasoning": {"context": context}},
+                store=False,
+                stream=False,
+            )
+        assert exc_info.value.status_code == 400
+        assert "cannot honor the requested" in exc_info.value.response.json()["error"]["message"]
+        assert forwarded == [], "an unsupported replay policy must fail before inference"
+
+    @pytest.mark.parametrize(
+        "reasoning_capture_client",
+        [{"dialect": "vllm", "allow_lossy_features": ["reasoning_context"]}],
+        indirect=True,
+    )
+    def test_current_turn_opt_in_still_replays_stored_reasoning(
+        self, reasoning_capture_client,
+    ):
+        client, forwarded = reasoning_capture_client
+        first = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="Pick a number.",
+            store=True,
+            stream=False,
+        )
+        response = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            previous_response_id=first.id,
+            input="Now answer.",
+            extra_body={"reasoning": {"context": "current_turn"}},
+            store=False,
+            stream=False,
+        )
+        assert response.status == "completed"
+        assert len(forwarded) == 2
+        prior_reasoning = [
+            message.get("reasoning")
+            for message in forwarded[1]["messages"]
+            if message.get("role") == "assistant"
+        ]
+        assert "I picked 42." in prior_reasoning
 
     def test_reasoning_only_stored_continuation(self, reasoning_capture_client):
         client, forwarded = reasoning_capture_client

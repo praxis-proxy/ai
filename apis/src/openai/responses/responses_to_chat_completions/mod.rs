@@ -55,9 +55,9 @@ use crate::{
         translation::{
             chat_completions::{
                 LOGPROB_BYTES_ERROR, ResponseContext, TranslationError, chat_response_to_response_resource,
-                responses_state_to_chat_request,
+                responses_state_to_chat_request_with_options,
             },
-            reasoning::{ReasoningOptions, validate_requested_reasoning},
+            reasoning::{ReasoningLossyFeature, ReasoningOptions, ReasoningTranslationOptions},
         },
     },
     operation::Transport,
@@ -190,6 +190,17 @@ struct ChatStreamOutputHandoff(usize);
 /// an enabled dialect and non-empty raw `reasoning_text` content; encrypted,
 /// summary-only, and malformed items are rejected before forwarding.
 ///
+/// The Chat Completions translation cannot set `reasoning.mode`; every explicit
+/// string value, including `standard`, is rejected before inference. It also
+/// cannot select `current_turn` replay. `all_turns` requires an enabled reasoning
+/// dialect, which replays stored raw reasoning; with dialect `none`, `all_turns`
+/// is rejected. Operators may explicitly accept either loss with
+/// `allow_lossy_features: [reasoning_mode]` or
+/// `allow_lossy_features: [reasoning_context]`. The first discards an explicit
+/// mode. The second permits replay behavior that differs from the requested
+/// context, including replaying all stored reasoning for `current_turn` or
+/// ignoring `all_turns` when dialect `none` is configured.
+///
 /// To emit translated SSE events incrementally, this filter forces the
 /// reconciled response body mode to `Stream` for the entire filter chain. The
 /// protocol layer reconciles a single chain-wide response body mode with no
@@ -233,6 +244,8 @@ struct ChatStreamOutputHandoff(usize);
 /// reasoning:
 ///   dialect: vllm
 ///   max_reasoning_bytes: 65536
+/// # Optional and intentionally lossy: explicitly permits discarding current_turn.
+/// allow_lossy_features: [reasoning_context]
 /// ```
 pub struct ResponsesToChatCompletionsFilter {
     /// Parsed and validated body limits.
@@ -276,7 +289,8 @@ impl ResponsesToChatCompletionsFilter {
         if !reserve_chat_request_source(ctx) {
             return Ok(Err(chat_request_budget_rejection()));
         }
-        let translated = match translate_canonical_state(ctx, &self.config.reasoning) {
+        let translated = match translate_canonical_state(ctx, &self.config.reasoning, &self.config.allow_lossy_features)
+        {
             Ok(value) => value,
             Err(outcome) => return Ok(Err(outcome)),
         };
@@ -969,6 +983,7 @@ fn request_disposition(ctx: &HttpFilterContext<'_>) -> Option<SelectedUpstreamBo
 fn translate_canonical_state(
     ctx: &HttpFilterContext<'_>,
     reasoning: &ReasoningOptions,
+    allow_lossy_features: &[ReasoningLossyFeature],
 ) -> Result<serde_json::Value, SelectedUpstreamBodyOutcome> {
     let Some(state) = ctx.extensions.get::<ResponsesState>() else {
         warn!(
@@ -978,40 +993,21 @@ fn translate_canonical_state(
         return Err(SelectedUpstreamBodyOutcome::Reject(missing_pipeline_state()));
     };
     ensure_previous_response_rehydrated(state)?;
-    reject_incompatible_reasoning(&state.request_body, reasoning)?;
     // Read the *outbound* tools/tool_choice through the accessor so a
     // `openai_client_tool_compat`-lowered request (rich client tools rewritten to
     // private `function` tools in `request_body` only) translates the lowered view
     // a function-only Chat backend can accept, not the canonical rich types that
     // are retained for response-side restore (issue #1206). For every non-compat
     // flow `request_body` mirrors canonical state, so this read is unchanged there.
-    responses_state_to_chat_request(
+    responses_state_to_chat_request_with_options(
         &state.request_body,
         &state.messages,
         state.request_tools(),
         state.request_tool_choice(),
-        reasoning,
+        ReasoningTranslationOptions::new(reasoning, allow_lossy_features),
     )
     .map_err(|error| {
         debug!(error = %error, "Responses request cannot be represented by Chat Completions");
-        SelectedUpstreamBodyOutcome::Reject(responses_error_rejection(
-            400,
-            "invalid_request_error",
-            &error.to_string(),
-        ))
-    })
-}
-
-/// Reject a request whose reasoning controls are incompatible with the dialect.
-fn reject_incompatible_reasoning(
-    request_body: &serde_json::Value,
-    reasoning: &ReasoningOptions,
-) -> Result<(), SelectedUpstreamBodyOutcome> {
-    let Some(request) = request_body.as_object() else {
-        return Ok(());
-    };
-    validate_requested_reasoning(request, reasoning).map_err(|error| {
-        debug!(error = %error, "reasoning request rejected before forwarding");
         SelectedUpstreamBodyOutcome::Reject(responses_error_rejection(
             400,
             "invalid_request_error",

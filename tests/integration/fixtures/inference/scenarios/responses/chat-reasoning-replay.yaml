@@ -6,6 +6,7 @@ example_config: openai/responses/responses-to-chat-completions-reasoning.yaml
 upstream_authority: 127.0.0.1:3001
 features:
   - responses.chat.reasoning.replay
+  - responses.chat.reasoning.controls
 turns:
   - name: initial
     request:
@@ -38,6 +39,8 @@ turns:
         value:
           model: "${MODEL}"
           input: "Now answer."
+          reasoning:
+            context: all_turns
           store: false
           stream: false
           previous_response_id: "${PREVIOUS_RESPONSE_ID}"

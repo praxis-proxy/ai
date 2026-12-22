@@ -21,6 +21,8 @@ Requests using `previous_response_id` require `openai_responses_store` and `open
 
 The optional `reasoning` block selects a dialect that promotes raw chain-of-thought returned by the backend into a Responses `reasoning` output item. The default dialect `none` performs no extraction and preserves only portable Chat Completions fields. The `vllm` dialect reads the current `message.reasoning` field (falling back to the deprecated `message.reasoning_content` alias) and emits it as a reasoning item whose `content` is `reasoning_text`. Raw reasoning is never placed in the item summary, which is reserved for safe summaries. No current dialect can generate a safe summary, so `reasoning.summary: "auto"` (and the deprecated `reasoning.generate_summary`) is treated as best effort and satisfied by emitting no summary items, while an explicit value such as `"concise"` or `"detailed"` is rejected, so the capability gap stays loud. Streaming responses translate `delta.reasoning` (or `delta.reasoning_content`) incrementally into `response.reasoning_text.delta` events under the same byte limit. On continuation, raw reasoning is replayed into the following assistant turn's `reasoning` field, preserving its ordinary `content`. Reasoning-only output becomes a standalone assistant message at a turn boundary or end of input. Reasoning input requires an enabled dialect and non-empty raw `reasoning_text` content; encrypted, summary-only, and malformed items are rejected before forwarding.
 
+The Chat Completions translation cannot set `reasoning.mode`; every explicit string value, including `standard`, is rejected before inference. It also cannot select `current_turn` replay. `all_turns` requires an enabled reasoning dialect, which replays stored raw reasoning; with dialect `none`, `all_turns` is rejected. Operators may explicitly accept either loss with `allow_lossy_features: [reasoning_mode]` or `allow_lossy_features: [reasoning_context]`. The first discards an explicit mode. The second permits replay behavior that differs from the requested context, including replaying all stored reasoning for `current_turn` or ignoring `all_turns` when dialect `none` is configured.
+
 To emit translated SSE events incrementally, this filter forces the reconciled response body mode to `Stream` for the entire filter chain. The protocol layer reconciles a single chain-wide response body mode with no per-filter provenance, so this downgrade cannot be scoped to one neighbor: it overrides every response filter's `StreamBuffer` requirement, not only `openai_responses_store`'s. Only compose response-body filters after this one that tolerate incremental fragments; `openai_stream_events` and `openai_responses_store` are compatible because they persist streamed turns from the accumulator, not a buffered body, whereas any other response-body rewriter needing the complete buffered body would instead receive fragments.
 
 ## Examples
@@ -39,4 +41,6 @@ max_rewritten_body_bytes: 67108864
 reasoning:
   dialect: vllm
   max_reasoning_bytes: 65536
+# Optional and intentionally lossy: explicitly permits discarding current_turn.
+allow_lossy_features: [reasoning_context]
 ```

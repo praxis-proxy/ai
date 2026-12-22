@@ -14,14 +14,17 @@ use serde_json::json;
 
 use super::{
     Exchange, FiniteResponse, ResponseTranslation, ResponsesToChatCompletionsFilter, error::normalize_provider_error,
-    recorded_created_at, reject_incompatible_reasoning,
+    recorded_created_at,
 };
 use crate::openai::{
     responses::{
         agentic_loop::{AgenticBudgetPolicy, budget::SimpleBudget},
         state::ResponsesState,
     },
-    translation::reasoning::{ReasoningDialect, ReasoningOptions},
+    translation::{
+        chat_completions::responses_request_to_chat_request,
+        reasoning::{ReasoningDialect, ReasoningOptions},
+    },
 };
 
 /// A filter context with a filter ID, as in a pipeline.
@@ -810,15 +813,20 @@ fn streaming_with_reasoning_dialect_is_allowed() {
         ..ReasoningOptions::default()
     };
 
-    reject_incompatible_reasoning(&request, &vllm).expect("streaming reasoning translation is supported");
+    assert_eq!(
+        responses_request_to_chat_request(&request, &vllm).unwrap()["stream"],
+        true
+    );
 }
 
 #[test]
 fn streaming_without_reasoning_dialect_is_allowed() {
     let request = json!({"model": "m", "input": "hi", "stream": true});
 
-    reject_incompatible_reasoning(&request, &ReasoningOptions::default())
-        .expect("the default dialect performs no reasoning translation and permits streaming");
+    assert_eq!(
+        responses_request_to_chat_request(&request, &ReasoningOptions::default()).unwrap()["stream"],
+        true
+    );
 }
 
 #[test]
@@ -829,7 +837,12 @@ fn non_streaming_with_reasoning_dialect_is_allowed() {
         ..ReasoningOptions::default()
     };
 
-    reject_incompatible_reasoning(&request, &vllm).expect("non-streaming reasoning translation is supported");
+    assert!(
+        responses_request_to_chat_request(&request, &vllm)
+            .unwrap()
+            .get("stream")
+            .is_none()
+    );
 }
 
 #[test]

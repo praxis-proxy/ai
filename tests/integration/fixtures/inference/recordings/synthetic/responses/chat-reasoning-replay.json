@@ -194,6 +194,9 @@
               "input": "Now answer.",
               "model": "synthetic-reasoning-replay-model",
               "previous_response_id": "resp_recorded_0001",
+              "reasoning": {
+                "context": "all_turns"
+              },
               "store": false,
               "stream": false
             }
@@ -244,7 +247,10 @@
               "presence_penalty": 0.0,
               "previous_response_id": "resp_recorded_0001",
               "prompt_cache_key": null,
-              "reasoning": null,
+              "reasoning": {
+                "effort": null,
+                "summary": null
+              },
               "safety_identifier": null,
               "service_tier": "default",
               "status": "completed",
