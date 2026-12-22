@@ -23,12 +23,14 @@ Usage:
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import io
 from itertools import islice
 import json
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -13162,6 +13164,179 @@ def test_include_logprobs_non_streaming(openai_client):
     messages = [item for item in response.output if item.type == "message"]
     assert len(messages) == 1
     assert messages[0].content[0].logprobs
+
+
+@pytest.fixture()
+def chat_logprob_bytes_client(tmp_path, request, null_target):
+    """Run the shipped Chat translation example against controlled logprobs."""
+    binary = str(Path(_find_binary()).resolve())
+    captured = []
+    token_bytes = None if null_target in {"main", "both"} else list(b"Hello")
+    alternative_bytes = (
+        None if null_target in {"alternative", "both"} else list(b"Hello")
+    )
+    if null_target == "main_noninteger":
+        token_bytes = [72, "invalid"]
+    if null_target == "alternative_noninteger":
+        alternative_bytes = [72, 1.5]
+    record = {
+        "token": "Hello", "logprob": -0.1, "bytes": token_bytes,
+        "top_logprobs": [
+            {"token": "Hello", "logprob": -0.2, "bytes": alternative_bytes}
+        ],
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            captured.append((self.path, body))
+            identity = {"id": "chatcmpl-logprob-bytes", "model": body["model"], "created": 0}
+            if body.get("stream"):
+                prefix = {
+                    "token": "A", "logprob": -0.1, "bytes": [65], "top_logprobs": []
+                }
+                choices = [
+                    {"index": 0, "finish_reason": None, "delta": {"role": "assistant", "content": "A"},
+                     "logprobs": {"content": [prefix]}},
+                    {"index": 0, "finish_reason": None, "delta": {"content": "Hello"},
+                     "logprobs": {"content": [record]}},
+                    {"index": 0, "delta": {}, "finish_reason": "stop"},
+                ]
+                frames = [
+                    {**identity, "object": "chat.completion.chunk", "choices": [choice]}
+                    for choice in choices
+                ]
+                payload = (
+                    "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+                    + "data: [DONE]\n\n"
+                ).encode()
+                content_type = "text/event-stream"
+            else:
+                payload = json.dumps({
+                    **identity, "object": "chat.completion", "choices": [{
+                        "index": 0, "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "Hello"},
+                        "logprobs": {"content": [record]},
+                    }],
+                }).encode()
+                content_type = "application/json"
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = _free_port()
+    database_path = tmp_path / "responses.db"
+    repo = Path(__file__).resolve().parents[4]
+    config = (repo / "examples/configs/openai/responses/responses-to-chat-completions.yaml").read_text()
+    config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
+    config = config.replace("127.0.0.1:3001", f"127.0.0.1:{server.server_port}")
+    config = _patch_store_backend(config, str(database_path))
+    config_path = _persist_config(config)
+    log_path = tmp_path / "proxy.log"
+    client = OpenAI(
+        base_url=f"http://127.0.0.1:{port}/v1", api_key="fixture",
+        max_retries=0, timeout=10, _strict_response_validation=True,
+    )
+    with log_path.open("w") as log:
+        proc = subprocess.Popen(
+            [binary, "-c", str(config_path)],
+            cwd=tmp_path, stdout=log, stderr=subprocess.STDOUT,
+        )
+        try:
+            _wait_for_proxy(port, proc, str(log_path))
+            for _ in range(100):
+                ready = httpx.get(f"http://127.0.0.1:{port}/v1/responses/resp_initialize")
+                if ready.status_code == 404:
+                    break
+                assert ready.status_code == 503, ready.text
+                time.sleep(0.05)
+            else:
+                pytest.fail("SQLite response storage did not initialize")
+            yield client, captured, None if DATABASE_URL.startswith("postgres") else database_path
+        finally:
+            client.close()
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            os.unlink(config_path)
+            if request.session.testsfailed:
+                print(log_path.read_text(), file=sys.stderr)
+
+
+@pytest.mark.parametrize(
+    "null_target", [None, "main", "alternative", "both", "main_noninteger", "alternative_noninteger"]
+)
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_logprob_bytes_contract(chat_logprob_bytes_client, null_target, stream):
+    """Legal nullable Chat bytes must never become invalid Responses logprobs."""
+    client, captured, database_path = chat_logprob_bytes_client
+    expected_message = (
+        "upstream token logprobs cannot be translated to Responses: "
+        "bytes must be integer arrays. Retry without requesting logprobs."
+    )
+    options = dict(
+        model="synthetic-chat-logprobs", input="Hi", store=True, stream=stream,
+        top_logprobs=1, include=["message.output_text.logprobs"],
+    )
+    if null_target is not None and not stream:
+        with pytest.raises(APIStatusError) as error:
+            client.responses.create(**options)
+        assert error.value.status_code == 500, error.value
+        assert error.value.response.headers["content-type"].split(";")[0] == "application/json"
+        assert error.value.response.json() == {"error": {
+            "message": expected_message, "type": "server_error",
+            "param": None, "code": "server_error",
+        }}
+        if database_path is not None:
+            with closing(sqlite3.connect(database_path)) as store:
+                assert store.execute("SELECT COUNT(*) FROM openai_responses").fetchone()[0] == 0
+    else:
+        response = client.responses.create(**options)
+        if stream:
+            events = list(response)
+            expected_terminal = "response.failed" if null_target else "response.completed"
+            assert events[-1].type == expected_terminal, [event.type for event in events]
+            assert sum(event.type == expected_terminal for event in events) == 1
+            deltas = [event for event in events if event.type == "response.output_text.delta"]
+            assert deltas[0].delta == "A"
+            if null_target:
+                assert [event.delta for event in deltas] == ["A"]
+                assert not any(event.type == "response.completed" for event in events)
+            response = events[-1].response
+        if null_target:
+            assert response.status == "failed"
+            assert response.output == []
+            assert response.error.message == expected_message
+        else:
+            assert response.status == "completed"
+            assert response.output_text == ("AHello" if stream else "Hello")
+            logprob = response.output[0].content[0].logprobs[-1]
+            assert logprob.bytes == list(b"Hello")
+            assert logprob.top_logprobs[0].bytes == list(b"Hello")
+        stored = client.responses.retrieve(response.id)
+        assert stored.status == response.status
+        assert stored.output == response.output
+    assert len(captured) == 1, captured
+    path, upstream = captured[0]
+    assert path == "/v1/chat/completions"
+    assert upstream["logprobs"] is True
+    assert upstream["top_logprobs"] == 1
+    assert upstream["stream"] is stream
 
 
 @requires_vllm_compat
