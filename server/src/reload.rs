@@ -432,6 +432,7 @@ fn detect_process_limit_changes(old: &Config, new: &Config) {
 
 /// The pressure sampler keeps its startup configuration across pipeline reloads.
 fn detect_overload_setting_changes(old: &Config, new: &Config) {
+    detect_resource_cap_changes(old, new);
     if old.runtime.overload_gauges != new.runtime.overload_gauges {
         warn!(
             old = old.runtime.overload_gauges,
@@ -444,6 +445,24 @@ fn detect_overload_setting_changes(old: &Config, new: &Config) {
             old = ?old.runtime.overload_thresholds,
             new = ?new.runtime.overload_thresholds,
             "runtime.overload_thresholds changed; requires restart (the pressure sampler keeps its startup thresholds)"
+        );
+    }
+}
+
+/// Resource accounting and the sampler retain their startup denominators.
+fn detect_resource_cap_changes(old: &Config, new: &Config) {
+    if old.runtime.max_memory_bytes != new.runtime.max_memory_bytes {
+        warn!(
+            old = ?old.runtime.max_memory_bytes,
+            new = ?new.runtime.max_memory_bytes,
+            "runtime.max_memory_bytes changed; requires restart (the pressure sampler keeps its startup heap cap)"
+        );
+    }
+    if old.runtime.max_connections != new.runtime.max_connections {
+        warn!(
+            old = ?old.runtime.max_connections,
+            new = ?new.runtime.max_connections,
+            "runtime.max_connections changed; requires restart (the global connection limit is configured at startup)"
         );
     }
 }
@@ -1138,9 +1157,26 @@ filter_chains:
 
     #[test]
     fn unchanged_overload_settings_do_not_warn() {
-        let config = config_with_runtime_line("overload_gauges: true");
+        let config =
+            config_with_runtime_line("overload_gauges: true\n  max_connections: 100\n  max_memory_bytes: 1073741824");
         let warnings = capture_warnings(|| log_restart_required_changes(&config, &config));
         assert!(warnings.is_empty(), "nothing changed: {warnings:?}");
+    }
+
+    #[test]
+    fn resource_cap_changes_require_restart() {
+        for (setting, small, large) in [("max_memory_bytes", 1_048_576, 2_097_152), ("max_connections", 4, 8)] {
+            for (old, new) in [(None, Some(small)), (Some(small), Some(large)), (Some(small), None)] {
+                let config = |cap: Option<usize>| {
+                    let cap = cap.map_or_else(String::new, |value| format!("\n  {setting}: {value}"));
+                    config_with_runtime_line(&format!("overload_gauges: true{cap}"))
+                };
+                let (old, new) = (config(old), config(new));
+                let warnings = capture_warnings(|| log_restart_required_changes(&old, &new));
+                assert_eq!(warnings.len(), 1, "one changed cap, one warning: {warnings:?}");
+                assert!(warnings[0].contains(&format!("runtime.{setting} changed; requires restart")));
+            }
+        }
     }
 
     #[test]

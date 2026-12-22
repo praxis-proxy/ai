@@ -11,6 +11,7 @@ admin:
 
 runtime:
   # Changing overload_gauges or overload_thresholds requires a gateway restart.
+  # Resource caps (max_connections and max_memory_bytes) also require a restart.
   overload_gauges: true
   max_connections: 1000
 

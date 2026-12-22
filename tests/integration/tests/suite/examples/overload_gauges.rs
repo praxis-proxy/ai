@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashMap,
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -19,20 +20,24 @@ use praxis_test_utils::{
 
 #[test]
 fn overload_gauges_example_pressure_rises_under_load_and_recovers() {
-    let backend = delayed_capturing_backend(Duration::from_secs(4));
+    let (backend, gate) = held_capturing_backend();
     let (port, admin) = (free_port(), free_port());
     let mut proxy = PraxisProcess::spawn(&example_yaml(port, admin, backend.port(), Some(true)), &addr(port));
     wait_for_tcp(&addr(admin));
 
     let idle = wait_for_pressure(admin, |pressure| pressure < 0.01);
     let requests = open_requests(&addr(port), "/pressure?case=admitted", 4);
-    let loaded = wait_for_pressure(admin, |pressure| pressure > idle + 0.1);
+    gate.wait_for_requests(4);
+    let loaded = wait_for_pressure(admin, |pressure| pressure > 0.62);
 
     assert_eq!(
         http_get(&addr(port), "/pressure?case=rejected", None).0,
         503,
         "the configured four-request hard limit still applies"
     );
+    gate.wait_for_requests(4);
+    wait_for_pressure(admin, |pressure| pressure > loaded);
+    gate.release();
     let report = collect_responses(requests);
     assert!(
         report.only(&[200]) && report.total() == 4,
@@ -66,6 +71,74 @@ fn overload_gauges_are_absent_when_omitted() {
 #[test]
 fn overload_gauges_are_absent_when_false() {
     assert_pressure_disabled(Some(false));
+}
+
+#[test]
+fn overload_gauges_use_configured_startup_thresholds() {
+    let (backend, gate) = held_capturing_backend();
+    let (port, admin) = (free_port(), free_port());
+    let yaml = example_yaml(port, admin, backend.port(), Some(true)).replace(
+        "overload_gauges: true",
+        "overload_gauges: true\n  overload_thresholds:\n    connections:\n      scaling: 0.5\n      saturation: 0.7",
+    );
+    let _proxy = PraxisProcess::spawn(&yaml, &addr(port));
+    wait_for_tcp(&addr(admin));
+    wait_for_pressure(admin, |pressure| pressure < 0.01);
+    let requests = open_requests(&addr(port), "/pressure?case=thresholds", 3);
+    gate.wait_for_requests(3);
+    wait_for_pressure(admin, |pressure| pressure > 0.62);
+    gate.release();
+    let report = collect_responses(requests);
+    assert!(report.only(&[200]) && report.total() == 3, "{report:?}");
+    assert_forwarded_requests(&backend, "/pressure?case=thresholds", 3);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn overload_gauges_publish_heap_and_descriptor_inputs() {
+    let backend = delayed_capturing_backend(Duration::ZERO);
+    let (port, admin) = (free_port(), free_port());
+    let yaml = example_yaml(port, admin, backend.port(), Some(true)).replace(
+        "overload_gauges: true",
+        "overload_gauges: true\n  max_memory_bytes: 1073741824\n  max_open_files: 4096",
+    );
+    let proxy = PraxisProcess::spawn(&yaml, &addr(port));
+    let status = std::fs::read_to_string(format!("/proc/{}/status", proxy.pid())).unwrap();
+    assert!(status.contains("RssAnon:"), "Linux must expose anonymous RSS");
+    assert!(proxy.open_fds() > 0, "Linux must expose the gateway's descriptors");
+    wait_for_tcp(&addr(admin));
+    for resource in ["heap", "file_descriptors"] {
+        wait_for_resource_pressure(admin, resource, |pressure| (0.0..=1.0).contains(&pressure));
+    }
+    assert_eq!(http_get(&addr(port), "/pressure?case=resources", None).0, 200);
+    assert_forwarded_requests(&backend, "/pressure?case=resources", 1);
+}
+
+#[test]
+fn enabled_gauges_warn_when_resource_caps_change_on_reload() {
+    let backend = delayed_capturing_backend(Duration::ZERO);
+    let (port, admin) = (free_port(), free_port());
+    let yaml = example_yaml(port, admin, backend.port(), Some(true));
+    let proxy = PraxisProcess::spawn(&yaml, &addr(port));
+    wait_for_log(&proxy, "config file watcher started");
+    wait_for_tcp(&addr(admin));
+    wait_for_pressure(admin, |pressure| pressure < 0.01);
+    proxy.write_config(&yaml.replace(
+        "max_connections: 4",
+        "max_connections: 8\n  max_memory_bytes: 1073741824",
+    ));
+    for setting in ["max_connections", "max_memory_bytes"] {
+        wait_for_log(&proxy, &format!("runtime.{setting} changed; requires restart"));
+    }
+    wait_for_log(&proxy, "config reload complete");
+    assert!(
+        !scrape(admin)
+            .lines()
+            .any(|line| line.starts_with("praxis_overload_pressure{") && line.contains("resource=\"heap\"")),
+        "adding a heap cap on reload must retain the startup sampler"
+    );
+    assert_eq!(http_get(&addr(port), "/pressure?case=caps", None).0, 200);
+    assert_forwarded_requests(&backend, "/pressure?case=caps", 1);
 }
 
 #[test]
@@ -160,6 +233,64 @@ fn delayed_capturing_backend(delay: Duration) -> StatefulCapturingGuard {
     })
 }
 
+/// Release blocked backend workers on success and during assertion unwinding.
+#[derive(Default)]
+struct ResponseGate(Arc<(Mutex<GateState>, Condvar)>);
+
+#[derive(Default)]
+struct GateState {
+    released: bool,
+    received: usize,
+}
+
+impl ResponseGate {
+    fn release(&self) {
+        let (released, signal) = &*self.0;
+        released.lock().unwrap().released = true;
+        signal.notify_all();
+    }
+
+    fn wait_for_requests(&self, count: usize) {
+        let (state, signal) = &*self.0;
+        let (state, wait) = signal
+            .wait_timeout_while(state.lock().unwrap(), Duration::from_secs(5), |state| {
+                state.received < count
+            })
+            .unwrap();
+        let received = state.received;
+        drop(state);
+        assert!(!wait.timed_out(), "backend received {received} of {count} requests");
+        assert_eq!(received, count, "only admitted requests must reach the backend");
+    }
+}
+
+impl Drop for ResponseGate {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Hold responses until explicitly released; bound the wait if the test stalls.
+fn held_capturing_backend() -> (StatefulCapturingGuard, ResponseGate) {
+    let gate = ResponseGate::default();
+    let held = Arc::clone(&gate.0);
+    let backend = start_body_aware_backend(move |_| {
+        let (state, signal) = &*held;
+        {
+            let mut arrival = state.lock().unwrap();
+            arrival.received += 1;
+        }
+        signal.notify_all();
+        let (guard, wait) = signal
+            .wait_timeout_while(state.lock().unwrap(), Duration::from_secs(30), |state| !state.released)
+            .unwrap();
+        drop(guard);
+        assert!(!wait.timed_out(), "the test must release held backend responses");
+        (200, "ok".to_owned())
+    });
+    (backend, gate)
+}
+
 /// Check every admitted request's method and target, including its query string.
 fn assert_forwarded_requests(backend: &StatefulCapturingGuard, target: &str, count: usize) {
     let requests = backend.requests();
@@ -192,12 +323,18 @@ fn scrape(admin: u16) -> String {
 
 /// Wait for the connections pressure sample to satisfy `accept`.
 fn wait_for_pressure(admin: u16, accept: impl Fn(f64) -> bool) -> f64 {
+    wait_for_resource_pressure(admin, "connections", accept)
+}
+
+/// Wait for a specific resource's pressure sample, allowing extra metric labels.
+fn wait_for_resource_pressure(admin: u16, resource: &str, accept: impl Fn(f64) -> bool) -> f64 {
     let deadline = Instant::now() + Duration::from_secs(5);
+    let resource_label = format!("resource=\"{resource}\"");
     loop {
         let body = scrape(admin);
         if let Some(pressure) = body.lines().find_map(|line| {
             let (labels, value) = line.strip_prefix("praxis_overload_pressure{")?.split_once("} ")?;
-            if labels.split(',').any(|label| label == "resource=\"connections\"") {
+            if labels.split(',').any(|label| label == resource_label) {
                 value.parse::<f64>().ok()
             } else {
                 None
@@ -206,10 +343,7 @@ fn wait_for_pressure(admin: u16, accept: impl Fn(f64) -> bool) -> f64 {
         {
             return pressure;
         }
-        assert!(
-            Instant::now() < deadline,
-            "connections pressure did not update:\n{body}"
-        );
+        assert!(Instant::now() < deadline, "{resource} pressure did not update:\n{body}");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
