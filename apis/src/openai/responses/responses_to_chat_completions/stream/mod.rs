@@ -247,8 +247,6 @@ struct MessageState {
     text: String,
     /// Accumulated text token logprobs.
     logprobs: Vec<Value>,
-    /// Citation annotations retained until the complete message text is known.
-    annotations: Vec<Value>,
     /// Whether the refusal content part was opened.
     refusal_part_open: bool,
     /// Content index assigned to the refusal part.
@@ -270,7 +268,6 @@ impl MessageState {
             text_content_index: None,
             text: String::new(),
             logprobs: Vec::new(),
-            annotations: Vec::new(),
             refusal_part_open: false,
             refusal_content_index: None,
             refusal: String::new(),
@@ -390,8 +387,8 @@ pub(super) struct StreamConverter {
     reasoning: Option<ReasoningState>,
     /// Assistant message state, if any content appeared.
     message: Option<MessageState>,
-    /// Structurally valid citations received before an output-text part exists.
-    pending_annotations: Vec<Value>,
+    /// Structurally valid citations held until closeout can validate their offsets.
+    annotations: Vec<Value>,
     /// Tool-call states in first-appearance order.
     tool_calls: Vec<ToolCallState>,
     /// Total accumulated semantic bytes.
@@ -450,7 +447,7 @@ impl StreamConverter {
             reasoning_options,
             reasoning: None,
             message: None,
-            pending_annotations: Vec::new(),
+            annotations: Vec::new(),
             tool_calls: Vec::new(),
             accumulated_bytes: 0,
             budget_retained_charge: 0,
@@ -955,11 +952,6 @@ impl StreamConverter {
         self.charge_bytes(delta.len())?;
         self.ensure_message_item(inputs, out)?;
         self.ensure_text_part(out)?;
-        if !self.pending_annotations.is_empty()
-            && let Some(message) = self.message.as_mut()
-        {
-            message.annotations = std::mem::take(&mut self.pending_annotations);
-        }
         let delta_logprobs = chat::logprobs_content(logprobs);
         // Retained logprobs are cloned into message state and re-serialized in
         // the terminal snapshot, so their bytes must count against the aggregate
@@ -1007,15 +999,12 @@ impl StreamConverter {
         }
         byte_cost = byte_cost.saturating_add(valid_count);
         self.charge_bytes(byte_cost)?;
-        let valid = annotations
-            .iter()
-            .filter(|item| is_well_formed_chat_url_citation(item))
-            .cloned();
-        if let Some(message) = self.message.as_mut().filter(|message| message.text_part_open) {
-            message.annotations.extend(valid);
-        } else {
-            self.pending_annotations.extend(valid);
-        }
+        self.annotations.extend(
+            annotations
+                .iter()
+                .filter(|item| is_well_formed_chat_url_citation(item))
+                .cloned(),
+        );
         Ok(())
     }
 
@@ -1338,7 +1327,7 @@ impl StreamConverter {
         {
             if message.text_part_open {
                 needed += 2;
-                needed += chat_url_citation_annotation_count(&message.annotations, Some(&message.text));
+                needed += chat_url_citation_annotation_count(&self.annotations, Some(&message.text));
             }
             if message.refusal_part_open {
                 needed += 2;
@@ -1418,7 +1407,7 @@ impl StreamConverter {
         if let Some(message) = self.message.as_ref()
             && let Some(content_index) = message.text_content_index
         {
-            let annotations = chat_url_citation_annotations(&message.annotations, Some(&message.text));
+            let annotations = chat_url_citation_annotations(&self.annotations, Some(&message.text));
             for (annotation_index, annotation) in annotations.iter().enumerate() {
                 emit_event(
                     &mut self.emit,
@@ -1454,7 +1443,7 @@ impl StreamConverter {
             )?;
             let message = self.message.as_ref().expect("present");
             let mut text_item = output_text_item(&message.text, &message.logprobs);
-            let annotations = chat_url_citation_annotations(&message.annotations, Some(&message.text));
+            let annotations = chat_url_citation_annotations(&self.annotations, Some(&message.text));
             if !annotations.is_empty()
                 && let Some(text_item) = text_item.as_object_mut()
             {
@@ -1831,10 +1820,8 @@ impl StreamConverter {
         if !tool_calls.is_empty() {
             message.insert("tool_calls".to_owned(), Value::Array(tool_calls));
         }
-        if let Some(state) = &self.message
-            && !state.annotations.is_empty()
-        {
-            message.insert("annotations".to_owned(), Value::Array(state.annotations.clone()));
+        if !text.is_empty() && !self.annotations.is_empty() {
+            message.insert("annotations".to_owned(), Value::Array(self.annotations.clone()));
         }
 
         let mut choice = Map::new();
@@ -1952,7 +1939,7 @@ impl StreamConverter {
         let mut parts: Vec<(usize, Value)> = Vec::new();
         if let Some(index) = message.text_content_index {
             let mut text_item = output_text_item(&message.text, &message.logprobs);
-            let annotations = chat_url_citation_annotations(&message.annotations, Some(&message.text));
+            let annotations = chat_url_citation_annotations(&self.annotations, Some(&message.text));
             if !annotations.is_empty()
                 && let Some(text_item) = text_item.as_object_mut()
             {

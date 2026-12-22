@@ -403,7 +403,7 @@ fn malformed_annotations_are_discarded_before_retained_body_budget() {
     assert!(raw.is_empty());
 
     assert_eq!(conv.accumulated_bytes, 0);
-    assert!(conv.pending_annotations.is_empty());
+    assert!(conv.annotations.is_empty());
     assert!(conv.message.is_none());
     push(
         &mut conv,
