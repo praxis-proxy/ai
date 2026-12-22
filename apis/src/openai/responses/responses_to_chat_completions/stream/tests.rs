@@ -1451,19 +1451,98 @@ fn unrepresentable_logprob_bytes_fail_before_the_offending_delta() -> Result<(),
 }
 
 #[test]
+fn detached_unrepresentable_logprob_bytes_fail_before_any_text_event() -> Result<(), Box<dyn std::error::Error>> {
+    let body = request_body();
+    for (token_bytes, alternative_bytes) in [(Value::Null, json!([72, 105])), (json!([72, 105]), Value::Null)] {
+        let logprobs = json!([{
+            "token": "private-token-marker",
+            "logprob": -0.1,
+            "bytes": token_bytes,
+            "top_logprobs": [{"token": "Hi", "logprob": -0.2, "bytes": alternative_bytes}]
+        }]);
+        let detached = json!({
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "model": "gpt-4.1-mini",
+            "choices": [{"index": 0, "delta": {}, "logprobs": {"content": logprobs}}]
+        });
+        let frame = format!("data: {detached}\n\n");
+        for chunk_size in [1, 7, 64] {
+            let mut conv = converter(wide_limits());
+            let mut raw = Vec::new();
+            for chunk in frame.as_bytes().chunks(chunk_size) {
+                push(&mut conv, &body, chunk, &mut raw);
+            }
+
+            let events = parse_events(&raw);
+            assert_eq!(events.last().map(|(name, _)| name.as_str()), Some("response.failed"));
+            assert_eq!(
+                events
+                    .last()
+                    .map(|(_, event)| event["response"]["error"]["message"].as_str()),
+                Some(Some(LOGPROB_BYTES_ERROR)),
+                "detached token and alternative bytes fail with the actionable error"
+            );
+            assert!(
+                !types(&events).iter().any(|name| matches!(
+                    *name,
+                    "response.output_item.added"
+                        | "response.content_part.added"
+                        | "response.output_text.delta"
+                        | "response.output_text.done"
+                )),
+                "invalid detached logprobs must fail before opening a text item"
+            );
+            assert!(
+                !std::str::from_utf8(&raw)?.contains("private-token-marker"),
+                "invalid detached token data must not reach client events"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn integer_logprob_bytes_survive_delta_done_and_terminal_events() -> Result<(), Box<dyn std::error::Error>> {
     let logprobs = json!([{"token": "Hi", "logprob": -0.1, "bytes": [72, 105],
         "top_logprobs": [{"token": "Hi", "logprob": -0.2, "bytes": []}]}]);
-    let chunk = json!({"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4.1-mini",
-        "choices": [{"index": 0, "delta": {"content": "Hi"}, "logprobs": {"content": logprobs}}]});
-    let chunk = chunk.to_string();
-    let events = run_stream(
-        &[
-            &chunk,
-            r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
-        ],
-        wide_limits(),
+    let logprobs_chunk = json!({"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "delta": {}, "logprobs": {"content": logprobs}}]});
+    let text_chunk = r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"Hi"}}]}"#;
+    let mut conv = converter(wide_limits());
+    let body = request_body();
+    let mut raw = Vec::new();
+    let logprobs_frame = format!("data: {logprobs_chunk}\n\n");
+    push(&mut conv, &body, logprobs_frame.as_bytes(), &mut raw);
+    let before_text = parse_events(&raw);
+    assert!(
+        types(&before_text).iter().all(|name| !matches!(
+            *name,
+            "response.output_item.added" | "response.content_part.added" | "response.output_text.delta"
+        )),
+        "detached logprobs must wait for text before opening a message or content part"
     );
+
+    push(&mut conv, &body, format!("data: {text_chunk}\n\n").as_bytes(), &mut raw);
+    let after_text = parse_events(&raw);
+    let text_delta = after_text
+        .iter()
+        .find(|(name, _)| name == "response.output_text.delta")
+        .ok_or("missing text delta")?;
+    assert_eq!(
+        text_delta.1["logprobs"], logprobs,
+        "deferred probabilities accompany the text they describe"
+    );
+    push(
+        &mut conv,
+        &body,
+        &provider_stream(&[
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        ]),
+        &mut raw,
+    );
+    finish(&mut conv, &body, &mut raw);
+    let events = parse_events(&raw);
     for name in ["response.output_text.delta", "response.output_text.done"] {
         let event = &events
             .iter()
@@ -1476,6 +1555,36 @@ fn integer_logprob_bytes_survive_delta_done_and_terminal_events() -> Result<(), 
     assert_eq!(terminal["status"], "completed");
     assert_eq!(terminal["output"][0]["content"][0]["logprobs"], logprobs);
     Ok(())
+}
+
+#[test]
+fn detached_logprobs_without_text_do_not_open_a_text_part() {
+    let logprobs = json!([{"token": "Hi", "logprob": -0.1, "bytes": [72, 105], "top_logprobs": []}]);
+    let detached = json!({"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "delta": {}, "logprobs": {"content": logprobs}}]});
+    let events = run_stream(
+        &[
+            &detached.to_string(),
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#,
+        ],
+        wide_limits(),
+    );
+
+    assert!(
+        types(&events).iter().all(|name| !matches!(
+            *name,
+            "response.output_item.added"
+                | "response.content_part.added"
+                | "response.output_text.delta"
+                | "response.output_text.done"
+                | "response.content_part.done"
+                | "response.output_item.done"
+        )),
+        "logprobs without text must not announce an item absent from the terminal resource"
+    );
+    let terminal = events.last().expect("incomplete response terminal event");
+    assert_eq!(terminal.0, "response.incomplete");
+    assert_eq!(terminal.1["response"]["output"], json!([]));
 }
 
 #[test]

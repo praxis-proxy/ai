@@ -478,6 +478,10 @@ fn openai_responses_to_chat_completions_include_logprobs_enables_streaming_chat_
     )
     .expect("text delta should be JSON");
     assert_eq!(text_delta["delta"], "Hi", "text delta should contain provider text");
+    assert_eq!(
+        text_delta["logprobs"], logprobs,
+        "deferred Chat probabilities should accompany their text delta"
+    );
     let completed = body
         .split("\n\n")
         .find(|frame| frame.starts_with("event: response.completed\n"))

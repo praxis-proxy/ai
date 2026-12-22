@@ -17,6 +17,8 @@ Compaction applies in two scenarios:
 
 Explicit and reactive compaction summarize output text without copying URL citation metadata or token probabilities into the summarizer request or the replacement summary.
 
+Compaction readers built before this support reject non-empty assistant `logprobs` arrays. In mixed-version deployments, upgrade compaction readers before enabling `message.output_text.logprobs` on any writer. Stored responses are not rewritten, so an older reader can still fail to compact histories written by a newer version.
+
 Direct input requests (full conversation in `input` with no stored history) skip reactive compaction because `state.input == state.messages` - there is no separable "current turn" to preserve after summarization. Requests without rehydrated history are released without compaction.
 
 Explicit compact owns its body parse, including the budgeted handoff where `openai_responses_request` releases before its duplicate-model check. A compact body that repeats its top-level `model` is refused with HTTP 400 before any stored history is loaded or summarization call is made.

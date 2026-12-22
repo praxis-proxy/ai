@@ -397,6 +397,8 @@ pub(super) struct StreamConverter {
     annotations: Vec<Value>,
     /// Whether this round already rewrote its message's file markers at closeout.
     file_citation_rewrite_id: Option<String>,
+    /// Logprobs received before their corresponding text delta.
+    pending_text_logprobs: Vec<Value>,
     /// Tool-call states in first-appearance order.
     tool_calls: Vec<ToolCallState>,
     /// Total accumulated semantic bytes, including retained citation JSON.
@@ -457,6 +459,7 @@ impl StreamConverter {
             message: None,
             annotations: Vec::new(),
             file_citation_rewrite_id: None,
+            pending_text_logprobs: Vec::new(),
             tool_calls: Vec::new(),
             accumulated_bytes: 0,
             budget_retained_charge: 0,
@@ -816,7 +819,7 @@ impl StreamConverter {
             .and_then(|delta| delta.content.as_deref())
             .is_some_and(|content| !content.is_empty());
         if !had_text_delta {
-            self.process_text_logprobs(choice.logprobs.as_ref(), inputs, out)?;
+            self.process_text_logprobs(choice.logprobs.as_ref())?;
         }
         if let Some(finish) = choice.finish_reason.as_deref() {
             self.process_finish_reason(finish)?;
@@ -990,17 +993,18 @@ impl StreamConverter {
         validate_logprob_bytes(chat_logprobs_content(logprobs))
             .map_err(|_error| ConvertError::UnsupportedLogprobBytes)?;
         self.charge_bytes(delta.len())?;
-        self.ensure_message_item(inputs, out)?;
-        self.ensure_text_part(out)?;
-        let delta_logprobs = chat::logprobs_content(logprobs);
+        let current_logprobs = chat::logprobs_content(logprobs);
         // Retained logprobs are cloned into message state and re-serialized in
         // the terminal snapshot, so their bytes must count against the aggregate
         // ceiling; otherwise a stream of tiny text deltas carrying large
         // logprobs could accumulate unbounded retained data past max_body_bytes.
-        let logprob_cost = logprobs_byte_cost(&delta_logprobs);
+        let logprob_cost = logprobs_byte_cost(&current_logprobs);
         if logprob_cost > 0 {
             self.charge_bytes(logprob_cost)?;
         }
+        self.ensure_message_item(inputs, out)?;
+        self.ensure_text_part(out)?;
+        let delta_logprobs = self.merge_pending_text_logprobs(current_logprobs);
         if let (Some(message), Value::Array(items)) = (self.message.as_mut(), &delta_logprobs) {
             message.text.push_str(delta);
             message.logprobs.extend(items.iter().cloned());
@@ -1048,17 +1052,23 @@ impl StreamConverter {
         Ok(())
     }
 
+    /// Attach earlier probabilities to the first subsequent text delta.
+    fn merge_pending_text_logprobs(&mut self, current: Value) -> Value {
+        let mut merged = std::mem::take(&mut self.pending_text_logprobs);
+        if let Value::Array(current) = current {
+            merged.extend(current);
+        }
+        Value::Array(merged)
+    }
+
     /// Retain text token probabilities from a chunk that carries no text.
     ///
-    /// The Chat schema puts choice logprobs beside `delta`, so a valid chunk can
-    /// carry them independently. Keep them for the text part's terminal snapshot
-    /// without emitting an empty `response.output_text.delta` event.
-    fn process_text_logprobs(
-        &mut self,
-        logprobs: Option<&Value>,
-        inputs: &SnapshotInputs<'_>,
-        out: &mut Vec<u8>,
-    ) -> Result<(), ConvertError> {
+    /// Choice logprobs can arrive separately from `delta.content`. Validate and
+    /// retain them until text arrives, so they neither announce an empty text
+    /// part nor escape validation on the terminal-only path.
+    fn process_text_logprobs(&mut self, logprobs: Option<&Value>) -> Result<(), ConvertError> {
+        let items = chat_logprobs_content(logprobs);
+        validate_logprob_bytes(items).map_err(|_error| ConvertError::UnsupportedLogprobBytes)?;
         let Value::Array(items) = chat::logprobs_content(logprobs) else {
             return Ok(());
         };
@@ -1067,10 +1077,8 @@ impl StreamConverter {
         }
         let values = Value::Array(items);
         self.charge_bytes(logprobs_byte_cost(&values))?;
-        self.ensure_message_item(inputs, out)?;
-        self.ensure_text_part(out)?;
-        if let (Some(message), Value::Array(items)) = (self.message.as_mut(), values) {
-            message.logprobs.extend(items);
+        if let Value::Array(items) = values {
+            self.pending_text_logprobs.extend(items);
         }
         Ok(())
     }
