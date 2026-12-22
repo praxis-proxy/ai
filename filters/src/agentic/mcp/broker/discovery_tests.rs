@@ -56,6 +56,10 @@ struct ScriptedBackend {
     scripts: Mutex<HashMap<String, Script>>,
     /// Pending one-off failures returned before the script, by cluster.
     once: Mutex<HashMap<String, McpBackendError>>,
+    /// Scripted `prompts/list` listings, by cluster.
+    prompt_scripts: Mutex<HashMap<String, Script>>,
+    /// Every `prompts/list` page request.
+    prompt_pages: Mutex<Vec<PageRequest>>,
 }
 
 impl ScriptedBackend {
@@ -82,6 +86,34 @@ impl ScriptedBackend {
             .lock()
             .unwrap()
             .insert(cluster.to_owned(), Script::Fail(error));
+    }
+
+    fn serve_prompts(&self, cluster: &str, prompts: &[&str]) {
+        let page = prompts
+            .iter()
+            .map(|name| json!({"name": name, "description": format!("{name} from {cluster}"), "arguments": [{"name": "topic", "required": true}]}))
+            .collect();
+        self.prompt_scripts
+            .lock()
+            .unwrap()
+            .insert(cluster.to_owned(), Script::Pages(vec![page]));
+    }
+
+    fn fail_prompts(&self, cluster: &str, error: McpBackendError) {
+        self.prompt_scripts
+            .lock()
+            .unwrap()
+            .insert(cluster.to_owned(), Script::Fail(error));
+    }
+
+    fn prompt_requests(&self, cluster: &str) -> Vec<PageRequest> {
+        self.prompt_pages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|page| page.cluster == cluster)
+            .cloned()
+            .collect()
     }
 
     fn page_requests(&self, cluster: &str) -> Vec<PageRequest> {
@@ -195,6 +227,33 @@ impl McpToolPages for ScriptedBackend {
                     next_cursor,
                 })
             },
+            Some(Script::Fail(error)) => Err(error.clone()),
+            None => Err(McpBackendError::Transport),
+        }
+    }
+
+    async fn list_prompts_page(
+        &self,
+        target: BackendTarget<'_>,
+        scope: ListingScope<'_>,
+        cursor: Option<String>,
+        callout: &BackendCallout,
+    ) -> Result<McpToolPage<Value>, McpBackendError> {
+        let cluster = target.cluster.to_string();
+        let ListingScope::Stateless { protocol_version } = scope else {
+            panic!("prompts are listed only under the stateless profile");
+        };
+        self.prompt_pages.lock().unwrap().push(PageRequest {
+            cluster: cluster.clone(),
+            authorization: authorization(callout),
+            cursor,
+            scope: format!("stateless:{protocol_version}"),
+        });
+        match self.prompt_scripts.lock().unwrap().get(&cluster) {
+            Some(Script::Pages(pages)) => Ok(McpToolPage {
+                tools: pages.first().cloned().unwrap_or_default(),
+                next_cursor: None,
+            }),
             Some(Script::Fail(error)) => Err(error.clone()),
             None => Err(McpBackendError::Transport),
         }
@@ -1044,4 +1103,312 @@ fn discovery_defaults_apply_without_a_discovery_block() {
         Duration::from_secs(2),
         "the current profile takes the discovery deadline too"
     );
+}
+
+// -----------------------------------------------------------------------------
+// Stateless Prompts
+// -----------------------------------------------------------------------------
+
+const PROMPTS_YAML: &str = r#"
+protocol_profile: stateless
+servers:
+  - name: weather
+    cluster: weather-mcp
+    tool_prefix: "weather_"
+    discover: true
+    discover_prompts: true
+  - name: docs
+    cluster: docs-mcp
+    tool_prefix: "docs_"
+    discover: true
+    discover_prompts: true
+"#;
+
+async fn list_prompts(filter: &McpBrokerFilter) -> (u16, Value) {
+    let (action, ..) = send(
+        filter,
+        &stateless_request("prompts/list", None),
+        &stateless_body("prompts/list", ""),
+    )
+    .await;
+    json_of(&action)
+}
+
+async fn get_prompt(filter: &McpBrokerFilter, name: &str) -> (FilterAction, Option<Bytes>, Option<String>) {
+    let (action, body, cluster, _) = send(
+        filter,
+        &stateless_request("prompts/get", Some(name)),
+        &stateless_body(
+            "prompts/get",
+            &format!(r#""name":"{name}","arguments":{{"topic":"rain"}},"#),
+        ),
+    )
+    .await;
+    (action, body, cluster)
+}
+
+#[tokio::test]
+async fn prompts_from_two_servers_are_listed_under_their_prefixes() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve_prompts("weather-mcp", &["summary"]);
+    backend.serve_prompts("docs-mcp", &["explain"]);
+    let filter = stateless_broker(&backend, PROMPTS_YAML);
+
+    let (status, body) = list_prompts(&filter).await;
+    assert_eq!(status, 200, "{body}");
+    let prompts = body["result"]["prompts"].as_array().unwrap();
+    let names: Vec<&str> = prompts.iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["weather_summary", "docs_explain"]);
+    assert_eq!(prompts[0]["description"], "summary from weather-mcp");
+    assert_eq!(prompts[0]["arguments"][0]["name"], "topic", "other fields pass through");
+    assert_eq!(body["result"]["cacheScope"], "private");
+    assert_eq!(body["result"]["ttlMs"], 300_000);
+    assert!(body["result"].get("_meta").is_none(), "{body}");
+
+    let pages = backend.prompt_requests("weather-mcp");
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].scope, "stateless:2026-07-28");
+    assert_eq!(pages[0].authorization, "", "no client credential reaches the server");
+
+    list_prompts(&filter).await;
+    assert_eq!(
+        backend.prompt_requests("weather-mcp").len(),
+        1,
+        "a fresh listing is served from the cache"
+    );
+}
+
+#[tokio::test]
+async fn prompts_get_routes_to_the_owner_under_its_backend_name() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve_prompts("weather-mcp", &["summary"]);
+    backend.serve_prompts("docs-mcp", &["explain"]);
+    let filter = stateless_broker(&backend, PROMPTS_YAML);
+
+    let req = stateless_request("prompts/get", Some("docs_explain"));
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.current_filter_id = Some(0);
+    let mut body = Some(Bytes::from(stateless_body(
+        "prompts/get",
+        r#""name":"docs_explain","arguments":{"topic":"rain"},"#,
+    )));
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+    assert!(matches!(action, FilterAction::Release), "the prompt routes");
+    assert_eq!(ctx.cluster.as_deref(), Some("docs-mcp"));
+    let forwarded: Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
+    assert_eq!(forwarded["params"]["name"], "explain");
+    assert_eq!(
+        forwarded["params"]["arguments"]["topic"], "rain",
+        "arguments pass through"
+    );
+    let mcp_name = ctx
+        .request_headers_to_set
+        .iter()
+        .find(|(name, _)| name.as_str() == "mcp-name")
+        .map(|(_, value)| value.to_str().unwrap().to_owned());
+    assert_eq!(mcp_name.as_deref(), Some("explain"));
+    assert_eq!(
+        backend.prompt_requests("weather-mcp").len(),
+        1,
+        "the first get discovers every server"
+    );
+
+    let (action, ..) = get_prompt(&filter, "docs_explain").await;
+    assert!(matches!(action, FilterAction::Release));
+    assert_eq!(
+        backend.prompt_requests("weather-mcp").len(),
+        1,
+        "a cached owner is not refreshed with the other servers"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_prompt_is_invalid_params() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve_prompts("weather-mcp", &["summary"]);
+    backend.serve_prompts("docs-mcp", &[]);
+    let filter = stateless_broker(&backend, PROMPTS_YAML);
+
+    let (action, _, cluster) = get_prompt(&filter, "weather_missing").await;
+    let (status, body) = json_of(&action);
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], -32602);
+    assert!(cluster.is_none(), "nothing is routed");
+}
+
+#[tokio::test]
+async fn without_discover_prompts_the_methods_stay_unsupported() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve("weather-mcp", &["radar"]);
+    let filter = stateless_broker(&backend, STATELESS_YAML);
+
+    let (status, body) = list_prompts(&filter).await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], -32601);
+    let (action, ..) = get_prompt(&filter, "weather_summary").await;
+    assert_eq!(json_of(&action).0, 404);
+    assert!(backend.prompt_pages.lock().unwrap().is_empty());
+
+    let (action, ..) = send(
+        &filter,
+        &stateless_request("server/discover", None),
+        &stateless_body("server/discover", ""),
+    )
+    .await;
+    let (_, body) = json_of(&action);
+    assert!(body["result"]["capabilities"].get("prompts").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn server_discover_advertises_prompts_when_a_server_lists_them() {
+    let backend = Arc::new(ScriptedBackend::default());
+    let filter = stateless_broker(&backend, PROMPTS_YAML);
+
+    let (action, ..) = send(
+        &filter,
+        &stateless_request("server/discover", None),
+        &stateless_body("server/discover", ""),
+    )
+    .await;
+    let (_, body) = json_of(&action);
+    assert_eq!(body["result"]["capabilities"]["prompts"], json!({"listChanged": false}));
+    assert_eq!(body["result"]["capabilities"]["tools"], json!({"listChanged": false}));
+}
+
+#[tokio::test]
+async fn a_failed_prompt_server_is_reported_and_the_rest_still_listed() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.fail_prompts("weather-mcp", McpBackendError::Timeout);
+    backend.serve_prompts("docs-mcp", &["explain"]);
+    let filter = stateless_broker(&backend, PROMPTS_YAML);
+
+    let (status, body) = list_prompts(&filter).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["prompts"][0]["name"], "docs_explain");
+    assert_eq!(
+        body["result"]["_meta"]["io.github.praxis-proxy/discoveryFailures"],
+        json!([{"server": "weather", "reason": "timeout"}])
+    );
+}
+
+#[tokio::test]
+async fn every_prompt_server_failing_is_an_outage() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.fail_prompts("weather-mcp", McpBackendError::Rejected { status: 403 });
+    backend.fail_prompts("docs-mcp", McpBackendError::Transport);
+    let filter = stateless_broker(&backend, PROMPTS_YAML);
+
+    let (status, body) = list_prompts(&filter).await;
+    assert_eq!(status, 502, "{body}");
+}
+
+#[tokio::test]
+async fn a_refusal_drops_the_cached_prompts() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve_prompts("weather-mcp", &["summary"]);
+    backend.serve_prompts("docs-mcp", &["explain"]);
+    let yaml = format!("{PROMPTS_YAML}discovery:\n  max_age_ms: 20\n");
+    let filter = stateless_broker(&backend, &yaml);
+    let (_, body) = list_prompts(&filter).await;
+    assert_eq!(body["result"]["prompts"].as_array().unwrap().len(), 2);
+
+    backend.fail_prompts("weather-mcp", McpBackendError::Rejected { status: 401 });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (status, body) = list_prompts(&filter).await;
+    assert_eq!(status, 200, "{body}");
+    let names: Vec<&str> = body["result"]["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["docs_explain"],
+        "a refused caller loses the server's prompts at once"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_prompt_listing_is_served_but_not_cacheable() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve_prompts("weather-mcp", &["summary"]);
+    backend.serve_prompts("docs-mcp", &[]);
+    let yaml = format!("{PROMPTS_YAML}discovery:\n  max_age_ms: 20\n");
+    let filter = stateless_broker(&backend, &yaml);
+    list_prompts(&filter).await;
+
+    backend.fail_prompts("weather-mcp", McpBackendError::Timeout);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (_, body) = list_prompts(&filter).await;
+    assert_eq!(
+        body["result"]["prompts"][0]["name"], "weather_summary",
+        "served within the grace"
+    );
+    assert_eq!(body["result"]["ttlMs"], 0, "an aged listing must not be reused");
+}
+
+#[tokio::test]
+async fn a_colliding_prompt_server_is_left_out() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve_prompts("weather-mcp", &["summary"]);
+    backend.serve_prompts("docs-mcp", &["summary"]);
+    let yaml = PROMPTS_YAML.replace("tool_prefix: \"docs_\"", "tool_prefix: \"weather_\"");
+    let filter = stateless_broker(&backend, &yaml);
+
+    let (_, body) = list_prompts(&filter).await;
+    let prompts = body["result"]["prompts"].as_array().unwrap();
+    assert_eq!(prompts.len(), 1, "{body}");
+    assert_eq!(
+        prompts[0]["description"], "summary from weather-mcp",
+        "the earlier server wins"
+    );
+}
+
+#[tokio::test]
+async fn invalid_listed_prompts_are_left_out_and_duplicates_fail_the_server() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.prompt_scripts.lock().unwrap().insert(
+        "weather-mcp".to_owned(),
+        Script::Pages(vec![vec![
+            json!({"name": "ok"}),
+            json!({"description": "no name"}),
+            json!({"name": ""}),
+            json!({"name": "bad_args", "arguments": "topic"}),
+            json!({"name": "bad_description", "description": 7}),
+        ]]),
+    );
+    backend.prompt_scripts.lock().unwrap().insert(
+        "docs-mcp".to_owned(),
+        Script::Pages(vec![vec![json!({"name": "twice"}), json!({"name": "twice"})]]),
+    );
+    let filter = stateless_broker(&backend, PROMPTS_YAML);
+
+    let (status, body) = list_prompts(&filter).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["prompts"], json!([{"name": "weather_ok"}]));
+    assert_eq!(
+        body["result"]["_meta"]["io.github.praxis-proxy/discoveryFailures"],
+        json!([{"server": "docs", "reason": "duplicate_tool"}])
+    );
+}
+
+#[test]
+fn discover_prompts_needs_stateless_tool_discovery() {
+    let cases = [
+        (
+            "protocol_profile: stateless\nservers:\n  - {name: s, cluster: c, discover_prompts: true, tools: [{name: t}]}\n",
+            "discover_prompts requires discover: true",
+        ),
+        (
+            "backend_sessions: {}\nservers:\n  - {name: s, cluster: c, discover: true, discover_prompts: true}\n",
+            "discover_prompts requires protocol_profile 'stateless'",
+        ),
+    ];
+    for (yaml, expected) in cases {
+        let cfg: McpBrokerConfig = serde_yaml::from_str(yaml).unwrap();
+        let error = build_config(cfg).unwrap_err().to_string();
+        assert!(error.contains(expected), "{yaml}: {error}");
+    }
 }

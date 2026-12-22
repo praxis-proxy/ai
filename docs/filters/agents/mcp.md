@@ -23,6 +23,8 @@ With `backend_sessions`, `initialize` issues signed gateway session ids, and a r
 
 A server with `discover: true` contributes the tools its own `tools/list` returns instead of `tools:`, cached per caller. In the current profile the listing runs inside the caller's backend session (which needs `backend_sessions`); the stateless profile forwards no client header. A `tool_overrides` entry replaces a listed tool's description or hides it (`hidden: true`), and never adds a tool. A listing older than `discovery.max_age_ms` is rediscovered before it is used; a failure keeps it for at most 30 seconds more, and a backend `401` or `403` drops it.
 
+In the stateless profile, a discovering server with `discover_prompts: true` also contributes the prompts its own `prompts/list` returns, under its `tool_prefix`. The broker then answers `prompts/list` with every such server's prompts and routes `prompts/get` to the server listing the prompt, rewriting `params.name` and `Mcp-Name` to the backend name. Prompt listings are cached per caller like tool listings, with the same `discovery.max_age_ms`, grace, refusal, and `discovery.max_tools` bounds, and a server whose prompt names collide with an earlier server's is left out. `server/discover` advertises the `prompts` capability only when a server sets `discover_prompts`; without one, both methods answer `-32601`. Prompts are not filtered by caller policy yet.
+
 When every server discovers its tools and none has a listing for the caller because each discovery failed, `tools/list` answers JSON-RPC `-32603` `tool discovery failed` instead of an empty list, with HTTP `200` in the current profile and `502` in the stateless profile. `error.data.servers` names each failed server with a reason label, such as `timeout`, `transport`, or `rejected`. A static server, a surviving listing, or a server that lists no tools keeps the answer a success. A successful list includes `result._meta["io.github.praxis-proxy/discoveryFailures"]` when discovery failed for any server, using the same `{server, reason}` entries. This includes failed refreshes while an aged listing is still served.
 
 Supports two protocol profiles: `current` (session-based, default) and `stateless` (MCP 2026-07-28, configurable). Version and cache fields are derived from the selected profile when omitted.
@@ -67,7 +69,8 @@ Supports two protocol profiles: `current` (session-based, default) and `stateles
 | `servers[].cluster` | string | yes | Backend cluster name. |
 | `servers[].path` | string | no | Backend MCP path. |
 | `servers[].discover` | bool | no | Discover this server's tools from its `tools/list` instead of `tools`. |
-| `servers[].tool_prefix` | string | no | Tool prefix for this server. |
+| `servers[].discover_prompts` | bool | no | Also discover this server's prompts from its `prompts/list`. Requires `discover` and the stateless profile. |
+| `servers[].tool_prefix` | string | no | Prefix for this server's exposed tool and prompt names. |
 | `servers[].tool_overrides` | object[] | no | Changes to tools the server lists. Requires `discover`. |
 | `servers[].tool_overrides[].name` | string | yes | Tool name on the backend. |
 | `servers[].tool_overrides[].description` | string | no | Description shown instead of the listed one. |

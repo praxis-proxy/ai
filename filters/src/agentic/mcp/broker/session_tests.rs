@@ -84,6 +84,16 @@ impl McpToolPages for MockBackend {
     ) -> Result<praxis_ai_apis::mcp_session::McpToolPage<serde_json::Value>, McpBackendError> {
         Err(McpBackendError::Transport)
     }
+
+    async fn list_prompts_page(
+        &self,
+        _target: BackendTarget<'_>,
+        _scope: ListingScope<'_>,
+        _cursor: Option<String>,
+        _callout: &BackendCallout,
+    ) -> Result<praxis_ai_apis::mcp_session::McpToolPage<serde_json::Value>, McpBackendError> {
+        Err(McpBackendError::Transport)
+    }
 }
 
 #[async_trait]

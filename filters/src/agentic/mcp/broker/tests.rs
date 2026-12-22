@@ -538,6 +538,7 @@ fn validate_server_paths_rejects_no_leading_slash() {
         cluster: "c".to_owned(),
         path: "no-slash".to_owned(),
         discover: false,
+        discover_prompts: false,
         tool_prefix: None,
         tool_overrides: vec![],
         tools: vec![],
@@ -551,6 +552,7 @@ fn validate_server_paths_rejects_no_leading_slash() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "two full server literals")]
 fn validate_server_paths_rejects_second_server_bad_path() {
     let servers = vec![
         McpServerConfig {
@@ -558,6 +560,7 @@ fn validate_server_paths_rejects_second_server_bad_path() {
             cluster: "c1".to_owned(),
             path: "/valid".to_owned(),
             discover: false,
+            discover_prompts: false,
             tool_prefix: None,
             tool_overrides: vec![],
             tools: vec![],
@@ -567,6 +570,7 @@ fn validate_server_paths_rejects_second_server_bad_path() {
             cluster: "c2".to_owned(),
             path: "missing-slash".to_owned(),
             discover: false,
+            discover_prompts: false,
             tool_prefix: None,
             tool_overrides: vec![],
             tools: vec![],
@@ -590,6 +594,7 @@ fn valid_cluster_name_passes() {
         cluster: "my-cluster".to_owned(),
         path: "/mcp".to_owned(),
         discover: false,
+        discover_prompts: false,
         tool_prefix: None,
         tool_overrides: vec![],
         tools: vec![],

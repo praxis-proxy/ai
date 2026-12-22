@@ -23,8 +23,8 @@ use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use http::{HeaderName, HeaderValue};
 use praxis_ai_apis::mcp_session::{
-    McpInitializeError, McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError, McpSessionInit,
-    McpToolPage,
+    McpInitializeError, McpListKind, McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError,
+    McpSessionInit, McpToolPage,
 };
 use praxis_filter::{ClusterRef, FilterPipeline};
 use tracing::warn;
@@ -280,6 +280,50 @@ impl FilteredMcpBackendClient {
         };
         Ok(ClusterStage::new(cluster, endpoint))
     }
+
+    /// Fetch one page of the `kind` listing from `target`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the listing kind plus the page request McpToolPages takes"
+    )]
+    async fn list_page(
+        &self,
+        kind: McpListKind,
+        target: BackendTarget<'_>,
+        scope: ListingScope<'_>,
+        cursor: Option<String>,
+        callout: &BackendCallout,
+    ) -> Result<McpToolPage<serde_json::Value>, McpBackendError> {
+        let page = match scope {
+            // A backend session exists only on the endpoint that issued it.
+            ListingScope::Session(session) => {
+                let stage = Arc::new(self.stage(target, session.endpoint.clone())?);
+                let init = session_init(session);
+                Box::pin(self.client().list(
+                    kind,
+                    target.path,
+                    stage,
+                    callout,
+                    McpListingScope::Session(&init),
+                    cursor,
+                ))
+                .await
+            },
+            ListingScope::Stateless { protocol_version } => {
+                let stage = Arc::new(self.stage(target, None)?);
+                Box::pin(self.client().list(
+                    kind,
+                    target.path,
+                    stage,
+                    callout,
+                    McpListingScope::Stateless { protocol_version },
+                    cursor,
+                ))
+                .await
+            },
+        };
+        page.map_err(McpBackendError::from)
+    }
 }
 
 #[async_trait]
@@ -369,30 +413,17 @@ impl McpToolPages for FilteredMcpBackendClient {
         cursor: Option<String>,
         callout: &BackendCallout,
     ) -> Result<McpToolPage<serde_json::Value>, McpBackendError> {
-        let page = match scope {
-            // A backend session exists only on the endpoint that issued it.
-            ListingScope::Session(session) => {
-                let stage = Arc::new(self.stage(target, session.endpoint.clone())?);
-                let init = session_init(session);
-                Box::pin(
-                    self.client()
-                        .list_tools(target.path, stage, callout, McpListingScope::Session(&init), cursor),
-                )
-                .await
-            },
-            ListingScope::Stateless { protocol_version } => {
-                let stage = Arc::new(self.stage(target, None)?);
-                Box::pin(self.client().list_tools(
-                    target.path,
-                    stage,
-                    callout,
-                    McpListingScope::Stateless { protocol_version },
-                    cursor,
-                ))
-                .await
-            },
-        };
-        page.map_err(McpBackendError::from)
+        Box::pin(self.list_page(McpListKind::Tools, target, scope, cursor, callout)).await
+    }
+
+    async fn list_prompts_page(
+        &self,
+        target: BackendTarget<'_>,
+        scope: ListingScope<'_>,
+        cursor: Option<String>,
+        callout: &BackendCallout,
+    ) -> Result<McpToolPage<serde_json::Value>, McpBackendError> {
+        Box::pin(self.list_page(McpListKind::Prompts, target, scope, cursor, callout)).await
     }
 
     fn chain(&self) -> Option<&FilterPipeline> {

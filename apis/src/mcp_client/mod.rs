@@ -57,7 +57,8 @@ pub(crate) use self::subrequest_transport::validate_mcp_target;
 pub use self::{
     listing::{DISCOVERY_FAILURES_META_KEY, MAX_PAGES, McpListingError, McpListingLimits, McpToolPage, paginate_tools},
     session::{
-        McpInitializeError, McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError, McpSessionInit,
+        McpInitializeError, McpListKind, McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError,
+        McpSessionInit,
     },
     subrequest_transport::{McpExchangeStage, McpStreamingRequested},
 };

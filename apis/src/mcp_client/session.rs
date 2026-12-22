@@ -33,7 +33,8 @@ use rmcp::{
     model::{
         ClientCapabilities, ClientJsonRpcMessage, ClientNotification, ClientRequest, ClientResult, ErrorCode,
         ErrorData, Implementation, InitializeRequest, InitializeRequestParams, InitializedNotification, JsonRpcMessage,
-        JsonRpcRequest, ListToolsResult, ProtocolVersion, RequestId, ServerJsonRpcMessage, ServerRequest, ServerResult,
+        JsonRpcRequest, ListPromptsResult, ListToolsResult, ProtocolVersion, RequestId, ServerJsonRpcMessage,
+        ServerRequest, ServerResult,
     },
     transport::streamable_http_client::StreamableHttpError,
 };
@@ -53,6 +54,9 @@ const INITIALIZE_REQUEST_ID_PREFIX: &str = "praxis-initialize-";
 
 /// Prefix of the JSON-RPC id used for each `tools/list`.
 const TOOLS_LIST_REQUEST_ID_PREFIX: &str = "praxis-tools-list-";
+
+/// Prefix of the JSON-RPC id used for each `prompts/list`.
+const PROMPTS_LIST_REQUEST_ID_PREFIX: &str = "praxis-prompts-list-";
 
 /// Client name reported to MCP servers.
 const CLIENT_NAME: &str = "praxis";
@@ -109,7 +113,34 @@ pub struct McpSessionCallout {
     pub trace_context: Option<TraceContext>,
 }
 
-/// How a `tools/list` request is sent.
+/// Which paginated MCP listing a request fetches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum McpListKind {
+    /// `tools/list`, whose page holds `tools`.
+    Tools,
+    /// `prompts/list`, whose page holds `prompts`.
+    Prompts,
+}
+
+impl McpListKind {
+    /// The JSON-RPC method, also sent as `Mcp-Method` on a stateless request.
+    pub const fn method(self) -> &'static str {
+        match self {
+            Self::Tools => "tools/list",
+            Self::Prompts => "prompts/list",
+        }
+    }
+
+    /// Prefix of the JSON-RPC id for one request of this kind.
+    const fn request_id_prefix(self) -> &'static str {
+        match self {
+            Self::Tools => TOOLS_LIST_REQUEST_ID_PREFIX,
+            Self::Prompts => PROMPTS_LIST_REQUEST_ID_PREFIX,
+        }
+    }
+}
+
+/// How a listing request is sent.
 #[derive(Clone, Copy, Debug)]
 pub enum McpListingScope<'a> {
     /// On an initialized session, at its negotiated version.
@@ -361,19 +392,42 @@ impl McpSessionClient {
         scope: McpListingScope<'_>,
         cursor: Option<String>,
     ) -> Result<McpToolPage<serde_json::Value>, McpSessionError> {
+        Box::pin(self.list(McpListKind::Tools, path, stage, callout, scope, cursor)).await
+    }
+
+    /// Request one page of the `kind` listing at `cursor`, as
+    /// [`list_tools`](Self::list_tools) does for tools. Each prompt is
+    /// returned as its JSON object, decoded and shape-checked as an MCP
+    /// `Prompt`.
+    ///
+    /// # Errors
+    ///
+    /// As [`list_tools`](Self::list_tools), for a reply that is not a result
+    /// of `kind`.
+    #[expect(clippy::too_many_arguments, reason = "list_tools' arguments plus the listing kind")]
+    pub async fn list(
+        &self,
+        kind: McpListKind,
+        path: &str,
+        stage: Arc<dyn McpExchangeStage>,
+        callout: &McpSessionCallout,
+        scope: McpListingScope<'_>,
+        cursor: Option<String>,
+    ) -> Result<McpToolPage<serde_json::Value>, McpSessionError> {
         let callout = &self.bounded(callout);
         let transport = self.transport(Arc::clone(&stage), callout);
-        let exchange = self.list_tools_exchange(&transport, &stage, path, callout, scope, cursor);
+        let exchange = self.list_exchange(kind, &transport, &stage, path, callout, scope, cursor);
         Box::pin(within(callout.deadline, exchange)).await
     }
 
-    /// POST `tools/list` and decode the page from the reply.
+    /// POST the `kind` listing request and decode the page from the reply.
     #[expect(
         clippy::too_many_arguments,
-        reason = "transport, stage, path, callout, scope, and cursor describe one exchange"
+        reason = "kind, transport, stage, path, callout, scope, and cursor describe one exchange"
     )]
-    async fn list_tools_exchange(
+    async fn list_exchange(
         &self,
+        kind: McpListKind,
         transport: &McpSubrequestClient,
         stage: &Arc<dyn McpExchangeStage>,
         path: &str,
@@ -381,15 +435,15 @@ impl McpSessionClient {
         scope: McpListingScope<'_>,
         cursor: Option<String>,
     ) -> Result<McpToolPage<serde_json::Value>, McpSessionError> {
-        let request_id = request_id(TOOLS_LIST_REQUEST_ID_PREFIX)?;
-        let message = tools_list_message(scope, cursor, &request_id)?;
+        let request_id = request_id(kind.request_id_prefix())?;
+        let message = listing_message(kind, scope, cursor, &request_id)?;
         let (session_id, protocol_version) = match scope {
             McpListingScope::Session(session) => (session.session_id.as_ref(), &*session.protocol_version),
             McpListingScope::Stateless { protocol_version } => (None, protocol_version),
         };
         let mut headers = session_headers(&callout.forwarded_headers, None, protocol_version)?;
         if matches!(scope, McpListingScope::Stateless { .. }) {
-            headers.insert(MCP_METHOD, HeaderValue::from_static("tools/list"));
+            headers.insert(MCP_METHOD, HeaderValue::from_static(kind.method()));
         }
         let session_str = session_id
             .map(|value| {
@@ -407,7 +461,7 @@ impl McpSessionClient {
         let reply = read_reply(&response, body, self.max_response_bytes, &mut responder)
             .await
             .map_err(|error| past_deadline(error, callout.deadline))?;
-        tools_list_page(reply, &request_id)
+        listing_page(kind, reply, &request_id)
     }
 
     /// Terminate a session with HTTP `DELETE`.
@@ -713,8 +767,9 @@ fn request_id(prefix: &str) -> Result<RequestId, McpSessionError> {
     ))))
 }
 
-/// Build the `tools/list` request for `scope` at `cursor`.
-fn tools_list_message(
+/// Build the `kind` listing request for `scope` at `cursor`.
+fn listing_message(
+    kind: McpListKind,
     scope: McpListingScope<'_>,
     cursor: Option<String>,
     id: &RequestId,
@@ -736,11 +791,10 @@ fn tools_list_message(
     let message = serde_json::json!({
         "jsonrpc": "2.0",
         "id": id,
-        "method": "tools/list",
+        "method": kind.method(),
         "params": params,
     });
-    serde_json::from_value(message)
-        .map_err(|_error| McpSessionError::Malformed("tools/list request could not be built"))
+    serde_json::from_value(message).map_err(|_error| McpSessionError::Malformed("listing request could not be built"))
 }
 
 /// Build the `initialize` request offering `protocol_version`.
@@ -1086,8 +1140,9 @@ fn initialize_result_version(
     Ok(Box::from(version))
 }
 
-/// Decode the `tools/list` page in the reply to `request_id`.
-fn tools_list_page(
+/// Decode one page of the `kind` listing from the reply to `request_id`.
+fn listing_page(
+    kind: McpListKind,
     message: ServerJsonRpcMessage,
     request_id: &RequestId,
 ) -> Result<McpToolPage<serde_json::Value>, McpSessionError> {
@@ -1099,30 +1154,45 @@ fn tools_list_page(
             });
         },
         JsonRpcMessage::Response(_) | JsonRpcMessage::Error(_) => {
-            return Err(McpSessionError::Malformed("tools/list reply id does not match"));
+            return Err(McpSessionError::Malformed("listing reply id does not match"));
         },
-        _ => return Err(McpSessionError::Malformed("tools/list reply is not a response")),
+        _ => return Err(McpSessionError::Malformed("listing reply is not a response")),
     };
-    let not_a_listing =
-        |_error: serde_json::Error| McpSessionError::Malformed("tools/list reply is not a tools/list result");
-    // `ServerResult` is an untagged union, so a listing may decode as another
-    // variant; decode it again as a listing.
-    let listing = match result {
-        ServerResult::ListToolsResult(listing) => listing,
-        other => serde_json::to_value(other)
-            .and_then(serde_json::from_value::<ListToolsResult>)
-            .map_err(not_a_listing)?,
+    decode_listing(kind, result)
+        .map_err(|_error| McpSessionError::Malformed("listing reply is not a result of its kind"))
+}
+
+/// Decode a `kind` listing result into its items as JSON objects.
+///
+/// `ServerResult` is an untagged union, so a listing may decode as another
+/// variant; decode it again as a listing of `kind`.
+fn decode_listing(
+    kind: McpListKind,
+    result: ServerResult,
+) -> Result<McpToolPage<serde_json::Value>, serde_json::Error> {
+    let (items, next_cursor) = match (kind, result) {
+        (McpListKind::Tools, ServerResult::ListToolsResult(listing)) => (to_values(listing.tools), listing.next_cursor),
+        (McpListKind::Prompts, ServerResult::ListPromptsResult(listing)) => {
+            (to_values(listing.prompts), listing.next_cursor)
+        },
+        (McpListKind::Tools, other) => {
+            let listing: ListToolsResult = serde_json::from_value(serde_json::to_value(other)?)?;
+            (to_values(listing.tools), listing.next_cursor)
+        },
+        (McpListKind::Prompts, other) => {
+            let listing: ListPromptsResult = serde_json::from_value(serde_json::to_value(other)?)?;
+            (to_values(listing.prompts), listing.next_cursor)
+        },
     };
-    let tools = listing
-        .tools
-        .into_iter()
-        .map(serde_json::to_value)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(not_a_listing)?;
     Ok(McpToolPage {
-        tools,
-        next_cursor: listing.next_cursor,
+        tools: items?,
+        next_cursor,
     })
+}
+
+/// Re-encode decoded listing items as JSON objects.
+fn to_values<T: serde::Serialize>(items: Vec<T>) -> Result<Vec<serde_json::Value>, serde_json::Error> {
+    items.into_iter().map(serde_json::to_value).collect()
 }
 
 // -----------------------------------------------------------------------------
