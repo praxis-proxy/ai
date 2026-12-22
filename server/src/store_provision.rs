@@ -2422,60 +2422,115 @@ filter_chains:
         );
     }
 
-    /// When a listener is omitted from committed plans but its lease still holds
-    /// the private pool, restoring it with a Conversations partner must restart
-    /// instead of opening an empty combined database.
+    /// Through the real prepare/commit path: omit a Responses listener while its
+    /// pipeline (and therefore lease) is still held, then restore with Conversations.
+    /// Prepare must fail until that pipeline drains.
     #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reload_omit_then_restore_rejects_while_private_pool_lease_lives() {
         let builds = Arc::new(AtomicUsize::new(0));
+        let retires = Arc::new(AtomicUsize::new(0));
         let factory: Arc<dyn StoreBackendFactory> = Arc::new(TableAwareFactory {
             backend_id: "sqlite",
             builds: Arc::clone(&builds),
-            retires: Arc::new(AtomicUsize::new(0)),
+            retires: Arc::clone(&retires),
         });
         let factories = vec![Arc::clone(&factory)];
         let mut initial = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
         initial.listeners.truncate(1);
         initial.listeners.first_mut().expect("left").name = "left".to_owned();
         initial.listeners.first_mut().expect("left").filter_chains = vec!["responses".to_owned()];
-        let mut active_plans = build_listener_store_plans(&initial).expect("listener store plans");
-        validate_and_deduplicate_refs(&mut active_plans, &factories, None, None).expect("active stores");
-        let cache = BackendCache::new(factories.clone());
-        let mut leases = Vec::new();
-        for plan in &active_plans {
-            leases.push(
-                cache
-                    .provision_into(&plan.refs, &plan.registry)
-                    .await
-                    .expect("active backend"),
-            );
-        }
+        let mut plans = build_listener_store_plans(&initial).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("initial plans");
+        let (readiness, mut readiness_rx) = watch::channel(StoreReadiness::Pending);
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let handle = StoreReloadHandle { commands };
+        let service = Arc::new(StoreProvisionService {
+            cache: Arc::new(BackendCache::new(factories.clone())),
+            factories,
+            plans,
+            readiness,
+            commands: AsyncMutex::new(Some(command_rx)),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.start(shutdown_rx).await }
+        });
+        readiness_rx
+            .wait_for(|state| *state == StoreReadiness::Ready)
+            .await
+            .expect("initial generation should become ready");
         assert_eq!(builds.load(Ordering::SeqCst), 1);
 
-        let omitted: Vec<ListenerStorePlan> = Vec::new();
+        let mut omitted = initial.clone();
+        omitted.listeners.clear();
+        let omit_prepared = tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.prepare(&omitted)
+        })
+        .await
+        .expect("omit prepare task")
+        .expect("omitting the store listener should provision");
+        let registry = FilterRegistry::with_builtins();
+        let mut entries = [];
+        let old_pipeline = Arc::new(FilterPipeline::build(&mut entries, &registry).expect("old pipeline"));
+        let in_flight = Arc::clone(&old_pipeline);
+        let old_pipeline_observer = Arc::downgrade(&old_pipeline);
+        drop(old_pipeline);
+        tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.commit(omit_prepared, vec![old_pipeline_observer])
+        })
+        .await
+        .expect("omit commit task")
+        .expect("omit generation should commit");
+        assert_eq!(
+            retires.load(Ordering::SeqCst),
+            0,
+            "omitted listener keeps its private pool while the old pipeline is held"
+        );
+
         let mut restored = initial.clone();
         restored.listeners.first_mut().expect("left").filter_chains =
             vec!["responses".to_owned(), "conversations".to_owned()];
-        let mut plans = build_listener_store_plans(&restored).expect("listener store plans");
-        let error = validate_and_deduplicate_refs(&mut plans, &factories, Some(&cache), Some(&omitted))
-            .expect_err("live private pool must force a restart after omit-then-restore");
-        assert!(error.to_string().contains("requires a restart"), "{error}");
+        let restore_error = tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.prepare(&restored)
+        })
+        .await
+        .expect("restore prepare task")
+        .err()
+        .expect("restore must reject while the omitted listener's lease lives");
+        assert!(restore_error.contains("requires a restart"), "{restore_error}");
         assert_eq!(
             builds.load(Ordering::SeqCst),
             1,
-            "rejected reload must leave the active pool unchanged"
+            "rejected restore must leave the active pool unchanged"
         );
 
-        for lease in leases {
-            lease.release().await;
-        }
+        drop(in_flight);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while retires.load(Ordering::SeqCst) != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("omitted private pool should retire after pipeline drain");
 
-        // Once the lease is gone the private database is already retired; restore
-        // may open a new combined pool without claiming to preserve the old one.
-        let mut after_release = build_listener_store_plans(&restored).expect("listener store plans");
-        validate_and_deduplicate_refs(&mut after_release, &factories, Some(&cache), Some(&omitted))
-            .expect("restore after the private pool retires is allowed");
+        let mut restored_after_drain = initial.clone();
+        restored_after_drain.listeners.first_mut().expect("left").filter_chains =
+            vec!["responses".to_owned(), "conversations".to_owned()];
+        tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.prepare(&restored_after_drain)
+        })
+        .await
+        .expect("restore prepare after drain")
+        .expect("restore after the private pool retires is allowed");
+
+        shutdown_tx.send(true).expect("service should still receive shutdown");
+        running.await.expect("provisioner task should stop");
     }
 
     #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]

@@ -88,10 +88,12 @@ until request-held pipeline references drain. Identical configurations reuse
 the cached pool; changed configurations retire the previous pool after drain.
 Expanding an active in-memory SQLite Responses or Conversations store into a
 combined topology requires a restart, because a replacement pool would be a
-different transient database and the active store state would be lost. The
-reload guard keys that check on pools the backend cache still holds, including
-when the previous committed plans omitted the listener that still leases the
-pool.
+different transient database and the active store state would be lost. For an
+omitted Responses listener the reload guard also checks pools the backend cache
+still holds: restore that would promote the still-leased Responses pool fails
+until request-held pipelines drain and release the lease. Conversations-only
+expansion still depends on the active listener plans from the previous
+generation.
 
 ## Store provisioning
 
