@@ -103,9 +103,9 @@ jobs:
       always() &&
       (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true')
     runs-on: ubuntu-24.04
-    # A cold build took 18 minutes; CPU acceptance then passed in 3m39s,
-    # but the old 25-minute job cap cancelled post-job cache cleanup.
-    timeout-minutes: 35
+    # Budget 18 minutes for Cargo, 17 minutes for image-download retry sleeps,
+    # plus image preparation, conformance, and post-job cache cleanup.
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: read
@@ -148,9 +148,8 @@ jobs:
           pull: "false"
           # The official CPU image's worker needs the shm headroom to survive.
           device-args: --shm-size=4g --cap-add=SYS_NICE
-          # Faulthandler keeps a worker fault distinguishable from a kill. No
-          # TRITON_INTERPRET here: the interpreter crashes in vLLM 0.34's
-          # sampling kernels, which this suite's sampled requests hit.
+          # The shared CPU image constrains Triton to host-supported instructions.
+          # Keep native sampling; the interpreter breaks top-k/top-p kernels.
           env-args: -e PYTHONFAULTHANDLER=1
           gpu-memory-utilization: ${{ steps.vllm_image.outputs.gpu-memory-utilization }}
           max-model-len: ${{ steps.vllm_image.outputs.max-model-len }}

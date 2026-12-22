@@ -573,7 +573,7 @@ mod tests {
     use praxis_filter::Request;
 
     use super::*;
-    use crate::test_utils::{make_filter_context, make_request, make_response};
+    use crate::test_utils::{capture_log_output_async, make_filter_context, make_request, make_response};
 
     /// Build a filter instance for tests, bypassing the `Box<dyn HttpFilter>`.
     fn make_filter(yaml_str: &str) -> OpenaiChatCompletionsToVertexaiGeminiFilter {
@@ -765,6 +765,30 @@ mod tests {
         assert!(
             parsed.get("contents").is_some(),
             "body should be transformed to Gemini format"
+        );
+    }
+
+    #[tokio::test]
+    async fn json_schema_content_is_not_logged() {
+        let filter = make_filter("project: my-proj");
+        let req = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = filter_context(&req);
+        let mut body = Some(Bytes::from_static(
+            br#"{"model":"gemini-2.0-flash","messages":[{"role":"user","content":"Return JSON."}],"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","description":"SCHEMA-CONTENT-MARKER","properties":{"SCHEMA-PROPERTY-MARKER":{"type":["string","null"]}}}}}}"#,
+        ));
+
+        let (action, logs) = capture_log_output_async(filter.on_request_body(&mut ctx, &mut body, true)).await;
+
+        assert!(matches!(action.unwrap(), FilterAction::Continue));
+        assert!(
+            !logs.contains("SCHEMA-CONTENT-MARKER"),
+            "schema description reached logs"
+        );
+        assert!(!logs.contains("SCHEMA-PROPERTY-MARKER"), "schema property reached logs");
+        let forwarded: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
+        assert_eq!(
+            forwarded["generationConfig"]["responseJsonSchema"]["description"],
+            "SCHEMA-CONTENT-MARKER"
         );
     }
 

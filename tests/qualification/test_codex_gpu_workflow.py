@@ -28,6 +28,11 @@ def step_script(job, step):
     return "\n".join(line.removeprefix("          ") for line in body.split("        run: |\n", 1)[1].splitlines())
 
 
+def step_block(job, step):
+    body = job_body(job)
+    return body.split(f"      - name: {step}\n", 1)[1].split("\n      - ", 1)[0]
+
+
 class CodexGpuScheduleTest(unittest.TestCase):
     def test_opt_in_schedule_only_runs_candidate_lane(self):
         self.assertNotIn(f'- cron: "{CANDIDATE_CRON}"', WORKFLOW)
@@ -158,6 +163,9 @@ class CodexGpuDispatchTest(unittest.TestCase):
             "RUN_PI": "false",
             "RUN_DEGRADATION": "false",
             "RUN_COMPACTION_ONLY": "false",
+            "GPU_PRIMARY_INSTANCE_TYPE": "g5.xlarge",
+            "GPU_FALLBACK_INSTANCE_TYPE": "",
+            "CODEX_FALLBACK_TENSOR_PARALLEL_SIZE": "",
             **overrides,
         }
         return subprocess.run(
@@ -188,6 +196,161 @@ class CodexGpuDispatchTest(unittest.TestCase):
                           {"CODEX_MAX_MODEL_LEN": "16000"}, {"CODEX_TENSOR_PARALLEL_SIZE": "0"}):
             with self.subTest(overrides=overrides):
                 self.assertNotEqual(self.validate(**overrides).returncode, 0)
+
+    def test_dispatch_rejects_bad_fallback_pairs_before_any_launch(self):
+        for fallback, tp, expected in (
+            ("", "", 0),
+            ("g6e.12xlarge", "4", 0),
+            ("g6e.12xlarge", "", 1),
+            ("g5.xlarge", "4", 1),
+            ("not-a-type", "4", 1),
+            ("", "4", 1),
+        ):
+            with self.subTest(fallback=fallback, tp=tp):
+                result = self.validate(
+                    GPU_FALLBACK_INSTANCE_TYPE=fallback,
+                    CODEX_FALLBACK_TENSOR_PARALLEL_SIZE=tp,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+        # A Claude-only dispatch never reads the fallback tensor-parallel
+        # size, so it may omit it.
+        result = self.validate(
+            RUN_CODEX="false", CODEX_MODEL="", CODEX_VLLM_MODEL="",
+            RUN_CLAUDE="true", GPU_FALLBACK_INSTANCE_TYPE="g6e.12xlarge",
+            CODEX_FALLBACK_TENSOR_PARALLEL_SIZE="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_fallback_validation_precedes_launch_for_all_callers(self):
+        job = job_body("gpu-start-runner")
+        step = "Validate GPU fallback profile"
+        self.assertIn(f"- name: {step}", job)
+        self.assertLess(job.index("id: runner-config"), job.index(step))
+        self.assertLess(job.index(step), job.index("uses: ./.github/actions/start-ec2-runner"))
+        block = step_block("gpu-start-runner", step)
+        self.assertNotIn("if:", block)
+        self.assertIn("GPU_PRIMARY_INSTANCE_TYPE: ${{ steps.runner-config.outputs.instance-type }}", block)
+        self.assertIn("GPU_FALLBACK_INSTANCE_TYPE: ${{ inputs.gpu_fallback_instance_type }}", block)
+        self.assertIn("CODEX_FALLBACK_TENSOR_PARALLEL_SIZE: ${{ inputs.codex_fallback_tensor_parallel_size }}", block)
+        self.assertIn("GITHUB_EVENT_NAME: ${{ github.event_name }}", block)
+        self.assertIn("RUN_LIVE: ${{ inputs.run_live_vllm }}", block)
+        self.assertIn("RUN_CODEX: ${{ inputs.run_codex_acceptance }}", block)
+        self.assertIn("RUN_COMPACTION_ONLY: ${{ inputs.run_compaction_only }}", block)
+
+    def test_instance_profile_fallback_inputs_are_validated(self):
+        script = step_script("gpu-start-runner", "Validate GPU fallback profile")
+        base_env = {
+            **os.environ,
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "RUN_LIVE": "false",
+            "RUN_CODEX": "true",
+            "RUN_COMPACTION_ONLY": "false",
+        }
+        for primary, fallback, tp, expected in (
+            ("g5.xlarge", "", "", 0),
+            ("p5.4xlarge", "g6e.12xlarge", "4", 0),
+            ("g6e.12xlarge", "p5.4xlarge", "1", 0),
+            ("g6e.12xlarge", "g6e.12xlarge", "4", 1),
+            ("p5.4xlarge", "p5.4xlarge", "1", 1),
+            ("p5.4xlarge", "not-a-type", "4", 1),
+            ("p5.4xlarge", "g6e.12xlarge", "", 1),
+            ("p5.4xlarge", "g6e.12xlarge", "0", 1),
+            ("p5.4xlarge", "g6e.12xlarge", "abc", 1),
+            ("p5.4xlarge", "", "4", 1),
+        ):
+            with self.subTest(primary=primary, fallback=fallback, tp=tp):
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    env={**base_env, "GPU_PRIMARY_INSTANCE_TYPE": primary,
+                         "GPU_FALLBACK_INSTANCE_TYPE": fallback,
+                         "CODEX_FALLBACK_TENSOR_PARALLEL_SIZE": tp},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+        # The tensor-parallel size is only required when a Codex acceptance
+        # run is selected; schedule, workflow_call, and pull_request events
+        # always select Codex, a dispatch must pick a Codex lane.
+        for event, live, codex, compaction, expected in (
+            ("workflow_dispatch", "false", "false", "false", 0),
+            ("workflow_dispatch", "false", "true", "false", 1),
+            ("workflow_dispatch", "true", "false", "false", 1),
+            ("workflow_dispatch", "false", "false", "true", 1),
+            ("schedule", "false", "false", "false", 1),
+        ):
+            with self.subTest(event=event, live=live, codex=codex,
+                              compaction=compaction):
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    env={**base_env, "GPU_PRIMARY_INSTANCE_TYPE": "g5.xlarge",
+                         "GPU_FALLBACK_INSTANCE_TYPE": "g6e.12xlarge",
+                         "CODEX_FALLBACK_TENSOR_PARALLEL_SIZE": "",
+                         "GITHUB_EVENT_NAME": event, "RUN_LIVE": live,
+                         "RUN_CODEX": codex,
+                         "RUN_COMPACTION_ONLY": compaction},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_gpu_runner_falls_back_across_instance_profiles(self):
+        start = " ".join(job_body("gpu-start-runner").split())
+        self.assertIn(
+            "continue-on-error: ${{ inputs.gpu_fallback_instance_type != '' }}", start)
+        self.assertIn(
+            "steps.start.outcome == 'failure'"
+            " && steps.start.outputs.ec2-instance-id == ''"
+            " && inputs.gpu_fallback_instance_type != ''",
+            start)
+        self.assertIn("instance-type: ${{ inputs.gpu_fallback_instance_type }}", start)
+        self.assertIn(
+            "label: ${{ steps.start.outputs.label || steps.start-fallback.outputs.label }}",
+            start)
+        self.assertIn(
+            "instance-type: ${{ steps.start-fallback.outcome == 'success'"
+            " && inputs.gpu_fallback_instance_type"
+            " || steps.runner-config.outputs.instance-type }}", start)
+        self.assertIn(
+            "tensor-parallel-size: ${{ steps.start-fallback.outcome == 'success'"
+            " && inputs.codex_fallback_tensor_parallel_size"
+            " || steps.runner-config.outputs.tensor-parallel-size }}", start)
+        self.assertIn(
+            "ec2-instance-id: ${{ steps.start.outputs.ec2-instance-id"
+            " || steps.start-fallback.outputs.ec2-instance-id }}", start)
+        # A primary failure that kept its instance id skips the retry; the
+        # guard step must still fail the job so the stop job can terminate
+        # that instance, and a failed fallback must fail the job too.
+        self.assertIn(
+            "steps.start.outcome == 'failure'"
+            " && steps.start-fallback.outcome != 'success'",
+            start)
+        self.assertIn("Fail the job unless a runner started", start)
+        # Bind each orchestration property to the step that must own it;
+        # whole-job substring checks cannot detect a mis-bound condition
+        # or a neutered guard.
+        primary = step_block("gpu-start-runner", "Start EC2 GPU runner")
+        self.assertIn(
+            "continue-on-error: ${{ inputs.gpu_fallback_instance_type != '' }}",
+            primary)
+        fallback = step_block("gpu-start-runner", "Start EC2 GPU runner (fallback)")
+        self.assertNotIn("continue-on-error:", fallback)
+        self.assertIn("steps.start.outputs.ec2-instance-id == ''", fallback)
+        self.assertIn("inputs.gpu_fallback_instance_type != ''", fallback)
+        self.assertIn("inputs.codex_fallback_tensor_parallel_size != ''", fallback)
+        self.assertIn("(inputs.codex_fallback_tensor_parallel_size != ''", fallback)
+        self.assertIn("github.event_name == 'workflow_dispatch'", fallback)
+        self.assertIn("!inputs.run_live_vllm && !inputs.run_codex_acceptance", fallback)
+        guard = step_block("gpu-start-runner", "Fail the job unless a runner started")
+        self.assertNotIn("continue-on-error:", guard)
+        self.assertIn("steps.start.outcome == 'failure'", guard)
+        self.assertIn("steps.start-fallback.outcome != 'success'", guard)
+        self.assertIn("PRIMARY_INSTANCE_ID: ${{ steps.start.outputs.ec2-instance-id }}", guard)
+        self.assertIn("FALLBACK_OUTCOME: ${{ steps.start-fallback.outcome }}", guard)
+        self.assertIn("the retry was skipped so cleanup can terminate the instance", guard)
+        self.assertIn("the fallback profile also failed to start a runner", guard)
+        self.assertIn("no fallback retry ran", guard)
+        self.assertIn("exit 1", guard)
+        codex = " ".join(job_body(CODEX_JOB).split())
+        self.assertIn(
+            "CODEX_TENSOR_PARALLEL_SIZE: >- ${{"
+            " needs.gpu-start-runner.outputs.tensor-parallel-size ||", codex)
 
     def test_candidate_vllm_argv_uses_dispatch_settings(self):
         for runtime, device in (("docker", ["--gpus", "all"]), ("podman", ["--device", "nvidia.com/gpu=all"])):

@@ -45,9 +45,10 @@ use crate::openai::{
     responses::state::ResponsesState,
     translation::{
         chat_completions::{
-            ResponseContext, chat_response_to_response_resource, function_call_output_item_from_parts,
-            in_progress_response_resource_with_service_tier, message_item_id, message_output_item, output_text_item,
-            refusal_item, tools_have_web_search, web_search_call_output_item_from_parts,
+            LOGPROB_BYTES_ERROR, ResponseContext, chat_logprobs_content, chat_response_to_response_resource,
+            function_call_output_item_from_parts, in_progress_response_resource_with_service_tier, message_item_id,
+            message_output_item, output_text_item, refusal_item, tools_have_web_search, validate_logprob_bytes,
+            web_search_call_output_item_from_parts,
         },
         reasoning::{ReasoningOptions, reasoning_item_id},
     },
@@ -133,6 +134,8 @@ enum ConvertError {
     MalformedJson,
     /// Accumulated stream state could not form a valid terminal response.
     InvalidTerminalResource,
+    /// Token bytes cannot satisfy the Responses logprob contract.
+    UnsupportedLogprobBytes,
     /// The upstream response contained more than one choice.
     MultipleChoices,
     /// The single choice used an index other than zero.
@@ -939,6 +942,8 @@ impl StreamConverter {
         inputs: &SnapshotInputs<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), ConvertError> {
+        validate_logprob_bytes(chat_logprobs_content(logprobs))
+            .map_err(|_error| ConvertError::UnsupportedLogprobBytes)?;
         self.charge_bytes(delta.len())?;
         self.ensure_message_item(inputs, out)?;
         self.ensure_text_part(out)?;
@@ -2120,6 +2125,7 @@ fn failure_message(error: &ConvertError) -> &'static str {
     match error {
         ConvertError::MalformedJson => "upstream returned a malformed streaming chunk",
         ConvertError::InvalidTerminalResource => "upstream stream could not form a valid terminal response",
+        ConvertError::UnsupportedLogprobBytes => LOGPROB_BYTES_ERROR,
         ConvertError::MultipleChoices | ConvertError::InvalidChoiceIndex => {
             "upstream returned an unsupported multi-choice stream"
         },
