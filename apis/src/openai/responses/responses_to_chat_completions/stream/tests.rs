@@ -229,6 +229,166 @@ fn streaming_chat_citations_appear_in_annotation_events_and_terminal_item() {
 }
 
 #[test]
+fn streaming_chat_citations_survive_split_annotation_frames_and_closeout() {
+    let body = request_body();
+    let mut conv = converter(wide_limits());
+    let mut raw = Vec::new();
+    let content_frame = format!(
+        "data: {}\n\n",
+        r#"{"id":"chatcmpl_citation_split","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"Source"}}]}"#
+    );
+    push(&mut conv, &body, content_frame.as_bytes(), &mut raw);
+    let before_annotation = parse_events(&raw);
+    assert!(
+        before_annotation
+            .iter()
+            .any(|(name, _)| name == "response.output_text.delta"),
+        "text must be delivered before the provider stream ends"
+    );
+    assert!(
+        before_annotation
+            .iter()
+            .all(|(name, _)| name != "response.output_text.annotation.added")
+    );
+
+    let annotation_frame = format!(
+        "data: {}\n\n",
+        r#"{"id":"chatcmpl_citation_split","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"annotations":[{"type":"url_citation","url_citation":{"start_index":0,"end_index":5,"url":"https://example.com","title":"Example"}}]},"finish_reason":"stop"}]}"#
+    );
+    let split_at = annotation_frame.len() / 2;
+    push(&mut conv, &body, &annotation_frame.as_bytes()[..split_at], &mut raw);
+    let after_partial_frame = parse_events(&raw);
+    assert!(
+        after_partial_frame
+            .iter()
+            .all(|(name, _)| name != "response.output_text.annotation.added"),
+        "an incomplete provider frame must not emit a citation"
+    );
+    push(&mut conv, &body, &annotation_frame.as_bytes()[split_at..], &mut raw);
+    let after_complete_frame = parse_events(&raw);
+    assert!(
+        after_complete_frame
+            .iter()
+            .all(|(name, _)| name != "response.output_text.annotation.added"),
+        "closeout annotations stay deferred until clean EOF"
+    );
+
+    finish(&mut conv, &body, &mut raw);
+    let events = parse_events(&raw);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(name, _)| name == "response.output_text.annotation.added")
+            .count(),
+        1
+    );
+    assert_eq!(events.last().unwrap().0, "response.completed");
+}
+
+#[test]
+fn discarded_annotations_do_not_open_empty_message_text() {
+    let refusal = run_stream(
+        &[
+            r#"{"id":"chatcmpl_refusal_annotation","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"refusal":"No","annotations":[null]},"finish_reason":"stop"}]}"#,
+        ],
+        wide_limits(),
+    );
+    assert!(
+        refusal
+            .iter()
+            .all(|(name, _)| name != "response.output_text.annotation.added")
+    );
+    let refusal_terminal = &refusal.last().unwrap().1["response"]["output"];
+    assert_eq!(refusal_terminal.as_array().unwrap().len(), 1);
+    assert_eq!(refusal_terminal[0]["content"].as_array().unwrap().len(), 1);
+    assert_eq!(refusal_terminal[0]["content"][0]["type"], "refusal");
+    let refusal_done = refusal
+        .iter()
+        .find(|(name, _)| name == "response.output_item.done")
+        .unwrap();
+    assert_eq!(refusal_done.1["item"], refusal_terminal[0]);
+
+    let tool_only = run_stream(
+        &[
+            r#"{"id":"chatcmpl_tool_annotation","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"annotations":[null],"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ],
+        wide_limits(),
+    );
+    assert!(
+        tool_only
+            .iter()
+            .all(|(name, _)| name != "response.output_text.annotation.added")
+    );
+    let tool_terminal = &tool_only.last().unwrap().1["response"]["output"];
+    assert_eq!(tool_terminal.as_array().unwrap().len(), 1);
+    assert_eq!(tool_terminal[0]["type"], "function_call");
+    assert!(
+        tool_only
+            .iter()
+            .all(|(name, event)| name != "response.output_item.added" || event["item"]["type"] != "message")
+    );
+    let tool_done = tool_only
+        .iter()
+        .find(|(name, _)| name == "response.output_item.done")
+        .unwrap();
+    assert_eq!(tool_done.1["item"], tool_terminal[0]);
+}
+
+#[test]
+fn annotations_before_text_are_retained_until_output_text_arrives() {
+    let citation = json!({
+        "type": "url_citation",
+        "url_citation": {
+            "start_index": 0,
+            "end_index": 0,
+            "url": "https://example.com",
+            "title": "Example"
+        }
+    });
+    let citation_chunk = json!({
+        "id": "chatcmpl_annotation_before_text",
+        "object": "chat.completion.chunk",
+        "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "delta": {"annotations": [citation]}}]
+    })
+    .to_string();
+    let before_text = run_stream(
+        &[
+            citation_chunk.as_str(),
+            r#"{"id":"chatcmpl_annotation_before_text","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"x"}}]}"#,
+            r#"{"id":"chatcmpl_annotation_before_text","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        ],
+        wide_limits(),
+    );
+    assert_eq!(
+        before_text.last().unwrap().1["response"]["output"][0]["content"][0]["annotations"][0]["url"],
+        "https://example.com"
+    );
+}
+
+#[test]
+fn malformed_annotations_are_discarded_before_retained_body_budget() {
+    let body = request_body();
+    let mut conv = converter(wide_limits());
+    let mut raw = Vec::new();
+    let large_invalid = json!({
+        "id": "chatcmpl_invalid_annotations",
+        "object": "chat.completion.chunk",
+        "model": "gpt-4.1-mini",
+        "choices": [{
+            "index": 0,
+            "delta": {"annotations": [{"type": "unsupported", "metadata": "x".repeat(16_384)}]}
+        }]
+    })
+    .to_string();
+    push(&mut conv, &body, &provider_stream(&[&large_invalid]), &mut raw);
+
+    assert_eq!(conv.accumulated_bytes, 0);
+    assert!(conv.pending_annotations.is_empty());
+    assert!(conv.message.is_none());
+}
+
+#[test]
 fn streaming_translation_follows_six_case_usage_contract() {
     let cases = [
         ("absent usage", None, 0, 0, 0),

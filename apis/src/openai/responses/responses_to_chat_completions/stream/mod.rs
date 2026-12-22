@@ -46,9 +46,10 @@ use crate::openai::{
     translation::{
         chat_completions::{
             LOGPROB_BYTES_ERROR, ResponseContext, chat_logprobs_content, chat_response_to_response_resource,
-            chat_url_citation_annotations, function_call_output_item_from_parts,
-            in_progress_response_resource_with_service_tier, message_item_id, message_output_item, output_text_item,
-            refusal_item, tools_have_web_search, validate_logprob_bytes, web_search_call_output_item_from_parts,
+            chat_url_citation_annotation_count, chat_url_citation_annotations, function_call_output_item_from_parts,
+            in_progress_response_resource_with_service_tier, is_well_formed_chat_url_citation, message_item_id,
+            message_output_item, output_text_item, refusal_item, tools_have_web_search, validate_logprob_bytes,
+            web_search_call_output_item_from_parts,
         },
         reasoning::{ReasoningOptions, reasoning_item_id},
     },
@@ -389,6 +390,8 @@ pub(super) struct StreamConverter {
     reasoning: Option<ReasoningState>,
     /// Assistant message state, if any content appeared.
     message: Option<MessageState>,
+    /// Structurally valid citations received before an output-text part exists.
+    pending_annotations: Vec<Value>,
     /// Tool-call states in first-appearance order.
     tool_calls: Vec<ToolCallState>,
     /// Total accumulated semantic bytes.
@@ -447,6 +450,7 @@ impl StreamConverter {
             reasoning_options,
             reasoning: None,
             message: None,
+            pending_annotations: Vec::new(),
             tool_calls: Vec::new(),
             accumulated_bytes: 0,
             budget_retained_charge: 0,
@@ -813,7 +817,7 @@ impl StreamConverter {
             for fragment in &delta.tool_calls {
                 self.process_tool_call_fragment(fragment, inputs, out)?;
             }
-            self.process_annotations(delta.annotations.as_ref(), inputs, out)?;
+            self.process_annotations(delta.annotations.as_ref())?;
         }
         if let Some(finish) = choice.finish_reason.as_deref() {
             self.process_finish_reason(finish)?;
@@ -956,6 +960,11 @@ impl StreamConverter {
         self.charge_bytes(delta.len())?;
         self.ensure_message_item(inputs, out)?;
         self.ensure_text_part(out)?;
+        if !self.pending_annotations.is_empty()
+            && let Some(message) = self.message.as_mut()
+        {
+            message.annotations.append(&mut self.pending_annotations);
+        }
         let delta_logprobs = chat::logprobs_content(logprobs);
         // Retained logprobs are cloned into message state and re-serialized in
         // the terminal snapshot, so their bytes must count against the aggregate
@@ -986,24 +995,31 @@ impl StreamConverter {
     }
 
     /// Retain citations until the complete message text makes their offsets verifiable.
-    fn process_annotations(
-        &mut self,
-        annotations: Option<&Value>,
-        inputs: &SnapshotInputs<'_>,
-        out: &mut Vec<u8>,
-    ) -> Result<(), ConvertError> {
+    fn process_annotations(&mut self, annotations: Option<&Value>) -> Result<(), ConvertError> {
         let Some(annotations) = annotations.and_then(Value::as_array).filter(|items| !items.is_empty()) else {
             return Ok(());
         };
-        let mut byte_cost = annotations.len().saturating_add(1);
+        let mut valid_count = 0_usize;
+        let mut byte_cost = 1_usize;
         for annotation in annotations {
-            byte_cost = byte_cost.saturating_add(serialized_json_len(annotation)?);
+            if is_well_formed_chat_url_citation(annotation) {
+                valid_count = valid_count.saturating_add(1);
+                byte_cost = byte_cost.saturating_add(serialized_json_len(annotation)?);
+            }
         }
+        if valid_count == 0 {
+            return Ok(());
+        }
+        byte_cost = byte_cost.saturating_add(valid_count);
         self.charge_bytes(byte_cost)?;
-        self.ensure_message_item(inputs, out)?;
-        self.ensure_text_part(out)?;
-        if let Some(message) = self.message.as_mut() {
-            message.annotations.extend(annotations.iter().cloned());
+        let valid = annotations
+            .iter()
+            .filter(|item| is_well_formed_chat_url_citation(item))
+            .cloned();
+        if let Some(message) = self.message.as_mut().filter(|message| message.text_part_open) {
+            message.annotations.extend(valid);
+        } else {
+            self.pending_annotations.extend(valid);
         }
         Ok(())
     }
@@ -1327,7 +1343,7 @@ impl StreamConverter {
         {
             if message.text_part_open {
                 needed += 2;
-                needed += chat_url_citation_annotations(&message.annotations, Some(&message.text)).len();
+                needed += chat_url_citation_annotation_count(&message.annotations, Some(&message.text));
             }
             if message.refusal_part_open {
                 needed += 2;

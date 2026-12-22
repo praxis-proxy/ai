@@ -2361,18 +2361,55 @@ pub(crate) fn chat_url_citation_annotations(annotations: &[Value], content: Opti
         .collect()
 }
 
+/// Count citations that will be emitted without constructing flattened copies.
+pub(crate) fn chat_url_citation_annotation_count(annotations: &[Value], content: Option<&str>) -> usize {
+    let Some(content) = content.filter(|text| !text.is_empty()) else {
+        return 0;
+    };
+    let Ok(content_char_count) = u64::try_from(content.chars().count()) else {
+        return 0;
+    };
+
+    annotations
+        .iter()
+        .filter(|annotation| {
+            chat_url_citation_fields(annotation).is_some_and(|(start, end, _)| start <= end && end < content_char_count)
+        })
+        .count()
+}
+
+/// Whether a Chat annotation has the fields needed to be a URL citation.
+///
+/// Streaming can receive annotations before the full text is available, so this
+/// checks only the citation's self-contained shape. The final span check remains
+/// tied to the completed text in [`chat_url_citation_annotation`].
+pub(crate) fn is_well_formed_chat_url_citation(annotation: &Value) -> bool {
+    let Some((start_index, end_index, _citation)) = chat_url_citation_fields(annotation) else {
+        return false;
+    };
+    start_index <= end_index
+}
+
 /// Translate one Chat URL citation to the flattened Responses shape.
 fn chat_url_citation_annotation(annotation: &Value, content_char_count: u64) -> Option<Value> {
-    if annotation.get("type").and_then(Value::as_str) != Some("url_citation") {
-        return None;
-    }
-    let citation = annotation.get("url_citation").filter(|value| value.is_object())?;
-    let start_index = required_citation_integer(citation, "start_index")?;
-    let end_index = required_citation_integer(citation, "end_index")?;
+    let (start_index, end_index, citation) = chat_url_citation_fields(annotation)?;
     if start_index > end_index || end_index >= content_char_count {
         return None;
     }
     flatten_chat_url_citation(annotation, citation, start_index, end_index)
+}
+
+/// Read the provider fields required to represent a URL citation.
+fn chat_url_citation_fields(annotation: &Value) -> Option<(u64, u64, &Value)> {
+    if annotation.get("type").and_then(Value::as_str) != Some("url_citation") {
+        return None;
+    }
+    let citation = annotation.get("url_citation").filter(|value| value.is_object())?;
+    required_citation_string(citation, "url")?;
+    required_citation_string(citation, "title")?;
+    let start_index = required_citation_integer(citation, "start_index")?;
+    let end_index = required_citation_integer(citation, "end_index")?;
+    Some((start_index, end_index, citation))
 }
 
 /// Flatten a validated Chat citation while preserving provider extensions.
