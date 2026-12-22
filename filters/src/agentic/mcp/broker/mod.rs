@@ -263,9 +263,13 @@ struct ForwardedCall {
 /// `Authorization` bearer as the sole credential and validate an audience
 /// intended for every opted-in backend. Leave that header unchanged so the
 /// broker can forward it. The broker checks for an authenticated identity
-/// and one bearer before consulting the catalog. It does not verify that the
-/// configured policy checked that exact bearer or audience. Listings for
-/// opted-in servers are cached by backend and bearer fingerprint.
+/// and one bearer before consulting the catalog. When any server uses this
+/// setting, the check applies to every `tools/list` and `tools/call` request,
+/// including requests that need only shared or static listings. This mode
+/// does not support unauthenticated callers or callers authenticated without
+/// a bearer. The broker does not verify that the configured policy checked
+/// that exact bearer or audience. Listings for opted-in servers are cached
+/// by backend and bearer fingerprint.
 /// This setting does not change credentials for proxied tool calls.
 /// See [the caller-bearer example](../../../examples/configs/mcp-caller-bearer-discovery.yaml).
 ///
