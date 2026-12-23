@@ -10,7 +10,7 @@
     reason = "test assertions and controlled fixtures"
 )]
 
-use std::time::Duration;
+use std::{fmt::Write as _, time::Duration};
 
 use bytes::Bytes;
 use http::Method;
@@ -25,53 +25,54 @@ use crate::{
 const OVERLAY: &str = include_str!("../../../../examples/configs/data/complexity-routing-overlay.json");
 const EXAMPLE: &str = include_str!("../../../../examples/configs/complexity-policy.yaml");
 
-/// Capture structured fields at all levels, including accidental prompt logs.
-fn capture_log_output(run: impl FnOnce()) -> String {
-    use std::fmt::Write as _;
-
-    struct Capture(Arc<std::sync::Mutex<String>>);
-    struct Fields<'a>(&'a mut String);
-    impl tracing::field::Visit for Fields<'_> {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            write!(self.0, " {}={value:?}", field.name()).unwrap();
-        }
+/// Records tracing events and classifier span fields for policy assertions.
+struct Capture(Arc<std::sync::Mutex<String>>);
+/// Formats one tracing field into the captured output.
+struct Fields<'a>(&'a mut String);
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        write!(self.0, " {}={value:?}", field.name()).unwrap();
     }
-    impl<S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>>
-        tracing_subscriber::Layer<S> for Capture
-    {
-        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+}
+impl<S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>>
+    tracing_subscriber::Layer<S> for Capture
+{
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut output = self.0.lock().unwrap();
+        event.record(&mut Fields(&mut output));
+        output.push('\n');
+    }
+
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _: &tracing::span::Id,
+        _: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if attrs.metadata().name() == "semantic_classify" {
             let mut output = self.0.lock().unwrap();
-            event.record(&mut Fields(&mut output));
+            attrs.record(&mut Fields(&mut output));
             output.push('\n');
         }
+    }
 
-        fn on_new_span(
-            &self,
-            attrs: &tracing::span::Attributes<'_>,
-            _: &tracing::span::Id,
-            _: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if attrs.metadata().name() == "semantic_classify" {
-                let mut output = self.0.lock().unwrap();
-                attrs.record(&mut Fields(&mut output));
-                output.push('\n');
-            }
-        }
-
-        fn on_record(
-            &self,
-            id: &tracing::span::Id,
-            values: &tracing::span::Record<'_>,
-            ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if ctx.span(id).is_some_and(|span| span.name() == "semantic_classify") {
-                let mut output = self.0.lock().unwrap();
-                output.push_str("semantic_classify");
-                values.record(&mut Fields(&mut output));
-                output.push('\n');
-            }
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if ctx.span(id).is_some_and(|span| span.name() == "semantic_classify") {
+            let mut output = self.0.lock().unwrap();
+            output.push_str("semantic_classify");
+            values.record(&mut Fields(&mut output));
+            output.push('\n');
         }
     }
+}
+
+/// Capture structured fields at all levels, including accidental prompt logs.
+fn capture_log_output(run: impl FnOnce()) -> String {
     let output = Arc::new(std::sync::Mutex::new(String::new()));
     let _capture = capture_thread_tracing(Arc::new(Capture(Arc::clone(&output))));
     run();
@@ -173,10 +174,6 @@ fn evidence(policy: &ComplexityPolicy, labels: &[(&str, f32)]) -> ComplexityEvid
 
 #[cfg(feature = "llmd-semantic-classifier")]
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "check producer and downstream policy fields for the same span"
-)]
 fn classifier_trace_keeps_ranking_and_reports_policy_fallback() {
     use crate::inference::semantic_classifier::{classification_span, record_classification};
 

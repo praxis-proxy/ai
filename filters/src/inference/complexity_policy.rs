@@ -205,6 +205,17 @@ fn observe_evidence(
     }
 }
 
+/// Record the policy reason consistently on the request and any producer span.
+fn record_degrade_reason(ctx: &mut HttpFilterContext<'_>, reason: Option<DegradeReason>) -> &'static str {
+    let reason = reason.map_or("none", DegradeReason::as_str);
+    #[cfg(feature = "llmd-semantic-classifier")]
+    if let Some(span) = ctx.extensions.remove::<ClassificationSpan>() {
+        span.0.record("degrade_reason", reason);
+    }
+    ctx.record_ai_metadata("complexity_policy.degrade_reason", reason);
+    reason
+}
+
 /// Record policy provenance before stamping; outcomes do not claim upstream success.
 fn observe(
     ctx: &mut HttpFilterContext<'_>,
@@ -224,12 +235,7 @@ fn observe(
     if let Some(model) = model {
         ctx.record_ai_metadata("complexity_policy.chosen_model", model);
     }
-    let reason = reason.map_or("none", DegradeReason::as_str);
-    #[cfg(feature = "llmd-semantic-classifier")]
-    if let Some(span) = ctx.extensions.remove::<ClassificationSpan>() {
-        span.0.record("degrade_reason", reason);
-    }
-    ctx.record_ai_metadata("complexity_policy.degrade_reason", reason);
+    let reason = record_degrade_reason(ctx, reason);
     classifier.record_metadata(ctx);
     metrics::counter!("praxis_ai_complexity_policy_decisions_total",
         "chosen_model" => model.unwrap_or("none").to_owned(), "complexity_label" => classifier.label,
