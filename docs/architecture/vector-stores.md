@@ -685,7 +685,8 @@ has its own code and message. [Files error rendering](../../apis/src/openai/file
 | --- | --- |
 | Missing store or attachment | Return 404 for a missing or inaccessible store or attachment. |
 | Files metadata lookup | Map a Files 404 to `SourceFileNotFound` (404 on `file_ids[i]`) for create or `InvalidField` (400 on `file_id`) for attach. Treat deadline expiry during lookup, transport errors, unexpected statuses and malformed or mismatched responses as backend failures. Discard HTTP error bodies. [Create-store errors](../conformance/specs/openai-openapi.yaml#L26598), [Attach errors](../conformance/specs/openai-openapi.yaml#L27614) |
-| Invalid request | Return 400 for invalid fields, attach capacity limits, or an unready attachment on content retrieval. The proposed cursor policy returns 400 naming `before` or `after`. |
+| Invalid request | Return 400 for invalid fields, attach capacity limits, or an unready attachment on content retrieval. |
+| Unresolved `before` or `after` | The [store list](../conformance/specs/openai-openapi.yaml#L26496) has no 400 response. If the cursor store was deleted between pages or is not visible to the tenant, return 200 with an empty page and `has_more: false`. To resume, restart without a cursor. For the [attached-file list](../conformance/specs/openai-openapi.yaml#L27513), return 400 with the cursor name in `error.param`. |
 | `StoreExpired` | Return 400 for [store updates](../conformance/specs/openai-openapi.yaml#L26765), [attach](../conformance/specs/openai-openapi.yaml#L27614), [detach](../conformance/specs/openai-openapi.yaml#L27816), [attribute updates](../conformance/specs/openai-openapi.yaml#L27926), [content retrieval](../conformance/specs/openai-openapi.yaml#L28017), and [search](../conformance/specs/openai-openapi.yaml#L28083). |
 | Access, rate, conflict, or availability | The authorization layer owns the store-update 403. The rate limiter owns 429 and its computed retry delay. For operations with a documented 409, propagate `Retry-After` in positive seconds when a migration supplies a delay. A temporarily unavailable store list returns 503. Backend causes stay internal. [Update authorization](../conformance/specs/openai-openapi.yaml#L26772), [Conflict header](../conformance/specs/openai-openapi.yaml#L27627), [Rate-limit response](../conformance/specs/openai-openapi.yaml#L124652) |
 | Files download failure | Retry timeouts, interrupted streams, 429 and 5xx responses within the job budget. Each new claim starts the download from the beginning. Other non-200 responses, including 404 for a missing or inaccessible file, end the job without retry. Permanent or exhausted download failures map to `server_error` for a still-live attachment. Discard HTTP error bodies. |
@@ -1005,10 +1006,17 @@ sequenceDiagram
     C->>H: before or after, order, limit
     H->>S: list with page options<br/>default to 20 in descending order
     S->>D: list_stores
-    D->>D: Resolve cursor in tenant and read adjacent page<br/>ordered by creation time and ID
-    D-->>S: Store records and has_more
-    S-->>H: ListPage of StoreInfo
-    H-->>C: 200 list with data, first_id, last_id and has_more
+    D->>D: Resolve cursor in tenant
+    alt Cursor not visible
+        D-->>S: InvalidCursor
+        S-->>H: InvalidCursor
+        H-->>C: 200 empty list with has_more false
+    else No cursor or visible cursor
+        D->>D: Read adjacent page ordered by creation time and ID
+        D-->>S: Store records and has_more
+        S-->>H: ListPage of StoreInfo
+        H-->>C: 200 list with data, first_id, last_id and has_more
+    end
 ```
 
 #### Retrieve a store
