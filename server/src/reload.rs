@@ -505,8 +505,6 @@ mod tests {
 
     use super::*;
     use crate::pipelines::resolve_pipelines;
-    #[cfg(feature = "_store-backend")]
-    use crate::pipelines::resolve_pipelines_with_stores;
 
     #[test]
     fn valid_reload_swaps_pipeline() {
