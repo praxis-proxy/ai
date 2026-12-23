@@ -1285,6 +1285,7 @@ mod tests {
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
+                vec!["openai_responses_to_chat_completions"],
                 vec!["responses_agentic_loop", "openai_responses_to_chat_completions"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
@@ -1416,6 +1417,7 @@ mod tests {
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1583,6 +1585,7 @@ mod tests {
                 "responses/chat-basic-stream",
                 "responses/chat-file-search",
                 "responses/chat-file-search-null-filters",
+                "responses/chat-logprob-bytes",
                 "responses/chat-malformed-compaction",
                 "responses/chat-multi-choice-nonstream",
                 "responses/chat-null-tool-choice",
@@ -1866,6 +1869,10 @@ mod tests {
                         "responses/chat-basic-nonstream".to_owned(),
                         "responses/chat-basic-stream".to_owned(),
                     ]
+                ),
+                (
+                    &"responses.chat.logprob_bytes".to_owned(),
+                    &vec!["responses/chat-logprob-bytes".to_owned()]
                 ),
                 (
                     &"responses.chat.multi_choice_rejected".to_owned(),
@@ -2344,7 +2351,7 @@ mod tests {
                     "Replay covers acceptance and public echo of nullable file-search filters. Strict local vector-store fan-out in buffered and streaming Responses loops is covered by tests/integration/sdk/openai/test_openai_responses_vllm.py; independent search callouts are outside the one-exchange replay model.",
                 ),
                 "model_selection.respect_client" => Some(
-                    "This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. Production classifier and cancellation coverage are pending.",
+                    "This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. The optional native producer has separate real-model, executor-cancellation and joined HTTP example tests, including token and pre-parse raw-body limits, fresh-process Rayon startup rejection/retry, cancellation/expiry at Rayon model boundaries, and independent single-flight follower budgets; those are not provider wire recordings.",
                 ),
                 "responses.native.request" => Some(
                     "Native request ordering also has controlled local Files API and SDK evidence; independent file callouts are outside the one-exchange replay model.",

@@ -22,7 +22,7 @@ features:
     scopes:
       - model_selection
     status: synthetic_only
-    reason: This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. Production classifier and cancellation coverage are pending.
+    reason: This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. The optional native producer has separate real-model, executor-cancellation and joined HTTP example tests, including token and pre-parse raw-body limits, fresh-process Rayon startup rejection/retry, cancellation/expiry at Rayon model boundaries, and independent single-flight follower budgets; those are not provider wire recordings.
     scenarios:
       - routing/respect-client
     providers:
@@ -466,6 +466,15 @@ features:
     scenarios:
       - responses/chat-basic-nonstream
       - responses/chat-basic-stream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.chat.logprob_bytes
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-logprob-bytes
     providers:
       synthetic:
         status: synthetic_only

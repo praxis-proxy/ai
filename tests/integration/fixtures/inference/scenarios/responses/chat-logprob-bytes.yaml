@@ -1,0 +1,122 @@
+version: 1
+id: responses/chat-logprob-bytes
+description: Integer token byte arrays survive Chat translation; nullable bytes fail
+  closed in buffered and streaming responses.
+protocol: openai_responses
+example_config: openai/responses/responses-to-chat-completions.yaml
+upstream_authority: 127.0.0.1:3001
+features:
+- responses.chat.logprob_bytes
+turns:
+- name: finite-valid
+  request:
+    method: POST
+    path: /v1/responses
+    headers:
+      content-type:
+      - application/json
+    body:
+      kind: json
+      value:
+        model: ${MODEL}
+        input: Hi
+        store: false
+        stream: false
+        top_logprobs: 1
+        include:
+        - message.output_text.logprobs
+  expect:
+    client_status: 200
+    client_body_kind: json
+    upstream_path: /v1/chat/completions
+    upstream_body_kind: json
+    client_sse_events: []
+    upstream_sse_events: []
+- name: finite-main-null
+  request:
+    method: POST
+    path: /v1/responses
+    headers:
+      content-type:
+      - application/json
+    body:
+      kind: json
+      value:
+        model: ${MODEL}
+        input: Hi
+        store: false
+        stream: false
+        top_logprobs: 1
+        include:
+        - message.output_text.logprobs
+  expect:
+    client_status: 500
+    client_body_kind: json
+    upstream_path: /v1/chat/completions
+    upstream_body_kind: json
+    client_sse_events: []
+    upstream_sse_events: []
+- name: stream-valid
+  request:
+    method: POST
+    path: /v1/responses
+    headers:
+      content-type:
+      - application/json
+    body:
+      kind: json
+      value:
+        model: ${MODEL}
+        input: Hi
+        store: false
+        stream: true
+        top_logprobs: 1
+        include:
+        - message.output_text.logprobs
+  expect:
+    client_status: 200
+    client_body_kind: sse
+    upstream_path: /v1/chat/completions
+    upstream_body_kind: json
+    client_sse_events:
+    - response.created
+    - response.in_progress
+    - response.output_item.added
+    - response.content_part.added
+    - response.output_text.delta
+    - response.output_text.delta
+    - response.output_text.done
+    - response.content_part.done
+    - response.output_item.done
+    - response.completed
+    upstream_sse_events: []
+- name: stream-alternative-null
+  request:
+    method: POST
+    path: /v1/responses
+    headers:
+      content-type:
+      - application/json
+    body:
+      kind: json
+      value:
+        model: ${MODEL}
+        input: Hi
+        store: false
+        stream: true
+        top_logprobs: 1
+        include:
+        - message.output_text.logprobs
+  expect:
+    client_status: 200
+    client_body_kind: sse
+    upstream_path: /v1/chat/completions
+    upstream_body_kind: json
+    client_sse_events:
+    - response.created
+    - response.in_progress
+    - response.output_item.added
+    - response.content_part.added
+    - response.output_text.delta
+    - response.failed
+    upstream_sse_events: []
