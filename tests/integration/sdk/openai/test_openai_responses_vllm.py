@@ -6601,6 +6601,56 @@ class TestResponsesToChatCompletionsVLLM:
         annotations = response.model_dump()["output"][0]["content"][0]["annotations"]
         assert annotations == []
 
+    def test_openai_sdk_receives_streamed_chat_citation_batch(self, reasoning_capture_client):
+        client, _ = reasoning_capture_client
+        ChatCaptureHandler.stream_deltas = [
+            {"content": "Two sources"},
+            {"annotations": [
+                {
+                    "type": "url_citation",
+                    "url_citation": {
+                        "start_index": 0, "end_index": 11, "title": source, "url": url,
+                    },
+                }
+                for source, url in [
+                    ("First", "https://example.com/first"),
+                    ("Second", "https://example.com/second"),
+                ]
+            ]},
+        ]
+        events = _collect_stream(client.responses.create(
+            model=CHAT_TRANSLATION_MODEL, input="Find two sources", stream=True, store=False,
+        ))
+        assert events[-1].type == "response.completed"
+        annotations = [
+            event for event in events if event.type == "response.output_text.annotation.added"
+        ]
+        assert [event.annotation_index for event in annotations] == [0, 1]
+        terminal = events[-1].response.model_dump()["output"][0]["content"][0]["annotations"]
+        assert [event.model_dump()["annotation"] for event in annotations] == terminal
+        assert [annotation["title"] for annotation in terminal] == ["First", "Second"]
+
+    def test_openai_sdk_omits_chat_citations_on_multipart_content(self, reasoning_capture_client):
+        client, _ = reasoning_capture_client
+        ChatCaptureHandler.finite_choices = [{
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "First"}, {"type": "text", "text": "Second"}],
+                "annotations": [{
+                    "type": "url_citation",
+                    "url_citation": {
+                        "start_index": 0, "end_index": 4,
+                        "title": "Source", "url": "https://example.com/source",
+                    },
+                }],
+            },
+        }]
+        response = client.responses.create(model=CHAT_TRANSLATION_MODEL, input="Find sources", store=False)
+        parts = response.model_dump()["output"][0]["content"]
+        assert [(part["text"], part["annotations"]) for part in parts] == [("First", []), ("Second", [])]
+
     def test_openai_sdk_derives_missing_total_and_preserves_usage_details(
         self, reasoning_capture_client
     ):

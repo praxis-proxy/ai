@@ -307,7 +307,11 @@ fn streamed_url_citation_matches_cleaned_file_search_closeout() {
         r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"<|file-"}}]}"#,
         r#"{"choices":[{"index":0,"delta":{"content":"q4|>Source","annotations":[{"type":"url_citation","url_citation":{"start_index":11,"end_index":17,"url":"https://example.com","title":"Source"}}]},"finish_reason":"stop"}]}"#,
     ]);
-    for (limit, expected_terminal) in [(None, "response.completed"), (Some(0), "response.failed")] {
+    for (limit, expected_terminal) in [
+        (None, "response.completed"),
+        (Some(0), "response.failed"),
+        (Some(65_536), "response.completed"),
+    ] {
         let mut conv = converter(wide_limits());
         let inputs = SnapshotInputs {
             request_body: &body,
@@ -321,7 +325,7 @@ fn streamed_url_citation_matches_cleaned_file_search_closeout() {
         let events = parse_events(&raw);
         let terminal = events.last().unwrap();
         assert_eq!(terminal.0, expected_terminal);
-        if limit.is_some() {
+        if expected_terminal == "response.failed" {
             assert!(conv.take_file_citation_rewrite_id().is_none());
             assert!(!types(&events).contains(&"response.output_text.annotation.added"));
             continue;
@@ -432,6 +436,71 @@ fn annotations_before_text_are_retained_until_output_text_arrives() {
         before_text.last().unwrap().1["response"]["output"][0]["content"][0]["annotations"][0]["url"],
         "https://example.com"
     );
+}
+
+#[test]
+fn citation_events_are_budgeted_before_stream_closeout() {
+    let body = request_body();
+    let citation = json!({
+        "type": "url_citation",
+        "url_citation": {
+            "start_index": 0, "end_index": 2, "title": "Source", "url": "https://example.com"
+        }
+    });
+    let text = json!({
+        "id": format!("chatcmpl_{}", "é".repeat(512)),
+        "object": "chat.completion.chunk",
+        "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "delta": {"content": "Hi"}}]
+    });
+    let citations = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"annotations": vec![citation; 8]},
+            "finish_reason": "stop"
+        }]
+    });
+    let text = format!("data: {text}\n\n");
+    let citations = format!("data: {citations}\n\n");
+
+    for split_closeout in [false, true] {
+        for (remaining, expected_terminal, expected_citations) in
+            [(8_192, "response.failed", 0), (65_536, "response.completed", 8)]
+        {
+            let mut conv = converter(wide_limits());
+            let mut raw = Vec::new();
+            push(&mut conv, &body, text.as_bytes(), &mut raw);
+            let inputs = SnapshotInputs {
+                request_body: &body,
+                tools: tools_of(&body),
+                original_tool_choice: None,
+                citation_files: None,
+                citation_staging_limit: Some(remaining),
+                now: NOW,
+            };
+            let mut final_chunk = String::new();
+            if split_closeout {
+                assert!(conv.push(citations.as_bytes(), &inputs).unwrap().is_none());
+                assert!(conv.budget_closeout_growth_charge().unwrap() > 24 * "Hi".len());
+            } else {
+                final_chunk.push_str(&citations);
+            }
+            final_chunk.push_str("data: [DONE]\n\n");
+            let closeout = conv.push(final_chunk.as_bytes(), &inputs).unwrap().unwrap();
+            let events = parse_events(&closeout);
+            assert_eq!(events.last().unwrap().0, expected_terminal);
+            assert_eq!(
+                types(&events)
+                    .iter()
+                    .filter(|&&event| event == "response.output_text.annotation.added")
+                    .count(),
+                expected_citations
+            );
+            if expected_citations == 0 {
+                assert_eq!(types(&events), ["response.failed"]);
+            }
+        }
+    }
 }
 
 #[test]

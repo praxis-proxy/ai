@@ -95,7 +95,7 @@ pub(super) struct SnapshotInputs<'a> {
     pub(super) original_tool_choice: Option<&'a Value>,
     /// File names resolved by earlier hosted file-search rounds.
     pub(super) citation_files: Option<&'a std::collections::HashMap<String, String>>,
-    /// Remaining request budget available for synchronous citation staging.
+    /// Remaining request budget available for citation rewriting and closeout framing.
     pub(super) citation_staging_limit: Option<usize>,
     /// Current wall-clock time in seconds.
     pub(super) now: u64,
@@ -399,7 +399,7 @@ pub(super) struct StreamConverter {
     file_citation_rewrite_id: Option<String>,
     /// Tool-call states in first-appearance order.
     tool_calls: Vec<ToolCallState>,
-    /// Total accumulated semantic bytes.
+    /// Total accumulated semantic bytes, including retained citation JSON.
     accumulated_bytes: usize,
     /// Portion of the shared request ledger held for live converter state.
     pub(super) budget_retained_charge: usize,
@@ -523,7 +523,7 @@ impl StreamConverter {
     }
 
     /// A completed frame can close the entire response, repeating retained
-    /// text, logprobs, and arguments in item-done and terminal SSE snapshots.
+    /// text, logprobs, citations, and arguments in item-done and terminal SSE snapshots.
     /// Reserve this projection before parsing the frame, then release whatever
     /// was not retained at the end of the callback.
     pub(super) fn budget_closeout_growth_charge(&self) -> Option<usize> {
@@ -1568,10 +1568,7 @@ impl StreamConverter {
             tracing::trace!(%error, "accumulated stream state could not form a valid terminal response");
             ConvertError::InvalidTerminalResource
         })?;
-        self.prepare_closeout_tool_items();
-        self.order_output_by_stream_index(&mut resource);
-        self.order_message_content_by_stream_index(&mut resource);
-        let rewrote_citations = Self::rewrite_closeout_citations(self.message.as_ref(), &mut resource, inputs)?;
+        let rewrote_citations = self.prepare_closeout_resource(&mut resource, inputs)?;
         // The finite path rejects a serialized response exceeding `max_body_bytes`
         // before sending it; bound the streamed terminal resource the same way so
         // both paths enforce an identical response-size ceiling. This runs *before*
@@ -1614,6 +1611,26 @@ impl StreamConverter {
             .map(|reasoning| reasoning.output_index)
             .filter(|&index| index > 0);
         Ok(())
+    }
+
+    /// Align the terminal resource with emitted indices and budget its citations.
+    fn prepare_closeout_resource(
+        &mut self,
+        resource: &mut Value,
+        inputs: &SnapshotInputs<'_>,
+    ) -> Result<bool, ConvertError> {
+        self.prepare_closeout_tool_items();
+        self.order_output_by_stream_index(resource);
+        self.order_message_content_by_stream_index(resource);
+        let mut citation_budget = inputs.citation_staging_limit;
+        let rewrote_citations = Self::rewrite_closeout_citations(
+            self.message.as_ref(),
+            resource,
+            inputs.citation_files,
+            &mut citation_budget,
+        )?;
+        self.validate_citation_event_budget(resource, citation_budget)?;
+        Ok(rewrote_citations)
     }
 
     /// Transfer the completed message id to the logical stream finalizer.
@@ -1901,13 +1918,44 @@ impl StreamConverter {
             .unwrap_or(usize::MAX)
     }
 
+    /// The semantic reserve covers citation payloads. Check the additional
+    /// framing against the remaining shared budget before emitting any events.
+    /// The canonical part includes citations from this callback and file rewrites.
+    fn validate_citation_event_budget(&self, resource: &Value, remaining: Option<usize>) -> Result<(), ConvertError> {
+        let (Some(remaining), Some(message)) = (remaining, self.message.as_ref()) else {
+            return Ok(());
+        };
+        let Some(index) = message.text_content_index else {
+            return Ok(());
+        };
+        let part = Self::message_part(resource, message, index)?;
+        let count = Self::text_annotations(part).len();
+        if count == 0 {
+            return Ok(());
+        }
+        // Each event repeats the JSON-escaped item id. Allow 320 bytes for
+        // the fixed fields, indices and SSE framing, and room for both the
+        // converter and its caller to grow their output buffers.
+        let item_id_bytes = serialized_json_len(&message.item_id)?;
+        let charge = item_id_bytes
+            .checked_add(320)
+            .and_then(|bytes| bytes.checked_mul(count))
+            .and_then(|bytes| bytes.checked_mul(4))
+            .ok_or(ConvertError::ByteLimit)?;
+        if charge > remaining {
+            return Err(ConvertError::ByteLimit);
+        }
+        Ok(())
+    }
+
     /// Resolve file markers before publishing any closeout citation offsets.
     fn rewrite_closeout_citations(
         message: Option<&MessageState>,
         resource: &mut Value,
-        inputs: &SnapshotInputs<'_>,
+        files: Option<&std::collections::HashMap<String, String>>,
+        citation_budget: &mut Option<usize>,
     ) -> Result<bool, ConvertError> {
-        let Some(files) = inputs.citation_files.filter(|files| !files.is_empty()) else {
+        let Some(files) = files.filter(|files| !files.is_empty()) else {
             return Ok(false);
         };
         let Some(message) = message else {
@@ -1920,16 +1968,16 @@ impl StreamConverter {
         if Self::text_annotations(part).is_empty() || !message.text.contains("<|file-") {
             return Ok(false);
         }
-        if let Some(remaining) = inputs.citation_staging_limit {
+        if let Some(remaining) = citation_budget {
             let output = resource
                 .get("output")
                 .and_then(Value::as_array)
                 .ok_or(ConvertError::InvalidTerminalResource)?;
             let staging = annotation_staging_bytes(output, files).map_err(|_error| ConvertError::ByteLimit)?;
             // Allow max escaping and repeated annotation bytes in closeout frames.
-            if staging.saturating_mul(32) > remaining {
-                return Err(ConvertError::ByteLimit);
-            }
+            *remaining = remaining
+                .checked_sub(staging.checked_mul(32).ok_or(ConvertError::ByteLimit)?)
+                .ok_or(ConvertError::ByteLimit)?;
         }
         annotate_response(resource, files).map_err(|_error| ConvertError::ByteLimit)
     }
@@ -2195,7 +2243,7 @@ fn mark_failed(resource: &mut Value, message: &str) {
 /// The terminal resource is measured for parity with the finite response-size
 /// ceiling; counting into a sink avoids buffering a second full copy alongside
 /// the one `emit_event` serializes.
-fn serialized_json_len(value: &Value) -> Result<usize, ConvertError> {
+fn serialized_json_len<T: serde::Serialize + ?Sized>(value: &T) -> Result<usize, ConvertError> {
     crate::json_body::serialized_len(value).map_err(ConvertError::Serialize)
 }
 

@@ -137,7 +137,9 @@ struct ChatStreamOutputHandoff(usize);
 /// accepts an end equal to the text length for providers that use exclusive
 /// ends and forwards either form without shifting the offsets. Unsupported or
 /// malformed annotations are skipped individually, and unknown fields on valid
-/// citations are preserved.
+/// citations are preserved. Citation offsets are resolved against string
+/// content. For multipart Chat messages, the filter translates the content
+/// parts and omits message-level citations.
 ///
 /// Supported hosted web-search tools are exposed to the Chat backend as a
 /// private, bounded `web_search` function. Returned calls are restored to
