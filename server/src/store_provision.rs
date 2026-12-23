@@ -172,18 +172,30 @@ fn same_filter_identity(
     Ok(factory.effective_key(&active_config)? == factory.effective_key(&candidate_config)?)
 }
 
-/// Rebuild the Responses-owned config this promoted ref had before Conversations
-/// added `items_table`, so the cache can be checked without committed plans.
+/// Rebuild standalone private-pool configs this promoted combined ref may have
+/// replaced, so the cache can be checked without committed plans.
 ///
-/// Only Responses is reconstructed here: combined config is the Responses object
-/// plus that items table. Conversations-only expansion still relies on the
-/// active-plan identity scan, because stripping `responses_table` is not a valid
+/// Combined config is the Responses object plus Conversations' `items_table`.
+/// Responses-only prior strips that items table. Conversations-only prior keeps
+/// items/conversations and restores the generated unused responses table name
+/// (`{conversations_table}_unused_responses`) the Conversations filter inserts
+/// when it stands alone — stripping `responses_table` entirely is not a valid
 /// SQLite factory config.
 #[cfg(feature = "openai-conversations")]
-fn pre_promotion_private_source(store_ref: &StoreRef) -> Option<StoreRef> {
-    if store_ref.name.as_ref() != DEFAULT_STORE_NAME {
-        return None;
+fn pre_promotion_private_sources(store_ref: &StoreRef) -> Vec<StoreRef> {
+    let mut priors = Vec::with_capacity(2);
+    if let Some(prior) = responses_only_private_source(store_ref) {
+        priors.push(prior);
     }
+    if let Some(prior) = conversations_only_private_source(store_ref) {
+        priors.push(prior);
+    }
+    priors
+}
+
+/// Responses-only shape: combined config without Conversations' `items_table`.
+#[cfg(feature = "openai-conversations")]
+fn responses_only_private_source(store_ref: &StoreRef) -> Option<StoreRef> {
     let mut prior = StoreRef {
         name: Arc::clone(&store_ref.name),
         backend_id: Arc::clone(&store_ref.backend_id),
@@ -191,6 +203,27 @@ fn pre_promotion_private_source(store_ref: &StoreRef) -> Option<StoreRef> {
     };
     let object = prior.config.as_object_mut()?;
     object.remove("items_table")?;
+    Some(prior)
+}
+
+/// Conversations-only shape: same conversations/items tables with the generated
+/// unused responses table the standalone Conversations filter would have used.
+#[cfg(feature = "openai-conversations")]
+fn conversations_only_private_source(store_ref: &StoreRef) -> Option<StoreRef> {
+    let mut prior = StoreRef {
+        name: Arc::clone(&store_ref.name),
+        backend_id: Arc::clone(&store_ref.backend_id),
+        config: store_ref.config.clone(),
+    };
+    let object = prior.config.as_object_mut()?;
+    object.get("items_table")?;
+    let conversations_table = object.get("conversations_table")?.as_str()?.to_owned();
+    let placeholder = format!("{conversations_table}_unused_responses");
+    let current = object.get("responses_table")?.as_str()?;
+    if current == placeholder {
+        return None;
+    }
+    object.insert("responses_table".to_owned(), serde_json::Value::String(placeholder));
     Some(prior)
 }
 
@@ -259,11 +292,11 @@ fn preserve_active_store_configs(
                                 name: Arc::clone(&store_ref.name),
                                 source,
                             })?;
-                    // Promotion adds the partner's table onto this ref. The pool
-                    // key before that edit is still live when a lease remains after
-                    // the listener was omitted from committed plans. Reject before
-                    // opening a replacement private database.
-                    if let Some(prior_ref) = pre_promotion_private_source(store_ref) {
+                    // Promotion changes the private-pool key. A lease may still
+                    // hold the standalone Responses-only or Conversations-only
+                    // key after the listener was omitted from committed plans.
+                    // Reject before opening a replacement private database.
+                    for prior_ref in pre_promotion_private_sources(store_ref) {
                         let prior_key =
                             factory
                                 .effective_key(&prior_ref.config)
@@ -2422,12 +2455,12 @@ filter_chains:
         );
     }
 
-    /// Through the real prepare/commit path: omit a Responses listener while its
-    /// pipeline (and therefore lease) is still held, then restore with Conversations.
-    /// Prepare must fail until that pipeline drains.
+    /// Mirror `reload_pipelines` omit semantics: Commit observes a Weak from the
+    /// live slot, but that slot is never swapped away, so the Strong Arc keeps
+    /// the lease forever and restore-with-Conversations must keep rejecting.
     #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn reload_omit_then_restore_rejects_while_private_pool_lease_lives() {
+    async fn reload_omit_then_restore_rejects_while_live_slot_holds_pipeline() {
         let builds = Arc::new(AtomicUsize::new(0));
         let retires = Arc::new(AtomicUsize::new(0));
         let factory: Arc<dyn StoreBackendFactory> = Arc::new(TableAwareFactory {
@@ -2474,10 +2507,9 @@ filter_chains:
         .expect("omitting the store listener should provision");
         let registry = FilterRegistry::with_builtins();
         let mut entries = [];
-        let old_pipeline = Arc::new(FilterPipeline::build(&mut entries, &registry).expect("old pipeline"));
-        let in_flight = Arc::clone(&old_pipeline);
-        let old_pipeline_observer = Arc::downgrade(&old_pipeline);
-        drop(old_pipeline);
+        // Stand-in for the live ListenerPipelines slot: omit never swaps it.
+        let live_slot = Arc::new(FilterPipeline::build(&mut entries, &registry).expect("old pipeline"));
+        let old_pipeline_observer = Arc::downgrade(&live_slot);
         tokio::task::spawn_blocking({
             let handle = handle.clone();
             move || handle.commit(omit_prepared, vec![old_pipeline_observer])
@@ -2485,45 +2517,116 @@ filter_chains:
         .await
         .expect("omit commit task")
         .expect("omit generation should commit");
-        assert_eq!(
-            retires.load(Ordering::SeqCst),
-            0,
-            "omitted listener keeps its private pool while the old pipeline is held"
-        );
 
         let mut restored = initial.clone();
         restored.listeners.first_mut().expect("left").filter_chains =
             vec!["responses".to_owned(), "conversations".to_owned()];
-        let restore_error = tokio::task::spawn_blocking({
-            let handle = handle.clone();
-            move || handle.prepare(&restored)
-        })
-        .await
-        .expect("restore prepare task")
-        .err()
-        .expect("restore must reject while the omitted listener's lease lives");
-        assert!(restore_error.contains("requires a restart"), "{restore_error}");
+        for _ in 0..2 {
+            let restore_error = tokio::task::spawn_blocking({
+                let handle = handle.clone();
+                let restored = restored.clone();
+                move || handle.prepare(&restored)
+            })
+            .await
+            .expect("restore prepare task")
+            .err()
+            .expect("restore must reject while the live slot keeps the omitted pipeline");
+            assert!(restore_error.contains("requires a restart"), "{restore_error}");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(
+            retires.load(Ordering::SeqCst),
+            0,
+            "omitted live slot must keep the private pool leased"
+        );
         assert_eq!(
             builds.load(Ordering::SeqCst),
             1,
             "rejected restore must leave the active pool unchanged"
         );
+        drop(live_slot);
 
-        drop(in_flight);
+        shutdown_tx.send(true).expect("service should still receive shutdown");
+        running.await.expect("provisioner task should stop");
+    }
+
+    /// Listener stays in config, store filters removed: Commit can drain the
+    /// swapped-out pipeline, then restore with Conversations may open a new pool.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_remove_store_then_restore_allows_after_pipeline_drain() {
+        let builds = Arc::new(AtomicUsize::new(0));
+        let retires = Arc::new(AtomicUsize::new(0));
+        let factory: Arc<dyn StoreBackendFactory> = Arc::new(TableAwareFactory {
+            backend_id: "sqlite",
+            builds: Arc::clone(&builds),
+            retires: Arc::clone(&retires),
+        });
+        let factories = vec![Arc::clone(&factory)];
+        let mut initial = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        initial.listeners.truncate(1);
+        initial.listeners.first_mut().expect("left").name = "left".to_owned();
+        initial.listeners.first_mut().expect("left").filter_chains = vec!["responses".to_owned()];
+        let mut plans = build_listener_store_plans(&initial).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("initial plans");
+        let (readiness, mut readiness_rx) = watch::channel(StoreReadiness::Pending);
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let handle = StoreReloadHandle { commands };
+        let service = Arc::new(StoreProvisionService {
+            cache: Arc::new(BackendCache::new(factories.clone())),
+            factories,
+            plans,
+            readiness,
+            commands: AsyncMutex::new(Some(command_rx)),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.start(shutdown_rx).await }
+        });
+        readiness_rx
+            .wait_for(|state| *state == StoreReadiness::Ready)
+            .await
+            .expect("initial generation should become ready");
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        let mut storeless = initial.clone();
+        storeless.listeners.first_mut().expect("left").filter_chains = Vec::new();
+        let storeless_prepared = tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.prepare(&storeless)
+        })
+        .await
+        .expect("storeless prepare task")
+        .expect("removing store filters should provision");
+        let registry = FilterRegistry::with_builtins();
+        let mut entries = [];
+        let old_pipeline = Arc::new(FilterPipeline::build(&mut entries, &registry).expect("old pipeline"));
+        let old_pipeline_observer = Arc::downgrade(&old_pipeline);
+        // Listener stays: reload swaps in a new pipeline and drops the old Strong.
+        drop(old_pipeline);
+        tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.commit(storeless_prepared, vec![old_pipeline_observer])
+        })
+        .await
+        .expect("storeless commit task")
+        .expect("storeless generation should commit");
+
         tokio::time::timeout(Duration::from_secs(1), async {
             while retires.load(Ordering::SeqCst) != 1 {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("omitted private pool should retire after pipeline drain");
+        .expect("swapped-out pipeline should release the private pool");
 
-        let mut restored_after_drain = initial.clone();
-        restored_after_drain.listeners.first_mut().expect("left").filter_chains =
+        let mut restored = initial.clone();
+        restored.listeners.first_mut().expect("left").filter_chains =
             vec!["responses".to_owned(), "conversations".to_owned()];
         tokio::task::spawn_blocking({
             let handle = handle.clone();
-            move || handle.prepare(&restored_after_drain)
+            move || handle.prepare(&restored)
         })
         .await
         .expect("restore prepare after drain")
