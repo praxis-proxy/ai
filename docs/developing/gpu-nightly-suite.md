@@ -242,6 +242,15 @@ parser `openai`, and reasoning parser `openai_gptoss`. For Gemma 4 and
 Nemotron 3, select the exact checkpoint and matching parsers; these are
 candidates, not claims of passing GPU runs.
 
+To retry a failed acceptance runner launch with a different EC2 type, set
+`gpu_fallback_instance_type` and `codex_fallback_tensor_parallel_size`
+together (for example, `g6e.12xlarge` and `4` after `p5.4xlarge` and `1`).
+Only a Codex acceptance run reads the fallback tensor-parallel size, so a
+dispatch that selects only other lanes may omit it. The job retries once if
+the primary start fails without publishing an instance ID. This includes
+failures other than capacity shortages. The qualification report records
+the profile that started.
+
 The native test requires a completed `apply_patch` edit through
 `openai_client_tool_compat` and positive reasoning-token usage in a completed
 Codex turn. The compaction test requires Codex's own compaction request,

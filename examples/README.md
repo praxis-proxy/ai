@@ -42,6 +42,7 @@ for how these are authored and regenerated.
 | [azure-ad.yaml](configs/azure-ad.yaml) | Acquires an Entra ID bearer token via the client-credentials grant and injects "Authorization: Bearer <token>" on every proxied request to Azure OpenAI |
 | [complexity-policy.yaml](configs/complexity-policy.yaml) | Map trusted complexity evidence to a residency-permitted published model |
 | [credential-injection.yaml](configs/credential-injection.yaml) | Injects per-cluster API credentials into upstream requests and strips client-provided credentials to prevent forwarding |
+| [embedded-classifier.yaml](configs/embedded-classifier.yaml) | Map trusted complexity evidence to a residency-permitted published model |
 | [external-metering-file-key.yaml](configs/external-metering-file-key.yaml) | Same pre-request balance check and post-response usage reporting as external-metering.yaml, but the internal bearer credential used to authenticate the metering callouts is read from a file rather than embedded in the config or image |
 | [external-metering-model-policy.yaml](configs/external-metering-model-policy.yaml) | Same preflight as external-metering.yaml, with model-policy enforcement enabled: the entitlement response's `modelAllowed` verdict decides whether the tenant may use the requested public model, independently of budget |
 | [external-metering.yaml](configs/external-metering.yaml) | Pre-request balance check and post-response token usage reporting against an external metering service |

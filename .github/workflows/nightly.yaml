@@ -71,9 +71,13 @@ jobs:
 
   # ----------------------------------------------------------------------------
   # Unit tests
+  #
+  # The three `make test-unit` subtargets run as parallel jobs, matching
+  # tests.yaml. They reuse its cache suffixes, so they restore the caches its
+  # runs on main save and add no new cache family.
   # ----------------------------------------------------------------------------
 
-  test-unit:
+  test-unit-apis:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -83,12 +87,49 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Setup Rust
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        with:
+          cache-suffix: test-unit-apis-cargo
+
+      - name: Unit tests (apis + build-support)
+        run: make test-unit-apis
+
+  test-unit-filters:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Rust
         uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        with:
+          cache-suffix: test-unit-filters-cargo
 
-      - name: Unit tests
-        run: make test-unit
+      - name: Unit tests (filters)
+        run: make test-unit-filters
+
+  test-unit-proxy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        with:
+          cache-suffix: test-unit-proxy-cargo
+
+      - name: Unit tests (proxy)
+        run: make test-unit-proxy
 
   # ----------------------------------------------------------------------------
   # Supply chain audit

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Praxis Contributors
 
 //! `cargo xtask lint-deps` — enforce three-component semver in workspace
-//! dependencies.
+//! dependencies and a single resolved copy of each external Praxis crate.
 
 use clap::Parser;
 
@@ -19,15 +19,26 @@ pub(crate) struct Args;
 // -----------------------------------------------------------------------------
 
 /// Validate that all version strings in `[workspace.dependencies]` use
-/// three-component semver (`MAJOR.MINOR.PATCH`).
+/// three-component semver (`MAJOR.MINOR.PATCH`), and that `Cargo.lock`
+/// resolves each external Praxis crate exactly once.
 pub(crate) fn run(_args: Args) {
     let workspace_root = workspace_root();
-    let cargo_toml_path = workspace_root.join("Cargo.toml");
-    let content = std::fs::read_to_string(&cargo_toml_path).unwrap_or_else(|err| {
-        eprintln!("failed to read {}: {err}", cargo_toml_path.display());
-        std::process::exit(1);
-    });
+    lint_workspace_semver(&workspace_root);
+    lint_single_praxis_copies(&workspace_root);
+}
 
+/// Read a workspace file, exiting with an error if it cannot be read.
+fn read_workspace_file(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|err| {
+        eprintln!("failed to read {}: {err}", path.display());
+        std::process::exit(1);
+    })
+}
+
+/// Exit with an error unless every `[workspace.dependencies]` version uses
+/// three-component semver.
+fn lint_workspace_semver(workspace_root: &std::path::Path) {
+    let content = read_workspace_file(&workspace_root.join("Cargo.toml"));
     let violations = check_workspace_deps(&content);
 
     if violations.is_empty() {
@@ -37,6 +48,24 @@ pub(crate) fn run(_args: Args) {
         for (crate_name, version) in &violations {
             eprintln!("  {crate_name} = \"{version}\" (expected MAJOR.MINOR.PATCH)");
         }
+        std::process::exit(1);
+    }
+}
+
+/// Exit with an error if `Cargo.lock` resolves an external Praxis crate more
+/// than once.
+fn lint_single_praxis_copies(workspace_root: &std::path::Path) {
+    let lock = read_workspace_file(&workspace_root.join("Cargo.lock"));
+    let duplicates = check_single_praxis_copies(&lock);
+
+    if duplicates.is_empty() {
+        println!("each external Praxis crate resolves to a single copy");
+    } else {
+        eprintln!("Cargo.lock resolves an external Praxis crate more than once:");
+        for (name, copies) in &duplicates {
+            eprintln!("  {name}: {}", copies.join(", "));
+        }
+        eprintln!("point every Praxis dependency in Cargo.toml at the same source and revision");
         std::process::exit(1);
     }
 }
@@ -145,6 +174,36 @@ fn extract_table_version(s: &str) -> Option<String> {
     let after_key = s.get(idx + "version".len()..)?.trim_start();
     let after_eq = after_key.strip_prefix('=')?;
     extract_quoted(after_eq.trim_start())
+}
+
+/// Return each external Praxis package that `Cargo.lock` resolves more than
+/// once, with the `version source` of every copy.
+///
+/// Two copies of a Praxis crate, such as one from git and one from crates.io,
+/// compile but give each copy its own types, so values built against one copy
+/// silently miss registrations made against the other (#1030). Workspace
+/// members carry no `source` and are not checked.
+fn check_single_praxis_copies(lock: &str) -> Vec<(String, Vec<String>)> {
+    let mut copies: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+
+    for package in lock.split("[[package]]").skip(1) {
+        let field = |key: &str| {
+            package.lines().find_map(|line| {
+                let value = line.trim().strip_prefix(key)?.trim_start().strip_prefix('=')?;
+                extract_quoted(value.trim())
+            })
+        };
+        let (Some(name), Some(source)) = (field("name"), field("source")) else {
+            continue;
+        };
+        if !name.starts_with("praxis-") {
+            continue;
+        }
+        let version = field("version").unwrap_or_default();
+        copies.entry(name).or_default().push(format!("{version} {source}"));
+    }
+
+    copies.into_iter().filter(|(_, found)| found.len() > 1).collect()
 }
 
 /// Locate the workspace root directory.
@@ -256,5 +315,88 @@ mod tests {
         let violations = check_workspace_deps(toml);
         assert_eq!(violations.len(), 1, "ignore should only apply to the next dep");
         assert_eq!(violations[0].0, "bar");
+    }
+
+    const CORE_GIT: &str = "git+https://github.com/praxis-proxy/praxis?branch=main#0123abc";
+    const CORE_REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+    fn lock_package(name: &str, version: &str, source: Option<&str>) -> String {
+        let source = source.map(|s| format!("source = \"{s}\"\n")).unwrap_or_default();
+        format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n{source}dependencies = [\n \"serde\",\n]\n\n")
+    }
+
+    #[test]
+    fn single_praxis_core_copy_passes() {
+        let lock = format!(
+            "version = 4\n\n{}{}",
+            lock_package("praxis-proxy-core", "0.9.0", Some(CORE_GIT)),
+            lock_package("praxis-proxy-filter", "0.9.0", Some(CORE_GIT)),
+        );
+        assert!(
+            check_single_praxis_copies(&lock).is_empty(),
+            "one copy per crate should pass"
+        );
+    }
+
+    #[test]
+    fn praxis_core_from_git_and_registry_fails() {
+        let lock = format!(
+            "{}{}",
+            lock_package("praxis-proxy-core", "0.5.6", Some(CORE_GIT)),
+            lock_package("praxis-proxy-core", "0.5.6", Some(CORE_REGISTRY)),
+        );
+        let duplicates = check_single_praxis_copies(&lock);
+        assert_eq!(
+            duplicates.len(),
+            1,
+            "git and crates.io copies of core should fail: {duplicates:?}"
+        );
+        assert_eq!(duplicates[0].0, "praxis-proxy-core");
+        assert_eq!(
+            duplicates[0].1,
+            [format!("0.5.6 {CORE_GIT}"), format!("0.5.6 {CORE_REGISTRY}")],
+            "both copies should be reported with their sources"
+        );
+    }
+
+    #[test]
+    fn two_praxis_core_versions_fail() {
+        let lock = format!(
+            "{}{}",
+            lock_package("praxis-proxy-tls", "0.8.0", Some(CORE_REGISTRY)),
+            lock_package("praxis-proxy-tls", "0.9.0", Some(CORE_REGISTRY)),
+        );
+        let duplicates = check_single_praxis_copies(&lock);
+        assert_eq!(
+            duplicates.len(),
+            1,
+            "two versions of a core crate should fail: {duplicates:?}"
+        );
+        assert_eq!(duplicates[0].0, "praxis-proxy-tls");
+    }
+
+    #[test]
+    fn workspace_members_and_other_crates_are_ignored() {
+        let lock = format!(
+            "{}{}{}{}",
+            lock_package("praxis-ai-apis", "0.15.1", None),
+            lock_package("praxis-ai-apis", "0.15.1", None),
+            lock_package("lock_api", "0.4.14", Some(CORE_REGISTRY)),
+            lock_package("lock_api", "0.5.0", Some(CORE_REGISTRY)),
+        );
+        assert!(
+            check_single_praxis_copies(&lock).is_empty(),
+            "sourceless workspace members and non-Praxis duplicates are out of scope"
+        );
+    }
+
+    #[test]
+    fn workspace_lockfile_has_single_praxis_copies() {
+        let lock = std::fs::read_to_string(workspace_root().join("Cargo.lock")).expect("read workspace Cargo.lock");
+        let duplicates = check_single_praxis_copies(&lock);
+        assert!(
+            duplicates.is_empty(),
+            "Cargo.lock resolves Praxis crates more than once: {duplicates:?}"
+        );
     }
 }

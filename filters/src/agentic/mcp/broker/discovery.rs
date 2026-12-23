@@ -676,6 +676,9 @@ fn vet_tool(
 pub(crate) struct Discovery {
     /// Cached listings.
     cache: DiscoveryCache,
+    /// Per-instance cache time for tests; backend deadlines keep their real clock.
+    #[cfg(test)]
+    cache_clock: Option<Instant>,
     /// Bounds on one server's listing.
     limits: McpListingLimits,
     /// Per-server settings in configuration order; `None` without discovery.
@@ -770,6 +773,8 @@ impl Discovery {
     ) -> Self {
         Self {
             cache: DiscoveryCache::new(settings.max_entries, settings.max_age),
+            #[cfg(test)]
+            cache_clock: None,
             limits: McpListingLimits {
                 max_tools: settings.max_tools,
                 max_bytes: MAX_LISTING_RESPONSE_BYTES,
@@ -822,7 +827,7 @@ impl Discovery {
     /// The caller's cached listings, marking them used.
     pub(crate) fn cached(&self, forwarded: &HeaderMap) -> CallerListings {
         let caller = CatalogCaller::from_forwarded(forwarded);
-        let now = Instant::now();
+        let now = self.cache_time();
         let mut listings = Vec::with_capacity(self.servers.len());
         let mut failures = Vec::with_capacity(self.servers.len());
         let mut served_until = Vec::with_capacity(self.servers.len());
@@ -857,7 +862,7 @@ impl Discovery {
     pub(crate) async fn discover(&self, view: BrokerView<'_>, run: &DiscoveryRun<'_>, listings: &mut CallerListings) {
         let needed = std::mem::take(&mut listings.needed);
         let results = discover_concurrently(needed, |index| self.discover_server(view, run, index)).await;
-        let now = Instant::now();
+        let now = self.cache_time();
         for (index, result) in results {
             match result.and_then(|listing| self.vet_listing(view, index, listing)) {
                 Ok(tools) => {
@@ -882,7 +887,7 @@ impl Discovery {
 
     /// Log, count, and defer every needed server as failed with `error`.
     pub(crate) fn fail_needed(&self, view: BrokerView<'_>, listings: &mut CallerListings, error: &DiscoveryError) {
-        let now = Instant::now();
+        let now = self.cache_time();
         for index in std::mem::take(&mut listings.needed) {
             self.cache.defer(listings.caller, index, error, now);
             if error.revokes() || listings.expired(index, now) {
@@ -891,6 +896,25 @@ impl Discovery {
             listings.set_failure(index, Some(error.reason()));
             record_server_failure(view, index, error);
         }
+    }
+
+    /// Read the production clock unless this test instance supplies cache time.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "only test builds override cache time per instance")
+    )]
+    fn cache_time(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.cache_clock {
+            return now;
+        }
+        Instant::now()
+    }
+
+    /// Advance cache age and retry windows without depending on test scheduling.
+    #[cfg(test)]
+    pub(super) fn set_cache_time(&mut self, now: Instant) {
+        self.cache_clock = Some(now);
     }
 
     /// The caller's catalog. A `tools/list` response also reports discovery failures.

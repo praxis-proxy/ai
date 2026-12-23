@@ -158,6 +158,103 @@ fn function_output_nullable_call_id_normalizes_and_validates() {
 }
 
 #[test]
+fn optional_conversation_item_fields_normalize_to_resource_defaults() {
+    let inputs = [
+        json!({
+            "type": "shell_call", "call_id": "shell_1",
+            "action": {"commands": ["echo hello"]}
+        }),
+        json!({
+            "type": "shell_call_output", "call_id": "shell_1", "output": []
+        }),
+        json!({"type": "tool_search_call", "arguments": {}}),
+        json!({
+            "type": "tool_search_output",
+            "tools": [{
+                "type": "namespace", "name": "weather", "description": "Weather tools",
+                "tools": [{"type": "function", "name": "lookup.v2"}]
+            }]
+        }),
+        json!({
+            "type": "computer_call_output", "call_id": "computer_1",
+            "output": {"type": "computer_screenshot"}
+        }),
+        json!({
+            "type": "computer_call_output", "call_id": "computer_2",
+            "output": {"type": "computer_screenshot"},
+            "acknowledged_safety_checks": null
+        }),
+    ];
+
+    for input in inputs {
+        crate::openai::conversations::item_schema::validate_input_item(&input)
+            .expect("fixture must satisfy the input item contract");
+        let (_, output) = normalize_item(input, &mut counter()).unwrap();
+        validate_output_item(&output).expect("normalized item must satisfy the resource contract");
+        assert_eq!(output["status"], "completed");
+        match output["type"].as_str().unwrap() {
+            "shell_call" => {
+                assert_eq!(output["environment"], Value::Null);
+                assert_eq!(output["action"]["timeout_ms"], Value::Null);
+                assert_eq!(output["action"]["max_output_length"], Value::Null);
+            },
+            "shell_call_output" => assert_eq!(output["max_output_length"], Value::Null),
+            "tool_search_call" | "tool_search_output" => {
+                assert_eq!(output["execution"], "server");
+            },
+            "computer_call_output" => {
+                assert!(output.get("acknowledged_safety_checks").is_none());
+            },
+            item_type => panic!("unexpected fixture type: {item_type}"),
+        }
+        if output["type"] == "tool_search_output" {
+            assert_eq!(output["tools"][0]["tools"][0]["name"], "lookup.v2");
+        }
+    }
+}
+
+#[test]
+fn function_output_image_defaults_normalize_and_preserve_explicit_fields() {
+    for (image, expected_detail, expected_breakpoint) in [
+        (
+            json!({"type": "input_image", "image_url": "https://example.com/a.png"}),
+            "auto",
+            None,
+        ),
+        (
+            json!({
+                "type": "input_image", "image_url": "https://example.com/a.png",
+                "detail": null, "prompt_cache_breakpoint": null
+            }),
+            "auto",
+            None,
+        ),
+        (
+            json!({
+                "type": "input_image", "image_url": "https://example.com/a.png",
+                "detail": "low", "prompt_cache_breakpoint": {"mode": "explicit"}
+            }),
+            "low",
+            Some(json!({"mode": "explicit"})),
+        ),
+    ] {
+        let input = json!({
+            "type": "function_call_output", "call_id": "call_1", "output": [image]
+        });
+        crate::openai::conversations::item_schema::validate_input_item(&input)
+            .expect("fixture must satisfy the input item contract");
+        let (_, output) = normalize_item(input, &mut counter()).unwrap();
+        assert_eq!(output["output"][0]["detail"], expected_detail);
+        if let Some(expected_breakpoint) = expected_breakpoint {
+            assert_eq!(output["output"][0]["prompt_cache_breakpoint"], expected_breakpoint);
+        } else {
+            assert!(output["output"][0].get("prompt_cache_breakpoint").is_none());
+        }
+        validate_output_item(&output).expect("normalized item must satisfy the resource contract");
+    }
+}
+
+#[test]
 fn legacy_mcp_error_normalizes_before_append_back_validation() {
     for error in [
         json!("legacy tool failure"),
