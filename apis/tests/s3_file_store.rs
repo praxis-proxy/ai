@@ -35,6 +35,7 @@ mod tests {
     use praxis_ai_apis::openai::files::{FileStore as _, FileStoreError, S3FileStore, SubRequestHttpConnector};
     use praxis_core::{
         config::{ChainRef, Cluster, InsecureOptions},
+        connectivity::peer::resolve_address,
         subrequest::{SubRequestClient, SubRequestConnector},
     };
     use praxis_filter::{
@@ -511,16 +512,30 @@ mod tests {
 
     #[tokio::test]
     async fn hostname_resolving_to_loopback_requires_private_upstream_permission() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind S3 stub");
+        // Bind Core's preferred address, but keep the hostname in the cluster:
+        // literal IPs bypass the private DNS answer check.
+        let loopback = resolve_address("localhost:0").await.expect("resolve localhost");
+        assert!(loopback.ip().is_loopback());
+        let listener = TcpListener::bind(loopback).await.expect("bind S3 stub");
         let port = listener.local_addr().expect("stub address").port();
-        let connector =
-            bind_connector(s3_cluster(&format!("localhost:{port}"), "s3.test"), false).expect("bind cluster");
-        let store = S3FileStore::new(test_store_builder(connector)).expect("build S3 client");
-        let Err(FileStoreError::Backend(source)) = store.read("files/key").await else {
-            panic!("private endpoint should be blocked");
+        let address = format!("localhost:{port}");
+        let connector = bind_connector(s3_cluster(&address, "s3.test"), false).expect("bind cluster");
+        let denied = S3FileStore::new(test_store_builder(connector)).expect("build S3 client");
+        let result = tokio::select! {
+            _ = listener.accept() => panic!("blocked request reached the S3 stub"),
+            result = denied.read("files/key") => result,
         };
-        assert!(source.to_string().contains("S3 connection failed"), "{source}");
-        assert!(timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+        assert!(matches!(result, Err(FileStoreError::Backend(_))));
+
+        let router = Router::new().route(
+            "/test-bucket/files/key",
+            get(|| async { ([(header::LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")], "x") }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.expect("serve S3 stub") });
+        let allowed = signed_test_store(&address, "s3.test");
+        let mut read = allowed.read("files/key").await.expect("allow private upstream");
+        assert_eq!(read.next().await.expect("stub body").expect("read body"), "x");
+        server.abort();
     }
 
     #[tokio::test]
