@@ -59,6 +59,7 @@ Promote model names and select upstream clusters or provider-local backends.
 | [`model_to_header`](routing/model_to_header.md) | Promotes the JSON `"model"` field from the request body to a request header. |
 | [`model_to_provider`](routing/model_to_provider.md) | Maps stable client-facing model IDs to existing upstream clusters and provider-specific target models. |
 | [`provider_route`](routing/provider_route.md) | Exact provider-local mapping from an authenticated intelligent routing selection to a private backend cluster. |
+| [`semantic_classifier`](routing/semantic_classifier.md) | Read-only, experimental classifier for text Chat Completions. |
 
 ## Guardrails, limits, and metering
 
