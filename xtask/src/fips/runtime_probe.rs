@@ -61,12 +61,6 @@ const TARGET_VOLUME: &str = "praxis-ai-fips-host-target";
 /// The tests to run: the listener probes of the FIPS module.
 const TEST_FILTER: &str = "fips::listener_";
 
-/// The feature set the FIPS build ships (the Makefile's `FIPS_FEATURES`), so
-/// the probes compile the suite exactly as `make test-integration-fips` does
-/// and share its build cache. Derived from the single `super::FIPS_FEATURES`
-/// source of truth.
-const FIPS_FEATURES: &str = super::FIPS_FEATURES;
-
 // -----------------------------------------------------------------------------
 // CLI Arguments
 // -----------------------------------------------------------------------------
@@ -76,6 +70,10 @@ const FIPS_FEATURES: &str = super::FIPS_FEATURES;
 pub(crate) struct Args {
     /// The FIPS runtime image to probe, as podman names it.
     image: String,
+
+    /// Cargo features used to build the image, with default features disabled.
+    #[arg(long, default_value = super::FIPS_FEATURES, value_name = "FEATURES")]
+    features: String,
 
     /// The toolchain image the probe tests run in (`make fips-toolchain`).
     #[arg(long, default_value = "praxis-ai-fips-toolchain", value_name = "IMAGE")]
@@ -105,6 +103,10 @@ pub(crate) fn run(args: &Args) {
 
 /// The steps in order.
 fn probe(args: &Args) -> Result<(), String> {
+    println!(
+        "fips-runtime-probe: test features: {} (no defaults, locked)",
+        args.features
+    );
     let work = tempfile::tempdir().map_err(|err| format!("cannot create a temporary directory: {err}"))?;
     // The image runs as an unprivileged user that owns nothing on the mount,
     // so the directory and its files must be world-readable.
@@ -253,12 +255,9 @@ fn handshake_completes(port: u16) -> bool {
 /// Run the listener probes against the published port.
 fn run_probe_tests(args: &Args, work: &Path, port: u16) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
-    let status = if args.host_cargo {
-        host_cargo_test(&addr, work)
-    } else {
-        toolchain_cargo_test(&args.toolchain_image, &addr, work)
-    }
-    .map_err(|err| format!("cannot run the probe tests: {err}"))?;
+    let status = test_command(args, &addr, work)
+        .status()
+        .map_err(|err| format!("cannot run the probe tests: {err}"))?;
     if status.success() {
         Ok(())
     } else {
@@ -266,24 +265,51 @@ fn run_probe_tests(args: &Args, work: &Path, port: u16) -> Result<(), String> {
     }
 }
 
-/// The probe tests with this host's cargo.
-fn host_cargo_test(addr: &str, work: &Path) -> std::io::Result<std::process::ExitStatus> {
-    Command::new(env!("CARGO"))
+/// The selected transport must not change the build profile under assessment.
+fn test_command(args: &Args, addr: &str, work: &Path) -> Command {
+    if args.host_cargo {
+        host_test_command(&args.features, addr, work)
+    } else {
+        toolchain_test_command(&args.toolchain_image, &args.features, addr, work)
+    }
+}
+
+/// Shared build inputs keep host and container probes on the assessed graph.
+fn test_arguments<'a>(target: &'a str, features: &'a str) -> [&'a str; 11] {
+    [
+        "test",
+        "--locked",
+        "--target-dir",
+        target,
+        "--no-default-features",
+        "--features",
+        features,
+        "-p",
+        "praxis-tests-integration",
+        "--test",
+        "suite",
+    ]
+}
+
+/// Build without spawning so both execution paths can be regression-tested.
+fn host_test_command(features: &str, addr: &str, work: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO"));
+    command
         .current_dir(workspace_root())
-        .args(["test", "--target-dir", "target/fips", "--no-default-features"])
-        .args(["--features", FIPS_FEATURES])
-        .args(["-p", "praxis-tests-integration", "--test", "suite", "--", TEST_FILTER])
+        .args(test_arguments("target/fips", features))
+        .args(["--", TEST_FILTER])
         .env("PRAXIS_FIPS_HOST", "1")
         .env("PRAXIS_FIPS_PROBE_ADDR", addr)
-        .env("PRAXIS_FIPS_PROBE_CA", work.join("ca.pem"))
-        .status()
+        .env("PRAXIS_FIPS_PROBE_CA", work.join("ca.pem"));
+    command
 }
 
 /// The probe tests inside the toolchain image, on the host network so the
 /// published port is reachable, with the checkout bind-mounted and the same
 /// cache volumes as `make test-fips-host`.
-fn toolchain_cargo_test(toolchain_image: &str, addr: &str, work: &Path) -> std::io::Result<std::process::ExitStatus> {
-    Command::new("podman")
+fn toolchain_test_command(toolchain_image: &str, features: &str, addr: &str, work: &Path) -> Command {
+    let mut command = Command::new("podman");
+    command
         .args(["run", "--rm", "--network", "host", "--userns=keep-id"])
         .args(["--security-opt", "label=disable"])
         .args([
@@ -299,17 +325,11 @@ fn toolchain_cargo_test(toolchain_image: &str, addr: &str, work: &Path) -> std::
         .args(["--env", &format!("PRAXIS_FIPS_PROBE_ADDR={addr}")])
         .args(["--env", &format!("PRAXIS_FIPS_PROBE_CA={PROBE_MOUNT}/ca.pem")])
         .args(["--env", "CARGO_TERM_COLOR=always", toolchain_image])
-        .args(["cargo", "test", "--target-dir", "/target", "--no-default-features"])
-        .args(["--features", FIPS_FEATURES])
-        .args([
-            "-p",
-            "praxis-tests-integration",
-            "--test",
-            "suite",
-            "--ignore-rust-version",
-        ])
-        .args(["--", TEST_FILTER])
-        .status()
+        .arg("cargo")
+        .args(test_arguments("/target", features))
+        .arg("--ignore-rust-version")
+        .args(["--", TEST_FILTER]);
+    command
 }
 
 /// The workspace root, two levels up from xtask's manifest.
@@ -494,6 +514,165 @@ fn free_port() -> Result<u16, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PROFILES: &[&str] = &[
+        super::super::FIPS_FEATURES,
+        "aws-sigv4-filter,llmd-semantic-classifier",
+        "aws-sigv4-filter,openai-conversations,store-postgres-cert-auth",
+        "aws-sigv4-filter,openai-files,store-postgres-cert-auth",
+    ];
+
+    #[test]
+    fn both_probe_paths_use_the_selected_locked_feature_profile() {
+        for &features in PROFILES {
+            for host in [true, false] {
+                let mut cli = vec!["runtime-probe", "qualified-image", "--features", features];
+                if host {
+                    cli.push("--host-cargo");
+                }
+                let args = Args::try_parse_from(cli).expect("valid profile");
+                let command = test_command(&args, "127.0.0.1:8443", Path::new("/probe-files"));
+                let argv: Vec<_> = command.get_args().collect();
+                let selections: Vec<_> = argv
+                    .windows(2)
+                    .filter_map(|pair| match pair {
+                        [flag, value] if *flag == "--features" => Some(*value),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(selections, [std::ffi::OsStr::new(features)]);
+                assert!(argv.contains(&std::ffi::OsStr::new("--locked")));
+                assert!(argv.contains(&std::ffi::OsStr::new("--no-default-features")));
+                assert_eq!(argv.last().copied(), Some(std::ffi::OsStr::new(TEST_FILTER)));
+            }
+        }
+    }
+
+    #[test]
+    fn the_probe_defaults_to_the_published_fips_profile() {
+        let args = Args::try_parse_from(["runtime-probe", "qualified-image"]).expect("defaults");
+        assert_eq!(args.features, super::super::FIPS_FEATURES);
+    }
+
+    #[test]
+    fn make_forwards_the_build_profile_to_the_runtime_probe() {
+        let features = "aws-sigv4-filter,llmd-semantic-classifier";
+        let output = Command::new("make")
+            .current_dir(workspace_root())
+            .args(["--dry-run", "--no-print-directory", "fips-runtime-probe"])
+            .arg(format!("FIPS_FEATURES={features}"))
+            .output()
+            .expect("make dry-run");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let output = String::from_utf8(output.stdout)
+            .expect("make output")
+            .replace("\\\n", " ");
+        let invocation = output
+            .lines()
+            .find(|line| line.contains(" fips runtime-probe "))
+            .expect("probe invocation");
+        assert!(invocation.contains(&format!("--features '{features}'")), "{invocation}");
+    }
+
+    #[test]
+    fn make_forwards_the_selected_profile_to_the_host_suites() {
+        for &features in PROFILES {
+            let output = make_dry_run("test-fips-host", features, false);
+            let invocation = output
+                .lines()
+                .find(|line| line.starts_with("podman run "))
+                .expect("host container");
+            assert!(
+                invocation.contains(&format!("FIPS_FEATURES='{features}'")),
+                "{invocation}"
+            );
+        }
+    }
+
+    #[test]
+    fn make_normalizes_feature_lists_for_build_and_test_commands() {
+        let expected = "aws-sigv4-filter,llmd-semantic-classifier";
+        for input in [
+            expected,
+            " aws-sigv4-filter  llmd-semantic-classifier ",
+            "aws-sigv4-filter, llmd-semantic-classifier",
+        ] {
+            for environment in [true, false] {
+                for (target, selection) in [
+                    ("fips-runtime-probe", format!("--features '{expected}'")),
+                    ("test-fips-host", format!("FIPS_FEATURES='{expected}'")),
+                    ("build-fips", format!("--features {expected} ")),
+                ] {
+                    let output = make_dry_run(target, input, environment);
+                    assert!(output.contains(&selection), "{target}: {output}");
+                }
+            }
+        }
+    }
+
+    fn make_dry_run(target: &str, features: &str, environment: bool) -> String {
+        let mut command = Command::new("make");
+        command
+            .current_dir(workspace_root())
+            .args(["--dry-run", "--no-print-directory", target]);
+        if environment {
+            command.env("FIPS_FEATURES", features);
+        } else {
+            command.arg(format!("FIPS_FEATURES={features}"));
+        }
+        let output = command.output().expect("make dry-run");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout)
+            .expect("make output")
+            .replace("\\\n", " ")
+    }
+
+    #[test]
+    fn selected_profiles_are_forwarded_by_both_test_packages() {
+        let packages = workspace_packages();
+        for (name, downstreams) in [
+            (
+                "praxis-tests-integration",
+                &["praxis-ai-proxy", "praxis-test-utils"][..],
+            ),
+            ("praxis-tests-schema", &["praxis-test-utils"][..]),
+        ] {
+            let package = packages
+                .iter()
+                .find(|package| package.get("name").and_then(serde_json::Value::as_str) == Some(name))
+                .expect("test package");
+            for feature in PROFILES.iter().flat_map(|profile| profile.split(',')) {
+                let edges = package
+                    .get("features")
+                    .and_then(|features| features.get(feature))
+                    .and_then(serde_json::Value::as_array);
+                assert!(edges.is_some(), "{name} lacks {feature}");
+                let edges = edges.expect("declared feature");
+                for downstream in downstreams {
+                    let edge = format!("{downstream}/{feature}");
+                    assert!(
+                        edges.iter().any(|value| value.as_str() == Some(&edge)),
+                        "{name}: missing {edge}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn workspace_packages() -> Vec<serde_json::Value> {
+        let output = Command::new(env!("CARGO"))
+            .current_dir(workspace_root())
+            .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
+            .output()
+            .expect("workspace metadata");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut metadata: serde_json::Value = serde_json::from_slice(&output.stdout).expect("metadata JSON");
+        metadata
+            .get_mut("packages")
+            .and_then(serde_json::Value::as_array_mut)
+            .map(std::mem::take)
+            .expect("workspace packages")
+    }
 
     #[test]
     fn the_status_line_must_report_fips_on_all_three_signals() {

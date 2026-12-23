@@ -26,7 +26,7 @@ its `paths:` filter or its `changes` job.
 | Rustdoc | Docs build with `-D warnings` | `make doc` | `documentation.yaml` | PR, push, merge queue |
 | Supply chain | `cargo audit` and `cargo deny` | `make audit` | `supply-chain.yaml` | PR, push, merge queue |
 | FIPS image | The FIPS image builds and passes its compliance report and scan | `make fips-check`, `make container-fips`, `make fips-scan` | `fips.yaml` | PR, push, merge queue, weekly |
-| FIPS host | The FIPS suites pass on a RHEL 9 host in FIPS mode | `make test-fips-host` | `fips.yaml` | PR when the `run-fips-host` label is added, release tags, weekly, manual |
+| FIPS host | The unit, integration and schema suites preserve the selected `FIPS_FEATURES` inside the RHEL 9 FIPS host container; runtime probes use the same feature selection and locked dependencies | `make test-fips-host`, `make fips-runtime-probe` | `fips.yaml` | PR when the `run-fips-host` label is added, release tags, weekly, manual |
 
 ## Scoped pull request lanes
 

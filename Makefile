@@ -615,8 +615,12 @@ coverage-check:
 
 FIPS_DEFAULT_FEATURES   := aws-sigv4-filter
 FIPS_FEATURES           ?= $(FIPS_DEFAULT_FEATURES)
-# The same list qualified for a multi-package cargo invocation.
 _COMMA                  := ,
+_FIPS_SPACE             := $(subst ,, )
+# Normalize Cargo's comma/whitespace lists before shell expansion, including
+# command-line overrides. Every builder and test runner receives one list.
+override FIPS_FEATURES  := $(subst $(_FIPS_SPACE),$(_COMMA),$(strip $(subst $(_COMMA),$(_FIPS_SPACE),$(FIPS_FEATURES))))
+# The same list qualified for a multi-package cargo invocation.
 FIPS_FEATURES_QUALIFIED := $(subst $(_COMMA),$(_COMMA)praxis-ai-proxy/,praxis-ai-proxy/$(FIPS_FEATURES))
 # Overridable so the FIPS host run can point the whole recursion at a
 # container volume (see test-fips-host).
@@ -883,7 +887,7 @@ test-fips-host: fips-toolchain
 		-e CARGO_TERM_COLOR=always \
 		$(FIPS_TOOLCHAIN_IMAGE) \
 		make fips-host-facts test-fips test-integration-fips test-schema-fips \
-			FIPS_TARGET_DIR=/target FIPS_CARGO_EXTRA=--ignore-rust-version $(if $(V),V=$(V))
+			FIPS_FEATURES='$(FIPS_FEATURES)' FIPS_TARGET_DIR=/target FIPS_CARGO_EXTRA=--ignore-rust-version $(if $(V),V=$(V))
 
 # What the process the suites run as actually sees, printed into the log next
 # to the results: the user, the kernel flag and boot parameter, the crypto
@@ -933,7 +937,7 @@ fips-host-check: $(_FIPS_CHECK_DEP) | require-podman
 fips-runtime-probe: | require-podman
 	@mkdir -p $(FIPS_TARGET_DIR)
 	$(XTASK_FIPS) fips runtime-probe $(FIPS_IMAGE_REF) \
-		--toolchain-image $(FIPS_TOOLCHAIN_IMAGE) --log $(FIPS_TARGET_DIR)/runtime-probe.log
+		--features '$(FIPS_FEATURES)' --toolchain-image $(FIPS_TOOLCHAIN_IMAGE) --log $(FIPS_TARGET_DIR)/runtime-probe.log
 
 # Hand the built image to another machine as an archive (the FIPS runner
 # tests the exact image the hosted job built and scanned, not a rebuild).

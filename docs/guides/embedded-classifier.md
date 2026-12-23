@@ -2,6 +2,8 @@
 
 This guide is for operators evaluating the experimental native classifier.
 It does not select the project's first backend or qualify a release image.
+For build/image evidence and the deployment handoff, follow
+[gateway qualification](../developing/embedded-classifier-qualification.md).
 
 Install the [native build prerequisites](../developing/getting-started.md#requirements).
 You also need a native C/C++ toolchain, the system OpenSSL development headers,

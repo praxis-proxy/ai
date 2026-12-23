@@ -87,6 +87,8 @@
 
 ### Fixed
 
+- Preserve the selected FIPS feature profile in host suites and runtime probes,
+  with locked probe dependencies and classifier/files test passthroughs (#2622).
 - Reject Chat token logprobs with unrepresentable bytes when translating
   to Responses, including top alternatives and streaming deltas (#2485).
 - Make experimental classifier worker startup fallible, cleaning up partial

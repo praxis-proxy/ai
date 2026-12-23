@@ -8,11 +8,10 @@ mod runtime_probe;
 
 use clap::{Parser, Subcommand};
 
-/// The canonical FIPS feature set, built `--no-default-features`.
+/// The default FIPS feature set, built `--no-default-features`.
 ///
-/// This is the single Rust-side source of truth for the FIPS profile; it must
-/// stay in sync with `FIPS_FEATURES` in the `Makefile`. The runtime probe
-/// references this constant rather than re-spelling the literal.
+/// Keep this in sync with `FIPS_DEFAULT_FEATURES` in the Makefile. Qualification
+/// of an opt-in profile passes its selected features to the runtime probe.
 pub(crate) const FIPS_FEATURES: &str = "aws-sigv4-filter";
 
 // -----------------------------------------------------------------------------
