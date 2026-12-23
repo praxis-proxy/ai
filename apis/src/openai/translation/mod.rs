@@ -3732,6 +3732,7 @@ mod tests {
             let request = json!({"model": "m", "input": "hi", "reasoning": {"mode": mode}});
             let error = validate_reasoning(&request, &vllm_options()).unwrap_err();
             assert!(error.contains("cannot honor an explicit"), "{error}");
+            assert!(error.contains(&format!("`reasoning.mode` {mode:?}")), "{error}");
 
             validate_reasoning_with_features(&request, &vllm_options(), &[ReasoningLossyFeature::ReasoningMode])
                 .expect("the operator explicitly permits dropping the mode");

@@ -76,6 +76,28 @@ turns:
       upstream_body_kind: json
       client_sse_events: []
       upstream_sse_events: []
+  - name: unsupported_mode
+    request:
+      method: POST
+      path: /v1/responses
+      headers:
+        content-type: [application/json]
+      body:
+        kind: json
+        value:
+          model: "${MODEL}"
+          input: "Pick a number."
+          reasoning:
+            mode: pro
+          store: false
+          stream: false
+    expect:
+      client_status: 400
+      client_body_kind: json
+      upstream_path: ''
+      upstream_body_kind: empty
+      client_sse_events: []
+      upstream_sse_events: []
   - name: encrypted
     request:
       method: POST

@@ -261,14 +261,18 @@ fn validate_reasoning_mode(
         // Treat the standard control as a request for ordinary backend behavior.
         // Chat does not confirm an effective mode, so neither response path echoes it.
         Some(Value::String(mode)) if mode == "standard" => Ok(()),
-        Some(Value::String(_)) => {
-            require_opt_in(
-                allow_lossy_features,
-                &ReasoningLossyFeature::ReasoningMode,
-                "This endpoint cannot honor an explicit Responses reasoning execution mode. Omit the mode or ask your platform administrator to route the request to a backend that supports it.",
-            )
-            .map_err(TranslationError::UnsupportedReasoningMode)
-        },
+        Some(Value::String(mode)) => require_opt_in(
+            allow_lossy_features,
+            &ReasoningLossyFeature::ReasoningMode,
+            "Omit the mode or ask your platform administrator to route the request to a backend that supports it.",
+        )
+        .map_err(|guidance| {
+            let (preview, rest) = mode.split_at(mode.floor_char_boundary(128));
+            let suffix = if rest.is_empty() { "" } else { "…" };
+            TranslationError::UnsupportedReasoningMode(format!(
+                "This endpoint cannot honor an explicit `reasoning.mode` {preview:?}{suffix}. {guidance}"
+            ))
+        }),
         Some(other) => Err(TranslationError::MalformedReasoningControl {
             field: "mode",
             actual: json_type_name(other).to_owned(),

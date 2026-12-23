@@ -192,7 +192,8 @@ struct ChatStreamOutputHandoff(usize);
 ///
 /// The Chat Completions translation treats `reasoning.mode: "standard"` like an
 /// omitted mode. Other explicit modes are rejected unless the operator enables
-/// `allow_lossy_features: [reasoning_mode]`, which discards them. The adapter
+/// `allow_lossy_features: [reasoning_mode]`, which discards them. The rejection
+/// identifies the requested mode. The adapter
 /// does not report an effective mode because the backend does not confirm one.
 ///
 /// The vLLM dialect replays available reasoning from all turns. When a request
@@ -1008,7 +1009,14 @@ fn translate_canonical_state(
         ReasoningTranslationOptions::new(reasoning, allow_lossy_features),
     )
     .map_err(|error| {
-        debug!(error = %error, "Responses request cannot be represented by Chat Completions");
+        if matches!(&error, TranslationError::UnsupportedReasoningMode(_)) {
+            debug!(
+                field = "reasoning.mode",
+                "Responses request cannot be represented by Chat Completions"
+            );
+        } else {
+            debug!(error = %error, "Responses request cannot be represented by Chat Completions");
+        }
         SelectedUpstreamBodyOutcome::Reject(responses_error_rejection(
             400,
             "invalid_request_error",

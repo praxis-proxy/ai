@@ -680,7 +680,7 @@ features:
       - openai_responses_to_chat_completions
     status: synthetic_only
     scenarios:
-      # The continuation verifies default mode and effective all-turn replay.
+      # Covers default mode, effective all-turn replay, and the rejected mode in the 400.
       - responses/chat-reasoning-replay
     providers:
       synthetic:

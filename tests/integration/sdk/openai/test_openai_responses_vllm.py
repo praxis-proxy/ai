@@ -6071,7 +6071,8 @@ class TestResponsesReasoningVLLM:
                 stream=False,
             )
         assert exc_info.value.status_code == 400
-        assert "cannot honor an explicit" in exc_info.value.response.json()["error"]["message"]
+        message = exc_info.value.response.json()["error"]["message"]
+        assert f'`reasoning.mode` "{mode}"' in message
         assert forwarded == [], "an unsupported execution mode must fail before inference"
 
     @pytest.mark.parametrize("streaming", [False, True], ids=["finite", "streaming"])
