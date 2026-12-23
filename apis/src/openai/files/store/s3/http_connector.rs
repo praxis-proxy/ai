@@ -46,6 +46,11 @@ use crate::{
 /// it ([RFC 9110, Section 10.1.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.5)).
 /// Outbound filters must preserve the signed request's method, URI, headers,
 /// and body. Use the cluster's retry policy for retries.
+///
+/// On a buffered outbound chain, direct `AmazonS3` object reads fail if the
+/// response exceeds the buffer limit. To stream file downloads, call
+/// [`FileStore::read`](crate::openai::files::FileStore::read) on
+/// [`S3FileStore`](crate::openai::files::S3FileStore).
 #[derive(Clone)]
 pub struct SubRequestHttpConnector {
     /// Shared executor transport.
