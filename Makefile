@@ -352,7 +352,7 @@ test-postgres-integration:
 test-s3-file-store: test-s3-file-store-unit test-s3-file-store-e2e
 
 test-s3-file-store-unit:
-	cargo test -p praxis-ai-apis --no-default-features --features openai-files-s3 \
+	cargo test -p praxis-ai-apis --no-default-features --features openai-files-s3,store-postgres \
 		--lib openai::files $(if $(V),-- --nocapture)
 
 test-s3-file-store-e2e: | require-container-engine
