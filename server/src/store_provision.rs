@@ -1507,7 +1507,7 @@ async fn release_after_drain(old_pipelines: Vec<Weak<FilterPipeline>>, leases: V
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     use praxis_ai_apis::store::FILE_CATALOG_NAME;
     use praxis_ai_store::{
         BackendError, BackendHandle, BackendNamespaceKey, ConversationItemRecord, ConversationItemStore,
@@ -1515,7 +1515,7 @@ mod tests {
         ResponseCasOutcome, ResponseEventRecord, ResponseRecord, ResponseStore, RetireBackend, StateOwner,
         StoreBackendFactory, StoreError, SweepStats, memory::InMemoryStore,
     };
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     use praxis_ai_store::{FileCatalog, POSTGRES_FILE_CATALOG_BACKEND_ID, StubCatalog};
     use praxis_filter::FilterRegistry;
     use serde_json::json;
@@ -4807,7 +4807,7 @@ filter_chains:
     }
 
     // Files catalog provisioning through a fake catalog factory, so no database is needed.
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     /// Fake catalog factory keyed by table, URL and quota.
     struct FakeCatalogFactory {
         builds: Arc<AtomicUsize>,
@@ -4815,7 +4815,7 @@ filter_chains:
         bound_store_id: std::sync::Mutex<Option<String>>,
     }
 
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     #[async_trait]
     impl StoreBackendFactory for FakeCatalogFactory {
         fn backend_id(&self) -> &str {
@@ -4872,12 +4872,12 @@ filter_chains:
         }
     }
 
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     fn files_config(table: &str) -> Config {
         files_config_in_bucket(table, "praxis-files")
     }
 
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     fn files_config_in_bucket(table: &str, bucket: &str) -> Config {
         Config::from_yaml(&format!(
             r#"
@@ -4911,7 +4911,7 @@ filter_chains:
         .expect("files config")
     }
 
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     /// A running provisioner over the fake catalog factory.
     struct Harness {
         builds: Arc<AtomicUsize>,
@@ -4923,7 +4923,7 @@ filter_chains:
         running: tokio::task::JoinHandle<()>,
     }
 
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     impl Harness {
         fn start(config: &Config) -> Self {
             let builds = Arc::new(AtomicUsize::new(0));
@@ -4996,10 +4996,10 @@ filter_chains:
         }
     }
 
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     type PreparedRegistries = HashMap<String, ResponseStoreRegistry>;
 
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     fn catalog_of(registries: &PreparedRegistries) -> Arc<dyn FileCatalog> {
         registries
             .get("web")
@@ -5007,7 +5007,7 @@ filter_chains:
             .expect("file catalog registered")
     }
 
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     async fn wait_for(counter: &AtomicUsize, expected: usize) {
         tokio::time::timeout(Duration::from_secs(1), async {
             while counter.load(Ordering::SeqCst) != expected {
@@ -5018,7 +5018,7 @@ filter_chains:
         .expect("counter should reach the expected value");
     }
 
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn provisioning_registers_the_files_backend_and_marks_ready() {
         let mut harness = Harness::start(&files_config("openai_files"));
@@ -5032,7 +5032,7 @@ filter_chains:
         harness.stop().await;
     }
 
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unchanged_reload_reuses_the_backend() {
         let config = files_config("openai_files");
@@ -5053,7 +5053,7 @@ filter_chains:
         harness.stop().await;
     }
 
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn changed_files_table_builds_a_new_backend_and_retires_the_old_after_drain() {
         let mut harness = Harness::start(&files_config("openai_files"));
@@ -5069,7 +5069,7 @@ filter_chains:
         harness.stop().await;
     }
 
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn changed_bucket_aborts_the_reload_and_the_active_generation_keeps_serving() {
         let mut harness = Harness::start(&files_config("openai_files"));
@@ -5101,7 +5101,7 @@ filter_chains:
         harness.stop().await;
     }
 
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     #[test]
     fn files_table_colliding_with_a_responses_table_is_rejected() {
         let config = Config::from_yaml(
@@ -5146,7 +5146,7 @@ filter_chains:
         assert!(error.to_string().contains("same SQL namespace"), "{error}");
     }
 
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
     #[test]
     fn missing_catalog_factory_is_rejected_at_wiring() {
         // A build without a catalog factory, such as one lacking `_store-postgres`.
