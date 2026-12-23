@@ -1153,3 +1153,9 @@ help:
 	@echo "Praxis override:"
 	@echo "  patch-praxis         use ../praxis path deps instead of the pinned git revision"
 	@echo "  unpatch-praxis       restore the pinned Praxis git dependencies"
+
+.PHONY: test-embedded-classifier
+# Experimental native producer and scheduler contracts.
+test-embedded-classifier:
+	cargo test --locked -p praxis-ai-filters --no-default-features --features llmd-semantic-classifier --lib semantic_classifier
+	cargo test --locked -p praxis-ai-proxy --no-default-features --features llmd-semantic-classifier --lib
