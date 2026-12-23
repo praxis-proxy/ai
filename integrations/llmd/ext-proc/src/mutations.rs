@@ -46,6 +46,15 @@ const EPP_REQUEST_HEADERS: &[&str] = &[
     "x-gateway-model-name-rewrite",
 ];
 
+/// Contract headers that only trusted policy edits may contribute to deferred EPP.
+/// Only a surviving `Set` is projectable; append-only and worker-only values
+/// remain on the worker request.
+const POLICY_PROJECTED_EPP_REQUEST_HEADERS: &[&str] = &[
+    "x-llm-d-inference-fairness-id",
+    "x-gateway-inference-fairness-id",
+    "x-llm-d-inference-priority-class",
+];
+
 // -----------------------------------------------------------------------------
 // Request -> Proto
 // -----------------------------------------------------------------------------
@@ -130,21 +139,132 @@ fn serialize_request_headers(
     }
 
     for (name, value) in request_headers {
-        if epp_only && !EPP_REQUEST_HEADERS.contains(&name.as_str()) {
+        if epp_only && !epp_request_header_allowed(name) {
             continue;
         }
         headers.push(proto_header_value(name.as_str(), value));
     }
-    if epp_only
-        && request_headers.contains_key(http::header::CONTENT_LENGTH)
-        && let Some(body) = &ctx.buffered_request_body
-    {
-        headers.push(proto_header("content-length", &body.len().to_string()));
+    if epp_only {
+        append_policy_projected_request_headers(ctx, &mut headers);
+    }
+    if epp_only {
+        append_epp_content_length(ctx, request_headers, &mut headers);
     }
 
     HttpHeaders {
         headers: Some(HeaderMap { headers }),
         end_of_stream: false,
+    }
+}
+
+/// Append the buffered body length when effective headers declare a body.
+fn append_epp_content_length(
+    ctx: &HttpFilterContext<'_>,
+    request_headers: &http::HeaderMap,
+    headers: &mut Vec<HeaderValue>,
+) {
+    if request_headers.contains_key(http::header::CONTENT_LENGTH)
+        && let Some(body) = &ctx.buffered_request_body
+    {
+        headers.push(proto_header("content-length", &body.len().to_string()));
+    }
+}
+
+/// Append the contract headers whose final policy Set survives to EPP.
+fn append_policy_projected_request_headers(ctx: &HttpFilterContext<'_>, headers: &mut Vec<HeaderValue>) {
+    for name in POLICY_PROJECTED_EPP_REQUEST_HEADERS {
+        if let Ok(name) = http::HeaderName::from_bytes(name.as_bytes())
+            && let Some(value) = policy_projected_request_header(ctx, &name)
+        {
+            headers.push(proto_header_value(name.as_str(), value));
+        }
+    }
+}
+
+/// Whether deferred EPP may see an ordinary allowlisted `name`.
+fn epp_request_header_allowed(name: &http::HeaderName) -> bool {
+    EPP_REQUEST_HEADERS.contains(&name.as_str())
+}
+
+/// The surviving value of a policy-projected header in deferred EPP.
+#[derive(Default)]
+struct PolicyHeaderProjection<'a> {
+    /// The surviving policy Set, if later edits have not removed or extended it.
+    set_value: Option<&'a http::HeaderValue>,
+    /// Whether a valid Add followed the Set and produced multiple values.
+    has_multiple_values: bool,
+}
+
+impl<'a> PolicyHeaderProjection<'a> {
+    /// Remove the header and forget any earlier Set.
+    fn remove(&mut self) {
+        self.set_value = None;
+        self.has_multiple_values = false;
+    }
+
+    /// Replace the header with a policy Set.
+    fn set(&mut self, value: &'a http::HeaderValue) {
+        self.set_value = Some(value);
+        self.has_multiple_values = false;
+    }
+
+    /// Mark a valid Add as extending an earlier Set.
+    fn add(&mut self, value: &str) {
+        if self.set_value.is_some() && http::HeaderValue::from_bytes(value.as_bytes()).is_ok() {
+            self.has_multiple_values = true;
+        }
+    }
+
+    /// Return the sole Set value that should reach EPP.
+    fn finish(self) -> Option<&'a http::HeaderValue> {
+        (!self.has_multiple_values).then_some(self.set_value).flatten()
+    }
+}
+
+/// Resolve the final policy Set for `name`, or omit it after a later remove/add.
+fn policy_projected_request_header<'a>(
+    ctx: &'a HttpFilterContext<'_>,
+    name: &http::HeaderName,
+) -> Option<&'a http::HeaderValue> {
+    let mut projection = PolicyHeaderProjection::default();
+    replay_policy_header_mutations(&mut projection, &ctx.pre_read_mutations, name);
+
+    if ctx.request_headers_to_remove.iter().any(|header| header == name) {
+        projection.remove();
+    }
+    for (header, value) in &ctx.request_headers_to_set {
+        if header == name {
+            projection.set(value);
+        }
+    }
+    replay_policy_header_mutations(&mut projection, &ctx.request_header_mutations, name);
+    if worker_extra_request_header_overrides(ctx, name) {
+        projection.remove();
+    }
+
+    projection.finish()
+}
+
+/// Whether a worker-only extra header replaces a projected contract value.
+fn worker_extra_request_header_overrides(ctx: &HttpFilterContext<'_>, name: &http::HeaderName) -> bool {
+    ctx.extra_request_headers
+        .iter()
+        .any(|(header, _)| http::HeaderName::from_bytes(header.as_bytes()).is_ok_and(|header| header == name))
+}
+
+/// Replay ordered policy edits for one contract header.
+fn replay_policy_header_mutations<'a>(
+    projection: &mut PolicyHeaderProjection<'a>,
+    mutations: &'a [TrustedHeaderMutation],
+    name: &http::HeaderName,
+) {
+    for mutation in mutations {
+        match mutation {
+            TrustedHeaderMutation::Remove(header) if header == name => projection.remove(),
+            TrustedHeaderMutation::Set(header, value) if header == name => projection.set(value),
+            TrustedHeaderMutation::Add(header, value) if header == name => projection.add(value),
+            _ => {},
+        }
     }
 }
 
