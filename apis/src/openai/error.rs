@@ -3,7 +3,6 @@
 
 //! Shared OpenAI error envelope for Praxis-owned operation contracts.
 
-
 use serde::Serialize;
 use utoipa::{
     PartialSchema, ToSchema,
@@ -14,7 +13,7 @@ use utoipa::{
 };
 
 /// JSON error envelope returned by Conversations handlers and admission, and
-/// declared by the Files contract.
+/// declared by the Files and Vector Stores contracts.
 #[derive(Serialize)]
 pub(crate) struct ErrorResponse<'error> {
     /// Structured error information.

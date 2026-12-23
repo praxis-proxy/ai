@@ -184,6 +184,11 @@ class WorkflowWiringTest(unittest.TestCase):
         pin = "machulav/ec2-github-runner@343a1b2ae682e681c3cec9a235d882da17ff04ef # v2.6.1"
         self.assertIn(pin, START_ACTION)
         self.assertIn(pin, STOP_ACTION)
+        # The fallback gate relies on the ID being published before the
+        # registration wait. The action runs dist/index.js: in start(),
+        # setOutput runs before waitForInstanceRunning and
+        # waitForRunnerRegistered. Recheck dist/index.js and src/aws.js on
+        # pin bumps.
 
     def test_every_gpu_workflow_uses_launch_config_and_launch_region(self):
         for name, workflow in self.gpu_workflows().items():
@@ -192,18 +197,34 @@ class WorkflowWiringTest(unittest.TestCase):
                                "AWS_SECURITY_GROUP_ID", "US_EAST_2_SG_ID",
                                "AWS_GPU_FALLBACK_SUBNET_IDS", "vars.AWS_REGION"):
                     self.assertNotIn(legacy, workflow)
-                start_job = re.search(r"\n  ([a-z0-9-]+):\n(?:(?!\n  [a-z]).)*?"
-                                      r"uses: \./\.github/actions/start-ec2-runner", workflow, re.S).group(1)
-                start = job_body(workflow, start_job)
-                self.assertIn("launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}", start)
-                self.assertIn("ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}", start)
-                stops = workflow.count("uses: ./.github/actions/stop-ec2-runner")
-                self.assertEqual(stops, 1)
-                self.assertIn(f"aws-region: ${{{{ needs.{start_job}.outputs.ec2-instance-region }}}}", workflow)
-                stop_job = re.search(r"\n  ([a-z0-9-]+):\n(?:(?!\n  [a-z]).)*?"
-                                     r"uses: \./\.github/actions/stop-ec2-runner", workflow, re.S).group(1)
-                condition = " ".join(job_body(workflow, stop_job).split("    steps:", 1)[0].split())
-                self.assertIn(f"needs.{start_job}.outputs.ec2-instance-id != ''", condition)
+                jobs = {job: job_body(workflow, job)
+                        for job in re.findall(r"\n  ([a-z0-9-]+):\n", workflow)}
+                starts = {job: body for job, body in jobs.items()
+                          if "uses: ./.github/actions/start-ec2-runner" in body}
+                stops = [body for body in jobs.values()
+                         if "uses: ./.github/actions/stop-ec2-runner" in body]
+                self.assertEqual(len(starts), 2 if name == "vllm-integration.yaml" else 1)
+                self.assertEqual(len(stops), len(starts))
+                for start_job, start in starts.items():
+                    self.assertIn("launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}", start)
+                    # gpu-start-runner in vllm-integration.yaml chains a
+                    # fallback step onto its outputs; other start jobs keep
+                    # the single-step expressions.
+                    if name == "vllm-integration.yaml" and start_job == "gpu-start-runner":
+                        region_output = (
+                            "ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region"
+                            " || steps.start-fallback.outputs.ec2-instance-region }}"
+                        )
+                    else:
+                        region_output = (
+                            "ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}"
+                        )
+                    self.assertIn(region_output, start)
+                    region = f"aws-region: ${{{{ needs.{start_job}.outputs.ec2-instance-region }}}}"
+                    matching_stops = [stop for stop in stops if region in stop]
+                    self.assertEqual(len(matching_stops), 1)
+                    condition = " ".join(matching_stops[0].split("    steps:", 1)[0].split())
+                    self.assertIn(f"needs.{start_job}.outputs.ec2-instance-id != ''", condition)
 
 
 if __name__ == "__main__":

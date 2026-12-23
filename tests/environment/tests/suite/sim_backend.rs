@@ -7,7 +7,15 @@
 //! through generic `ext_proc` + `endpoint_selector` to an
 //! `llm-d-inference-sim` container backend.
 
-use praxis_test_utils::{free_port, json_post, parse_body, start_mock_routing_processor, start_simulator};
+use praxis_test_utils::{
+    free_port, json_post, parse_body, start_header_echo_backend, start_mock_routing_processor,
+    start_mock_routing_processor_with_overwrite_reply_header, start_simulator,
+};
+
+const PREFILLER_HEADER: &str = "x-llm-d-prefiller-host-port";
+const EPP_PREFILLER: &str = "10.42.0.15:8000";
+const ENCODER_HEADER: &str = "x-llm-d-encoder-hosts-ports";
+const EPP_ENCODER: &str = "10.42.0.25:8000";
 
 // -----------------------------------------------------------------------------
 // Proxy Helper
@@ -105,6 +113,84 @@ fn simulator_spoofed_destination_header_ignored() {
     assert_eq!(
         status, 200,
         "spoofed destination header should be ignored; request should route to simulator"
+    );
+}
+
+#[test]
+fn epp_prefiller_header_reaches_selected_decode_backend() {
+    let decode = start_header_echo_backend();
+    let processor = start_mock_routing_processor_with_overwrite_reply_header(
+        &format!("127.0.0.1:{}", decode.port()),
+        (PREFILLER_HEADER, EPP_PREFILLER),
+    );
+    let proxy_port = free_port();
+    let _proxy = start_sim_proxy(proxy_port, processor.port());
+
+    let body = r#"{"model":"Qwen/Qwen3-0.6B","prompt":"P/D contract","max_tokens":1}"#;
+    let request = format!(
+        "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: application/json\r\n\
+         {PREFILLER_HEADER}: 192.0.2.1:9999\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len(),
+    );
+    let raw = praxis_test_utils::http_send(&format!("127.0.0.1:{proxy_port}"), &request);
+
+    assert_eq!(
+        praxis_test_utils::parse_status(&raw),
+        200,
+        "the EPP-selected decode backend should respond"
+    );
+    let echoed = parse_body(&raw);
+    let values: Vec<_> = echoed
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case(PREFILLER_HEADER))
+        .map(|(_, value)| value.trim())
+        .collect();
+    assert_eq!(
+        values,
+        [EPP_PREFILLER],
+        "the selected decode backend must receive exactly the authoritative EPP prefiller address"
+    );
+}
+
+#[test]
+fn epp_encoder_header_reaches_selected_decode_backend() {
+    let decode = start_header_echo_backend();
+    let processor = start_mock_routing_processor_with_overwrite_reply_header(
+        &format!("127.0.0.1:{}", decode.port()),
+        (ENCODER_HEADER, EPP_ENCODER),
+    );
+    let proxy_port = free_port();
+    let _proxy = start_sim_proxy(proxy_port, processor.port());
+
+    let body = r#"{"model":"Qwen/Qwen3-0.6B","prompt":"Encode contract","max_tokens":1}"#;
+    let request = format!(
+        "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: application/json\r\n\
+         {ENCODER_HEADER}: 192.0.2.1:9999\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len(),
+    );
+    let raw = praxis_test_utils::http_send(&format!("127.0.0.1:{proxy_port}"), &request);
+
+    assert_eq!(
+        praxis_test_utils::parse_status(&raw),
+        200,
+        "the EPP-selected decode backend should respond"
+    );
+    let echoed = parse_body(&raw);
+    let values: Vec<_> = echoed
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case(ENCODER_HEADER))
+        .map(|(_, value)| value.trim())
+        .collect();
+    assert_eq!(
+        values,
+        [EPP_ENCODER],
+        "the selected decode backend must receive exactly the authoritative EPP encoder address"
     );
 }
 

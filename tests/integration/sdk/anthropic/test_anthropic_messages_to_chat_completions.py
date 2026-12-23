@@ -101,6 +101,15 @@ def stub_usage_chunk(usage):
     }
 
 
+# Bedrock-style usage: `prompt_tokens` includes both cache reads and writes.
+CACHE_WRITE_USAGE = {
+    "prompt_tokens": 100,
+    "completion_tokens": 2,
+    "total_tokens": 102,
+    "prompt_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 30},
+}
+
+
 class RecordingBackend(BaseHTTPRequestHandler):
     """Chat Completions stub that keeps the last request body it received."""
 
@@ -116,9 +125,14 @@ class RecordingBackend(BaseHTTPRequestHandler):
     reasoning_reply_once = False
     reasoning_stream_once = False
     fragmented_stream_once = False
+    fragmented_finish_gate = threading.Event()
+    bom_stream_once: tuple[bytes, int, str] | None = None
+    bom_finish_gate = threading.Event()
     usage_first_chunk_stream_once = False
     late_usage_stream_once = False
     cleared_cache_stream_once = False
+    cache_write_stream_once = False
+    cache_write_reply_once = False
     plain_stream_once = False
     error_response_once = False
     named_tool_finish_gate = threading.Event()
@@ -148,21 +162,27 @@ class RecordingBackend(BaseHTTPRequestHandler):
         if body.get("stream") and RecordingBackend.fragmented_stream_once:
             RecordingBackend.fragmented_stream_once = False
             text = "é🌍" * 2048
-            event = {"id": "chatcmpl-stub", "model": MODEL,
-                     "choices": [{"index": 0, "delta": {"content": text},
-                                  "finish_reason": "stop"}]}
-            payload = ("data: " + json.dumps(event, ensure_ascii=False)
-                       + "\r\n\r\ndata: [DONE]\r\n\r\n").encode()
+            event = stub_stream_chunk({"role": "assistant", "content": text}, None)
+            payload = f"data: {json.dumps(event, ensure_ascii=False)}\r\n\r\n".encode()
+            stop = stub_stream_chunk({}, "stop")
+            terminal = f"data: {json.dumps(stop)}\r\n\r\ndata: [DONE]\r\n\r\n".encode()
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
-            self.send_header("content-length", str(len(payload)))
+            self.send_header("content-length", str(len(payload) + len(terminal)))
             self.end_headers()
             for offset in range(0, len(payload), 127):
                 self.wfile.write(payload[offset:offset + 127])
                 self.wfile.flush()
+            if RecordingBackend.fragmented_finish_gate.wait(timeout=10):
+                self.wfile.write(terminal)
+                self.wfile.flush()
             return
         if body.get("stream"):
-            if RecordingBackend.mid_stream_error_once is not None:
+            if RecordingBackend.bom_stream_once is not None:
+                options = RecordingBackend.bom_stream_once
+                RecordingBackend.bom_stream_once = None
+                self._send_bom_stream(*options)
+            elif RecordingBackend.mid_stream_error_once is not None:
                 error = RecordingBackend.mid_stream_error_once
                 RecordingBackend.mid_stream_error_once = None
                 self._send_mid_stream_error(error)
@@ -189,6 +209,9 @@ class RecordingBackend(BaseHTTPRequestHandler):
             elif RecordingBackend.cleared_cache_stream_once:
                 RecordingBackend.cleared_cache_stream_once = False
                 self._send_cleared_cache_stream()
+            elif RecordingBackend.cache_write_stream_once:
+                RecordingBackend.cache_write_stream_once = False
+                self._send_cache_write_stream()
             elif RecordingBackend.plain_stream_once:
                 RecordingBackend.plain_stream_once = False
                 self._send_plain_stream()
@@ -228,6 +251,10 @@ class RecordingBackend(BaseHTTPRequestHandler):
         if RecordingBackend.reasoning_reply_once:
             RecordingBackend.reasoning_reply_once = False
             choice["message"]["reasoning_content"] = "thinking it through"
+        usage = {"prompt_tokens": 12, "completion_tokens": 1, "total_tokens": 13}
+        if RecordingBackend.cache_write_reply_once:
+            RecordingBackend.cache_write_reply_once = False
+            usage = CACHE_WRITE_USAGE
         if body.get("stop"):
             # vLLM reports the matched stop string in a choice-level
             # `stop_reason`; pretend the first sequence was generated.
@@ -239,7 +266,7 @@ class RecordingBackend(BaseHTTPRequestHandler):
                 "created": 1_700_000_000,
                 "model": MODEL,
                 "choices": [choice],
-                "usage": {"prompt_tokens": 12, "completion_tokens": 1, "total_tokens": 13},
+                "usage": usage,
             }
         ).encode()
         self.send_response(200)
@@ -247,6 +274,30 @@ class RecordingBackend(BaseHTTPRequestHandler):
         self.send_header("content-length", str(len(reply)))
         self.end_headers()
         self.wfile.write(reply)
+
+    def _send_bom_stream(self, prefix: bytes, split: int, ending: str):
+        """Gate completion until the SDK receives the first BOM-prefixed event."""
+        delimiter = ending * 2
+        first_chunk = stub_stream_chunk({"role": "assistant", "content": "First"}, None)
+        ignored_chunk = stub_stream_chunk({"content": "discarded"}, None)
+        last_chunk = stub_stream_chunk({"content": "\ufeff Second"}, "stop")
+        first = f"data: {json.dumps(first_chunk)}{delimiter}".encode()
+        later_field = f"\ufeffdata: {json.dumps(ignored_chunk)}{delimiter}"
+        later_text = f"data: {json.dumps(last_chunk)}{delimiter}"
+        terminal = (later_field + later_text + f"data: [DONE]{delimiter}").encode()
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("content-length", str(len(prefix) + len(first) + len(terminal)))
+        self.end_headers()
+        if split:
+            self.wfile.write(prefix[:split])
+            self.wfile.flush()
+            time.sleep(0.01)
+        self.wfile.write(prefix[split:] + first)
+        self.wfile.flush()
+        if RecordingBackend.bom_finish_gate.wait(timeout=10):
+            self.wfile.write(terminal)
+            self.wfile.flush()
 
     def _send_reasoning_stream(self):
         outcomes = [
@@ -581,6 +632,14 @@ class RecordingBackend(BaseHTTPRequestHandler):
             ),
             stub_stream_chunk({"role": "assistant", "content": "Hi"}, "stop"),
             stub_usage_chunk({"prompt_tokens": 20, "completion_tokens": 2, "total_tokens": 22}),
+        ])
+
+    def _send_cache_write_stream(self):
+        """Send a stream whose usage carries cache read and write details."""
+        self._send_sse([
+            stub_stream_chunk({"role": "assistant"}, None, CACHE_WRITE_USAGE),
+            stub_stream_chunk({"role": "assistant", "content": "Hi"}, "stop"),
+            stub_usage_chunk(CACHE_WRITE_USAGE),
         ])
 
     def _send_plain_stream(self):
@@ -1564,6 +1623,44 @@ class TestResponseUsage:
         assert response.usage.output_tokens_details is None
 
 
+    def test_cache_writes_map_to_cache_creation_input_tokens(self, anthropic_client):
+        RecordingBackend.cache_write_reply_once = True
+        try:
+            response = anthropic_client.messages.create(
+                model=MODEL,
+                max_tokens=64,
+                messages=[{"role": "user", "content": "What is 2+2?"}],
+            )
+        finally:
+            RecordingBackend.cache_write_reply_once = False
+
+        assert response.usage.cache_creation_input_tokens == 30
+        assert response.usage.cache_read_input_tokens == 60
+        assert response.usage.input_tokens == 10, "input_tokens excludes cache reads and writes"
+
+    def test_streaming_cache_writes_map_to_cache_creation_input_tokens(self, anthropic_client):
+        RecordingBackend.cache_write_stream_once = True
+        try:
+            with anthropic_client.messages.stream(
+                model=MODEL, max_tokens=64,
+                messages=[{"role": "user", "content": "hello"}],
+            ) as stream:
+                start_usage = None
+                for event in stream:
+                    if event.type == "message_start":
+                        start_usage = event.message.usage
+                final_usage = stream.get_final_message().usage
+        finally:
+            RecordingBackend.cache_write_stream_once = False
+
+        assert start_usage is not None, "stream must open with message_start"
+        assert start_usage.cache_creation_input_tokens == 30
+        assert start_usage.input_tokens == 10
+        assert final_usage.cache_creation_input_tokens == 30
+        assert final_usage.cache_read_input_tokens == 60
+        assert final_usage.input_tokens == 10
+
+
 class TestResponseValidation:
     @pytest.mark.parametrize("stream", [False, True])
     def test_unrecognized_upstream_error_type_is_normalized(self, anthropic_client, stream):
@@ -1625,18 +1722,63 @@ class TestResponseValidation:
 
 
 class TestStreamingResponseValidation:
+    @pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
+    @pytest.mark.parametrize(
+        "prefix,split", [(b"", 0), *[(b"\xef\xbb\xbf", split) for split in range(4)]]
+    )
+    def test_leading_bom_preserves_text_before_completion(self, anthropic_client, prefix, split, ending):
+        RecordingBackend.bodies.clear()
+        RecordingBackend.bom_finish_gate.clear()
+        RecordingBackend.bom_stream_once = (prefix, split, ending)
+        try:
+            with anthropic_client.messages.stream(
+                model=MODEL, max_tokens=64,
+                messages=[{"role": "user", "content": "hello"}],
+            ) as stream:
+                events = []
+                for event in stream:
+                    events.append(event)
+                    if event.type == "content_block_delta" and event.delta.type == "text_delta":
+                        assert event.delta.text == "First", (
+                            "the opening text must arrive before upstream completion"
+                        )
+                        RecordingBackend.bom_finish_gate.set()
+                        break
+                events.extend(stream)
+                text = "".join(
+                    event.delta.text for event in events
+                    if event.type == "content_block_delta" and event.delta.type == "text_delta"
+                )
+                message = stream.get_final_message()
+            assert text == "First\ufeff Second", "only the opening BOM may be removed"
+            assert events[0].type == "message_start"
+            assert events[-1].type == "message_stop"
+            assert message.stop_reason == "end_turn"
+            [upstream] = RecordingBackend.bodies
+            assert upstream["stream"] is True
+        finally:
+            RecordingBackend.bom_finish_gate.set()
+            RecordingBackend.bom_stream_once = None
+
     def test_fragmented_utf8_crlf_stream(self, anthropic_client):
+        """The SDK must receive the translated text before the upstream finishes."""
+        RecordingBackend.fragmented_finish_gate.clear()
         RecordingBackend.fragmented_stream_once = True
         try:
             with anthropic_client.messages.stream(
                 model=MODEL, max_tokens=8192,
                 messages=[{"role": "user", "content": "hello"}],
             ) as stream:
-                text = "".join(stream.text_stream)
+                chunks = iter(stream.text_stream)
+                first = next(chunks)
+                assert first
+                RecordingBackend.fragmented_finish_gate.set()
+                text = first + "".join(chunks)
                 message = stream.get_final_message()
             assert text == "é🌍" * 2048
             assert message.stop_reason == "end_turn"
         finally:
+            RecordingBackend.fragmented_finish_gate.set()
             RecordingBackend.fragmented_stream_once = False
 
     def test_message_start_reports_usage_from_first_chunk(self, anthropic_client):

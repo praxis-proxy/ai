@@ -1758,6 +1758,110 @@ mod tests {
     }
 
     #[test]
+    fn logprob_byte_validation_borrows_existing_payloads() -> Result<(), super::chat_completions::TranslationError> {
+        let logprobs = [json!({"bytes": [240, 159], "top_logprobs": [
+            {"bytes": []}, {"bytes": [128, 128]}
+        ]})];
+        let mut result = Ok(());
+        let allocations = allocation_counter::measure(|| {
+            result = super::chat_completions::validate_logprob_bytes(&logprobs);
+        });
+        result?;
+        assert_eq!(allocations.bytes_total, 0, "byte validation must borrow token payloads");
+        for logprob in [json!({}), json!({"bytes": [], "top_logprobs": [{}]})] {
+            assert!(matches!(
+                super::chat_completions::validate_logprob_bytes(std::slice::from_ref(&logprob)),
+                Err(super::chat_completions::TranslationError::UnsupportedLogprobBytes)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_output_does_not_validate_unused_text_logprobs() -> Result<(), super::chat_completions::TranslationError>
+    {
+        let request = json!({"model": "m", "input": "hi"});
+        let context =
+            super::chat_completions::ResponseContext::from_responses_request(&request, "resp_bytes".to_owned(), 0);
+        let response = json!({"model": "m", "choices": [{"index": 0, "finish_reason": "stop",
+            "message": {"role": "assistant", "content": null, "refusal": "No"},
+            "logprobs": {"content": [{"bytes": null}]}
+        }]});
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context)?;
+        assert_eq!(
+            mapped["output"][0]["content"],
+            json!([{"type": "refusal", "refusal": "No"}])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chat_response_rejects_unrepresentable_logprob_bytes() {
+        let request = json!({"model": "m", "input": "hi", "top_logprobs": 2});
+        let context =
+            super::chat_completions::ResponseContext::from_responses_request(&request, "resp_bytes".to_owned(), 0);
+        for (case, token_bytes, alternative_bytes) in [
+            ("main token", Value::Null, json!([72, 105])),
+            ("later alternative", json!([72, 105]), Value::Null),
+            ("both", Value::Null, Value::Null),
+            ("non-array main token", json!(false), json!([72, 105])),
+            ("non-array alternative", json!([72, 105]), json!("Hi")),
+            ("string main byte", json!([72, "x"]), json!([72, 105])),
+            ("fractional main byte", json!([72, 1.5]), json!([72, 105])),
+            ("boolean main byte", json!([true]), json!([72, 105])),
+            ("string alternative byte", json!([72, 105]), json!([72, "x"])),
+            ("fractional alternative byte", json!([72, 105]), json!([72, 1.5])),
+        ] {
+            let response = json!({
+                "id": "chatcmpl-bytes", "model": "m", "choices": [{
+                    "index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "HiHi"},
+                    "logprobs": {"content": [
+                        {"token": "Hi", "logprob": -0.1, "bytes": [72, 105], "top_logprobs": []}, {
+                        "token": "Hi", "logprob": -0.1, "bytes": token_bytes,
+                        "top_logprobs": [
+                            {"token": "Hi", "logprob": -0.1, "bytes": [72, 105]},
+                            {"token": "Hi", "logprob": -0.2, "bytes": alternative_bytes}
+                        ]
+                    }]}
+                }]
+            });
+            let result = super::chat_completions::chat_response_to_response_resource(&response, &context);
+            assert!(
+                matches!(
+                    result,
+                    Err(super::chat_completions::TranslationError::UnsupportedLogprobBytes)
+                ),
+                "{case}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_response_preserves_partial_utf8_and_empty_logprob_bytes()
+    -> Result<(), super::chat_completions::TranslationError> {
+        let request = json!({"model": "m", "input": "hi"});
+        let context =
+            super::chat_completions::ResponseContext::from_responses_request(&request, "resp_bytes".to_owned(), 0);
+        let response = json!({
+            "id": "chatcmpl-bytes", "model": "m", "choices": [{
+                "index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "\u{fffd}"},
+                "logprobs": {"content": [{
+                    "token": "\u{fffd}", "logprob": -0.1, "bytes": [240, 159],
+                    "top_logprobs": [{"token": "", "logprob": -0.2, "bytes": []}]
+                }]}
+            }]
+        });
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context)?;
+        assert_eq!(
+            mapped["output"][0]["content"][0]["logprobs"], response["choices"][0]["logprobs"]["content"],
+            "integer arrays must survive without re-encoding the displayed token"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn chat_response_logprobs_map_to_output_text_logprobs() {
         let response = json!({
             "id": "chatcmpl-logprobs",
@@ -2883,6 +2987,60 @@ mod tests {
     // -------------------------------------------------------------------------
     // Request translation: tool definitions
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn function_tools_omit_only_null_description_and_parameters() {
+        for (fields, expected) in [
+            (json!({}), json!({"name": "lookup"})),
+            (json!({"description": null}), json!({"name": "lookup"})),
+            (json!({"parameters": null}), json!({"name": "lookup"})),
+            (
+                json!({"description": null, "parameters": {}}),
+                json!({"name": "lookup", "parameters": {}}),
+            ),
+            (
+                json!({"description": "Look up a value", "parameters": null}),
+                json!({"name": "lookup", "description": "Look up a value"}),
+            ),
+            (
+                json!({"description": null, "parameters": null, "strict": null}),
+                json!({"name": "lookup", "strict": null}),
+            ),
+            (
+                json!({"description": "", "parameters": {}, "strict": false}),
+                json!({"name": "lookup", "description": "", "parameters": {}, "strict": false}),
+            ),
+            (
+                json!({"description": "Look up a value", "parameters": {
+                    "type": "object", "properties": {"value": {"type": ["string", "null"], "default": null}}
+                }, "strict": true}),
+                json!({"name": "lookup", "description": "Look up a value", "parameters": {
+                    "type": "object", "properties": {"value": {"type": ["string", "null"], "default": null}}
+                }, "strict": true}),
+            ),
+            (
+                json!({"description": false, "parameters": []}),
+                json!({"name": "lookup", "description": false, "parameters": []}),
+            ),
+        ] {
+            let mut tool = fields;
+            tool["type"] = json!("function");
+            tool["name"] = json!("lookup");
+            let request = json!({"model": "m", "input": "hello", "tools": [tool]});
+            let expected = json!([{"type": "function", "function": expected}]);
+            assert_eq!(map(&request)["tools"], expected, "direct translation: {request}");
+            assert_eq!(
+                map_state(
+                    &request,
+                    &[json!({"role": "user", "content": "hello"})],
+                    request["tools"].as_array().unwrap(),
+                    &json!("auto")
+                )["tools"],
+                expected,
+                "canonical state translation: {request}"
+            );
+        }
+    }
 
     #[test]
     fn pre_wrapped_function_tool_passes_through() {
@@ -4547,6 +4705,78 @@ mod tests {
         assert_eq!(mapped["usage"]["input_tokens_details"]["cached_tokens"], 0);
         assert_eq!(mapped["usage"]["input_tokens_details"]["cache_write_tokens"], 0);
         assert_eq!(mapped["usage"]["output_tokens_details"]["reasoning_tokens"], 0);
+    }
+
+    #[test]
+    fn translated_usage_follows_six_case_contract() {
+        let request = json!({"model": "m", "input": "hello"});
+        let context = make_response_context(&request);
+        let cases = [
+            ("absent usage", None, 0, 0, 0),
+            ("input only", Some(json!({"prompt_tokens": 10})), 10, 0, 10),
+            ("output only", Some(json!({"completion_tokens": 8})), 0, 8, 8),
+            (
+                "components without total",
+                Some(json!({"prompt_tokens": 10, "completion_tokens": 8})),
+                10,
+                8,
+                18,
+            ),
+            (
+                "explicit conflicting total",
+                Some(json!({"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 99})),
+                10,
+                8,
+                99,
+            ),
+            (
+                "cache and reasoning breakdowns",
+                Some(json!({
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "prompt_tokens_details": {"cached_tokens": 70, "cache_write_tokens": 10},
+                    "completion_tokens_details": {"reasoning_tokens": 6}
+                })),
+                100,
+                20,
+                120,
+            ),
+        ];
+
+        for (label, usage, input, output, total) in cases {
+            let mut response = json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [{"finish_reason": "stop", "index": 0, "message": {"role": "assistant", "content": "ok"}}]
+            });
+            if let Some(usage) = usage {
+                response["usage"] = usage;
+            }
+            let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+            assert_eq!(mapped["usage"]["input_tokens"], input, "{label}");
+            assert_eq!(mapped["usage"]["output_tokens"], output, "{label}");
+            assert_eq!(mapped["usage"]["total_tokens"], total, "{label}");
+        }
+    }
+
+    #[test]
+    fn translated_usage_total_saturates_on_overflow() {
+        let request = json!({"model": "m", "input": "hello"});
+        let context = make_response_context(&request);
+        let response = json!({
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "m",
+            "choices": [{"finish_reason": "stop", "index": 0, "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": u64::MAX, "completion_tokens": 1}
+        });
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+
+        assert_eq!(mapped["usage"]["total_tokens"], u64::MAX);
     }
 
     #[test]

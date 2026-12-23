@@ -1,4 +1,5 @@
-"""Release support report assembly, honest missing-evidence handling, and diffing."""
+"""Release support report assembly, honest missing-evidence handling, diffing,
+and the blocker-state publication gate."""
 
 import contextlib
 import importlib.util
@@ -8,6 +9,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / ".github/scripts/support_report.py"
@@ -196,6 +198,14 @@ class SupportReportTest(unittest.TestCase):
         for item in support.CLAUDE.capabilities:
             self.assertIn(item.label, rows)
 
+    def test_codex_capabilities_match_the_harness_compatibility_rows(self):
+        page = (SCRIPT.parents[2] / "docs/conformance/coding-harness-compatibility.md").read_text()
+        section = page.split("\n## Codex CLI\n", 1)[1].split("\n## ", 1)[0]
+        rows = {line.split(" | ")[0].removeprefix("| ") for line in section.splitlines()
+                if line.startswith("| ") and not line.startswith("| ---")}
+        for item in support.CODEX.capabilities:
+            self.assertIn(item.label, rows)
+
     def test_claude_evidence_renders_per_route_with_provenance(self):
         setup = {
             "client_version": "2.1.332", "client_model": "qwen3-8b", "served_model": "qwen3-8b",
@@ -240,6 +250,7 @@ class SupportReportTest(unittest.TestCase):
             "client_version": "0.170.0", "client_model": "qwen3-8b",
             "served_model": "qwen3-8b", "checkpoint": "Qwen/Qwen3-8B", "transport": "HTTP/SSE",
             "sandbox": "danger-full-access", "web_search": "disabled", "example": "client-tool-compat.yaml",
+            "gateway_filters": ["basic_auth", "iterative_request_router"],
             "outcomes": [["client compaction observed", "passed"], ["post-compaction task completion", "unverified"]],
         }
         live = qualification()
@@ -251,16 +262,21 @@ class SupportReportTest(unittest.TestCase):
             ("failure", evidence, "Unverified"),
             ("success", {**evidence, "outcomes": [["invalid"]]}, "Unverified"),
             ("success", {key: value for key, value in evidence.items() if key != "web_search"}, "Unverified"),
+            ("success", {key: value for key, value in evidence.items() if key != "gateway_filters"}, "Unverified"),
+            ("success", {**evidence, "gateway_filters": []}, "Unverified"),
         ]
         for status, capabilities, expected in variants:
             with self.subTest(status=status, capabilities=capabilities), tempfile.TemporaryDirectory() as directory:
                 case.update(status=status, capabilities=capabilities)
                 write_fixtures(directory, qualification_value=live)
                 _, markdown = generate(arguments(directory, qualification=str(Path(directory) / "qualification.json")))
-                self.assertIn(f"| Compact a session | {expected} | Outside test scope |", markdown)
+                self.assertIn(f"| Trigger client self-compaction | {expected} | Outside test scope |", markdown)
                 self.assertEqual("Tested setups" in markdown, expected == "**Verified**")
-                self.assertIn("| Finish a task after compaction | Unverified | Outside test scope |", markdown)
-                self.assertIn("| Apply a file patch | Unverified | Unverified |", markdown)
+                if expected == "**Verified**":
+                    self.assertIn("filters `basic_auth` → `iterative_request_router`", markdown)
+                self.assertIn("| Finish and verify the task after compaction | Unverified | Outside test scope |", markdown)
+                self.assertIn("| Apply a patch, send the tool result and run a shell verifier | Unverified | Unverified |",
+                              markdown)
 
     def test_codex_web_search_requires_evidence_on_each_route(self):
         live = qualification()
@@ -268,6 +284,7 @@ class SupportReportTest(unittest.TestCase):
             "client_version": "0.170.0", "client_model": "gpt-5.5", "served_model": "qwen3-8b",
             "checkpoint": "Qwen/Qwen3-8B", "transport": "HTTP", "sandbox": "read-only",
             "web_search": "live", "example": "client-tool-compat.yaml",
+            "gateway_filters": ["basic_auth", "iterative_request_router"],
             "outcomes": [["cited live search source", "passed"]],
         }
         cases = live["suites"]["codex_acceptance"]["cases"]
@@ -278,7 +295,11 @@ class SupportReportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             write_fixtures(directory, qualification_value=live)
             _, markdown = generate(arguments(directory, qualification=str(Path(directory) / "qualification.json")))
-            self.assertIn("| Cite a live web search | **Verified** | Unverified |", markdown)
+            self.assertIn("| Hosted web search from Codex | **Verified** | Unverified |", markdown)
+            self.assertIn("- **Native Responses · Hosted web search from Codex** · Codex 0.170.0, gpt-5.5 → qwen3-8b "
+                          "(Qwen/Qwen3-8B), HTTP, sandbox `read-only`, web search live, "
+                          "example `client-tool-compat.yaml`, filters `basic_auth` → `iterative_request_router`",
+                          markdown)
 
     def test_provenance_mismatch_refuses_live_claims(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -527,6 +548,139 @@ class SupportReportTest(unittest.TestCase):
             for item in harness.capabilities:
                 self.assertEqual(len(item.scenarios), len(harness.routes),
                                  f"{harness.heading}: {item.label}")
+
+
+class CheckBlockersTest(unittest.TestCase):
+    COMMITTED_AT = "2026-12-15T09:19:05Z"
+    OPEN_ISSUE = "https://github.com/praxis-proxy/ai/issues/1"
+    CORE_ISSUE = "https://github.com/praxis-proxy/praxis/issues/2"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+
+    def arguments(self, report, **overrides):
+        path = self.directory / "support-report.json"
+        path.write_text(json.dumps(report), encoding="utf-8")
+        values = {"report": str(path), "repo": "praxis-proxy/ai",
+                  "sha": SHA, "allow_stale": False}
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def report(self, *blockers):
+        return {
+            "release": {"tag": TAG, "commit": SHA},
+            "known_gaps": [{"source": "translation" if url else "qualification",
+                            "id": "gap-%d" % index, "note": "note", "blocker": url}
+                           for index, url in enumerate(blockers)],
+        }
+
+    def fake_api(self, responses):
+        calls = []
+
+        def api(endpoint):
+            calls.append(endpoint)
+            if endpoint not in responses:
+                raise AssertionError("unexpected GitHub API call: " + endpoint)
+            value = responses[endpoint]
+            if isinstance(value, BaseException):
+                raise value
+            return value
+
+        return api, calls
+
+    def commit_response(self):
+        return {"commit": {"committer": {"date": self.COMMITTED_AT}}}
+
+    @staticmethod
+    def issue(state, closed_at=None):
+        return {"state": state, "closed_at": closed_at}
+
+    def check(self, args, responses):
+        fake, calls = self.fake_api(responses)
+        with mock.patch.object(support, "api", fake), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            support.check_blockers(args)
+        return out.getvalue(), calls
+
+    def test_open_blockers_pass(self):
+        output, calls = self.check(self.arguments(self.report(
+            self.OPEN_ISSUE, self.CORE_ISSUE)), {
+            "repos/praxis-proxy/ai/commits/%s" % SHA: self.commit_response(),
+            "repos/praxis-proxy/ai/issues/1": self.issue("open"),
+            "repos/praxis-proxy/praxis/issues/2": self.issue("open"),
+        })
+        self.assertIn("2 checked", output)
+        self.assertEqual(len(calls), 3)
+
+    def test_blocker_closed_after_the_commit_is_reported_not_refused(self):
+        output, _ = self.check(self.arguments(self.report(self.OPEN_ISSUE)), {
+            "repos/praxis-proxy/ai/commits/%s" % SHA: self.commit_response(),
+            "repos/praxis-proxy/ai/issues/1": self.issue("closed", "2026-12-16T09:25:05Z"),
+        })
+        self.assertIn("closed after the release commit", output)
+        self.assertIn(self.OPEN_ISSUE, output)
+
+    def test_blocker_closed_before_the_commit_is_refused(self):
+        responses = {
+            "repos/praxis-proxy/ai/commits/%s" % SHA: self.commit_response(),
+            "repos/praxis-proxy/ai/issues/1": self.issue("closed", "2026-10-01T12:26:17Z"),
+        }
+        fake, _ = self.fake_api(responses)
+        with mock.patch.object(support, "api", fake):
+            with self.assertRaises(SystemExit) as raised:
+                support.check_blockers(self.arguments(self.report(self.OPEN_ISSUE)))
+        self.assertIn(self.OPEN_ISSUE, str(raised.exception))
+        self.assertIn("re-tag", str(raised.exception))
+
+    def test_allow_stale_downgrades_the_failure_for_recovery(self):
+        output, _ = self.check(
+            self.arguments(self.report(self.OPEN_ISSUE), allow_stale=True), {
+                "repos/praxis-proxy/ai/commits/%s" % SHA: self.commit_response(),
+                "repos/praxis-proxy/ai/issues/1": self.issue("closed", "2026-10-01T12:26:17Z"),
+            })
+        self.assertIn("--allow-stale", output)
+        self.assertIn(self.OPEN_ISSUE, output)
+
+    def test_untracked_limitations_are_skipped(self):
+        output, calls = self.check(self.arguments(self.report(None, "not an issue url")), {
+            "repos/praxis-proxy/ai/commits/%s" % SHA: self.commit_response(),
+        })
+        self.assertIn("0 checked", output)
+        self.assertEqual(calls, ["repos/praxis-proxy/ai/commits/%s" % SHA])
+
+    def test_duplicate_blockers_are_looked_up_once(self):
+        _, calls = self.check(self.arguments(self.report(
+            self.OPEN_ISSUE, self.OPEN_ISSUE)), {
+            "repos/praxis-proxy/ai/commits/%s" % SHA: self.commit_response(),
+            "repos/praxis-proxy/ai/issues/1": self.issue("open"),
+        })
+        self.assertEqual(calls, ["repos/praxis-proxy/ai/commits/%s" % SHA,
+                                 "repos/praxis-proxy/ai/issues/1"])
+
+    def test_a_report_for_another_commit_is_refused(self):
+        responses = {"repos/praxis-proxy/ai/commits/%s" % SHA: self.commit_response()}
+        fake, _ = self.fake_api(responses)
+        with mock.patch.object(support, "api", fake):
+            with self.assertRaises(SystemExit) as raised:
+                support.check_blockers(self.arguments(self.report(self.OPEN_ISSUE),
+                                                      sha="b" * 40))
+        self.assertIn("not %s" % ("b" * 40), str(raised.exception))
+
+    def test_failed_lookups_refuse_rather_than_pass(self):
+        for endpoint in ("repos/praxis-proxy/ai/commits/%s" % SHA,
+                         "repos/praxis-proxy/ai/issues/1"):
+            with self.subTest(endpoint=endpoint):
+                responses = {
+                    "repos/praxis-proxy/ai/commits/%s" % SHA: self.commit_response(),
+                    "repos/praxis-proxy/ai/issues/1": self.issue("open"),
+                }
+                responses[endpoint] = SystemExit("GitHub API lookup failed")
+                fake, _ = self.fake_api(responses)
+                with mock.patch.object(support, "api", fake):
+                    with self.assertRaises(SystemExit):
+                        support.check_blockers(self.arguments(self.report(self.OPEN_ISSUE)))
 
 
 if __name__ == "__main__":

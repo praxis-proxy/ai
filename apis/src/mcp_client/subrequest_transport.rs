@@ -44,7 +44,7 @@ use rmcp::{
     transport::{
         common::http_header::{HEADER_LAST_EVENT_ID, HEADER_SESSION_ID},
         streamable_http_client::{
-            AuthRequiredError, InsufficientScopeError, StreamableHttpClient, StreamableHttpError,
+            AuthRequiredError, HttpStatusError, InsufficientScopeError, StreamableHttpClient, StreamableHttpError,
             StreamableHttpPostResponse,
         },
     },
@@ -1134,12 +1134,13 @@ impl McpSubrequestClient {
         Ok(headers)
     }
 
-    /// Classify a GET stream response into an rmcp SSE stream or a hard rejection.
+    /// Classify a GET stream response into an rmcp SSE stream or a typed rejection.
     ///
     /// For the `200 text/event-stream` forward path, the body is moved into the
-    /// SSE adapter and ownership transfers to the returned stream. For every other
-    /// classification (405, 404, any non-SSE success), the body is cancelled
-    /// before the error is returned.
+    /// SSE adapter and ownership transfers to the returned stream. Transient HTTP
+    /// failures (429 / 5xx) become [`HttpStatusError`] so rmcp can reconnect.
+    /// Unsupported GET (405 / 404 / non-SSE success) stays terminal
+    /// `ServerDoesNotSupportSse`. Non-forward paths cancel the body first.
     #[expect(
         clippy::too_many_lines,
         reason = "response classification mirrors the rmcp reference client"
@@ -1174,6 +1175,20 @@ impl McpSubrequestClient {
             return Err(StreamableHttpError::InsufficientScope(InsufficientScopeError::new(
                 header, None,
             )));
+        }
+
+        // Match rmcp's reqwest client: 429 / 5xx stay retryable for SSE reconnect.
+        // Mapping them to ServerDoesNotSupportSse terminates resumption permanently.
+        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            if let Some(mut body) = body {
+                body.cancel().await;
+            }
+            let retry_after = response
+                .headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            return Err(HttpStatusError::new(status.as_u16(), retry_after).into());
         }
 
         let is_sse = status.is_success() && content_type.is_some_and(is_event_stream_content_type);
@@ -3706,5 +3721,38 @@ mod tests {
             cancelled.load(std::sync::atomic::Ordering::SeqCst),
             "the body is cancelled"
         );
+    }
+
+    /// RFC 6585 §4 (429), RFC 9110 §15.6.4 (503), RFC 9110 §10.2.3 (`Retry-After`).
+    async fn assert_get_stream_retryable(status: u16, retry_after: Option<&'static str>) {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let body: Box<dyn StreamingResponseBody> = Box::new(
+            crate::mcp_client::sse_adapter::FakeStreamingBody::from_chunks([], Arc::clone(&cancelled)),
+        );
+        let mut response = sub_response(status, None, b"");
+        if let Some(value) = retry_after {
+            response
+                .headers
+                .insert(http::header::RETRY_AFTER, HeaderValue::from_static(value));
+        }
+        let result = client()
+            .classify_get_stream_response(response, Some(body), test_signal().into())
+            .await;
+        let Err(StreamableHttpError::HttpStatus(error)) = result else {
+            panic!("expected retryable HttpStatus for GET {status}");
+        };
+        assert_eq!(error.status, status, "transient GET must keep HTTP {status}");
+        assert_eq!(error.retry_after.as_deref(), retry_after);
+        assert!(
+            cancelled.load(std::sync::atomic::Ordering::SeqCst),
+            "non-forward branch cancels the body for HTTP {status}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_stream_transient_statuses_are_retryable_http_status() {
+        for (status, retry_after) in [(429, None), (429, Some("12")), (503, None), (503, Some("5"))] {
+            assert_get_stream_retryable(status, retry_after).await;
+        }
     }
 }

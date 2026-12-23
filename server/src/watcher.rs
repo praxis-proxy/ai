@@ -132,7 +132,6 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: &WatcherParams) {
                 drain_and_debounce(rx).await;
                 handle_reload(
                     &params.config_path,
-                    params.initial_config.runtime.work_stealing,
                     &mut current_config,
                     &params.registry,
                     &params.pipelines,
@@ -152,8 +151,8 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: &WatcherParams) {
     }
 }
 
-/// Read and parse the config file, refusing one the serving runtime cannot run.
-fn read_candidate(config_path: &PathBuf, startup_work_stealing: bool) -> Option<Config> {
+/// Read and parse the candidate configuration.
+fn read_candidate(config_path: &PathBuf) -> Option<Config> {
     let content = match std::fs::read_to_string(config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -166,36 +165,23 @@ fn read_candidate(config_path: &PathBuf, startup_work_stealing: bool) -> Option<
         },
     };
 
-    let new_config = match Config::from_yaml(&content) {
-        Ok(c) => c,
+    match Config::from_yaml(&content) {
+        Ok(c) => Some(c),
         Err(e) => {
             error!(
                 path = %config_path.display(),
                 error = %e,
                 "config reload failed: invalid config"
             );
-            return None;
+            None
         },
-    };
-
-    // A reload cannot change the runtime, so the startup value describes the
-    // one that is serving, whatever the candidate asks for.
-    #[cfg(feature = "llmd-ext-proc")]
-    if let Err(e) = crate::pipelines::validate_endpoint_picker_startup_runtime(&new_config, startup_work_stealing) {
-        error!(error = %e, "config reload failed");
-        return None;
     }
-    #[cfg(not(feature = "llmd-ext-proc"))]
-    let _ = startup_work_stealing;
-
-    Some(new_config)
 }
 
 /// Read the config file, parse it, and attempt a reload.
 #[expect(clippy::too_many_arguments, reason = "orchestration function")]
 fn handle_reload(
     config_path: &PathBuf,
-    startup_work_stealing: bool,
     current_config: &mut Config,
     registry: &FilterRegistry,
     pipelines: &ListenerPipelines,
@@ -206,7 +192,7 @@ fn handle_reload(
     store_reload: &crate::StoreReloadHandle,
     health_slot: &crate::SharedHealthRegistry,
 ) {
-    let Some(new_config) = read_candidate(config_path, startup_work_stealing) else {
+    let Some(new_config) = read_candidate(config_path) else {
         return;
     };
 
@@ -370,7 +356,7 @@ mod tests {
 
     #[cfg(feature = "llmd-ext-proc")]
     #[tokio::test]
-    async fn reload_rejects_endpoint_picker_when_the_process_started_without_work_stealing() {
+    async fn reload_enables_endpoint_picker_without_work_stealing() {
         const STARTUP: &str = r#"
 runtime:
   work_stealing: false
@@ -384,11 +370,9 @@ filter_chains:
       - filter: static_response
         status: 200
 "#;
-        // The reload turns work stealing on in the same edit, which cannot
-        // change the runtime that is already serving.
         const ENABLES_ENDPOINT_PICKER: &str = r#"
 runtime:
-  work_stealing: true
+  work_stealing: false
 listeners:
   - name: web
     address: "127.0.0.1:8080"
@@ -428,7 +412,6 @@ filter_chains:
 
         handle_reload(
             &config_path,
-            startup.runtime.work_stealing,
             &mut current_config,
             &registry,
             &pipelines,
@@ -440,15 +423,12 @@ filter_chains:
             &crate::SharedHealthRegistry::default(),
         );
 
-        assert_eq!(
+        assert_ne!(
             Arc::as_ptr(&pipelines.get("web").unwrap().load()),
             old_ptr,
-            "the reload must not install a pipeline the serving runtime cannot run"
+            "reload should install the endpoint picker pipeline"
         );
-        assert!(
-            !current_config.runtime.work_stealing,
-            "a rejected reload must not become the current config"
-        );
+        assert_eq!(current_config.filter_chains[0].filters[0].filter_type, "ext_proc");
     }
 
     #[test]

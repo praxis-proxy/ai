@@ -21,5 +21,5 @@ Pi Acceptance: unavailable.
 
 [Workflow run](https://github.com/praxis-proxy/ai/actions/runs/17) and [report/diagnostic artifacts](https://github.com/praxis-proxy/ai/actions/runs/17#artifacts)
 
-Limitations: selected text and tool behavior over native Responses and Responses-to-Chat HTTP/SSE paths only; [streamed Conversation append](https://github.com/praxis-proxy/ai/issues/410) and multimodal/background/WebSocket paths are excluded. See the attached `qualification.json` for case reasons and separate client/tool results.
+Limitations: selected text and tool behavior over native Responses and Responses-to-Chat HTTP/SSE paths only; multimodal/background/WebSocket paths are excluded. See the attached `qualification.json` for case reasons and separate client/tool results.
 <!-- praxis:native-vllm-qualification:end -->

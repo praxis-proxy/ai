@@ -47,9 +47,17 @@ FROM registry.access.redhat.com/ubi9/ubi@${UBI9_DIGEST} AS toolchain
 # Everything comes from Red Hat's UBI repositories (GPG-checked by dnf):
 #   rust-toolset   Red Hat's rustc and cargo
 #   openssl-devel  headers so openssl-sys links the system libcrypto
+#
+# rust-toolset is pinned because the base digest does not pin the packages dnf
+# installs: a cached copy of this layer keeps whichever compiler was current
+# when it was built. Changing the pin invalidates that layer. Raise it when
+# the dependency graph needs a newer compiler.
+ARG RUST_TOOLSET_VERSION=1.97.1
 RUN dnf install -y --setopt=install_weak_deps=False \
-        rust-toolset openssl-devel gcc gcc-c++ cmake make \
-    && dnf clean all
+        "rust-toolset-${RUST_TOOLSET_VERSION}" openssl-devel gcc gcc-c++ cmake make \
+    && dnf clean all \
+    && rustc --version | grep -q "^rustc ${RUST_TOOLSET_VERSION} " \
+    || { echo "rustc is not ${RUST_TOOLSET_VERSION}: $(rustc --version 2>&1)"; exit 1; }
 
 # Never vendor OpenSSL; the system library is the validated module.
 ENV OPENSSL_NO_VENDOR=1 \

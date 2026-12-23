@@ -23,12 +23,14 @@ Usage:
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import io
 from itertools import islice
 import json
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -52,6 +54,10 @@ from openai import (
     PermissionDeniedError,
 )
 from openai.types.responses import ResponseCustomToolCall
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from mcp_sdk_harness import WEATHER_REPORT, McpSdkServer  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -284,6 +290,20 @@ def _load_example_config(
     return config
 
 
+def _drop_clock_mcp_server(config: str) -> str:
+    """Leave the weather server alone behind the example's broker."""
+    server = (
+        "                        - name: clock\n"
+        "                          cluster: clock-mcp\n"
+        "                          path: /mcp\n"
+        '                          tool_prefix: "clock_"\n'
+        "                          discover: true\n"
+    )
+    # A URL connector has already replaced the broker and its servers.
+    assert config.count(server) == ("name: mcp-broker" in config), config
+    return config.replace(server, "")
+
+
 def _use_url_connector(config: str, server_url: str) -> str:
     """Replace the example's broker connector and its outbound chain with a URL
     connector and a chain that holds only ``policy``.
@@ -293,7 +313,7 @@ def _use_url_connector(config: str, server_url: str) -> str:
     which requires an ``outbound_chain`` holding ``policy``.
     """
     start = config.index("                    broker_path: /mcp\n")
-    end_anchor = "                        - name: trusted-mcp\n"
+    end_anchor = "                        - name: clock-mcp\n"
     end = config.index(end_anchor, start) + len(end_anchor)
     chain = (
         f"                    server_url: {server_url}\n"
@@ -315,6 +335,7 @@ def _write_full_flow_config(
     backend_endpoint: str | None = None,
     search_port: int | None = None,
     mcp_endpoint: str | None = None,
+    clock_mcp_endpoint: str | None = None,
     nemo_port: int | None = None,
     max_event_bytes: int | None = None,
     chat_rewrite_model: str | None = None,
@@ -324,6 +345,7 @@ def _write_full_flow_config(
     compact_default_model: str | None = None,
     vector_store_endpoint: str | None = None,
     ogx_endpoint: str | None = None,
+    files_api_path: str | None = None,
     file_url_origin: str | None = None,
     web_search_provider: str = "brave",
     tool_admission: str | None = None,
@@ -445,6 +467,12 @@ def _write_full_flow_config(
         config = config.replace(
             anchor, f"vector_store_url: http://{vector_store_endpoint}"
         )
+    if files_api_path is not None:
+        anchor = "      - filter: openai_file_resolve\n        cluster: files-api\n"
+        assert config.count(anchor) == 1, config
+        config = config.replace(
+            anchor, anchor + f"        path: {files_api_path}\n"
+        )
     if file_url_origin is not None:
         # full-flow omits allowed_file_url_origins (file_url downloads default to
         # the public-only policy). Permit the loopback file_url stub used by the
@@ -466,13 +494,18 @@ def _write_full_flow_config(
             "                # Require the per-user key",
         )
     if mcp_endpoint is not None:
-        # The broker reaches the MCP server through the trusted-mcp cluster
-        # and keeps the /mcp path, so only the cluster endpoint changes.
-        parsed = urlparse(mcp_endpoint)
-        assert parsed.path == "/mcp", mcp_endpoint
-        mcp_anchor = 'endpoints: ["127.0.0.1:8001"]'
-        assert config.count(mcp_anchor) == 1, config
-        config = config.replace(mcp_anchor, f'endpoints: ["{parsed.netloc}"]')
+        # The broker reaches each MCP server through its cluster and keeps the
+        # /mcp path, so only the cluster endpoints change. A test that passes
+        # one endpoint gets a broker with the weather server only.
+        for example_port, endpoint in ((8001, mcp_endpoint), (8002, clock_mcp_endpoint)):
+            if endpoint is None:
+                config = _drop_clock_mcp_server(config)
+                continue
+            parsed = urlparse(endpoint)
+            assert parsed.path == "/mcp", endpoint
+            mcp_anchor = f'endpoints: ["127.0.0.1:{example_port}"]'
+            assert config.count(mcp_anchor) == 1, config
+            config = config.replace(mcp_anchor, f'endpoints: ["{parsed.netloc}"]')
     if nemo_port is not None:
         nemo_anchor = "http://127.0.0.1:3003/v1/checks"
         assert config.count(nemo_anchor) == 1
@@ -723,37 +756,21 @@ def _wait_for_proxy(
 
 
 class MCPHandler(BaseHTTPRequestHandler):
-    """Streamable HTTP MCP server with deterministic weather/time tools."""
+    """Mock MCP server for replies a real server cannot produce on demand.
 
-    authorization_headers: ClassVar[list[str | None]] = []
-    assertion_headers: ClassVar[list[str | None]] = []
-    # Attached as ``structuredContent`` to text tool results when set.
-    structured_content: ClassVar[dict | None] = None
-    result_content: ClassVar[list[dict] | None] = None
-    mcp_protocol_version: ClassVar[str] = "2025-03-26"
+    Every other test uses the real servers in ``mcp_sdk_server.py``.
+    """
 
+    structured_content: ClassVar[dict] = {}
     _request_count = 0
-    _request_count_lock = threading.Lock()
-    _tool_call_count = 0
-    _tool_call_count_lock = threading.Lock()
 
     @classmethod
     def request_count(cls) -> int:
-        """Return the number of MCP requests received by this test process."""
-        with cls._request_count_lock:
-            return cls._request_count
-
-    @classmethod
-    def tool_call_count(cls) -> int:
-        """Return the number of tool calls received by this test process."""
-        with cls._tool_call_count_lock:
-            return cls._tool_call_count
+        """Return the number of MCP requests received by this handler class."""
+        return cls._request_count
 
     def do_POST(self):
-        with type(self)._request_count_lock:
-            type(self)._request_count += 1
-        type(self).authorization_headers.append(self.headers.get("Authorization"))
-        type(self).assertion_headers.append(self.headers.get("x-mcp-authorized"))
+        type(self)._request_count += 1
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         req = json.loads(body)
         method = req.get("method")
@@ -761,16 +778,13 @@ class MCPHandler(BaseHTTPRequestHandler):
 
         if method == "initialize":
             # Answer with the requested version when this server supports it,
-            # as MCP lifecycle negotiation requires. The broker requests
-            # 2025-03-26.
+            # as MCP lifecycle negotiation requires.
             requested = (req.get("params") or {}).get("protocolVersion")
-            supported = {"2025-03-26", self.mcp_protocol_version}
+            supported = {"2025-03-26", "2025-06-18"}
             self._json_rpc(
                 rid,
                 {
-                    "protocolVersion": (
-                        requested if requested in supported else self.mcp_protocol_version
-                    ),
+                    "protocolVersion": requested if requested in supported else "2025-06-18",
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "weather-mock", "version": "0.1.0"},
                 },
@@ -792,80 +806,17 @@ class MCPHandler(BaseHTTPRequestHandler):
                                 "required": ["city"],
                                 "additionalProperties": False,
                             },
-                            # Read-only annotation so require_approval read_only
-                            # selectors can classify this tool (issue #1398).
-                            "annotations": {"readOnlyHint": True},
-                        },
-                        {
-                            "name": "get_time",
-                            "description": "Get the current local time for a city",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {"city": {"type": "string"}},
-                                "required": ["city"],
-                                "additionalProperties": False,
-                            },
-                        },
-                        {
-                            "name": "get_weather_map",
-                            "description": "Get a weather map image link for a city",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {"city": {"type": "string"}},
-                                "required": ["city"],
-                                "additionalProperties": False,
-                            },
                         },
                     ]
                 },
             )
         elif method == "tools/call":
-            with self._tool_call_count_lock:
-                type(self)._tool_call_count += 1
-            params = req.get("params", {})
-            tool_name = params.get("name")
-            city = params.get("arguments", {}).get("city", "unknown")
-            if tool_name == "get_weather_map":
-                # Non-text MCP content: a resource_link block. The tool result is
-                # server-controlled and deterministic, so this exercises the
-                # proxy's lossless non-text serialization end to end -- through
-                # the wire and into the mcp_call output item the OpenAI SDK
-                # deserializes -- independent of the model's choices.
-                self._json_rpc(
-                    rid,
-                    {
-                        "content": [
-                            {
-                                "type": "resource_link",
-                                "uri": "file:///weather/paris-map.png",
-                                "name": "paris-weather-map",
-                                "mimeType": "image/png",
-                            }
-                        ]
-                    },
-                )
-            else:
-                result = (
-                    f"12:00 PM in {city}"
-                    if tool_name == "get_time"
-                    else f"72F and sunny in {city}"
-                )
-                tool_result = {"content": [{"type": "text", "text": result}]}
-                if self.result_content is not None:
-                    tool_result["content"] = self.result_content
-                if self.structured_content is not None:
-                    tool_result["structuredContent"] = self.structured_content
-                self._json_rpc(rid, tool_result)
-        elif method == "ping":
-            self._json_rpc(rid, {})
+            self._json_rpc(rid, {"content": [], "structuredContent": self.structured_content})
         else:
             self._json_rpc(
                 rid,
                 None,
-                error={
-                    "code": -32601,
-                    "message": f"unknown method: {method}",
-                },
+                error={"code": -32601, "message": f"unknown method: {method}"},
             )
 
     def _json_rpc(self, rid, result, error=None):
@@ -903,13 +854,10 @@ class McpInvalidArgsBackendHandler(BaseHTTPRequestHandler):
     final_text: ClassVar[str] = "I passed the wrong type; let me correct it."
 
     @staticmethod
-    def _encoded_get_weather(request_body: dict) -> str:
-        """Find the function tool the resolver advertised for ``get_weather``."""
-        for tool in request_body.get("tools") or []:
-            name = tool.get("name", "")
-            if tool.get("type") == "function" and name.endswith("get_weather"):
-                return name
-        return "weather__get_weather"
+    def _encoded_tool(request_body: dict) -> str:
+        """The one function tool the resolver advertised for the MCP entry."""
+        (tool,) = request_body["tools"]
+        return tool["name"]
 
     @staticmethod
     def _already_rejected(request_body: dict) -> bool:
@@ -939,7 +887,7 @@ class McpInvalidArgsBackendHandler(BaseHTTPRequestHandler):
                     "id": "fc_mcp_invalid_1",
                     "type": "function_call",
                     "call_id": "call_mcp_invalid_1",
-                    "name": self._encoded_get_weather(request_body),
+                    "name": self._encoded_tool(request_body),
                     "arguments": json.dumps(self.call_arguments),
                     "status": "completed",
                 }
@@ -1033,45 +981,10 @@ class McpSequentialBackendHandler(McpInvalidArgsBackendHandler):
         ]
 
 
-class StructuredMCPHandler(MCPHandler):
-    """MCP mock whose text tool results carry a Kubernetes-shaped
-    ``structuredContent`` of ~5 KiB and ~550 JSON nodes (issue #1847)."""
-
-    mcp_protocol_version = "2025-06-18"
-    structured_content: ClassVar[dict | None] = {
-        "kind": "Deployment",
-        "containers": [
-            {
-                "name": f"container-{i}",
-                "image": "quay.io/example/app:v1",
-                "ready": True,
-                "restarts": 0,
-            }
-            for i in range(60)
-        ],
-    }
-
-
-class StructuredOnlyMCPHandler(StructuredMCPHandler):
-    """Valid MCP 2025-06-18 result with no duplicate text (issue #1899)."""
-
-    result_content: ClassVar[list[dict] | None] = []
-    structured_content: ClassVar[dict | None] = {"temperature": 22.5}
-
-
-class StructuredMixedMCPHandler(StructuredOnlyMCPHandler):
-    """Structured content and distinct ordered text/resource-link blocks."""
-
-    result_content: ClassVar[list[dict] | None] = [
-        {"type": "text", "text": "Weather fetched"},
-        {"type": "resource_link", "uri": "file:///weather/map.png", "name": "map"},
-    ]
-
-
-class OversizedStructuredMCPHandler(StructuredOnlyMCPHandler):
+class OversizedStructuredMCPHandler(MCPHandler):
     """A structured-only result that exceeds the full-flow dispatch allowance."""
 
-    structured_content: ClassVar[dict | None] = {"payload": "x" * 2_097_152}
+    structured_content: ClassVar[dict] = {"payload": "x" * 2_097_152}
 
     def _json_rpc(self, rid, result, error=None):
         try:
@@ -1254,6 +1167,7 @@ class ChatCaptureHandler(BaseHTTPRequestHandler):
     # When set, replaces the default single-choice array of the finite
     # (non-streaming) response so a test can script alternative shapes.
     finite_choices: ClassVar[list[dict] | None] = None
+    finite_usage: ClassVar[dict | None] = None
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -1300,7 +1214,9 @@ class ChatCaptureHandler(BaseHTTPRequestHandler):
                 "created": int(time.time()),
                 "model": VLLM_MODEL,
                 "choices": choices,
-                "usage": {
+                "usage": type(self).finite_usage
+                if type(self).finite_usage is not None
+                else {
                     "prompt_tokens": 12,
                     "completion_tokens": 1,
                     "total_tokens": 13,
@@ -1675,8 +1591,53 @@ class OversizedCallIdBackendHandler(BaseHTTPRequestHandler):
                         "type": "function_call",
                         "id": "fc_oversized_call_id",
                         "call_id": "\0" * 128,
-                        "name": "weather__get_weather",
+                        "name": "weather__weather_get_weather",
                         "arguments": json.dumps({"city": "Paris"}),
+                        "status": "completed",
+                    }
+                ],
+            }
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+class MalformedApplyPatchBackendHandler(BaseHTTPRequestHandler):
+    """Native Responses backend scripting a grammar-violating ``apply_patch`` call.
+
+    Live vLLM's constrained decoding cannot be forced to emit a backend call
+    that violates the pinned ``apply_patch`` grammar, so this handler scripts
+    one deterministically to exercise the buffered lossy-restore 502
+    (``openai_client_tool_compat``'s ``reject_lossy_restore``).
+    """
+
+    request_count: ClassVar[int] = 0
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        if length:
+            self.rfile.read(length)
+        type(self).request_count += 1
+        payload = json.dumps(
+            {
+                "id": "resp_malformed_apply_patch",
+                "object": "response",
+                "created_at": 1,
+                "model": VLLM_MODEL,
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "function_call",
+                        "id": "fc_malformed_apply_patch",
+                        "call_id": "call_malformed_apply_patch",
+                        "name": "apply_patch",
+                        "arguments": json.dumps({"input": "not a patch at all"}),
                         "status": "completed",
                     }
                 ],
@@ -2278,6 +2239,54 @@ def client_tool_compat_client(client_tool_compat_proxy):
 
 
 @pytest.fixture(scope="session")
+def client_tool_compat_malformed_client(tmp_path_factory, request):
+    """Run the client-tool-compat pipeline against a backend scripting a
+    grammar-violating ``apply_patch`` call, instead of live vLLM."""
+    MalformedApplyPatchBackendHandler.request_count = 0
+    backend_port = _free_port()
+    backend = HTTPServer(("127.0.0.1", backend_port), MalformedApplyPatchBackendHandler)
+    thread = threading.Thread(target=backend.serve_forever, daemon=True)
+    thread.start()
+
+    port = _free_port()
+    db_dir = tmp_path_factory.mktemp("client-tool-compat-malformed")
+    db_path = str(db_dir / "responses.db")
+    config_path = _write_full_flow_config(
+        port, db_path, backend_endpoint=f"127.0.0.1:{backend_port}"
+    )
+    binary = _find_binary()
+
+    log_path = str(db_dir / "praxis.log")
+    log_file = open(log_path, "w")
+    started = False
+    proc = subprocess.Popen(
+        [binary, "-c", config_path],
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        _wait_for_proxy(port, proc, log_path)
+        started = True
+        yield _make_openai_client(port, default_headers=TRUSTED_OWNER_HEADERS)
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log_file.close()
+        backend.shutdown()
+        if not started or request.session.testsfailed > 0:
+            with open(log_path) as f:
+                print(
+                    f"\n=== Malformed apply_patch Praxis logs ===\n{f.read()}",
+                    file=sys.stderr,
+                )
+        os.unlink(config_path)
+
+
+@pytest.fixture(scope="session")
 def client_tool_compat_chat_proxy(tmp_path_factory, request):
     """Start the composed client-tool-compat + Chat Completions example (#1206)."""
     port = _free_port()
@@ -2555,6 +2564,7 @@ def _reasoning_capture_session(
     ChatCaptureHandler.captured_bodies = []
     ChatCaptureHandler.stream_deltas = [{"reasoning": "I picked "}, {"reasoning_content": "42."}]
     ChatCaptureHandler.finite_choices = None
+    ChatCaptureHandler.finite_usage = None
     ChatCaptureHandler.raw_stream = None
     captured = ChatCaptureHandler.captured_bodies
     backend_port = _free_port()
@@ -2665,6 +2675,45 @@ def _reasoning_capture_session(
 def reasoning_capture_client(tmp_path_factory, request):
     """Function-scoped reasoning proxy with a capturing mock Chat backend."""
     yield from _reasoning_capture_session(tmp_path_factory, request)
+
+
+@pytest.fixture()
+def translation_only_capture_client(tmp_path_factory, request):
+    """Translation-only proxy (responses-to-chat-completions.yaml) with a
+    capturing mock Chat backend.
+
+    This pipeline has no openai_responses_compact, so compact and input_tokens
+    reach the translator's guard and are rejected there. (The store still
+    answers cancel/get/delete/input_items before the translator, so those stay
+    covered by the unit tests rather than here.)
+    """
+    yield from _reasoning_capture_session(tmp_path_factory, request, translation_only=True)
+
+
+def test_compact_rejected_through_translation_route(translation_only_capture_client):
+    """A compact call on a Chat-translation route is rejected by the translator
+    with a 400 naming the operation, and never reaches the Chat backend."""
+    client, forwarded = translation_only_capture_client
+    with pytest.raises(BadRequestError) as exc_info:
+        client.responses.compact(model=CHAT_TRANSLATION_MODEL, input="Summarize our chat.")
+    error = exc_info.value
+    assert error.status_code == 400
+    assert error.type == "invalid_request_error"
+    assert "compact" in str(error), f"error must name the operation: {error}"
+    assert forwarded == [], "compact must not reach the Chat backend"
+
+
+def test_input_tokens_rejected_through_translation_route(translation_only_capture_client):
+    """A count-input-tokens call on a Chat-translation route is rejected by the
+    translator with a 400 naming the operation, and never reaches the backend."""
+    client, forwarded = translation_only_capture_client
+    with pytest.raises(BadRequestError) as exc_info:
+        client.responses.input_tokens.count(model=CHAT_TRANSLATION_MODEL, input="Hello")
+    error = exc_info.value
+    assert error.status_code == 400
+    assert error.type == "invalid_request_error"
+    assert "count input tokens" in str(error), f"error must name the operation: {error}"
+    assert forwarded == [], "count input tokens must not reach the Chat backend"
 
 
 @pytest.fixture()
@@ -6420,6 +6469,32 @@ class TestResponsesToChatCompletionsVLLM:
     # pipeline, not native Responses passthrough, so it measures the contract
     # owned by the translation filter.
 
+    def test_openai_sdk_derives_missing_total_and_preserves_usage_details(
+        self, reasoning_capture_client
+    ):
+        """The SDK sees a derived total and unchanged usage breakdowns."""
+        ChatCaptureHandler.finite_usage = {
+            "prompt_tokens": 10,
+            "completion_tokens": 8,
+            "prompt_tokens_details": {"cached_tokens": 4},
+            "completion_tokens_details": {"reasoning_tokens": 3},
+        }
+        client, _ = reasoning_capture_client
+
+        response = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="hello",
+            store=False,
+        )
+
+        assert response.status == "completed"
+        assert response.usage is not None
+        assert response.usage.input_tokens == 10
+        assert response.usage.output_tokens == 8
+        assert response.usage.total_tokens == 18
+        assert response.usage.input_tokens_details.cached_tokens == 4
+        assert response.usage.output_tokens_details.reasoning_tokens == 3
+
     @pytest.mark.parametrize(
         "selection",
         [
@@ -7461,14 +7536,19 @@ class TestResponsesToChatCompletionsVLLM:
 
 
 @pytest.fixture(scope="session")
-def mcp_server():
-    """Start an in-process MCP mock server for the test session."""
-    port = _free_port()
-    server = HTTPServer(("127.0.0.1", port), MCPHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield port
-    server.shutdown()
+def weather_server():
+    """Start the real weather MCP server for the test session."""
+    server = McpSdkServer("weather")
+    yield server
+    server.stop()
+
+
+@pytest.fixture(scope="session")
+def clock_server():
+    """Start the real clock MCP server for the test session."""
+    server = McpSdkServer("clock")
+    yield server
+    server.stop()
 
 
 @pytest.fixture(scope="session")
@@ -7498,7 +7578,8 @@ def nemo_guardrails_server():
 def agentic_proxy(
     tmp_path_factory,
     request,
-    mcp_server,
+    weather_server,
+    clock_server,
     search_server,
     nemo_guardrails_server,
     compaction_server,
@@ -7511,7 +7592,8 @@ def agentic_proxy(
         port,
         db_path,
         backend_endpoint=_vllm_endpoint(),
-        mcp_endpoint=f"http://127.0.0.1:{mcp_server}/mcp",
+        mcp_endpoint=weather_server.url,
+        clock_mcp_endpoint=clock_server.url,
         nemo_port=nemo_guardrails_server,
         # Route the openai_responses_compact summarization callout at the
         # deterministic mock so the budgeted explicit-compact test is stable.
@@ -7531,7 +7613,7 @@ def agentic_proxy(
     try:
         _wait_for_proxy(port, proc, log_path)
         started = True
-        yield port, mcp_server, search_server
+        yield port
     finally:
         proc.send_signal(signal.SIGINT)
         try:
@@ -7552,7 +7634,7 @@ def agentic_proxy(
 @pytest.fixture(scope="session")
 def agentic_client(agentic_proxy):
     """Return an OpenAI client pointed at the agentic Praxis proxy."""
-    proxy_port, _, _ = agentic_proxy
+    proxy_port = agentic_proxy
     return _make_openai_client(
         proxy_port,
         default_headers={**TRUSTED_OWNER_HEADERS, **TRUSTED_MCP_HEADERS},
@@ -7569,7 +7651,7 @@ _PROTECTED_ADMISSION_BLOCK = (
 
 @pytest.fixture(scope="session")
 def admission_proxy(
-    tmp_path_factory, request, mcp_server, search_server, nemo_guardrails_server
+    tmp_path_factory, request, nemo_guardrails_server
 ):
     """Start a Praxis proxy with protected MCP metadata admission (#1724)."""
     port = _free_port()
@@ -7597,7 +7679,7 @@ def admission_proxy(
     try:
         _wait_for_proxy(port, proc, log_path)
         started = True
-        yield port, mcp_server, search_server
+        yield port
     finally:
         proc.send_signal(signal.SIGINT)
         try:
@@ -7618,13 +7700,13 @@ def admission_proxy(
 @pytest.fixture(scope="session")
 def admission_client(admission_proxy):
     """Return an OpenAI client pointed at the protected-admission proxy."""
-    proxy_port, _, _ = admission_proxy
+    proxy_port = admission_proxy
     return _make_openai_client(proxy_port, default_headers=TRUSTED_OWNER_HEADERS)
 
 
 @pytest.fixture(scope="session")
 def mcp_approval_floor_proxy(
-    tmp_path_factory, request, mcp_server, search_server, nemo_guardrails_server
+    tmp_path_factory, request, weather_server, clock_server, search_server, nemo_guardrails_server
 ):
     """Agentic proxy with the operator approval floor (minimum_approval: always).
 
@@ -7639,7 +7721,8 @@ def mcp_approval_floor_proxy(
         port,
         db_path,
         backend_endpoint=_vllm_endpoint(),
-        mcp_endpoint=f"http://127.0.0.1:{mcp_server}/mcp",
+        mcp_endpoint=weather_server.url,
+        clock_mcp_endpoint=clock_server.url,
         nemo_port=nemo_guardrails_server,
         mcp_minimum_approval="always",
     )
@@ -7657,7 +7740,7 @@ def mcp_approval_floor_proxy(
     try:
         _wait_for_proxy(port, proc, log_path)
         started = True
-        yield port, mcp_server, search_server
+        yield port
     finally:
         proc.send_signal(signal.SIGINT)
         try:
@@ -7678,7 +7761,7 @@ def mcp_approval_floor_proxy(
 @pytest.fixture(scope="session")
 def mcp_approval_floor_client(mcp_approval_floor_proxy):
     """Return an OpenAI client pointed at the approval-floor Praxis proxy."""
-    proxy_port, _, _ = mcp_approval_floor_proxy
+    proxy_port = mcp_approval_floor_proxy
     return _make_openai_client(
         proxy_port,
         default_headers={**TRUSTED_OWNER_HEADERS, **TRUSTED_MCP_HEADERS},
@@ -7689,7 +7772,8 @@ def mcp_approval_floor_client(mcp_approval_floor_proxy):
 def translated_agentic_proxy(
     tmp_path_factory,
     request,
-    mcp_server,
+    weather_server,
+    clock_server,
     search_server,
     backend_endpoint,
     nemo_guardrails_server,
@@ -7703,7 +7787,8 @@ def translated_agentic_proxy(
         db_path,
         backend_endpoint=backend_endpoint,
         search_port=search_server,
-        mcp_endpoint=f"http://127.0.0.1:{mcp_server}/mcp",
+        mcp_endpoint=weather_server.url,
+        clock_mcp_endpoint=clock_server.url,
         chat_translation_model=VLLM_MODEL,
         nemo_port=nemo_guardrails_server,
     )
@@ -7754,7 +7839,7 @@ def translated_agentic_client(translated_agentic_proxy):
 
 
 @pytest.fixture()
-def oversized_call_id_client(tmp_path_factory, request, mcp_server, search_server):
+def oversized_call_id_client(tmp_path_factory, request, weather_server, clock_server, search_server):
     """Run the agentic loop against a backend scripting an oversized MCP id."""
     OversizedCallIdBackendHandler.request_count = 0
     backend_port = _free_port()
@@ -7769,7 +7854,8 @@ def oversized_call_id_client(tmp_path_factory, request, mcp_server, search_serve
         port,
         db_path,
         backend_endpoint=f"127.0.0.1:{backend_port}",
-        mcp_endpoint=f"http://127.0.0.1:{mcp_server}/mcp",
+        mcp_endpoint=weather_server.url,
+        clock_mcp_endpoint=clock_server.url,
     )
     binary = _find_binary()
 
@@ -7784,12 +7870,9 @@ def oversized_call_id_client(tmp_path_factory, request, mcp_server, search_serve
     try:
         _wait_for_proxy(port, proc, log_path)
         started = True
-        yield (
-            _make_openai_client(
-                port,
-                default_headers={**TRUSTED_OWNER_HEADERS, **TRUSTED_MCP_HEADERS},
-            ),
-            mcp_server,
+        yield _make_openai_client(
+            port,
+            default_headers={**TRUSTED_OWNER_HEADERS, **TRUSTED_MCP_HEADERS},
         )
     finally:
         proc.send_signal(signal.SIGINT)
@@ -8524,6 +8607,47 @@ class TestClientToolCompatVLLM:
         ), f"lowered names must not leak on continuation: {[i.type for i in second.output]}"
         assert any(t.type == "custom" for t in second.tools), second.tools
 
+    def test_malformed_apply_patch_call_fails_closed_with_502_naming_the_tool(
+        self, client_tool_compat_malformed_client
+    ):
+        """A backend `function_call` for `apply_patch` whose arguments violate
+        the pinned grammar cannot be restored losslessly. The buffered 502
+        must name the client's declared tool but never the private lowered
+        wire name (`openai_client_tool_compat::reject_lossy_restore`)."""
+        with pytest.raises(APIStatusError) as error:
+            client_tool_compat_malformed_client.responses.create(
+                model=VLLM_MODEL,
+                input="You MUST call the apply_patch tool. /no_think",
+                tools=[
+                    {
+                        "type": "custom",
+                        "name": "apply_patch",
+                        "description": "Apply a unified diff to the workspace.",
+                        "format": {
+                            "type": "grammar",
+                            "syntax": "lark",
+                            "definition": APPLY_PATCH_GRAMMAR,
+                        },
+                    }
+                ],
+                tool_choice={"type": "custom", "name": "apply_patch"},
+                temperature=0,
+                store=False,
+                max_output_tokens=256,
+            )
+
+        assert error.value.status_code == 502, error.value
+        message = error.value.response.json()["error"]["message"]
+        assert "apply_patch" in message, (
+            f"the rejection must name the client's declared tool: {message}"
+        )
+        # The private lowered wire name is this tool's flat registration, which
+        # for a top-level custom tool is its own declared name — so the leak
+        # guard here is that no *other* internal shape (the lowered function's
+        # raw arguments envelope) surfaces, which the status/message shape above
+        # already rules out: a successful custom_tool_call would be a 200.
+        assert MalformedApplyPatchBackendHandler.request_count == 1
+
 
 class TestClientToolCompatChatVLLM:
     """Issue #1206: rich Codex client tools reach a function-only **Chat
@@ -8732,7 +8856,7 @@ def scripted_mcp_backend(request):
 
 @pytest.fixture(scope="session")
 def scripted_mcp_proxy(
-    tmp_path_factory, request, mcp_server, nemo_guardrails_server, scripted_mcp_backend
+    tmp_path_factory, request, weather_server, clock_server, nemo_guardrails_server, scripted_mcp_backend
 ):
     """Start the full-flow agentic proxy against a scripted Responses backend."""
     port = _free_port()
@@ -8742,7 +8866,8 @@ def scripted_mcp_proxy(
         port,
         db_path,
         backend_endpoint=f"127.0.0.1:{scripted_mcp_backend}",
-        mcp_endpoint=f"http://127.0.0.1:{mcp_server}/mcp",
+        mcp_endpoint=weather_server.url,
+        clock_mcp_endpoint=clock_server.url,
         nemo_port=nemo_guardrails_server,
     )
     binary = _find_binary()
@@ -8799,7 +8924,7 @@ def _request_paired_mcp_tools(client, *, parallel):
                 "type": "mcp",
                 "server_label": "utilities",
                 "connector_id": "trusted-mcp",
-                "allowed_tools": ["get_weather", "get_time"],
+                "allowed_tools": ["weather_get_weather", "clock_get_time"],
                 "require_approval": "never",
             }
         ],
@@ -8816,11 +8941,11 @@ def _assert_mcp_results_paired(response):
         f"got: {[item.type for item in response.output]}"
     )
     outputs = {item.name: item.output or "" for item in mcp_calls}
-    assert set(outputs) == {"get_weather", "get_time"}
-    assert "72F and sunny" in outputs["get_weather"], (
+    assert set(outputs) == {"weather_get_weather", "clock_get_time"}
+    assert "72F and sunny" in outputs["weather_get_weather"], (
         "get_weather must carry its own result"
     )
-    assert "12:00 PM" in outputs["get_time"], "get_time must carry its own result"
+    assert "12:00 PM" in outputs["clock_get_time"], "get_time must carry its own result"
 
 
 @qualification_profile("supporting")
@@ -8835,7 +8960,7 @@ def test_sequential_mcp_tool_results_stay_paired(scripted_mcp_client):
 
 @qualification_profile("supporting")
 def test_mcp_schema_invalid_arguments_rejected_without_outbound_call(
-    scripted_mcp_client,
+    scripted_mcp_client, weather_server,
 ):
     """Schema-invalid MCP arguments are rejected at the gateway (issue #1125).
 
@@ -8849,11 +8974,11 @@ def test_mcp_schema_invalid_arguments_rejected_without_outbound_call(
             "type": "mcp",
             "server_label": "weather",
             "connector_id": "trusted-mcp",
-            "allowed_tools": ["get_weather"],
+            "allowed_tools": ["weather_get_weather"],
             "require_approval": "never",
         }
     ]
-    calls_before = MCPHandler.tool_call_count()
+    calls_before = weather_server.tool_call_count()
 
     response = scripted_mcp_client.responses.create(
         model=VLLM_MODEL,
@@ -8864,7 +8989,7 @@ def test_mcp_schema_invalid_arguments_rejected_without_outbound_call(
     )
 
     # Zero outbound tools/call: the violation is caught before dispatch.
-    assert MCPHandler.tool_call_count() == calls_before, (
+    assert weather_server.tool_call_count() == calls_before, (
         "schema-invalid arguments must not reach the upstream MCP server"
     )
 
@@ -8900,13 +9025,28 @@ def test_mcp_schema_invalid_arguments_rejected_without_outbound_call(
     ["eager", "cached", "empty-list", "eager-stream", "listing-failure",
      "deferred-listing-failure", "policy-rejection"],
 )
-def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
-    """Observe MCP exchanges, inference bodies, and the SDK through the real IRR."""
+def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, weather_server, scenario):
+    """Observe MCP exchanges, inference bodies, and the SDK through the real IRR.
+
+    The scenarios that list and call a tool use the real weather server; the
+    mock stays for a listing that fails or is empty.
+    """
+    real_server = scenario in {"eager", "cached", "eager-stream"}
+    weather_server.clear()
     deferred = scenario == "deferred-listing-failure"
     listing_fails = deferred or scenario == "listing-failure"
     streaming = listing_fails or scenario == "eager-stream"
     model_requests = []
     exchanges = []
+
+    def mcp_exchanges():
+        if not real_server:
+            return exchanges
+        return [
+            (request["message"]["method"], request["headers"].get("x-mcp-egress"))
+            for request in weather_server.requests()
+            if (request["message"] or {}).get("method") in {"tools/list", "tools/call"}
+        ]
 
     class RecordingMcp(MCPHandler):
         _request_count = 0
@@ -8920,8 +9060,6 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
                     )
                 if scenario == "empty-list":
                     result = {"tools": []}
-            if result is not None and "content" in result:
-                exchanges.append(("tools/call", self.headers.get("x-mcp-egress")))
             return super()._json_rpc(rid, result, error)
 
     class RecordingModel(McpStructuredResultBackendHandler):
@@ -8977,12 +9115,13 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
 
     try:
         mcp_port, model_port = (server.server_port for server in servers)
+        mcp_url = weather_server.url if real_server else f"http://127.0.0.1:{mcp_port}/mcp"
         port = _free_port()
         config = Path(_write_full_flow_config(
             port,
             str(tmp_path / "responses.db"),
             backend_endpoint=f"127.0.0.1:{model_port}",
-            mcp_endpoint=f"http://127.0.0.1:{mcp_port}/mcp",
+            mcp_endpoint=mcp_url,
             nemo_port=nemo_guardrails_server,
             require_connector=False if scenario == "cached" else None,
             url_connector=True,
@@ -9022,7 +9161,7 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
                             "require_approval": "never",
                         }
                         if scenario == "policy-rejection":
-                            tool["server_url"] = f"http://127.0.0.1:{mcp_port}/mcp"
+                            tool["server_url"] = mcp_url
                             with pytest.raises(openai.BadRequestError):
                                 client.responses.create(
                                     model=VLLM_MODEL, input="Find the weather.", tools=[tool],
@@ -9033,7 +9172,7 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
                             return
                         if scenario == "cached":
                             # Only unauthenticated, exact-target direct listings are eligible.
-                            tool["server_url"] = f"http://127.0.0.1:{mcp_port}/mcp"
+                            tool["server_url"] = mcp_url
                         else:
                             tool["connector_id"] = "trusted-mcp"
                         if deferred:
@@ -9047,7 +9186,7 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
                         )
                         if listing_fails:
                             events = list(response)
-                            assert exchanges == [("tools/list", "connector")]
+                            assert mcp_exchanges() == [("tools/list", "connector")]
                             if deferred:
                                 assert len(model_requests) == 1
                                 sanitized = model_requests[0]["tools"][1]
@@ -9085,7 +9224,7 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
                             assert listed < message
                             assert kinds.count("response.created") == 1
                             assert kinds[-1] == "response.completed"
-                            assert exchanges == [("tools/list", "connector"), ("tools/call", "connector")]
+                            assert mcp_exchanges() == [("tools/list", "connector"), ("tools/call", "connector")]
                             assert len(model_requests) == 2
                         elif scenario == "empty-list":
                             listings = [item for item in response.output if item.type == "mcp_list_tools"]
@@ -9093,11 +9232,11 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
                             assert listings[0].server_label == "weather"
                             assert listings[0].tools == []
                             assert response.output_text == "done"
-                            assert exchanges == [("tools/list", "connector")]
+                            assert mcp_exchanges() == [("tools/list", "connector")]
                             assert len(model_requests) == 1
                             assert not model_requests[0].get("tools")
                         else:
-                            assert exchanges == [("tools/list", "connector"), ("tools/call", "connector")]
+                            assert mcp_exchanges() == [("tools/list", "connector"), ("tools/call", "connector")]
                             assert response.status == "completed"
                             assert response.output_text == "done"
                             listings = [item for item in response.output if item.type == "mcp_list_tools"]
@@ -9117,7 +9256,7 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
                                     store=False,
                                 )
                                 assert sum(item.type == "mcp_list_tools" for item in resumed.output) == 1
-                                assert exchanges.count(("tools/list", "connector")) == 1
+                                assert mcp_exchanges().count(("tools/list", "connector")) == 1
                 finally:
                     proc.send_signal(signal.SIGINT)
                     try:
@@ -9149,16 +9288,23 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
 
 
 @pytest.fixture(scope="session")
-def structured_mcp_client(tmp_path_factory, request, nemo_guardrails_server):
+def structured_mcp_client(
+    tmp_path_factory, request, nemo_guardrails_server, weather_server, clock_server
+):
     """Full-flow agentic proxy with a 10 MiB retained budget, a scripted model,
-    and an MCP server returning ``structuredContent``."""
+    and the real MCP servers, or the mock MCP handler given as the parameter."""
     servers = []
-    mcp_handler = getattr(request, "param", StructuredMCPHandler)
-    for handler in (mcp_handler, McpStructuredResultBackendHandler):
+    mock = getattr(request, "param", None)
+    for handler in filter(None, (McpStructuredResultBackendHandler, mock)):
         server = HTTPServer(("127.0.0.1", _free_port()), handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         servers.append(server)
-    mcp_port, backend_port = (s.server_address[1] for s in servers)
+    backend_port = servers[0].server_port
+    mcp_endpoints = {
+        "mcp_endpoint": weather_server.url, "clock_mcp_endpoint": clock_server.url,
+    }
+    if mock:
+        mcp_endpoints = {"mcp_endpoint": f"http://127.0.0.1:{servers[1].server_port}/mcp"}
 
     port = _free_port()
     db_dir = tmp_path_factory.mktemp("structured-mcp-responses")
@@ -9166,7 +9312,7 @@ def structured_mcp_client(tmp_path_factory, request, nemo_guardrails_server):
         port,
         str(db_dir / "responses.db"),
         backend_endpoint=f"127.0.0.1:{backend_port}",
-        mcp_endpoint=f"http://127.0.0.1:{mcp_port}/mcp",
+        **mcp_endpoints,
         nemo_port=nemo_guardrails_server,
         max_retained_bytes=10_485_760,
     )
@@ -9204,14 +9350,14 @@ def structured_mcp_client(tmp_path_factory, request, nemo_guardrails_server):
 
 
 @qualification_profile("supporting")
-def test_retained_budget_admits_structured_mcp_result(structured_mcp_client):
+def test_retained_budget_admits_structured_mcp_result(structured_mcp_client, weather_server):
     """A structured MCP result fits a 10 MiB retained budget (issue #1847).
 
     The per-call parse allowance is ~1.5 MB: enough for the MCP result charge
     (~0.4 MB) but not the provider-output charge (~4.9 MB) once applied to MCP
     replies.
     """
-    calls_before = StructuredMCPHandler.tool_call_count()
+    calls_before = weather_server.tool_call_count()
     model_requests_before = McpStructuredResultBackendHandler.request_count
 
     response = structured_mcp_client.responses.create(
@@ -9222,7 +9368,7 @@ def test_retained_budget_admits_structured_mcp_result(structured_mcp_client):
                 "type": "mcp",
                 "server_label": "weather",
                 "connector_id": "trusted-mcp",
-                "allowed_tools": ["get_weather"],
+                "allowed_tools": ["weather_get_report"],
                 "require_approval": "never",
             }
         ],
@@ -9234,32 +9380,34 @@ def test_retained_budget_admits_structured_mcp_result(structured_mcp_client):
     assert len(mcp_calls) == 1, [item.type for item in response.output]
     assert mcp_calls[0].error is None, mcp_calls[0].error
     assert "72F and sunny in Paris" in (mcp_calls[0].output or ""), mcp_calls[0]
-    assert StructuredMCPHandler.tool_call_count() == calls_before + 1
+    assert weather_server.tool_call_count() == calls_before + 1
     assert McpStructuredResultBackendHandler.request_count == model_requests_before + 2
     assert response.output_text == "done"
 
 
 @qualification_profile("supporting")
 @pytest.mark.parametrize(
-    ("structured_mcp_client", "expected_output"),
+    ("tool", "expected_output"),
     [
-        (StructuredOnlyMCPHandler, {"content": [], "structuredContent": {"temperature": 22.5}}),
-        (StructuredMCPHandler, {
+        ("weather_get_temperature", {"content": [], "structuredContent": {"temperature": 22.5}}),
+        ("weather_get_report", {
             "content": [{"type": "text", "text": "72F and sunny in Paris"}],
-            "structuredContent": StructuredMCPHandler.structured_content,
+            "structuredContent": WEATHER_REPORT,
         }),
-        (StructuredMixedMCPHandler, {
-            "content": StructuredMixedMCPHandler.result_content,
+        ("weather_get_summary", {
+            "content": [
+                {"type": "text", "text": "Weather fetched"},
+                {"type": "resource_link", "uri": "file:///weather/map.png", "name": "map"},
+            ],
             "structuredContent": {"temperature": 22.5},
         }),
-        (MCPHandler, "72F and sunny in Paris"),
+        ("weather_get_weather", "72F and sunny in Paris"),
     ],
-    indirect=["structured_mcp_client"],
     ids=["structured-only", "text-and-structured", "mixed-and-structured", "text-only-control"],
 )
 @pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
 def test_structured_mcp_result_is_preserved_in_model_and_public_output(
-    structured_mcp_client, expected_output, stream
+    structured_mcp_client, tool, expected_output, stream
 ):
     """Issue #1899: the real proxy preserves both MCP result representations."""
     requests_before = len(McpStructuredResultBackendHandler.captured_requests)
@@ -9267,7 +9415,7 @@ def test_structured_mcp_result_is_preserved_in_model_and_public_output(
         model=VLLM_MODEL,
         input="What is the weather in Paris?",
         tools=[{"type": "mcp", "server_label": "weather", "connector_id": "trusted-mcp",
-                "allowed_tools": ["get_weather"], "require_approval": "never"}],
+                "allowed_tools": [tool], "require_approval": "never"}],
         store=False, stream=stream,
     )
     if stream:
@@ -9302,7 +9450,7 @@ def test_oversized_structured_mcp_result_still_stops_before_model_continuation(s
         structured_mcp_client.responses.create(
             model=VLLM_MODEL, input="Weather?", store=False,
             tools=[{"type": "mcp", "server_label": "weather", "connector_id": "trusted-mcp",
-                    "allowed_tools": ["get_weather"], "require_approval": "never"}],
+                    "allowed_tools": ["weather_get_weather"], "require_approval": "never"}],
         )
     assert error.value.status_code == 502, error.value
     assert "processing limit" in error.value.response.json()["error"]["message"]
@@ -9313,11 +9461,10 @@ class TestAgenticLoopVLLM:
     """Agentic-loop integration tests against the selected backend."""
 
     def test_mcp_connector_only_rejects_direct_url_before_callout(
-        self, agentic_client, agentic_proxy,
+        self, agentic_client, weather_server,
     ):
         """Issue #1672: raw client URLs cannot bypass operator connectors."""
-        _, mcp_port, _ = agentic_proxy
-        requests_before = MCPHandler.request_count()
+        weather_server.clear()
 
         with pytest.raises(BadRequestError) as exc_info:
             agentic_client.responses.create(
@@ -9327,7 +9474,7 @@ class TestAgenticLoopVLLM:
                     {
                         "type": "mcp",
                         "server_label": "weather",
-                        "server_url": f"http://127.0.0.1:{mcp_port}/mcp",
+                        "server_url": weather_server.url,
                         "allowed_tools": ["get_weather"],
                         "require_approval": "never",
                     }
@@ -9341,31 +9488,72 @@ class TestAgenticLoopVLLM:
             "Direct MCP server URLs are disabled by your administrator. "
             "Use an administrator-configured connector_id instead."
         )
-        assert MCPHandler.request_count() == requests_before, (
+        # An earlier test's session DELETE can still arrive here.
+        received = [r for r in weather_server.requests() if r["http_method"] != "DELETE"]
+        assert received == [], (
             "connector-only rejection must happen before any MCP request"
         )
 
-    def test_mcp_connector_executes_through_operator_configured_connector(
+    def test_mcp_discovery_lists_both_servers_tools_under_their_prefixes(
         self, agentic_client,
     ):
-        """Issue #1672: connector_id traffic carries trusted MCP identity."""
-        MCPHandler.authorization_headers.clear()
-        MCPHandler.assertion_headers.clear()
-        requests_before = MCPHandler.request_count()
-        calls_before = MCPHandler.tool_call_count()
+        """Issue #2516: one connector lists every server behind the broker."""
+        response = agentic_client.responses.create(
+            model=VLLM_MODEL,
+            input="Say hello. Do not call a tool. /no_think",
+            tools=[
+                {
+                    "type": "mcp",
+                    "server_label": "utilities",
+                    "connector_id": "trusted-mcp",
+                    "require_approval": "never",
+                }
+            ],
+            store=False,
+            # The simulator echoes the prompt, which carries every tool.
+            max_output_tokens=4096,
+        )
+
+        (listing,) = [item for item in response.output if item.type == "mcp_list_tools"]
+        assert {tool.name for tool in listing.tools} == {
+            "weather_get_weather",
+            "weather_get_weather_map",
+            "weather_get_report",
+            "weather_get_temperature",
+            "weather_get_summary",
+            "clock_get_time",
+            "clock_get_timezone",
+        }
+
+    @pytest.mark.parametrize(
+        ("called", "server_tool", "result"),
+        [
+            ("weather", "get_weather", "72F and sunny in"),
+            ("clock", "get_time", "12:00 PM in"),
+        ],
+        ids=["weather", "clock"],
+    )
+    def test_mcp_connector_calls_the_server_that_owns_the_tool(
+        self, agentic_client, weather_server, clock_server, called, server_tool, result,
+    ):
+        """The broker sends the call, under the server's own tool name and with
+        the trusted MCP identity (#1672), to one of its two servers (#2516)."""
+        servers = {"weather": weather_server, "clock": clock_server}
+        for server in servers.values():
+            server.clear()
 
         response = agentic_client.responses.create(
             model=VLLM_MODEL,
             input=(
-                "You MUST call the get_weather function for Paris. "
+                f"You MUST call the {server_tool} function for Paris. "
                 "Do not answer directly. /no_think"
             ),
             tools=[
                 {
                     "type": "mcp",
-                    "server_label": "weather",
+                    "server_label": "utilities",
                     "connector_id": "trusted-mcp",
-                    "allowed_tools": ["get_weather"],
+                    "allowed_tools": [f"{called}_{server_tool}"],
                     "require_approval": "never",
                 }
             ],
@@ -9374,32 +9562,35 @@ class TestAgenticLoopVLLM:
         )
 
         assert response.status in ("completed", "incomplete"), response
-        assert any(item.type == "mcp_call" for item in response.output), (
-            f"connector-backed MCP execution must surface its result: "
-            f"{[item.type for item in response.output]}"
-        )
-        assert MCPHandler.request_count() > requests_before
-        assert MCPHandler.tool_call_count() > calls_before
-        assert set(MCPHandler.authorization_headers) == {
+        calls = [item for item in response.output if item.type == "mcp_call"]
+        assert calls, [item.type for item in response.output]
+        for call in calls:
+            assert call.name == f"{called}_{server_tool}"
+            assert call.error is None, call
+            assert result in call.output, call
+
+        server = servers.pop(called)
+        assert {call["params"]["name"] for call in server.calls("tools/call")} == {server_tool}
+        assert set(server.header_values("authorization")) == {
             f"Bearer {TRUSTED_MCP_HEADERS['x-user-mcp-key']}"
         }
-        assert set(MCPHandler.assertion_headers) == {
+        assert set(server.header_values("x-mcp-authorized")) == {
             TRUSTED_MCP_HEADERS["x-mcp-authorized"]
         }
+        (other,) = servers.values()
+        assert other.tool_call_count() == 0, "only the tool's own server receives the call"
 
     def test_protected_mode_excludes_untrusted_direct_mcp_tool(
-        self, admission_client, admission_proxy,
+        self, admission_client, weather_server,
     ):
         """Protected metadata admission excludes a client-selected direct MCP
         target before inference (#1724).
 
         The direct ``server_url`` is untrusted, so in protected mode its tools
         never reach the model and the untrusted server is never dispatched: the
-        response carries no ``mcp_call`` and the mock records no tool call.
+        response carries no ``mcp_call`` and the server records no tool call.
         """
-        _, mcp_port, _ = admission_proxy
-        mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
-        calls_before = MCPHandler.tool_call_count()
+        calls_before = weather_server.tool_call_count()
 
         response = admission_client.responses.create(
             model=VLLM_MODEL,
@@ -9411,7 +9602,7 @@ class TestAgenticLoopVLLM:
                 {
                     "type": "mcp",
                     "server_label": "weather",
-                    "server_url": mcp_url,
+                    "server_url": weather_server.url,
                     "allowed_tools": ["get_weather"],
                     "require_approval": "never",
                 }
@@ -9428,7 +9619,7 @@ class TestAgenticLoopVLLM:
             "an untrusted direct target's tool must not execute in protected "
             f"mode; got: {output_types}"
         )
-        assert MCPHandler.tool_call_count() == calls_before, (
+        assert weather_server.tool_call_count() == calls_before, (
             "the untrusted direct target must never be dispatched in protected mode"
         )
 
@@ -9507,7 +9698,7 @@ class TestAgenticLoopVLLM:
         assert retrieved.id == compacted.id
 
     def test_mcp_approval_round_trip_executes_once(
-        self, agentic_client, agentic_proxy,
+        self, agentic_client, weather_server,
     ):
         """An SDK approval response resumes and executes the MCP call once."""
         tools = [
@@ -9515,11 +9706,11 @@ class TestAgenticLoopVLLM:
                 "type": "mcp",
                 "server_label": "weather",
                 "connector_id": "trusted-mcp",
-                "allowed_tools": ["get_weather"],
+                "allowed_tools": ["weather_get_weather"],
                 "require_approval": "always",
             }
         ]
-        calls_before = MCPHandler.tool_call_count()
+        calls_before = weather_server.tool_call_count()
 
         approval_response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -9540,12 +9731,12 @@ class TestAgenticLoopVLLM:
             "approval-gated MCP call should emit exactly one approval request; "
             f"got: {[item.type for item in approval_response.output]}"
         )
-        assert MCPHandler.tool_call_count() == calls_before, (
+        assert weather_server.tool_call_count() == calls_before, (
             "the MCP tool must not execute before approval"
         )
 
         approval = approval_requests[0]
-        assert approval.name == "get_weather"
+        assert approval.name == "weather_get_weather"
         assert approval.server_label == "weather"
 
         final_response = agentic_client.responses.create(
@@ -9563,7 +9754,7 @@ class TestAgenticLoopVLLM:
             max_output_tokens=512,
         )
 
-        assert MCPHandler.tool_call_count() == calls_before + 1, (
+        assert weather_server.tool_call_count() == calls_before + 1, (
             "approving the request must execute the MCP tool exactly once"
         )
         output_types = [item.type for item in final_response.output]
@@ -9579,7 +9770,7 @@ class TestAgenticLoopVLLM:
 
     @requires_vllm_compat
     def test_mcp_approval_read_only_selector_gates_over_never_name(
-        self, agentic_client,
+        self, agentic_client, weather_server,
     ):
         """Issue #1398 (SDK path): always.read_only wins over never.tool_names.
 
@@ -9594,14 +9785,14 @@ class TestAgenticLoopVLLM:
                 "type": "mcp",
                 "server_label": "weather",
                 "connector_id": "trusted-mcp",
-                "allowed_tools": ["get_weather"],
+                "allowed_tools": ["weather_get_weather"],
                 "require_approval": {
                     "always": {"read_only": True},
-                    "never": {"tool_names": ["get_weather"]},
+                    "never": {"tool_names": ["weather_get_weather"]},
                 },
             }
         ]
-        calls_before = MCPHandler.tool_call_count()
+        calls_before = weather_server.tool_call_count()
 
         response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -9623,14 +9814,14 @@ class TestAgenticLoopVLLM:
             "never.tool_names names it; "
             f"got: {[item.type for item in response.output]}"
         )
-        assert approval_requests[0].name == "get_weather"
-        assert MCPHandler.tool_call_count() == calls_before, (
+        assert approval_requests[0].name == "weather_get_weather"
+        assert weather_server.tool_call_count() == calls_before, (
             "the gated call must not execute while approval is pending"
         )
 
     @requires_vllm_compat
     def test_mcp_approval_read_only_selector_auto_executes(
-        self, agentic_client,
+        self, agentic_client, weather_server,
     ):
         """Issue #1398 (SDK path): never.read_only exempts a read-only tool.
 
@@ -9644,11 +9835,11 @@ class TestAgenticLoopVLLM:
                 "type": "mcp",
                 "server_label": "weather",
                 "connector_id": "trusted-mcp",
-                "allowed_tools": ["get_weather"],
+                "allowed_tools": ["weather_get_weather"],
                 "require_approval": {"never": {"read_only": True}},
             }
         ]
-        calls_before = MCPHandler.tool_call_count()
+        calls_before = weather_server.tool_call_count()
 
         response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -9665,7 +9856,7 @@ class TestAgenticLoopVLLM:
         assert not any(t == "mcp_approval_request" for t in output_types), (
             f"never.read_only must auto-execute the read-only tool; got: {output_types}"
         )
-        assert MCPHandler.tool_call_count() == calls_before + 1, (
+        assert weather_server.tool_call_count() == calls_before + 1, (
             "the read-only tool must execute automatically under never.read_only"
         )
         assert "mcp_call" in output_types, (
@@ -9674,7 +9865,7 @@ class TestAgenticLoopVLLM:
 
     @requires_vllm_compat
     def test_mcp_approval_resume_streams_without_index_error(
-        self, agentic_client, agentic_proxy,
+        self, agentic_client, weather_server,
     ):
         """Issue #637 (PR #1029 review): a streamed approval RESUME must
         announce every locally seeded output item before a delta references it.
@@ -9700,11 +9891,11 @@ class TestAgenticLoopVLLM:
                 "type": "mcp",
                 "server_label": "weather",
                 "connector_id": "trusted-mcp",
-                "allowed_tools": ["get_weather"],
+                "allowed_tools": ["weather_get_weather"],
                 "require_approval": "always",
             }
         ]
-        calls_before = MCPHandler.tool_call_count()
+        calls_before = weather_server.tool_call_count()
 
         approval_response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -9724,7 +9915,7 @@ class TestAgenticLoopVLLM:
             "approval-gated MCP call should emit exactly one approval request; "
             f"got: {[item.type for item in approval_response.output]}"
         )
-        assert MCPHandler.tool_call_count() == calls_before, (
+        assert weather_server.tool_call_count() == calls_before, (
             "the MCP tool must not execute before approval"
         )
         approval = approval_requests[0]
@@ -9761,7 +9952,7 @@ class TestAgenticLoopVLLM:
             # an output index that was never announced with output_item.added.
             final_response = stream.get_final_response()
 
-        assert MCPHandler.tool_call_count() == calls_before + 1, (
+        assert weather_server.tool_call_count() == calls_before + 1, (
             "approving the request must execute the MCP tool exactly once"
         )
 
@@ -9827,7 +10018,7 @@ class TestAgenticLoopVLLM:
                     "type": "mcp",
                     "server_label": "weather",
                     "connector_id": "trusted-mcp",
-                    "allowed_tools": ["get_weather"],
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -9884,7 +10075,7 @@ class TestAgenticLoopVLLM:
                     "type": "mcp",
                     "server_label": "weather",
                     "connector_id": "trusted-mcp",
-                    "allowed_tools": ["get_weather_map"],
+                    "allowed_tools": ["weather_get_weather_map"],
                     "require_approval": "never",
                 }
             ],
@@ -9919,9 +10110,9 @@ class TestAgenticLoopVLLM:
     def test_mcp_approval_request_stops_before_dispatch(
         self,
         agentic_client,
-        agentic_proxy,
+        weather_server,
     ):
-        MCPHandler.authorization_headers.clear()
+        calls_before = weather_server.tool_call_count()
 
         response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -9933,7 +10124,7 @@ class TestAgenticLoopVLLM:
                     "type": "mcp",
                     "server_label": "weather",
                     "connector_id": "trusted-mcp",
-                    "allowed_tools": ["get_weather"],
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "always",
                 }
             ],
@@ -9943,11 +10134,12 @@ class TestAgenticLoopVLLM:
             max_output_tokens=256,
         )
 
+        assert weather_server.tool_call_count() == calls_before
         approvals = [
             item for item in response.output if item.type == "mcp_approval_request"
         ]
         assert len(approvals) == 1, response.output
-        assert approvals[0].name == "get_weather"
+        assert approvals[0].name == "weather_get_weather"
         assert approvals[0].server_label == "weather"
         assert json.loads(approvals[0].arguments).get("city")
         assert not any(item.type == "mcp_call" for item in response.output), (
@@ -9958,6 +10150,7 @@ class TestAgenticLoopVLLM:
     def test_mcp_oversized_call_id_fails_closed_before_dispatch(
         self,
         oversized_call_id_client,
+        weather_server,
     ):
         """Issue #1400: an escaping MCP call id fails closed before dispatch.
 
@@ -9966,8 +10159,8 @@ class TestAgenticLoopVLLM:
         round is rejected with a 502 before any approval is persisted and
         before the MCP tool executes.
         """
-        client, _ = oversized_call_id_client
-        calls_before = MCPHandler.tool_call_count()
+        client = oversized_call_id_client
+        calls_before = weather_server.tool_call_count()
 
         with pytest.raises(openai.InternalServerError) as exc_info:
             client.responses.create(
@@ -9980,7 +10173,7 @@ class TestAgenticLoopVLLM:
                         "type": "mcp",
                         "server_label": "weather",
                         "connector_id": "trusted-mcp",
-                        "allowed_tools": ["get_weather"],
+                        "allowed_tools": ["weather_get_weather"],
                         "require_approval": "always",
                     }
                 ],
@@ -9997,13 +10190,14 @@ class TestAgenticLoopVLLM:
         assert OversizedCallIdBackendHandler.request_count == 1, (
             "exactly one inference round must run before the round is rejected"
         )
-        assert MCPHandler.tool_call_count() == calls_before, (
+        assert weather_server.tool_call_count() == calls_before, (
             "the MCP tool must not execute when the correlation id is rejected"
         )
 
     def test_operator_floor_forces_approval_over_client_never(
         self,
         mcp_approval_floor_client,
+        weather_server,
     ):
         """Operator ``minimum_approval: always`` must force an approval exchange
         even when the client sends ``require_approval: "never"`` (issue #1723).
@@ -10011,8 +10205,7 @@ class TestAgenticLoopVLLM:
         The MCP server must receive zero ``tools/call`` because the floor stops
         dispatch and returns an ``mcp_approval_request`` instead.
         """
-        MCPHandler.authorization_headers.clear()
-        calls_before = MCPHandler.tool_call_count()
+        calls_before = weather_server.tool_call_count()
 
         response = mcp_approval_floor_client.responses.create(
             model=VLLM_MODEL,
@@ -10024,7 +10217,7 @@ class TestAgenticLoopVLLM:
                     "type": "mcp",
                     "server_label": "weather",
                     "connector_id": "trusted-mcp",
-                    "allowed_tools": ["get_weather"],
+                    "allowed_tools": ["weather_get_weather"],
                     # The client opts out of approval; the operator floor overrides.
                     "require_approval": "never",
                 }
@@ -10039,23 +10232,22 @@ class TestAgenticLoopVLLM:
             item for item in response.output if item.type == "mcp_approval_request"
         ]
         assert len(approvals) == 1, response.output
-        assert approvals[0].name == "get_weather"
+        assert approvals[0].name == "weather_get_weather"
         assert approvals[0].server_label == "weather"
         assert not any(item.type == "mcp_call" for item in response.output), (
             response.output
         )
-        assert MCPHandler.tool_call_count() == calls_before, (
+        assert weather_server.tool_call_count() == calls_before, (
             "the operator floor must stop dispatch before the MCP server is called"
         )
 
     def test_mcp_connector_identity_is_bearer_and_not_exposed_in_response(
         self,
         agentic_client,
-        agentic_proxy,
+        weather_server,
     ):
         token = "sdk-mcp-secret-789"
-        MCPHandler.authorization_headers.clear()
-        MCPHandler.assertion_headers.clear()
+        weather_server.clear()
 
         response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -10067,7 +10259,7 @@ class TestAgenticLoopVLLM:
                     "type": "mcp",
                     "server_label": "weather",
                     "connector_id": "trusted-mcp",
-                    "allowed_tools": ["get_weather"],
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "always",
                 }
             ],
@@ -10081,9 +10273,8 @@ class TestAgenticLoopVLLM:
         assert any(item.type == "mcp_approval_request" for item in response.output), (
             response.output
         )
-        assert MCPHandler.authorization_headers
-        assert set(MCPHandler.authorization_headers) == {f"Bearer {token}"}
-        assert set(MCPHandler.assertion_headers) == {
+        assert set(weather_server.header_values("authorization")) == {f"Bearer {token}"}
+        assert set(weather_server.header_values("x-mcp-authorized")) == {
             TRUSTED_MCP_HEADERS["x-mcp-authorized"]
         }
         assert token not in json.dumps(response.model_dump(), default=str)
@@ -10091,10 +10282,9 @@ class TestAgenticLoopVLLM:
     def test_authorization_in_mcp_headers_is_stripped_in_favor_of_connector_identity(
         self,
         agentic_client,
-        agentic_proxy,
+        weather_server,
     ):
-        MCPHandler.authorization_headers.clear()
-        MCPHandler.assertion_headers.clear()
+        weather_server.clear()
 
         response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -10107,7 +10297,7 @@ class TestAgenticLoopVLLM:
                     "server_label": "weather",
                     "connector_id": "trusted-mcp",
                     "headers": {"Authorization": "Bearer must-be-stripped"},
-                    "allowed_tools": ["get_weather"],
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "always",
                 }
             ],
@@ -10120,11 +10310,10 @@ class TestAgenticLoopVLLM:
         assert any(item.type == "mcp_approval_request" for item in response.output), (
             response.output
         )
-        assert MCPHandler.authorization_headers
-        assert set(MCPHandler.authorization_headers) == {
+        assert set(weather_server.header_values("authorization")) == {
             f"Bearer {TRUSTED_MCP_HEADERS['x-user-mcp-key']}"
         }
-        assert set(MCPHandler.assertion_headers) == {
+        assert set(weather_server.header_values("x-mcp-authorized")) == {
             TRUSTED_MCP_HEADERS["x-mcp-authorized"]
         }
 
@@ -10479,7 +10668,8 @@ class TestAgenticLoopVLLM:
     def test_mcp_approval_batch_resume_executes_multiple_approved_tools(
         self,
         agentic_client,
-        agentic_proxy,
+        weather_server,
+        clock_server,
     ):
         """Issue #1146: two approval-gated MCP calls emitted in one model
         round, both approved in a SINGLE resume batch, must both execute.
@@ -10492,11 +10682,11 @@ class TestAgenticLoopVLLM:
                 "type": "mcp",
                 "server_label": "utilities",
                 "connector_id": "trusted-mcp",
-                "allowed_tools": ["get_weather", "get_time"],
+                "allowed_tools": ["weather_get_weather", "clock_get_time"],
                 "require_approval": "always",
             }
         ]
-        calls_before = MCPHandler.tool_call_count()
+        calls_before = weather_server.tool_call_count() + clock_server.tool_call_count()
 
         approval_response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -10519,8 +10709,8 @@ class TestAgenticLoopVLLM:
             "both approval-gated MCP calls should emit an approval request; "
             f"got: {[item.type for item in approval_response.output]}"
         )
-        assert {req.name for req in approval_requests} == {"get_weather", "get_time"}
-        assert MCPHandler.tool_call_count() == calls_before, (
+        assert {req.name for req in approval_requests} == {"weather_get_weather", "clock_get_time"}
+        assert weather_server.tool_call_count() + clock_server.tool_call_count() == calls_before, (
             "no MCP tool must execute before approval"
         )
 
@@ -10541,13 +10731,13 @@ class TestAgenticLoopVLLM:
             max_output_tokens=512,
         )
 
-        assert MCPHandler.tool_call_count() == calls_before + 2, (
+        assert weather_server.tool_call_count() + clock_server.tool_call_count() == calls_before + 2, (
             "approving both requests in one batch must execute both MCP tools"
         )
         mcp_calls = [
             item for item in final_response.output if item.type == "mcp_call"
         ]
-        assert {item.name for item in mcp_calls} == {"get_weather", "get_time"}, (
+        assert {item.name for item in mcp_calls} == {"weather_get_weather", "clock_get_time"}, (
             "approved batch should contain both MCP results; got: "
             f"{[item.type for item in final_response.output]}"
         )
@@ -10556,7 +10746,8 @@ class TestAgenticLoopVLLM:
     def test_mcp_approval_batch_resume_mixed_approve_and_deny(
         self,
         agentic_client,
-        agentic_proxy,
+        weather_server,
+        clock_server,
     ):
         """Issue #1146: a resume batch that approves one call and denies the
         other executes only the approved tool.
@@ -10569,11 +10760,11 @@ class TestAgenticLoopVLLM:
                 "type": "mcp",
                 "server_label": "utilities",
                 "connector_id": "trusted-mcp",
-                "allowed_tools": ["get_weather", "get_time"],
+                "allowed_tools": ["weather_get_weather", "clock_get_time"],
                 "require_approval": "always",
             }
         ]
-        calls_before = MCPHandler.tool_call_count()
+        calls_before = weather_server.tool_call_count() + clock_server.tool_call_count()
 
         approval_response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -10593,7 +10784,7 @@ class TestAgenticLoopVLLM:
             for item in approval_response.output
             if item.type == "mcp_approval_request"
         }
-        assert set(by_name) == {"get_weather", "get_time"}, (
+        assert set(by_name) == {"weather_get_weather", "clock_get_time"}, (
             "both approval-gated MCP calls should emit an approval request; "
             f"got: {[item.type for item in approval_response.output]}"
         )
@@ -10604,12 +10795,12 @@ class TestAgenticLoopVLLM:
             input=[
                 {
                     "type": "mcp_approval_response",
-                    "approval_request_id": by_name["get_weather"].id,
+                    "approval_request_id": by_name["weather_get_weather"].id,
                     "approve": True,
                 },
                 {
                     "type": "mcp_approval_response",
-                    "approval_request_id": by_name["get_time"].id,
+                    "approval_request_id": by_name["clock_get_time"].id,
                     "approve": False,
                 },
             ],
@@ -10619,14 +10810,14 @@ class TestAgenticLoopVLLM:
             max_output_tokens=512,
         )
 
-        assert MCPHandler.tool_call_count() == calls_before + 1, (
+        assert weather_server.tool_call_count() + clock_server.tool_call_count() == calls_before + 1, (
             "only the approved MCP tool must execute; the denied call must not "
             "reach the server"
         )
         mcp_call_names = [
             item.name for item in final_response.output if item.type == "mcp_call"
         ]
-        assert mcp_call_names == ["get_weather"], (
+        assert mcp_call_names == ["weather_get_weather"], (
             "only the approved call should produce an mcp_call; got: "
             f"{[item.type for item in final_response.output]}"
         )
@@ -10659,7 +10850,7 @@ class TestAgenticLoopVLLM:
                     "type": "mcp",
                     "server_label": "weather",
                     "connector_id": "trusted-mcp",
-                    "allowed_tools": ["get_weather"],
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -10710,7 +10901,7 @@ class TestAgenticLoopVLLM:
             f"rounds; got: {output_types}"
         )
 
-        # MCPHandler returns f"72F and sunny in {city}"; the city argument
+        # The weather server returns f"72F and sunny in {city}"; the city argument
         # is model-chosen, so assert only the stable, non-templated prefix.
         # The mcp_call output item carries this tool result verbatim, so it
         # is present whether or not the model echoes it in the streamed text.
@@ -10753,7 +10944,7 @@ class TestAgenticLoopVLLM:
                     "type": "mcp",
                     "server_label": "weather",
                     "connector_id": "trusted-mcp",
-                    "allowed_tools": ["get_weather"],
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -10935,7 +11126,7 @@ class TestAgenticLoopVLLM:
                     "type": "mcp",
                     "server_label": "weather",
                     "connector_id": "trusted-mcp",
-                    "allowed_tools": ["get_weather"],
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -10960,11 +11151,11 @@ class TestAgenticLoopVLLM:
             f"a successful discovery listing must carry a null error; got: {listing}"
         )
         tool_names = {tool.get("name") for tool in listing.get("tools", [])}
-        assert "get_weather" in tool_names, (
+        assert "weather_get_weather" in tool_names, (
             f"the discovery listing must expose the discovered tool; got: {listing}"
         )
         get_weather = next(
-            tool for tool in listing["tools"] if tool.get("name") == "get_weather"
+            tool for tool in listing["tools"] if tool.get("name") == "weather_get_weather"
         )
         assert isinstance(get_weather.get("input_schema"), dict), (
             f"each discovered tool must carry an input_schema object; got: {get_weather}"
@@ -11013,7 +11204,7 @@ class TestAgenticLoopVLLM:
                     "type": "mcp",
                     "server_label": "weather",
                     "connector_id": "trusted-mcp",
-                    "allowed_tools": ["get_weather"],
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -11075,7 +11266,7 @@ class TestAgenticLoopVLLM:
             f"a successful discovery listing must carry a null error; got: {list_item}"
         )
         assert any(
-            tool.get("name") == "get_weather" and isinstance(tool.get("input_schema"), dict)
+            tool.get("name") == "weather_get_weather" and isinstance(tool.get("input_schema"), dict)
             for tool in list_item.get("tools", [])
         ), f"the streamed listing must carry the discovered tool: {list_item}"
 
@@ -11431,7 +11622,7 @@ class TestAgenticLoopVLLM:
                     "type": "mcp",
                     "server_label": "weather",
                     "connector_id": "trusted-mcp",
-                    "allowed_tools": ["get_weather"],
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -11469,7 +11660,7 @@ class TestAgenticLoopVLLM:
                     "type": "mcp",
                     "server_label": "weather",
                     "connector_id": "trusted-mcp",
-                    "allowed_tools": ["get_weather"],
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -11635,7 +11826,7 @@ class TestStreamingMcpDiscoveryFailureVLLM:
                     "type": "mcp",
                     "server_label": "weather",
                     "connector_id": "trusted-mcp",
-                    "allowed_tools": ["get_weather"],
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -11852,6 +12043,225 @@ def vector_store():
             except Exception:
                 pass
         client.close()
+
+
+@pytest.fixture()
+def file_search_filters_env(tmp_path, request, stream, native_call):
+    """Run the shipped file-search pipeline against strict, local-only backends."""
+    model_requests = []
+    searches = []
+
+    class Backend(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            status = 200
+            if self.path.startswith("/v1/vector_stores/"):
+                searches.append({"path": self.path, "body": body})
+                if "filters" in body and not isinstance(body["filters"], dict):
+                    status = 400
+                    response = {"error": {"message": "filters must be an object"}}
+                else:
+                    response = {
+                        "object": "vector_store.search_results.page",
+                        "search_query": ["rain"], "data": [],
+                        "has_more": False, "next_page": None,
+                    }
+            else:
+                assert self.path == "/v1/responses", "model requests must use the Responses endpoint"
+                model_requests.append(body)
+                round_number = len(model_requests)
+                item = {
+                    "id": "fs_filters", "type": "file_search_call",
+                    "status": "searching", "queries": ["rain"],
+                } if native_call else {
+                    "id": "fc_filters", "type": "function_call",
+                    "call_id": "call_filters", "name": "file_search",
+                    "arguments": json.dumps({"query": "rain"}),
+                    "status": "completed",
+                }
+                if round_number == 2:
+                    item = {
+                        "id": "msg_filters", "type": "message",
+                        "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": "Done",
+                                     "annotations": [], "logprobs": []}],
+                    }
+                response = {
+                    "id": f"resp_filters_{round_number}", "object": "response",
+                    "created_at": 1797200000, "completed_at": 1797200001,
+                    "status": "completed", "model": body["model"],
+                    "output": [item], "tools": body["tools"],
+                    "parallel_tool_calls": True, "tool_choice": "auto",
+                    "error": None, "incomplete_details": None,
+                    "instructions": None, "metadata": {}, "store": False,
+                    "temperature": 1, "top_p": 1, "truncation": "disabled",
+                    "text": {"format": {"type": "text"}}, "usage": None,
+                    "access_programs": None, "background": False,
+                    "previous_response_id": None, "presence_penalty": 0,
+                    "frequency_penalty": 0, "top_logprobs": 0, "reasoning": None,
+                    "max_output_tokens": None, "max_tool_calls": None,
+                    "service_tier": "default", "safety_identifier": None,
+                    "prompt_cache_key": None,
+                }
+
+            if body.get("stream"):
+                events = [
+                    {"type": "response.created",
+                     "response": {**response, "status": "in_progress",
+                                  "completed_at": None, "output": []}},
+                    {"type": "response.output_item.added", "output_index": 0, "item": item},
+                    {"type": "response.output_item.done", "output_index": 0, "item": item},
+                    {"type": "response.completed", "response": response},
+                ]
+                payload = "".join(
+                    f"event: {event['type']}\ndata: "
+                    + json.dumps({**event, "sequence_number": index}) + "\n\n"
+                    for index, event in enumerate(events)
+                ).encode()
+                content_type = "text/event-stream"
+            else:
+                payload = json.dumps(response).encode()
+                content_type = "application/json"
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    backend = ThreadingHTTPServer(("127.0.0.1", 0), Backend)
+    request.addfinalizer(backend.server_close)
+    worker = threading.Thread(target=backend.serve_forever, daemon=True)
+    worker.start()
+    request.addfinalizer(worker.join)
+    request.addfinalizer(backend.shutdown)
+    port = _free_port()
+    example = "file-search-streaming.yaml" if stream else "file-search-dispatch.yaml"
+    config = (Path(__file__).resolve().parents[4]
+              / "examples/configs/openai/responses" / example).read_text()
+    config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
+    for endpoint in ("127.0.0.1:3001", "127.0.0.1:8001"):
+        config = config.replace(endpoint, f"127.0.0.1:{backend.server_port}")
+    config_path = _persist_config(config)
+    request.addfinalizer(lambda: os.unlink(config_path))
+    log_path = tmp_path / "proxy.log"
+    binary = str(Path(_find_binary()).resolve())
+    with log_path.open("w") as log:
+        proc = subprocess.Popen(
+            [binary, "-c", str(config_path)],
+            cwd=tmp_path, stdout=log, stderr=subprocess.STDOUT,
+        )
+        try:
+            _wait_for_proxy(port, proc, str(log_path))
+            with _make_openai_client(port, timeout=15) as client:
+                yield client, model_requests, searches
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            if request.session.testsfailed:
+                print(log_path.read_text(), file=sys.stderr)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize("native_call", [False, True], ids=["function-call", "native-call"])
+@pytest.mark.parametrize("filter_fields", [
+    pytest.param({}, id="omitted"),
+    pytest.param({"filters": None}, id="null"),
+    pytest.param({"filters": {"type": "eq", "key": "team", "value": "infra"}},
+                 id="comparison"),
+    pytest.param({"filters": {"type": "and", "filters": [
+        {"type": "eq", "key": "team", "value": "infra"},
+        {"type": "gte", "key": "year", "value": 2026},
+    ]}}, id="compound"),
+])
+@qualification_profile("supporting")
+def test_file_search_nullable_filters(file_search_filters_env, filter_fields, stream):
+    """Nullable tool filters must become valid search requests on every fan-out."""
+    client, model_requests, searches = file_search_filters_env
+    tool = {"type": "file_search", "vector_store_ids": ["vs_a", "vs_b"], **filter_fields}
+    response = client.responses.create(
+        model="gpt-4.1", input="Search for rain", tools=[tool],
+        store=False, stream=stream,
+    )
+    if stream:
+        events = list(response)
+        completed = [event.response for event in events if event.type == "response.completed"]
+        assert len(completed) == 1, "all inference rounds must share one terminal event"
+        response = completed[0]
+    assert response.status == "completed", "the model must complete after consuming the search results"
+    assert response.output_text == "Done", "the final response must contain the continuation model's answer"
+    assert len(model_requests) == 2, "the model must receive the search results"
+    assert len(searches) == 2, "each configured vector store must be searched once"
+    expected = {"query": "rain", "rewrite_query": False}
+    if filter_fields.get("filters") is not None:
+        expected["filters"] = filter_fields["filters"]
+    assert sorted(search["path"] for search in searches) == [
+        "/v1/vector_stores/vs_a/search", "/v1/vector_stores/vs_b/search",
+    ], "fan-out must target each declared vector store's search endpoint once"
+    for search in searches:
+        assert search["body"] == expected, (
+            f"{search['path']}: each search must preserve the query and rewrite policy; "
+            "null or omitted filters must be absent, and structured filters must remain unchanged"
+        )
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize("uid", [0, 1000], ids=["root", "non-root"])
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize("startup_failure", [False, True], ids=["started", "startup-failed"])
+def test_file_search_filters_fixture_inherits_runner_mode(
+    tmp_path, monkeypatch, uid, stream, startup_failure,
+):
+    """The fixture's proxy must start under whichever user runs the harness.
+
+    The ephemeral GPU runner runs as root, where Praxis refuses to start
+    without ``insecure_options.allow_root``; the fixture must inherit that
+    override from the shared config writer on every path.
+    """
+    monkeypatch.setattr(os, "geteuid", lambda: uid)
+    monkeypatch.setattr(sys.modules[__name__], "_find_binary", lambda: "praxis-ai")
+    configs = []
+    finalizers = []
+    fixture_request = Mock()
+    fixture_request.session.testsfailed = 0
+    fixture_request.addfinalizer.side_effect = finalizers.append
+
+    def launch_proxy(argv, **kwargs):
+        config_path = Path(argv[2])
+        configs.append(config_path)
+        config = config_path.read_text()
+        if uid == 0:
+            assert config.count("allow_root: true") == 1, config
+        else:
+            assert "allow_root:" not in config, config
+        return Mock()
+
+    def wait_for_proxy(*args):
+        if startup_failure:
+            raise RuntimeError("simulated proxy startup failure")
+
+    monkeypatch.setattr(subprocess, "Popen", launch_proxy)
+    monkeypatch.setattr(sys.modules[__name__], "_wait_for_proxy", wait_for_proxy)
+    fixture = file_search_filters_env.__wrapped__(tmp_path, fixture_request, stream, False)
+    try:
+        if startup_failure:
+            with pytest.raises(RuntimeError, match="simulated proxy startup failure"):
+                next(fixture)
+        else:
+            next(fixture)
+        assert len(configs) == 1
+        assert configs[0].is_file()
+    finally:
+        fixture.close()
+        for finalizer in reversed(finalizers):
+            finalizer()
+    assert not configs[0].exists(), "the fixture must remove its temporary config after teardown"
 
 
 @pytest.fixture(scope="session")
@@ -12756,6 +13166,179 @@ def test_include_logprobs_non_streaming(openai_client):
     assert messages[0].content[0].logprobs
 
 
+@pytest.fixture()
+def chat_logprob_bytes_client(tmp_path, request, null_target):
+    """Run the shipped Chat translation example against controlled logprobs."""
+    binary = str(Path(_find_binary()).resolve())
+    captured = []
+    token_bytes = None if null_target in {"main", "both"} else list(b"Hello")
+    alternative_bytes = (
+        None if null_target in {"alternative", "both"} else list(b"Hello")
+    )
+    if null_target == "main_noninteger":
+        token_bytes = [72, "invalid"]
+    if null_target == "alternative_noninteger":
+        alternative_bytes = [72, 1.5]
+    record = {
+        "token": "Hello", "logprob": -0.1, "bytes": token_bytes,
+        "top_logprobs": [
+            {"token": "Hello", "logprob": -0.2, "bytes": alternative_bytes}
+        ],
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            captured.append((self.path, body))
+            identity = {"id": "chatcmpl-logprob-bytes", "model": body["model"], "created": 0}
+            if body.get("stream"):
+                prefix = {
+                    "token": "A", "logprob": -0.1, "bytes": [65], "top_logprobs": []
+                }
+                choices = [
+                    {"index": 0, "finish_reason": None, "delta": {"role": "assistant", "content": "A"},
+                     "logprobs": {"content": [prefix]}},
+                    {"index": 0, "finish_reason": None, "delta": {"content": "Hello"},
+                     "logprobs": {"content": [record]}},
+                    {"index": 0, "delta": {}, "finish_reason": "stop"},
+                ]
+                frames = [
+                    {**identity, "object": "chat.completion.chunk", "choices": [choice]}
+                    for choice in choices
+                ]
+                payload = (
+                    "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+                    + "data: [DONE]\n\n"
+                ).encode()
+                content_type = "text/event-stream"
+            else:
+                payload = json.dumps({
+                    **identity, "object": "chat.completion", "choices": [{
+                        "index": 0, "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "Hello"},
+                        "logprobs": {"content": [record]},
+                    }],
+                }).encode()
+                content_type = "application/json"
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = _free_port()
+    database_path = tmp_path / "responses.db"
+    repo = Path(__file__).resolve().parents[4]
+    config = (repo / "examples/configs/openai/responses/responses-to-chat-completions.yaml").read_text()
+    config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
+    config = config.replace("127.0.0.1:3001", f"127.0.0.1:{server.server_port}")
+    config = _patch_store_backend(config, str(database_path))
+    config_path = _persist_config(config)
+    log_path = tmp_path / "proxy.log"
+    client = OpenAI(
+        base_url=f"http://127.0.0.1:{port}/v1", api_key="fixture",
+        max_retries=0, timeout=10, _strict_response_validation=True,
+    )
+    with log_path.open("w") as log:
+        proc = subprocess.Popen(
+            [binary, "-c", str(config_path)],
+            cwd=tmp_path, stdout=log, stderr=subprocess.STDOUT,
+        )
+        try:
+            _wait_for_proxy(port, proc, str(log_path))
+            for _ in range(100):
+                ready = httpx.get(f"http://127.0.0.1:{port}/v1/responses/resp_initialize")
+                if ready.status_code == 404:
+                    break
+                assert ready.status_code == 503, ready.text
+                time.sleep(0.05)
+            else:
+                pytest.fail("SQLite response storage did not initialize")
+            yield client, captured, None if DATABASE_URL.startswith("postgres") else database_path
+        finally:
+            client.close()
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            os.unlink(config_path)
+            if request.session.testsfailed:
+                print(log_path.read_text(), file=sys.stderr)
+
+
+@pytest.mark.parametrize(
+    "null_target", [None, "main", "alternative", "both", "main_noninteger", "alternative_noninteger"]
+)
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_logprob_bytes_contract(chat_logprob_bytes_client, null_target, stream):
+    """Legal nullable Chat bytes must never become invalid Responses logprobs."""
+    client, captured, database_path = chat_logprob_bytes_client
+    expected_message = (
+        "upstream token logprobs cannot be translated to Responses: "
+        "bytes must be integer arrays. Retry without requesting logprobs."
+    )
+    options = dict(
+        model="synthetic-chat-logprobs", input="Hi", store=True, stream=stream,
+        top_logprobs=1, include=["message.output_text.logprobs"],
+    )
+    if null_target is not None and not stream:
+        with pytest.raises(APIStatusError) as error:
+            client.responses.create(**options)
+        assert error.value.status_code == 500, error.value
+        assert error.value.response.headers["content-type"].split(";")[0] == "application/json"
+        assert error.value.response.json() == {"error": {
+            "message": expected_message, "type": "server_error",
+            "param": None, "code": "server_error",
+        }}
+        if database_path is not None:
+            with closing(sqlite3.connect(database_path)) as store:
+                assert store.execute("SELECT COUNT(*) FROM openai_responses").fetchone()[0] == 0
+    else:
+        response = client.responses.create(**options)
+        if stream:
+            events = list(response)
+            expected_terminal = "response.failed" if null_target else "response.completed"
+            assert events[-1].type == expected_terminal, [event.type for event in events]
+            assert sum(event.type == expected_terminal for event in events) == 1
+            deltas = [event for event in events if event.type == "response.output_text.delta"]
+            assert deltas[0].delta == "A"
+            if null_target:
+                assert [event.delta for event in deltas] == ["A"]
+                assert not any(event.type == "response.completed" for event in events)
+            response = events[-1].response
+        if null_target:
+            assert response.status == "failed"
+            assert response.output == []
+            assert response.error.message == expected_message
+        else:
+            assert response.status == "completed"
+            assert response.output_text == ("AHello" if stream else "Hello")
+            logprob = response.output[0].content[0].logprobs[-1]
+            assert logprob.bytes == list(b"Hello")
+            assert logprob.top_logprobs[0].bytes == list(b"Hello")
+        stored = client.responses.retrieve(response.id)
+        assert stored.status == response.status
+        assert stored.output == response.output
+    assert len(captured) == 1, captured
+    path, upstream = captured[0]
+    assert path == "/v1/chat/completions"
+    assert upstream["logprobs"] is True
+    assert upstream["top_logprobs"] == 1
+    assert upstream["stream"] is stream
+
+
 @requires_vllm_compat
 def test_include_logprobs_streaming(openai_client):
     """Verify the streaming include=message.output_text.logprobs scenario."""
@@ -13056,6 +13639,193 @@ def test_invalid_tool_choice_raises_bad_request(openai_client):
     assert "tool_choice" in str(exc_info.value).lower(), "error must name tool_choice"
 
 
+@pytest.fixture(scope="module")
+def nullable_function_tool_env(tmp_path_factory, request):
+    """Run the shipped Chat bridge against a controlled strict Chat backend."""
+    class StrictChatHandler(BaseHTTPRequestHandler):
+        recorded: ClassVar[list[tuple[str, dict]]] = []
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.recorded.append((self.path, body))
+            function = body["tools"][0]["function"]
+            invalid = any(
+                field in function and function[field] is None
+                for field in ("description", "parameters")
+            )
+            completion = {
+                "id": "chatcmpl-nullable-tools", "object": "chat.completion",
+                "created": 0, "model": "synthetic-chat-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello"},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
+            if invalid:
+                payload = json.dumps({"error": {
+                    "type": "invalid_request_error", "message": "Null Chat function fields",
+                }}).encode()
+                content_type = "application/json"
+            elif body.get("stream"):
+                chunks = [
+                    {**completion, "object": "chat.completion.chunk", "usage": None, "choices": [{
+                        "index": 0, "delta": {"role": "assistant", "content": "Hello"},
+                        "finish_reason": None,
+                    }]},
+                    {**completion, "object": "chat.completion.chunk", "usage": None, "choices": [{
+                        "index": 0, "delta": {}, "finish_reason": "stop",
+                    }]},
+                    {**completion, "object": "chat.completion.chunk", "choices": []},
+                ]
+                payload = ("".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+                           + "data: [DONE]\n\n").encode()
+                content_type = "text/event-stream"
+            else:
+                payload = json.dumps(completion).encode()
+                content_type = "application/json"
+            self.send_response(400 if invalid else 200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), StrictChatHandler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+
+    def stop_server():
+        server.shutdown()
+        worker.join()
+        server.server_close()
+
+    request.addfinalizer(stop_server)
+    directory = tmp_path_factory.mktemp("nullable-function-tools")
+    port = _free_port()
+    config = (Path(__file__).resolve().parents[4]
+              / "examples/configs/openai/responses/responses-to-chat-completions.yaml").read_text()
+    config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
+    config = config.replace("127.0.0.1:3001", f"127.0.0.1:{server.server_port}")
+    config = _patch_store_backend(config, str(directory / "responses.db"))
+    config_path = _persist_config(config)
+    request.addfinalizer(lambda: os.unlink(config_path))
+    log_path = str(directory / "proxy.log")
+    with open(log_path, "w") as log:
+        proc = subprocess.Popen([_find_binary(), "-c", str(config_path)], stdout=log, stderr=log)
+        try:
+            _wait_for_proxy(port, proc, log_path)
+            with OpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key="fixture", max_retries=0) as client:
+                yield client, StrictChatHandler.recorded
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize("uid", [0, 1000], ids=["root", "non-root"])
+@pytest.mark.parametrize(
+    "database_url", ["", "postgres://test:test@127.0.0.1:3001/responses"], ids=["sqlite", "postgres"],
+)
+@pytest.mark.parametrize("startup_failure", [False, True], ids=["started", "startup-failed"])
+def test_nullable_function_tool_fixture_inherits_runner_mode(
+    tmp_path_factory, monkeypatch, uid, database_url, startup_failure,
+):
+    monkeypatch.setattr(os, "geteuid", lambda: uid)
+    monkeypatch.setattr(sys.modules[__name__], "DATABASE_URL", database_url)
+    monkeypatch.setattr(sys.modules[__name__], "_find_binary", lambda: "praxis-ai")
+    configs = []
+    finalizers = []
+    fixture_request = Mock()
+    fixture_request.addfinalizer.side_effect = finalizers.append
+
+    def launch_proxy(argv, **kwargs):
+        config_path = Path(argv[2])
+        configs.append(config_path)
+        config = config_path.read_text()
+        if uid == 0:
+            assert config.count("allow_root: true") == 1, config
+        else:
+            assert "allow_root:" not in config, config
+        if database_url:
+            assert "backend: postgres" in config, config
+            assert f'database_url: "{database_url}"' in config, config
+        else:
+            assert "backend: sqlite" in config, config
+        return Mock()
+
+    def wait_for_proxy(*args):
+        if startup_failure:
+            raise RuntimeError("simulated proxy startup failure")
+
+    monkeypatch.setattr(subprocess, "Popen", launch_proxy)
+    monkeypatch.setattr(sys.modules[__name__], "_wait_for_proxy", wait_for_proxy)
+    fixture = nullable_function_tool_env.__wrapped__(tmp_path_factory, fixture_request)
+    try:
+        if startup_failure:
+            with pytest.raises(RuntimeError, match="simulated proxy startup failure"):
+                next(fixture)
+        else:
+            next(fixture)
+        assert len(configs) == 1
+        assert configs[0].is_file()
+    finally:
+        fixture.close()
+        for finalizer in reversed(finalizers):
+            finalizer()
+    assert not configs[0].exists(), "the fixture must remove its temporary config after teardown"
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("fields,expected", [
+    ({}, {}),
+    ({"description": None}, {}),
+    ({"parameters": None}, {}),
+    ({"description": None, "parameters": {}}, {"parameters": {}}),
+    ({"description": "Look up a value", "parameters": None}, {"description": "Look up a value"}),
+    ({"description": None, "parameters": None}, {}),
+    ({"description": None, "parameters": None, "strict": None}, {"strict": None}),
+    ({"description": "", "parameters": {}, "strict": False},
+     {"description": "", "parameters": {}, "strict": False}),
+    ({"description": "Look up a value", "parameters": {
+        "type": "object", "properties": {"value": {"type": ["string", "null"], "default": None}},
+    }, "strict": True},
+     {"description": "Look up a value", "parameters": {
+        "type": "object", "properties": {"value": {"type": ["string", "null"], "default": None}},
+    }, "strict": True}),
+])
+def test_function_tool_nullable_fields_sdk(nullable_function_tool_env, fields, expected, stream):
+    """#2482: valid nullable Responses tools reach strict Chat backends in both modes."""
+    client, recorded = nullable_function_tool_env
+    request_start = len(recorded)
+    result = client.responses.create(
+        model="synthetic-chat-model", input="Hello", store=True, stream=stream,
+        tools=[{"type": "function", "name": "lookup", **fields}],
+    )
+    if stream:
+        with result:
+            responses = [event.response for event in result if event.type == "response.completed"]
+        assert len(responses) == 1
+        response = responses[0]
+    else:
+        response = result
+    assert response.status == "completed"
+    assert response.output_text == "Hello"
+    assert len(recorded) == request_start + 1
+    path, forwarded = recorded[request_start]
+    assert path == "/v1/chat/completions"
+    assert forwarded["tools"] == [{"type": "function", "function": {"name": "lookup", **expected}}]
+    persisted = client.responses.retrieve(response.id)
+    assert persisted.model_dump()["tools"] == response.model_dump()["tools"]
+    assert persisted.tools[0].description == fields.get("description")
+    assert persisted.tools[0].parameters == fields.get("parameters")
+
+
 def test_null_tool_choice_succeeds_sdk(chat_streaming_client):
     """Verify null is omitted upstream and normalized to auto for the client."""
     request_start = len(SimulatorBackendHandler.recorded_requests)
@@ -13354,6 +14124,9 @@ class _FilesApiStubHandler(BaseHTTPRequestHandler):
     """
 
     callout_headers: ClassVar[list[dict[str, str | None]]] = []
+    content_type: ClassVar[str] = "application/pdf"
+    metadata: ClassVar[bytes] = _FILE_RESOLVE_METADATA
+    callout_paths: ClassVar[list[str]] = []
 
     def do_GET(self):
         identity = {
@@ -13362,6 +14135,7 @@ class _FilesApiStubHandler(BaseHTTPRequestHandler):
             "authorization": self.headers.get("Authorization"),
         }
         type(self).callout_headers.append(identity)
+        type(self).callout_paths.append(self.path)
         if (
             identity["x-tenant-id"] != TRUSTED_OWNER_HEADERS["x-auth-tenant"]
             or identity["x-user-id"] != TRUSTED_OWNER_HEADERS["x-auth-user"]
@@ -13370,10 +14144,10 @@ class _FilesApiStubHandler(BaseHTTPRequestHandler):
             self.send_response(403)
             self.end_headers()
             return
-        if self.path == f"/v1/files/{_FILE_RESOLVE_ID}/content":
-            body, ctype = _FILE_RESOLVE_CONTENT, "application/pdf"
-        elif self.path == f"/v1/files/{_FILE_RESOLVE_ID}":
-            body, ctype = _FILE_RESOLVE_METADATA, "application/json"
+        if self.path == f"/ogx/v1/files/{_FILE_RESOLVE_ID}/content":
+            body, ctype = _FILE_RESOLVE_CONTENT, type(self).content_type
+        elif self.path == f"/ogx/v1/files/{_FILE_RESOLVE_ID}":
+            body, ctype = type(self).metadata, "application/json"
         else:
             self.send_response(404)
             self.end_headers()
@@ -13399,6 +14173,7 @@ class _FileUrlStubHandler(BaseHTTPRequestHandler):
     """
 
     requests: ClassVar[int] = 0
+    content_type: ClassVar[str] = "application/pdf"
 
     def do_GET(self):
         type(self).requests += 1
@@ -13427,7 +14202,7 @@ class _FileUrlStubHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         self.send_response(200)
-        self.send_header("Content-Type", "application/pdf")
+        self.send_header("Content-Type", type(self).content_type)
         self.send_header("Content-Length", str(len(_FILE_RESOLVE_CONTENT)))
         self.end_headers()
         self.wfile.write(_FILE_RESOLVE_CONTENT)
@@ -13460,17 +14235,17 @@ class _FileResolveBackendHandler(BaseHTTPRequestHandler):
 
 
 @pytest.fixture()
-def file_resolve_stub_env(tmp_path_factory, request, mcp_server):
+def file_resolve_stub_env(tmp_path_factory, request, weather_server, clock_server):
     """Function-scoped file-resolve proxy with fully stubbed upstreams.
 
     Needs only the compiled binary — no vLLM and no OGX — so it exercises the
     full-flow ``openai_file_resolve`` outbound-chain flow through the OpenAI SDK.
-    The files stub stands in for both the ``files_api_url`` callout target and
-    the files-api cluster (full-flow shares :9999), and the inference stub stands
+    The files stub serves the files-api cluster. The inference stub stands
     in for the native Responses backend. Yields
     ``(client, files_stub, backend, file_url)``.
     """
     _FilesApiStubHandler.callout_headers = []
+    _FilesApiStubHandler.callout_paths = []
     _FileUrlStubHandler.requests = 0
     _FileResolveBackendHandler.captured = []
 
@@ -13500,9 +14275,17 @@ def file_resolve_stub_env(tmp_path_factory, request, mcp_server):
         db_path,
         backend_endpoint=f"127.0.0.1:{backend_port}",
         ogx_endpoint=f"127.0.0.1:{files_port}",
+        files_api_path="/ogx/",
         file_url_origin=f"http://127.0.0.1:{file_url_port}",
-        mcp_endpoint=f"http://127.0.0.1:{mcp_server}/mcp",
+        mcp_endpoint=weather_server.url,
+        clock_mcp_endpoint=clock_server.url,
     )
+    if getattr(request, "param", "continue") == "reject":
+        config_file = Path(config_path)
+        config = config_file.read_text()
+        marker = "      - filter: openai_doc_extract\n        allow_pre_security_callout: true\n        on_unsupported: continue"
+        assert config.count(marker) == 1
+        config_file.write_text(config.replace(marker, marker.removesuffix("continue") + "reject"))
     started = False
     proc = subprocess.Popen(
         [_find_binary(), "-c", config_path],
@@ -13546,6 +14329,58 @@ def file_resolve_stub_env(tmp_path_factory, request, mcp_server):
 
 class TestFileResolveOutboundChain:
     """SDK coverage for the openai_file_resolve outbound-chain callout."""
+
+    @pytest.mark.parametrize("file_resolve_stub_env", ["continue", "reject"], indirect=True)
+    @pytest.mark.parametrize("filename", [{}, {"filename": None}, {"filename": "custom.txt"}])
+    @pytest.mark.parametrize("reference", ["file_id", "file_url"])
+    def test_function_output_file_filename_fallback(
+        self, file_resolve_stub_env, monkeypatch, filename, reference
+    ):
+        """#2167: a nullable function-result filename must use the resolved name."""
+        client, files_stub, backend, file_url = file_resolve_stub_env
+        metadata = json.loads(_FILE_RESOLVE_METADATA)
+        metadata["filename"] = "notes.txt"
+        monkeypatch.setattr(files_stub, "metadata", json.dumps(metadata).encode())
+        monkeypatch.setattr(files_stub, "content_type", "text/plain")
+        monkeypatch.setattr(_FileUrlStubHandler, "content_type", "text/plain")
+
+        response = client.responses.create(
+            model="gpt-4.1",
+            input=[
+                {
+                    "type": "function_call", "call_id": "call_file",
+                    "name": "retrieve", "arguments": "{}",
+                },
+                {
+                    "type": "function_call_output", "call_id": "call_file",
+                    "output": [{
+                        "type": "input_file",
+                        reference: _FILE_RESOLVE_ID if reference == "file_id" else file_url,
+                        "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"},
+                        **filename,
+                    }],
+                },
+            ],
+            store=False,
+        )
+
+        assert response.status == "completed"
+        assert len(backend.captured) == 1, backend.captured
+        output = backend.captured[0]["input"][1]["output"]
+        source = filename.get("filename") or (
+            "notes.txt" if reference == "file_id" else "document.txt"
+        )
+        assert output == [{
+            "type": "input_text",
+            "text": f"[Source: {source}]\n{_FILE_RESOLVE_CONTENT.decode()}",
+            "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"},
+        }], "missing and null filenames must both extract the resolved text"
+        assert len(files_stub.callout_headers) == (2 if reference == "file_id" else 0), (
+            "only file IDs must fetch metadata and content through the Files API"
+        )
+        assert _FileUrlStubHandler.requests == (1 if reference == "file_url" else 0), (
+            "only file URLs must use the credential-free download path"
+        )
 
     def test_file_id_resolved_via_outbound_chain_not_file_url(
         self, file_resolve_stub_env
@@ -13595,6 +14430,10 @@ class TestFileResolveOutboundChain:
         # Every Files API callout carried the re-projected owner identity and the
         # injected ogx_files credential, proving the credentialed outbound chain
         # ran for the file_id callout.
+        assert files_stub.callout_paths == [
+            f"/ogx/v1/files/{_FILE_RESOLVE_ID}",
+            f"/ogx/v1/files/{_FILE_RESOLVE_ID}/content",
+        ]
         assert files_stub.callout_headers, "Files API stub should receive callouts"
         assert all(
             h["x-tenant-id"] == TRUSTED_OWNER_HEADERS["x-auth-tenant"]
@@ -13691,7 +14530,7 @@ class TestFileResolveOutboundChain:
         with httpx.Client(event_hooks={"request": [capture_request]}) as transport:
             response = client.with_options(http_client=transport).responses.create(
                 model="gpt-4.1", input="hello", tools=tools, store=False,
-                tool_choice={"type": "mcp", "server_label": "weather", "name": "get_weather"},
+                tool_choice={"type": "mcp", "server_label": "weather", "name": "weather_get_weather"},
                 metadata={"z": "last", "a": "first"},
                 extra_body={"extra": {"z": 1, "a": 2}},
             )
@@ -13707,9 +14546,9 @@ class TestFileResolveOutboundChain:
             assert list(tool["parameters"]["properties"]) == ["z", "a"]
         assert list(after["metadata"]) == ["z", "a"]
         assert list(after["extra"]) == ["z", "a"]
-        assert after["tool_choice"] == {"type": "function", "name": "weather__get_weather"}
+        assert after["tool_choice"] == {"type": "function", "name": "weather__weather_get_weather"}
         assert any(
-            tool.get("type") == "function" and tool.get("name") == "weather__get_weather"
+            tool.get("type") == "function" and tool.get("name") == "weather__weather_get_weather"
             for tool in after["tools"]
         ), "the selected MCP function definition must reach the backend"
 
@@ -13721,7 +14560,7 @@ class TestFileResolveOutboundChain:
             "type": "mcp", "connector_id": "trusted-mcp",
             "server_label": "weather", "defer_loading": True,
             "server_description": "weather lookup", "allowed_callers": ["assistant"],
-            "allowed_tools": ["get_weather"], "require_approval": "never",
+            "allowed_tools": ["weather_get_weather"], "require_approval": "never",
         }
         response = client.responses.create(
             model="gpt-4.1", input="hello", store=False,

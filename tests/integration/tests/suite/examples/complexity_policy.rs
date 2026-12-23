@@ -3,6 +3,9 @@
 
 //! Real HTTP policy/stamp/authorization/routing with controlled classifier evidence.
 
+#[cfg(feature = "llmd-ext-proc")]
+mod pipeline;
+
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -12,7 +15,8 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use praxis_ai_filters::inference::complexity_policy::{
-    ClassifierRevision, ComplexityEvidence, DegradeReason, RankedComplexity,
+    ClassificationCause, ClassificationFailure, ClassificationRequestBudget, ClassifierRevision, ComplexityEvidence,
+    EvidenceDefect, NotAttemptedReason, RankedComplexity, RankedEvidence,
 };
 use praxis_filter::{
     BodyAccess, BodyMode, BodyRequirement, FilterAction, FilterError, FilterFactory, HttpFilter, HttpFilterContext,
@@ -22,6 +26,8 @@ use praxis_test_utils::{
     StatefulCapturingBackend, StatefulCapturingGuard, free_port, http_send, parse_body, parse_status,
     start_proxy_with_registry,
 };
+
+use crate::classifier_conformance::{Scenario, assert_outcomes};
 
 /// Test-only producer. Production has no header-to-evidence path.
 struct EvidenceFixture;
@@ -59,32 +65,81 @@ impl HttpFilter for EvidenceFixture {
             .get("x-test-label")
             .and_then(|value| value.to_str().ok())
             .unwrap_or("SIMPLE");
-        let evidence = match label {
-            "OVERLOAD" => ComplexityEvidence::Unavailable(DegradeReason::RemoteOverload),
-            "TIMEOUT" => ComplexityEvidence::Unavailable(DegradeReason::RemoteDeadline),
-            _ => ComplexityEvidence::Ranked {
-                revision: ClassifierRevision {
-                    classifier_id: "fixture-complexity".into(),
-                    model_revision: "fixture-model-1".into(),
-                    tokenizer_revision: "fixture-tokenizer-1".into(),
-                    taxonomy_revision: "fixture-taxonomy-1".into(),
-                },
-                ranked: vec![
-                    RankedComplexity {
-                        label: label.into(),
-                        score: 0.9,
-                    },
-                    RankedComplexity {
-                        label: "COMPLEX".into(),
-                        score: 0.1,
-                    },
-                ]
-                .into_boxed_slice(),
-            },
-        };
+        let evidence = fixture_evidence(if label == "LATE-SIMPLE" { "SIMPLE" } else { label });
+        match label {
+            "TIMEOUT-EXPIRED" | "LATE-SIMPLE" => ctx.extensions.insert(ClassificationRequestBudget::Deadline(
+                Instant::now() - Duration::from_secs(1),
+            )),
+            "TIMEOUT" => ctx.extensions.insert(ClassificationRequestBudget::Deadline(
+                Instant::now() + Duration::from_secs(10),
+            )),
+            "TIMEOUT-UNBOUNDED" => ctx.extensions.insert(ClassificationRequestBudget::Unbounded),
+            _ => {},
+        }
         ctx.extensions.insert(evidence);
         Ok(FilterAction::Continue)
     }
+}
+
+fn fixture_evidence(label: &str) -> ComplexityEvidence {
+    match label {
+        "OVERLOAD" => ComplexityEvidence::Failed {
+            failure: ClassificationFailure::Overload,
+            cause: ClassificationCause::LocalAdmission,
+        },
+        "TIMEOUT" | "TIMEOUT-EXPIRED" | "TIMEOUT-UNKNOWN" | "TIMEOUT-UNBOUNDED" => ComplexityEvidence::Failed {
+            failure: ClassificationFailure::Timeout,
+            cause: ClassificationCause::LocalDeadline,
+        },
+        "UNAVAILABLE" => ComplexityEvidence::Failed {
+            failure: ClassificationFailure::Unavailable,
+            cause: ClassificationCause::Runtime,
+        },
+        "ABSTAIN" => ComplexityEvidence::Abstained,
+        "SKIPPED" => ComplexityEvidence::NotAttempted(NotAttemptedReason::InputLimit),
+        "UNSUPPORTED" => ComplexityEvidence::NotAttempted(NotAttemptedReason::UnsupportedInput),
+        "INVALID" => ComplexityEvidence::InvalidEvidence(EvidenceDefect::InvalidResult),
+        "INCOMPATIBLE" => ComplexityEvidence::InvalidEvidence(EvidenceDefect::IncompatibleRevision),
+        _ => RankedEvidence::new(
+            ClassifierRevision {
+                classifier_id: "fixture-complexity".into(),
+                model_revision: "fixture-model-1".into(),
+                tokenizer_revision: "fixture-tokenizer-1".into(),
+                taxonomy_revision: "fixture-taxonomy-1".into(),
+                score_semantics: "fixture-raw-score-v1".into(),
+            },
+            vec![
+                RankedComplexity {
+                    label: if label == "LOW-MARGIN" { "REASONING" } else { label }.into(),
+                    score: if label == "LOW-MARGIN" { 0.2 } else { 0.9 },
+                },
+                RankedComplexity {
+                    label: "COMPLEX".into(),
+                    score: 0.1,
+                },
+            ]
+            .into_boxed_slice(),
+        )
+        .map_or_else(ComplexityEvidence::InvalidEvidence, ComplexityEvidence::Classified),
+    }
+}
+
+#[tokio::test]
+async fn complexity_policy_fixture_covers_the_producer_contract_cases() {
+    assert_outcomes(async |scenario| {
+        fixture_evidence(match scenario {
+            Scenario::Classified => "SIMPLE",
+            Scenario::Abstained => "ABSTAIN",
+            Scenario::UnsupportedInput => "UNSUPPORTED",
+            Scenario::InputLimit => "SKIPPED",
+            Scenario::Unavailable => "UNAVAILABLE",
+            Scenario::Overload => "OVERLOAD",
+            Scenario::Deadline => "TIMEOUT",
+            Scenario::MalformedEvidence => "UNKNOWN",
+            Scenario::IncompatibleRevision => "INCOMPATIBLE",
+        })
+    })
+    .await;
 }
 
 /// Witness that downstream authorization sees the effective public model.
@@ -108,7 +163,7 @@ impl HttpFilter for AuthorizationWitness {
             matches!(model, "small-model" | "reasoning-model"),
             "authorization must see the selected public model"
         );
-        if ctx.request.headers.contains_key("x-test-deny") && model == "reasoning-model" {
+        if ctx.request.headers.get("x-test-deny").is_some_and(|deny| deny == model) {
             return Ok(FilterAction::Reject(Rejection::status(403)));
         }
         assert_eq!(
@@ -205,7 +260,7 @@ fn configured_filter<'a>(config: &'a mut serde_yaml::Value, name: &str) -> &'a m
 }
 
 fn registry() -> praxis_filter::FilterRegistry {
-    let mut registry = praxis_ai_filters::build_ai_registry();
+    let mut registry = praxis_ai::build_full_registry(&praxis_test_utils::test_subrequest_client());
     registry
         .register(
             "evidence_fixture",
@@ -277,9 +332,11 @@ fn complexity_policy_failures_and_authorization_never_reach_inference() {
     let proxy = start_proxy_with_registry(&fixture.config(true), &registry());
     for (label, extra, status) in [
         ("UNKNOWN", "", 503),
-        ("OVERLOAD", "", 429),
+        ("OVERLOAD", "", 503),
         ("TIMEOUT", "", 503),
-        ("REASONING", "X-Test-Deny: yes\r\n", 403),
+        ("ABSTAIN", "", 503),
+        ("SKIPPED", "", 503),
+        ("REASONING", "X-Test-Deny: reasoning-model\r\n", 403),
     ] {
         let raw = http_send(proxy.addr(), &post(label, extra));
         assert_eq!(parse_status(&raw), status, "{raw}");
@@ -289,12 +346,113 @@ fn complexity_policy_failures_and_authorization_never_reach_inference() {
 }
 
 #[test]
+fn complexity_policy_degradation_uses_the_configured_pool_only_while_budget_remains() {
+    let fixture = Fixture::new();
+    let mut yaml = serde_yaml::to_value(fixture.config(true)).unwrap();
+    let failure = &mut configured_filter(&mut yaml, "model_selection")["complexity_policy"]["on_failure"];
+    for reason in ["unavailable", "abstain", "invalid_evidence"] {
+        failure[reason] = serde_yaml::from_str("{action: fallback, model: small-model}").unwrap();
+    }
+    let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    let proxy = start_proxy_with_registry(&config, &registry());
+    for (label, code) in [
+        ("OVERLOAD", "overload"),
+        ("TIMEOUT-EXPIRED", "timeout"),
+        ("TIMEOUT-UNKNOWN", "timeout"),
+        ("LATE-SIMPLE", "timeout"),
+    ] {
+        for stream in [true, false] {
+            let body = format!(r#"{{"model":"reasoning-model","messages":[],"stream":{stream}}}"#);
+            let raw = http_send(proxy.addr(), &post_body(label, "", &body));
+            assert_eq!(parse_status(&raw), 503, "{raw}");
+            let payload: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+            assert_eq!(payload["error"]["code"], code);
+            assert_eq!(payload["error"]["type"], "server_error");
+        }
+    }
+    fixture.assert_no_requests();
+    let denied = http_send(proxy.addr(), &post("UNAVAILABLE", "X-Test-Deny: small-model\r\n"));
+    assert_eq!(parse_status(&denied), 403, "{denied}");
+    fixture.assert_no_requests();
+    for label in [
+        "UNAVAILABLE",
+        "TIMEOUT",
+        "TIMEOUT-UNBOUNDED",
+        "ABSTAIN",
+        "SKIPPED",
+        "INVALID",
+        "LOW-MARGIN",
+    ] {
+        let raw = http_send(proxy.addr(), &post(label, ""));
+        assert_eq!(parse_status(&raw), 200, "{raw}");
+        assert_eq!(parse_body(&raw), "pool-a");
+    }
+    assert_eq!(fixture.small.requests().len(), 7);
+    assert!(fixture.reasoning.requests().is_empty());
+    assert!(fixture.remote.requests().is_empty());
+}
+
+#[cfg(feature = "token-rate-limit-filter")]
+#[test]
+fn complexity_policy_reserves_tokens_only_after_successful_selection() {
+    let fixture = Fixture::new();
+    let mut yaml = serde_yaml::to_value(fixture.config(true)).unwrap();
+    let metrics_addr = format!("127.0.0.1:{}", free_port());
+    yaml["admin"]["metrics_address"] = metrics_addr.clone().into();
+    configured_filter(&mut yaml, "model_selection")["complexity_policy"]["on_failure"]["unavailable"] =
+        serde_yaml::from_str("{action: fallback, model: small-model}").unwrap();
+    let filters = yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
+    let router = filters
+        .iter()
+        .position(|filter| filter["filter"] == "intelligent_route")
+        .unwrap();
+    filters.insert(
+        router,
+        serde_yaml::from_str(
+            "filter: token_rate_limit\nconditions: [{when: {methods: [POST], path: /v1/chat/completions}}]\nbackend: {kind: memory}\nkey: {header: X-Gateway-Model-Name}\nrules:\n  - {name: classifier_fallback_2351, algorithm: sliding_window, window: 1h, capacity: 12, reserved_tokens: 12}",
+        )
+        .unwrap(),
+    );
+    let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    let proxy = start_proxy_with_registry(&config, &registry());
+    praxis_test_utils::net::wait::wait_for_tcp(&metrics_addr);
+    let reserved = || {
+        let (status, body) = praxis_test_utils::http_get(&metrics_addr, "/metrics", None);
+        assert_eq!(status, 200);
+        body.lines()
+            .find_map(|line| line.strip_prefix("praxis_trl_tokens_reserved_total{rule=\"classifier_fallback_2351\"} "))
+            .map_or(0, |count| count.parse::<u64>().unwrap())
+    };
+    let before = reserved();
+    for label in ["OVERLOAD", "TIMEOUT-UNKNOWN", "TIMEOUT-EXPIRED", "INVALID"] {
+        assert_eq!(parse_status(&http_send(proxy.addr(), &post(label, ""))), 503);
+    }
+    assert_eq!(reserved(), before, "selection rejection must create zero reservations");
+    fixture.assert_no_requests();
+
+    let accepted = http_send(proxy.addr(), &post("UNAVAILABLE", ""));
+    assert_eq!(parse_status(&accepted), 200);
+    assert_eq!(parse_body(&accepted), "pool-a");
+    assert_eq!(
+        reserved(),
+        before + 12,
+        "the fallback reserves against the real limiter"
+    );
+    let second = post("UNAVAILABLE", "").replace("forged", "rotated-client-hint");
+    assert_eq!(parse_status(&http_send(proxy.addr(), &second)), 429);
+    assert_eq!(reserved(), before + 12);
+    assert_eq!(fixture.small.requests().len(), 1);
+    assert!(fixture.reasoning.requests().is_empty());
+    assert!(fixture.remote.requests().is_empty());
+}
+
+#[test]
 fn complexity_policy_example_without_classifier_fails_closed() {
     let fixture = Fixture::new();
     let proxy = start_proxy_with_registry(&fixture.config(false), &registry());
     let raw = http_send(proxy.addr(), &post("SIMPLE", ""));
     assert_eq!(parse_status(&raw), 503, "{raw}");
-    assert!(parse_body(&raw).contains("missing_evidence"));
+    assert!(parse_body(&raw).contains("invalid_evidence"));
     fixture.assert_no_requests();
 }
 
@@ -360,14 +518,14 @@ fn complexity_policy_reload_changes_target_and_retains_last_good_on_invalid_upda
     let mut config = serde_yaml::to_value(fixture.config(false)).unwrap();
     // Explicit missing-evidence fallback exercises the production factory and
     // watcher without installing a synthetic classifier in the real server.
-    configured_filter(&mut config, "model_selection")["complexity_policy"]["on_failure"]["missing_evidence"] =
+    configured_filter(&mut config, "model_selection")["complexity_policy"]["on_failure"]["invalid_evidence"] =
         serde_yaml::from_str("{action: fallback, model: small-model}").unwrap();
     let proxy = praxis_test_utils::start_reloadable_proxy(&serde_yaml::to_string(&config).unwrap());
     let raw = http_send(proxy.addr(), &post("IGNORED", ""));
     assert_eq!(parse_status(&raw), 200, "{raw}");
     assert_eq!(parse_body(&raw), "pool-a");
     configured_filter(&mut config, "model_selection")["complexity_policy"]["revision"] = "example-policy-2".into();
-    configured_filter(&mut config, "model_selection")["complexity_policy"]["on_failure"]["missing_evidence"]["model"] =
+    configured_filter(&mut config, "model_selection")["complexity_policy"]["on_failure"]["invalid_evidence"]["model"] =
         "reasoning-model".into();
     proxy.write_config(&serde_yaml::to_string(&config).unwrap());
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -381,7 +539,7 @@ fn complexity_policy_reload_changes_target_and_retains_last_good_on_invalid_upda
     };
     assert_eq!(parse_status(&raw), 200, "{raw}");
     assert_eq!(parse_body(&raw), "pool-b");
-    configured_filter(&mut config, "model_selection")["complexity_policy"]["on_failure"]["missing_evidence"]["model"] =
+    configured_filter(&mut config, "model_selection")["complexity_policy"]["on_failure"]["invalid_evidence"]["model"] =
         "remote-model".into();
     proxy.reload(&serde_yaml::to_string(&config).unwrap());
     let raw = http_send(proxy.addr(), &post("IGNORED", ""));
@@ -538,7 +696,7 @@ fn complexity_policy_required_hook_allows_bodyless_non_chat_requests() {
     // Chat still requires evidence; broad filter matching must not weaken selection.
     let response = http_send(proxy.addr(), &post("SIMPLE", ""));
     assert_eq!(parse_status(&response), 503, "{response}");
-    assert!(parse_body(&response).contains("missing_evidence"));
+    assert!(parse_body(&response).contains("invalid_evidence"));
     assert_eq!(fixture.small.requests().len(), 3);
     assert!(fixture.reasoning.requests().is_empty());
     assert!(fixture.remote.requests().is_empty());

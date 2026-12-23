@@ -103,9 +103,9 @@ jobs:
       always() &&
       (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true')
     runs-on: ubuntu-24.04
-    # A cold build took 18 minutes; CPU acceptance then passed in 3m39s,
-    # but the old 25-minute job cap cancelled post-job cache cleanup.
-    timeout-minutes: 35
+    # Budget 18 minutes for Cargo, 17 minutes for image-download retry sleeps,
+    # plus image preparation, conformance, and post-job cache cleanup.
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: read
@@ -118,7 +118,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -148,9 +148,8 @@ jobs:
           pull: "false"
           # The official CPU image's worker needs the shm headroom to survive.
           device-args: --shm-size=4g --cap-add=SYS_NICE
-          # Faulthandler keeps a worker fault distinguishable from a kill. No
-          # TRITON_INTERPRET here: the interpreter crashes in vLLM 0.34's
-          # sampling kernels, which this suite's sampled requests hit.
+          # The shared CPU image constrains Triton to host-supported instructions.
+          # Keep native sampling; the interpreter breaks top-k/top-p kernels.
           env-args: -e PYTHONFAULTHANDLER=1
           gpu-memory-utilization: ${{ steps.vllm_image.outputs.gpu-memory-utilization }}
           max-model-len: ${{ steps.vllm_image.outputs.max-model-len }}

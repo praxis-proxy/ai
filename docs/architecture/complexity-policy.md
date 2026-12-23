@@ -16,12 +16,22 @@ This preview does not introduce a generic multi-signal configuration.
 See [the executable example](../../examples/configs/complexity-policy.yaml).
 Its publication overlay and classifier revisions are controlled fixtures.
 With no evidence producer installed, it returns an OpenAI-shaped 503; it does
-not simulate classification in production.
+not simulate classification in production. The optional
+[`llmd-semantic-classifier` producer](../guides/embedded-classifier.md) supplies
+real native evidence; see its separate executable example and release gates.
 
 Configure `model_selection` in `auto_route` mode using the generated
 [configuration reference](../filters/routing/model_selection.md#configuration),
 including its nested `complexity_policy` fields. Missing failure entries reject
-with 503; local/remote overload defaults to 429 and cannot use a fallback.
+with 503. Overload always rejects with 503. A classifier timeout uses the
+configured `unavailable` action only when trusted request state confirms that
+the caller has time left. An unknown budget rejects a classifier timeout. An
+expired caller deadline rejects even when classified evidence is available.
+
+Configure `overload` for bounded embedded-worker admission exhaustion and
+`unavailable` for classifier runtime failures and eligible timeouts. Use
+`invalid_evidence` for missing or unusable rankings. Supply `score_semantics`
+and an explicit `min_margin` for each mapping.
 
 There is no second model-to-pool table. Policy resolves references against the
 existing overlay's inference-model candidates. The existing bounded reader,
@@ -41,7 +51,7 @@ as per-caller enforcement. Model-aware authorization still runs after selection.
 ## Execution and ownership
 
 ```text
-#2338 evidence producer (auto-route pipeline only)
+embedded semantic_classifier (#2405; auto-route pipeline only)
   -> model_selection: complexity policy + configured degradation handoff
   -> final public body model + X-Gateway-Model-Name
   -> model-aware authorization / quota / guardrails
@@ -49,31 +59,38 @@ as per-caller enforcement. Model-aware authorization still runs after selection.
   -> existing load balancer / serving path -> EPP replica selection
 ```
 
-#2338 owns transport, input extraction/completeness, correlation and evidence
-validation. Its adapter publishes `ComplexityEvidence` into request extensions
-before model_selection's body hook. The policy consumes that borrowed value; it
-does not parse prompts or call the classifier. This is a consumer projection,
-not a claim that the proposed #2338 type/API has already landed. Missing evidence
-is explicit. Never populate this extension from client headers.
+The embedded producer owns input extraction, completeness and correlation. It
+publishes `ComplexityEvidence` into request extensions before `model_selection`'s
+body hook. Install it only in the auto-route pipeline. A trusted deployment
+integration must supply `ClassificationRequestBudget`; the stock example does
+not install that integration. Without it, the producer uses its local cutoff,
+the policy treats caller budget as unknown, and a classifier timeout rejects
+instead of taking the configured `unavailable` fallback. The producer honors
+an earlier supplied deadline. Use `Unbounded` only after trusted runtime state
+establishes that the request has no deadline. The classifier's own timeout does
+not establish the caller budget. A producer or model initialization failure rejects the pipeline
+build.
 
 Only the top received label is considered. An unknown/unmapped top label never
-causes a search for a convenient lower-ranked label. Rankings must be nonempty,
-bounded to the four-label complexity contract, unique, descending, finite,
-and within the qualified complexity taxonomy.
-`min_margin` compares top-minus-second scores. Any configured value, including
-`0.0`, requires two scores; an absent second entry produces `missing_margin`.
-Omit `min_margin` when top-1 evidence should be accepted. Raw scores are not
-assumed to be probabilities. The exact classifier tuple must match before a
-margin is used; thresholds must be qualified with the actual pinned classifier.
-Ties pass only if the configured threshold allows them.
+causes a search for a lower-ranked label. The embedded producer constructs
+`RankedEvidence`
+from two to four unique, known labels in descending score order with finite
+scores. The constructor preserves the producer's order and raw scores. The
+policy verifies their pinned classifier, model, tokenizer, taxonomy and
+`score_semantics` revisions and requires an explicit `min_margin` for each
+mapping. It evaluates `top - second < min_margin`. Equality passes this check
+under the issue's predicate. This implementation records no ADR decision.
 
-The failure table is the explicit mapping/fallback boundary for #2351; it
-does not implement transport retries, admission, deadline handling, or queues.
-The adapter preserves local/remote deadline, local/remote overload, transport
-unavailability, application unavailability, abstention, unsupported input,
-rejected calls and invalid evidence as different `DegradeReason` values. Mapping
-adds missing evidence, unknown/unmapped label, missing/low margin and revision
-mismatch. It never uses the client model or implicitly selects the largest model.
+The #2351 degradation policy chooses an action by outcome. `not_attempted`
+uses `abstain` for unsupported or over-limit input. Missing, malformed, or
+incompatible rankings use `invalid_evidence`. Producer-specific detail goes into
+bounded `classifier_cause` observations. The embedded producer reports unsupported
+inputs as `NotAttempted` only when they match a documented input limitation.
+Core owns the request lifecycle, including cancellation and deadlines. The
+producer owns admission and capacity release. The AI policy owns margin,
+degradation, and model permission. Fallback targets come from `on_failure`
+and use the same publication, residency, authorization and quota checks as
+normal targets.
 
 The merged #2272 filter remains the sole final model-identity writer. Its existing parser, spoof
 protection, request rewrite and effective-response header are reused. Optional
@@ -102,8 +119,8 @@ method/path predicates, nested/repeated policy selectors, fail-open selectors an
 iterative request routers. Branches after selection retain the mandatory final
 check. This is a deliberately restricted preview contract, not a general control-flow
 analyzer. Custom pipeline builders must call
-`praxis_ai::validate_complexity_policy_pipeline` over the expanded listener entries
-and chains before constructing a pipeline. The same validation runs on reload;
+`praxis_ai::build_listener_pipeline` over the expanded listener entries
+and chains to construct the validated pipeline. The same validation runs on reload;
 an invalid candidate retains the previous valid pipeline. This semantic path
 currently requires intelligent_route; other integrations need the same binding contract.
 
@@ -124,34 +141,46 @@ of an old generation still needs the platform's normal admission/draining proces
 
 `praxis_ai_complexity_policy_decisions_total` has `chosen_model`,
 `complexity_label`, `policy_revision`, `outcome` and `degrade_reason` labels.
-Unknown classifier text becomes `unknown`; no prompt, session/request identifier,
-or remote error text is a label. Configured identities are bounded. Revision
-churn creates historical time series, so use deployment revisions, not request
-IDs, and apply the existing metrics retention policy. The same fields are
-published under `complexity_policy.*` metadata and debug events. A successful
-decision records selection, not authorization or inference success. A later
-route mismatch is a routing failure, not a successful backend invocation.
+Unusable classifier labels are reported as `none`. Prompts, session/request
+identifiers and producer error text stay out of labels. Use deployment revisions
+to bound historical time series and apply the existing metrics retention policy.
+The same fields appear under `complexity_policy.*` metadata and in debug events.
+Debug events include `caller_deadline_expired` alongside `classifier_cause`
+to distinguish caller expiry from a classifier's own deadline. Request metadata
+includes `complexity_policy.caller_deadline_expired` only when it is `true`.
+A successful decision records selection, not authorization or inference success.
+A later route mismatch is a routing failure, not a successful backend invocation.
 
 Run:
 
 ```console
 cargo test -p praxis-ai-filters --features complexity-policy --lib complexity_policy
-cargo test -p praxis-tests-integration --features complexity-policy,openai-mcp-tools --test suite complexity_policy
+cargo test -p praxis-tests-integration \
+  --features complexity-policy,token-rate-limit-filter,openai-mcp-tools \
+  --test suite complexity_policy
 ```
 
 The ignored `complexity_policy_evaluation_benchmark` test measures the pure
 four-label mapping/margin evaluation; run it with the unit-test command plus
 `-- --ignored --nocapture`. It excludes classifier and gateway latency.
 
-The HTTP suite uses a test-only evidence producer, distinct capturing pools and
-an authorization witness. It proves the policy/identity/routing composition,
-fallback/error behavior and anti-spoofing. The real #2338 client, publication
-producer, Authorino/Kuadrant and HTTPRoute/InferencePool/EPP deployment are not
-substituted by those fixtures. Before closing the joined acceptance criteria,
-retain live classification, authorization identity, actual pool/replica, reload,
-and telemetry evidence with exact service/model/configuration revisions.
+The HTTP suite uses controlled classifier outcomes, an authorization witness,
+and distinct pool receipts. With `token-rate-limit-filter`, it measures actual
+reservations against a fixed, model-keyed quota. Selection runs in pre-read and
+the limiter reserves in `on_request` with the final model. Body-dependent quotas
+can reserve during pre-read and need the pipeline ordering integration in #2428.
+Joined acceptance requires the embedded producer and request lifecycle,
+including early identity, zero classifier calls in respect-client mode, budget
+propagation, cancellation, and worker capacity. Deployment acceptance also
+requires the publication adapter and the actual authorization and serving path.
+The [native producer guide](../guides/embedded-classifier.md) lists the real-model
+filter, executor and joined HTTP/SSE example checks. The shared
+[classifier conformance vocabulary](../../tests/integration/tests/suite/classifier_conformance.rs)
+also describes failure cases; these do not replace deployment qualification of
+the trusted caller-budget, publication and authorization paths.
 
-Dependencies: [classifier evidence #2338](https://github.com/praxis-proxy/ai/issues/2338),
+Dependencies: [embedded classifier proposal #2405](https://github.com/praxis-proxy/ai/issues/2405),
+[embedding evaluation #2437](https://github.com/praxis-proxy/ai/issues/2437),
 [merged identity writer #2272](https://github.com/praxis-proxy/ai/pull/2272),
 [failure policy #2351](https://github.com/praxis-proxy/ai/issues/2351), and
 [pipeline integration #2428](https://github.com/praxis-proxy/ai/issues/2428).

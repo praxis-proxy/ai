@@ -58,6 +58,66 @@ fn load_budgeted_chat_config(
 }
 
 #[test]
+fn openai_responses_to_chat_completions_rejects_unrepresentable_logprob_bytes() -> Result<(), Box<dyn std::error::Error>>
+{
+    for (case, token_bytes, alternative_bytes, expected_status) in [
+        ("valid", serde_json::json!([72, 105]), serde_json::json!([72, 105]), 200),
+        ("main_null", serde_json::Value::Null, serde_json::json!([72, 105]), 500),
+        (
+            "alternative_null",
+            serde_json::json!([72, 105]),
+            serde_json::Value::Null,
+            500,
+        ),
+        ("both_null", serde_json::Value::Null, serde_json::Value::Null, 500),
+    ] {
+        let chat = serde_json::json!({
+            "id": "chatcmpl-logprob-bytes", "object": "chat.completion", "model": "m",
+            "created": 0, "choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Hi"},
+                "logprobs": {"content": [{"token": "Hi", "logprob": -0.1, "bytes": token_bytes,
+                    "top_logprobs": [{"token": "Hi", "logprob": -0.2, "bytes": alternative_bytes}]}]}}]
+        });
+        let backend = StatefulCapturingBackend::new(vec![(200, chat.to_string())]).start_with_shutdown();
+        let (config, _db) = load_test_config(case, free_port(), &HashMap::from([("127.0.0.1:3001", backend.port())]));
+        let proxy = start_proxy(&config);
+        let raw = http_send(
+            proxy.addr(),
+            &json_post(
+                "/v1/responses",
+                r#"{"model":"m","input":"hi","stream":false,"store":false,"top_logprobs":1,"include":["message.output_text.logprobs"]}"#,
+            ),
+        );
+        assert_eq!(parse_status(&raw), expected_status, "{case}: {raw}");
+        let body = parse_body(&raw);
+        if expected_status == 200 {
+            let response: serde_json::Value = serde_json::from_str(&body)?;
+            assert_eq!(
+                response["output"][0]["content"][0]["logprobs"],
+                chat["choices"][0]["logprobs"]["content"]
+            );
+        } else {
+            let error: serde_json::Value = serde_json::from_str(&body)?;
+            assert_eq!(error["error"]["type"], "server_error");
+            assert_eq!(error["error"]["code"], "server_error");
+            assert!(error["error"]["param"].is_null());
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(
+                message.contains("bytes must be integer arrays")
+                    && message.contains("Retry without requesting logprobs"),
+                "unsupported token records must produce actionable errors: {body}"
+            );
+        }
+        let requests = backend.requests();
+        assert_eq!(requests.len(), 1, "{case}");
+        let upstream: serde_json::Value = serde_json::from_str(&requests[0].body)?;
+        assert_eq!(upstream["logprobs"], true);
+        assert_eq!(upstream["top_logprobs"], 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn retained_budget_preserves_buffered_chat_translation() {
     let chat_response = serde_json::json!({
         "id": "chatcmpl_budgeted",
@@ -796,4 +856,87 @@ fn openai_responses_to_chat_completions_preserves_nonzero_zero_and_absent_cache_
     let resp3: serde_json::Value = serde_json::from_str(&parse_body(&raw3)).unwrap();
     assert_eq!(resp3["usage"]["input_tokens_details"]["cached_tokens"], 80);
     assert_eq!(resp3["usage"]["input_tokens_details"]["cache_write_tokens"], 0);
+}
+
+#[test]
+fn compact_rejected_on_translated_route() {
+    let chat_response = serde_json::json!({
+        "id": "chatcmpl_compact",
+        "object": "chat.completion",
+        "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+    });
+    let backend = StatefulCapturingBackend::new(vec![(200, chat_response.to_string())]).start_with_shutdown();
+    let proxy_port = free_port();
+    let (config, _db) = load_test_config(
+        "compact_rejected",
+        proxy_port,
+        &HashMap::from([("127.0.0.1:3001", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+
+    let create_raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"gpt-4.1-mini","input":"Hello","stream":false,"store":true}"#,
+        ),
+    );
+    assert_eq!(parse_status(&create_raw), 200);
+    let created: serde_json::Value = serde_json::from_str(&parse_body(&create_raw)).unwrap();
+    let response_id = created["id"].as_str().unwrap();
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses/compact",
+            &format!(r#"{{"previous_response_id":"{response_id}"}}"#),
+        ),
+    );
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("error response should be JSON");
+
+    assert_eq!(parse_status(&raw), 400);
+    assert_eq!(response["error"]["type"], "invalid_request_error");
+    assert!(
+        response["error"]["message"].as_str().unwrap().contains("compact"),
+        "error must name the operation: {response}"
+    );
+    assert_eq!(
+        backend.requests().len(),
+        1,
+        "only the create request should reach the backend, not compact"
+    );
+}
+
+#[test]
+fn count_input_tokens_rejected_on_translated_route() {
+    let backend = StatefulCapturingBackend::new(vec![(200, r#"{}"#.to_owned())]).start_with_shutdown();
+    let proxy_port = free_port();
+    let (config, _db) = load_test_config(
+        "count_tokens_rejected",
+        proxy_port,
+        &HashMap::from([("127.0.0.1:3001", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses/input_tokens", r#"{"model":"gpt-4.1","input":"hello"}"#),
+    );
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("error response should be JSON");
+
+    assert_eq!(parse_status(&raw), 400);
+    assert_eq!(response["error"]["type"], "invalid_request_error");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("count input tokens"),
+        "error must name the operation: {response}"
+    );
+    assert!(
+        backend.requests().is_empty(),
+        "count input tokens must not reach the backend on a translated route"
+    );
 }

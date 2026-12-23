@@ -162,6 +162,29 @@ pub(crate) mod test_utils {
             .join("\n")
     }
 
+    /// Capture events from a future driven on the current test thread.
+    pub(crate) async fn capture_log_output_async<T>(future: impl Future<Output = T>) -> (T, String) {
+        let (events, _guard) = start_capture();
+        let result = future.await;
+        let logs = events
+            .lock()
+            .expect("log capture lock")
+            .iter()
+            .map(|event| event.rendered.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (result, logs)
+    }
+
+    fn start_capture() -> (CaptureSink, CaptureGuard) {
+        install_capture();
+        let events = CaptureSink::default();
+        let guard = CaptureGuard {
+            previous: ACTIVE_CAPTURE.with(|active| active.replace(Some(std::sync::Arc::clone(&events)))),
+        };
+        (events, guard)
+    }
+
     /// One tracing event captured for the current test thread.
     pub(crate) struct CapturedEvent {
         /// Event level.
@@ -178,12 +201,7 @@ pub(crate) mod test_utils {
     /// Capture every tracing event emitted on the current thread while `f`
     /// runs.
     pub(crate) fn capture_events<F: FnOnce()>(f: F) -> Vec<CapturedEvent> {
-        install_capture();
-
-        let events = CaptureSink::default();
-        let _guard = CaptureGuard {
-            previous: ACTIVE_CAPTURE.with(|active| active.replace(Some(std::sync::Arc::clone(&events)))),
-        };
+        let (events, _guard) = start_capture();
         f();
         let captured = events.lock().expect("log capture lock");
         captured
@@ -332,6 +350,7 @@ pub(crate) mod test_utils {
             filter_results: std::collections::HashMap::new(),
             filter_state: std::collections::HashMap::new(),
             health_registry: None,
+            job_handle: None,
             id_generator: &TEST_ID_GENERATOR,
             kv_stores: None,
             session_stores: None,

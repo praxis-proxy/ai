@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: ci-split-registry
           cache-target: "false"
@@ -115,7 +115,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: ci-split-registry
           cache-target: "false"
@@ -197,7 +197,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: ci-split-registry
           cache-target: "false"
@@ -220,7 +220,9 @@ jobs:
           mkdir -p "$credential_dir/grid-fixture/anthropic-fixture-secret"
           printf '%s' "$ANTHROPIC_API_KEY" > "$credential_dir/grid-fixture/anthropic-fixture-secret/api-key"
           unset ANTHROPIC_API_KEY
-          sed "s|/tmp/praxis-hosted-anthropic|$credential_dir|" "$GATEWAY_CONFIG" > "$credential_dir/gateway.yaml"
+          policy="${GATEWAY_CONFIG%.yaml}.ppe.yaml"
+          sed "s|/tmp/praxis-hosted-anthropic|$credential_dir|" "$policy" > "$credential_dir/policy.yaml"
+          sed "s|$policy|$credential_dir/policy.yaml|" "$GATEWAY_CONFIG" > "$credential_dir/gateway.yaml"
           GATEWAY_CONFIG="$credential_dir/gateway.yaml"
           target/debug/praxis-ai -c "$GATEWAY_CONFIG" >"$RUNNER_TEMP/anthropic-praxis.log" 2>&1 &
           gateway_pid=$!

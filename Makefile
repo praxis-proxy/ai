@@ -30,7 +30,7 @@ LINT_FMT_CARGO = PATH="$$(dirname "$$(rustup which --toolchain nightly cargo)"):
 # Basic Auth is exposed by praxis-ai-proxy and forwarded by the integration-test
 # crate; it is not a praxis-ai-filters feature.
 FILTER_EXPERIMENTAL_FEATURES := complexity-policy,azure-ad-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
-INTEGRATION_EXPERIMENTAL_FEATURES := complexity-policy,azure-ad-filter,basic-auth-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
+INTEGRATION_EXPERIMENTAL_FEATURES := complexity-policy,llmd-ext-proc,azure-ad-filter,basic-auth-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
 # Experimental praxis-ai-apis features, whose unit tests live in that crate.
 APIS_EXPERIMENTAL_FEATURES := vertex-anthropic,anthropic-mcp-connector
 # Release and container builds exclude experimental Responses and agents.
@@ -69,6 +69,7 @@ endif
 	test-responses-features \
 	test-s3-file-store test-s3-file-store-unit test-s3-file-store-e2e \
 	test-postgres-unit test-postgres-integration test-environment test-environment-suite \
+	test-environment-real-epp \
 	test-token-rate-limit-valkey-unit test-token-rate-limit-valkey-integration \
 	test-token-rate-limit-sentinel-integration \
 	test-kuadrant-acceptance \
@@ -289,7 +290,7 @@ test-integration-experimental:
 	PRAXIS_AI_BIN=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) \
 	cargo test -p praxis-tests-integration --features openai-all,store-all,$(INTEGRATION_EXPERIMENTAL_FEATURES) --test suite \
 		-- examples::azure_ad examples::gcp_adc examples::lakera_guard examples::token_rate_limit examples::token_quota examples::token_ceiling examples::inflight_tracking \
-		examples::complexity_policy examples::model_catalog examples::vertex_anthropic examples::anthropic_mcp_connector examples::anthropic_mcp_request_named_servers body_contracts \
+		examples::complexity_policy examples::model_catalog examples::vertex_anthropic examples::anthropic_mcp_connector examples::anthropic_mcp_request_named_servers body_contracts route_decision \
 		$(if $(V),--nocapture)
 
 test-inference-fixtures: test-inference-fixtures-core test-inference-xtask
@@ -418,10 +419,16 @@ test-environment:
 	cargo test -p praxis-ai-llmd-ext-proc $(_NOCAPTURE)
 	cargo test -p praxis-tests-environment --features llmd-ext-proc $(_NOCAPTURE)
 
+test-environment-real-epp:
+	python3 -B -m unittest discover -s tests/environment/real_epp
+	python3 tests/environment/real_epp/run.py
+
 # The llmd-ext-proc integration suite is the heaviest compile in this group;
 # split into its own parallel CI job so it no longer serializes behind the
 # ext-proc and environment crates.
 test-environment-suite:
+	cargo build -p praxis-ai-proxy --bin praxis-ai --features llmd-ext-proc
+	PRAXIS_AI_BIN=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) \
 	cargo test -p praxis-tests-integration --features llmd-ext-proc llmd_ext_proc $(_NOCAPTURE)
 
 # -------------------------------------------------------------------
@@ -458,8 +465,9 @@ setup-lint-toolchains:
 	rustup toolchain install $(LINT_RUST_VERSION) --profile minimal --component clippy --no-self-update
 	rustup toolchain install nightly --profile minimal --component rustfmt --allow-downgrade --no-self-update
 
-# xtask-driven meta lints (dep semver, separators, filter/example docs, markdown
-# links, README/registry/coverage sync checks) plus the FIPS dependency guard.
+# xtask-driven meta lints (dep semver and single Praxis copies, separators,
+# filter/example docs, markdown links, README/registry/coverage sync checks)
+# plus the FIPS dependency guard.
 # The first `cargo xtask` builds the full product tree once; grouping these
 # isolates that build from the clippy passes so the two halves run in parallel.
 lint-xtask: lint-license-headers
@@ -888,6 +896,7 @@ fips-host-facts:
 	@echo "kernel fips_enabled: $$(cat /proc/sys/crypto/fips_enabled 2>/dev/null || echo unreadable)"
 	@echo "kernel cmdline fips=1: $$(tr ' ' '\n' < /proc/cmdline | grep -qx 'fips=1' && echo yes || echo no)"
 	@echo "crypto policy: $$(grep -v '^#' /etc/crypto-policies/config 2>/dev/null | grep -m1 . || echo none)"
+	@echo "rustc: $$(rustc --version 2>/dev/null || echo 'no rustc command')"
 	@echo "packages: $$(rpm -q openssl-libs openssl-fips-provider-so 2>/dev/null | tr '\n' ' ')"
 	@echo "openssl: $$(openssl version 2>/dev/null || echo 'no openssl command')"
 	@openssl list -providers 2>/dev/null | sed 's/^/  /'
@@ -1077,7 +1086,7 @@ help:
 	@echo "  test-postgres-unit       postgres store unit tests (needs DATABASE_URL)"
 	@echo "  test-postgres-integration postgres store integration tests (needs container engine)"
 	@echo "  test-s3-file-store       S3 unit tests and live RustFS FileStore E2E (needs Docker/Podman and AWS CLI)"
-	@echo "  test-s3-file-store-unit  S3 adapter unit tests with production aws-base feature"
+	@echo "  test-s3-file-store-unit  S3 adapter unit tests with production aws-core feature"
 	@echo "  test-s3-file-store-e2e   live RustFS FileStore E2E (needs Docker/Podman and AWS CLI; port 9000)"
 	@echo "  test-token-rate-limit-valkey-unit        token_rate_limit Valkey unit tests (needs TOKEN_RATE_LIMIT_VALKEY_URL)"
 	@echo "  test-token-rate-limit-valkey-integration token_rate_limit Valkey integration test (needs TOKEN_RATE_LIMIT_VALKEY_URL)"
@@ -1085,6 +1094,7 @@ help:
 	@echo "  test-kuadrant-acceptance Kuadrant MCP Gateway per-user authz acceptance (needs container engine, kubectl, uv)"
 	@echo "  test-environment          llm-d ext_proc environment tests"
 	@echo "  test-environment-suite    llmd-ext-proc integration suite"
+	@echo "  test-environment-real-epp live llm-d EPP and vLLM tests (Podman + kind)"
 	@echo "  openai-conformance   compare registered API areas with OpenAI's OpenAPI spec"
 	@echo "  check-openai-conformance-reference  verify the pinned complete OpenAI reference"
 	@echo "  test-responses-conformance  Run OpenResponses suite against the translation filter (needs bun, uv, vLLM)"
@@ -1140,3 +1150,9 @@ help:
 	@echo "Praxis override:"
 	@echo "  patch-praxis         use ../praxis path deps instead of the pinned git revision"
 	@echo "  unpatch-praxis       restore the pinned Praxis git dependencies"
+
+.PHONY: test-embedded-classifier
+# Experimental native producer and scheduler contracts.
+test-embedded-classifier:
+	cargo test --locked -p praxis-ai-filters --no-default-features --features llmd-semantic-classifier --lib semantic_classifier
+	cargo test --locked -p praxis-ai-proxy --no-default-features --features llmd-semantic-classifier --lib

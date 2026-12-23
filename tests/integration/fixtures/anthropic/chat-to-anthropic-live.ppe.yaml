@@ -1,0 +1,21 @@
+secrets:
+  providers:
+    mounts: { kind: file, base_dir: /tmp/praxis-hosted-anthropic }
+  values:
+    anthropic_key: { provider: mounts, ref: grid-fixture/anthropic-fixture-secret/api-key }
+
+global:
+  assertions:
+    request:
+      credential:
+        mapping:
+          - ref: { kubernetes_secret: { name: anthropic-fixture-secret, namespace: grid-fixture, key: api-key } }
+            secret: anthropic_key
+            clusters: [anthropic-backend]
+            present: { api_key: x-api-key }
+
+routes:
+  - llm: "*"
+    assertions:
+      request:
+        credential: { allow: [anthropic_key] }

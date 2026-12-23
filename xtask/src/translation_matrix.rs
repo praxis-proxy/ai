@@ -805,6 +805,22 @@ fn render_doc(m: &Manifest) -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
+        "When a blocker closes, remove the gap or re-point it in the same change; the"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "release process refuses a report whose gaps cite a blocker closed before the"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "release commit (see [the release process](../developing/release.md))."
+    )
+    .unwrap();
+    writeln!(out).unwrap();
+    writeln!(
+        out,
         "A cell takes the status of the feature's main path. `gap` wins whenever any"
     )
     .unwrap();

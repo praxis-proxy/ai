@@ -53,16 +53,85 @@ load balancer owns endpoint health checks and retries. `fallback_upstream`
 only handles unmatched requests; it does not retry a failed mapped inference on
 another provider. See the [filter contract](../filters/routing/model_to_provider.md).
 
+## Authorize models before routing
+
+The [model authorization example](../../examples/configs/policy-model-authorization.yaml)
+puts the core `policy` filter (Praxis Policy Engine) before
+`model_to_provider`. Its [policy document](../../examples/configs/policy-model-authorization.ppe.yaml)
+allows `gpt-4o-mini` on the Chat Completions and Responses paths and
+`claude-sonnet-4-5` on the Messages paths, and denies every other model with
+HTTP 403. Allowed requests go to placeholder backends on `127.0.0.1:3001`
+(OpenAI) and `127.0.0.1:3002` (Anthropic).
+
+```console
+./target/debug/praxis-ai --validate -c examples/configs/policy-model-authorization.yaml
+./target/debug/praxis-ai -c examples/configs/policy-model-authorization.yaml
+```
+
+In another shell, request a model the policy does not list:
+
+```console
+curl -i http://127.0.0.1:8080/v1/messages \
+  -H 'content-type: application/json' \
+  -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"claude-opus-4-1","max_tokens":64,"messages":[{"role":"user","content":"Hello"}]}'
+```
+
+The response is `403` with `X-Policy-Violation: model_not_allowed`, and no
+backend receives the request. The denial body is an Anthropic error envelope
+whose `error` object also carries OpenAI's `code` and `param`, so the OpenAI
+and Anthropic SDKs both raise their permission-denied error. A missing or
+repeated `model` is refused before any route runs.
+
+Keep this order:
+
+- `policy` runs first and authorizes the model the client sent. A client that
+  names a provider target model, such as `claude-sonnet-4-5-20250929`, is
+  checked against the same list. Filters that change which model the client
+  asked for belong before `policy`; filters that rewrite the body for a
+  provider belong after it.
+- `policy` decides before any byte goes upstream, so a denied streaming
+  request receives a JSON 403, not an event stream.
+- Keep `policy` unconditional. The server refuses a security filter with
+  request conditions, so scope models to paths in the policy document with
+  `http.path` rules instead.
+- Allow each model only on the paths `model_to_provider` maps it on.
+  Otherwise an admitted request has no cluster.
+
+`llm:` route syntax, identity, and role-based rules are in the
+[core `policy` reference](https://github.com/praxis-proxy/praxis/blob/main/docs/filters/http/security/policy.md).
+
 ## Dynamic selection, failover, and affinity
 
 For a changing provider catalog, start from the
 [intelligent routing example](../../examples/configs/intelligent-route-inference.yaml)
 or the [overlay configuration](../../examples/configs/intelligent-route-overlay.yaml).
 The order is `model_to_header`, then `intelligent_route`, then selected-provider
-adapters where needed, then `credential_inject` and endpoint selection. The
-[projected-secret example](../../examples/configs/intelligent-route-projected-credentials.yaml)
-supplies gateway-owned credentials without keys in YAML; `credential_inject` is
-a different mechanism from core `credential_injection`.
+adapters where needed, then `policy` and endpoint selection.
+
+### Provider credentials
+
+A `policy` filter after the router sets the key of the chosen provider and
+removes the caller's. Its policy document lists the Secrets a router may name,
+the clusters each key may go to, and the routes and callers that may use it.
+See the [example policy](../../examples/configs/provider-route.ppe.yaml) and the
+[provider credentials guide](https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/provider-credentials.md).
+
+In an `iterative_request_router` chain, authenticate callers in a `policy` ahead
+of the router filter. Steps after the first start without the caller's headers,
+so the `policy` in a step only sets the provider's key, as in the
+[fallback example](../../examples/configs/inference/fallback-with-provider-translation.yaml).
+
+`credential_inject` is deprecated and logs a warning at startup. Three cases
+still need it: FIPS builds, which have no `policy` filter; Secrets that appear
+after startup, as in the
+[projected-secret example](../../examples/configs/intelligent-route-projected-credentials.yaml);
+and a pipeline that routes to keyed providers and also runs `aws_sigv4_sign`,
+`azure_ad` or `gcp_adc`. A pipeline cannot use any of these filters together
+with a `policy` that sets provider keys. Core
+`credential_injection` is a different mechanism, for a key tied to one cluster.
+
+### Eligibility and affinity
 
 Before deploying, read the [routing reference](../filters/routing/intelligent_route.md):
 capability matching, admission, serving snapshots, and selection policy all
@@ -93,8 +162,8 @@ and temporary configurations, and unset any provider keys in the proxy shell.
 - [`model_to_provider`](../filters/routing/model_to_provider.md)
 - [`model_to_header`](../filters/routing/model_to_header.md)
 - [`intelligent_route`](../filters/routing/intelligent_route.md)
-- [`credential_inject`](../filters/providers/credential_inject.md)
+- [`credential_inject`](../filters/providers/credential_inject.md) (deprecated)
 - [`provider_route`](../filters/routing/provider_route.md)
 
-Core filters such as `router`, `headers`, `credential_injection`, and
+Core filters such as `router`, `headers`, `credential_injection`, `policy`, and
 `load_balancer` are documented in the [Praxis core filter reference](https://github.com/praxis-proxy/praxis/blob/main/docs/filters/reference.md).

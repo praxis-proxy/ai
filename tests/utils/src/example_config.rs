@@ -45,7 +45,13 @@ pub fn load_example_config(filename: &str, listener_port: u16, port_map: HashMap
     let yaml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     let patched = allow_loopback_endpoints(&patch_yaml(&yaml, listener_port, &port_map));
     let patched = resolve_example_config_paths(&patched);
-    Config::from_yaml(&patched).unwrap_or_else(|e| panic!("parse {filename}: {e}"))
+    let mut config = Config::from_yaml(&patched).unwrap_or_else(|e| panic!("parse {filename}: {e}"));
+    // Examples that publish `admin.metrics_address` would otherwise collide on
+    // the fixed port when many tests load the same file in one process.
+    if config.admin.metrics_address.is_some() {
+        config.admin.metrics_address = Some(format!("127.0.0.1:{}", crate::net::port::free_port()));
+    }
+    config
 }
 
 /// Enable `allow_private_endpoints` on a patched example config.
@@ -206,6 +212,38 @@ pub fn example_config_path(filename: &str) -> String {
 pub fn resolve_example_config_paths(yaml: &str) -> String {
     let root = format!("{}/../../examples/", env!("CARGO_MANIFEST_DIR"));
     yaml.replace("config_path: examples/", &format!("config_path: {root}"))
+}
+
+/// Copy the example policy `name` into `dir`, reading its secrets from
+/// `base_dir`, and return the copy's path.
+///
+/// # Errors
+///
+/// Returns an error if the policy cannot be read, parsed or written.
+///
+/// # Examples
+///
+/// ```
+/// let dir = tempfile::tempdir()?;
+/// let copy =
+///     praxis_test_utils::copy_example_policy("provider-route.ppe.yaml", dir.path(), dir.path())?;
+/// assert!(copy.starts_with(dir.path()));
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn copy_example_policy(name: &str, base_dir: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    let source = std::fs::read_to_string(example_config_path(name))?;
+    let mut policy: serde_yaml::Value = serde_yaml::from_str(&source).map_err(std::io::Error::other)?;
+    let providers = policy
+        .get_mut("secrets")
+        .and_then(|secrets| secrets.get_mut("providers"))
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .ok_or_else(|| std::io::Error::other("the policy declares no secret provider"))?;
+    for provider in providers.values_mut().filter_map(serde_yaml::Value::as_mapping_mut) {
+        provider.insert("base_dir".into(), base_dir.display().to_string().into());
+    }
+    let copy = dir.join("policy.ppe.yaml");
+    std::fs::write(&copy, serde_yaml::to_string(&policy).map_err(std::io::Error::other)?)?;
+    Ok(copy)
 }
 
 /// Replace the default listener address and all endpoint addresses

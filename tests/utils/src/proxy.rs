@@ -164,17 +164,8 @@ fn resolve_listener_pipeline(
         .map(|(name, filters)| (name.as_str(), filters.as_slice()))
         .collect();
 
-    #[cfg(feature = "complexity-policy")]
-    praxis_ai::validate_complexity_policy_pipeline(&entries, &chains, &listener.name)
-        .unwrap_or_else(|error| panic!("invalid complexity policy pipeline: {error}"));
-    let mut pipeline = FilterPipeline::build_with_chains(
-        &mut entries,
-        registry,
-        &chains,
-        &config.insecure_options,
-        &config.clusters,
-    )
-    .unwrap();
+    let mut pipeline = praxis_ai::build_listener_pipeline(&mut entries, registry, &chains, config, &listener.name)
+        .unwrap_or_else(|error| panic!("invalid listener pipeline: {error}"));
     #[cfg(feature = "openai-responses")]
     let request_body_limit = praxis_ai::agentic_request_body_cap(config.body_limits.max_request_bytes, budget_policy);
     #[cfg(not(feature = "openai-responses"))]
@@ -558,6 +549,9 @@ fn build_pingora_server(
 
     if let Some(recorder) = prometheus_recorder {
         health::add_prometheus_upkeep_to_pingora_server(&mut server, recorder);
+        // Mirror boot_server: seed after the recorder is installed so zero
+        // attempt series appear before any NeMo traffic.
+        praxis_ai::seed_guardrail_callout_metrics();
     }
 
     if let Some(metrics_addr) = &config.admin.metrics_address {

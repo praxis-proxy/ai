@@ -41,8 +41,17 @@ mod a2a;
 mod agentic_mocks;
 mod anthropic_messages;
 mod body_contracts;
+#[cfg(feature = "complexity-policy")]
+mod classifier_conformance;
 mod claude_code;
+mod claude_code_defaults;
 mod claude_code_vllm;
+#[cfg(feature = "openai-agentic-loop")]
+#[cfg(feature = "store-sqlite")]
+mod codex_client_tool_compat;
+// Reuses the `codex_http` spawn helpers, so it shares that module's gate.
+#[cfg(all(feature = "openai-agentic-loop", feature = "store"))]
+mod codex_default_profile_capture;
 #[cfg(all(feature = "openai-agentic-loop", feature = "store-sqlite", unix))]
 mod codex_faults;
 #[cfg(all(feature = "openai-agentic-loop", feature = "store"))]
@@ -98,3 +107,5 @@ mod pi_vllm;
 mod prompt_enrich;
 #[cfg(feature = "openai-responses")]
 mod responses_routing;
+#[cfg(feature = "policy-engine")]
+mod route_decision;

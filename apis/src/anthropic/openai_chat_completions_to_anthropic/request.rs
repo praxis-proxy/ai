@@ -108,8 +108,11 @@ pub(crate) fn translate_request(
             output.insert(destination.to_owned(), value);
         }
     }
-    if let Some(stop) = object.remove("stop") {
-        output.insert("stop_sequences".to_owned(), normalize_stop(stop)?);
+    match object.remove("stop") {
+        None | Some(Value::Null) => {},
+        Some(stop) => {
+            output.insert("stop_sequences".to_owned(), normalize_stop(stop)?);
+        },
     }
     let tools = object.remove("tools");
     let tool_choice = object.remove("tool_choice");
