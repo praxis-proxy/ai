@@ -16,6 +16,7 @@ its `paths:` filter or its `changes` job.
 | Lane | Checks | Make target | Workflow | Runs on |
 | --- | --- | --- | --- | --- |
 | Unit | Each crate's tests under its feature permutations | `make test-unit` (CI: `test-unit-apis`, `test-unit-filters`, `test-unit-proxy`) | `tests.yaml` | PR, push, merge queue |
+| Embedded classifier | Opt-in native producer, executor, policy integration, reload, pinned real-model and fresh-process Rayon startup rejection/retry regressions | `make test-embedded-classifier` plus the real-model checks in CI | `tests.yaml` | PR, push, merge queue |
 | Store feature graph | Store backend dependency graphs, per-group Clippy, and store API tests | `make test-store-features` | `tests.yaml` | PR, push, merge queue |
 | Lint | Clippy, rustfmt, dependency budget, and the xtask docs and registry sync checks | `make lint` (CI: `lint-clippy`, `lint-xtask`) | `tests.yaml` | PR, push, merge queue |
 | Microbenchmarks | Routing lookup latency | `make bench-model-to-provider`, `make bench-model-to-header` | `tests.yaml` | PR, push, merge queue |
@@ -52,7 +53,7 @@ its `paths:` filter or its `changes` job.
 
 | Lane | Checks | Workflow | Schedule | Owner page |
 | --- | --- | --- | --- | --- |
-| Nightly | `make lint`, `make test-unit`, and `make doc` on main | `nightly.yaml` | Daily | none |
+| Nightly | `make lint`, `make test-unit` (as parallel apis, filters, and proxy jobs), and `make doc` on main | `nightly.yaml` | Daily | none |
 | GPU suite | SDK and CLI client paths against vLLM on GPU | `vllm-integration.yaml`, `anthropic-vllm-vision.yaml` | Daily; on PRs, see below | [GPU testing](gpu-nightly-suite.md) |
 | vLLM embeddings | Embeddings qualification on CPU | `vllm-embeddings.yaml` | Daily, and on scoped PRs | [vLLM qualification](vllm-qualification.md#cpu-embeddings) |
 | Hosted passthrough | Native forwarding to hosted OpenAI, Bedrock Runtime, and Anthropic | `hosted-passthrough-nightly.yaml` | Daily and weekly | [Hosted passthrough nightly](hosted-passthrough-nightly.md) |
