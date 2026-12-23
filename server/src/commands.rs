@@ -26,6 +26,8 @@ pub(crate) fn load_and_validate_for_cli(
 ) -> Result<Config, Box<dyn std::error::Error + Send + Sync>> {
     praxis_core::logging::with_bootstrap_logging(|| {
         let config = praxis_ai::load_config(explicit)?;
+        let path = praxis_ai::resolve_config_path(explicit);
+        praxis_ai::validate_modelcar_deployment(&config, path.as_deref())?;
         validate_config_for_startup(&config)?;
         Ok(config)
     })

@@ -47,6 +47,14 @@ labels are not tenant authorization, and missing provider usage does not mean
 zero billing. Keep prompts, secrets, and tool results out of unrestricted debug
 logs.
 
+Use `/healthy` for liveness and `/ready` for traffic eligibility on
+`admin.metrics_address`. The default `admin.readiness: serving` follows the
+gateway lifecycle and overload state. Select `upstreams` to also gate on
+checked cluster health. Restart to change the mode. A successful reload
+applies the new pipeline's cluster health inputs. When you configure a
+separate `PRAXIS_STORE_READINESS_ADDR`, require HTTP 200 from both readiness
+endpoints before admitting traffic.
+
 ## Troubleshoot by boundary
 
 | Symptom | Check |
@@ -74,6 +82,8 @@ budgets and local routing affinity. Check each filter's lifetime contract;
 none should be assumed to coordinate across replicas. Validate the new
 configuration with the intended binary before deploying it, and exercise the
 affected paths afterward.
+
+For the embedded classifier delivery preview, see the [ModelCar package checks](modelcar-readiness.md).
 
 Before upgrading, read the release notes and compare your features and
 configuration with the target version's docs. For persisted deployments, read

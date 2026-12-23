@@ -15,6 +15,7 @@
 use async_trait::async_trait;
 use http::{Response, StatusCode, header};
 use pingora_core::{apps::http_app::ServeHttp, protocols::http::ServerSession};
+use praxis_core::config::ReadinessMode;
 use praxis_protocol::http::pingora::health::PingoraHealthService;
 
 use crate::store_provision::{StoreReadiness, StoreReadinessHandle};
@@ -58,19 +59,35 @@ pub struct StoreReadinessService {
     /// Shared cluster-health registry, read live so a reload's replacement is
     /// reflected instead of a startup snapshot.
     health: crate::SharedHealthRegistry,
+    /// Upstream gate selected by the gateway administrator.
+    mode: ReadinessMode,
 }
 
 impl StoreReadinessService {
     /// Build the service over the store handle and the cluster health registry.
     #[must_use]
     pub fn new(readiness: StoreReadinessHandle, health: crate::SharedHealthRegistry) -> Self {
-        Self { readiness, health }
+        Self {
+            readiness,
+            health,
+            mode: ReadinessMode::Serving,
+        }
+    }
+
+    /// Apply the same upstream-health policy as the gateway readiness endpoint.
+    pub(crate) fn with_readiness(mut self, mode: ReadinessMode) -> Self {
+        self.mode = mode;
+        self
     }
 
     /// The current readiness verdict.
     fn verdict(&self) -> (u16, String) {
         let current = std::sync::Arc::clone(&self.health.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        let cluster_ready = PingoraHealthService::new(Some(current), false).ready_response().0 == 200;
+        let cluster_ready = PingoraHealthService::new(Some(current), false)
+            .with_readiness(self.mode)
+            .ready_response()
+            .0
+            == 200;
         compose_readiness(self.readiness.current(), cluster_ready)
     }
 }

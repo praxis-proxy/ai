@@ -9,12 +9,19 @@ use std::{
 };
 
 use praxis_core::{
-    PingoraServerRuntime,
+    PingoraServerRuntime, ServerRuntime as _,
     config::{Config, ProtocolKind},
     health::{HealthRegistry, build_health_registry},
 };
 use praxis_filter::FilterRegistry;
-use praxis_protocol::{CertWatcherShutdowns, ListenerPipelines, Protocol as _, http::PingoraHttp, tcp::PingoraTcp};
+use praxis_protocol::{
+    CertWatcherShutdowns, ListenerPipelines, Protocol as _,
+    http::{
+        PingoraHttp,
+        pingora::health::{ListenerMetaStore, listener_meta_from_config, new_listener_meta_store},
+    },
+    tcp::PingoraTcp,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
@@ -108,17 +115,20 @@ fn boot_server(
     }
     warn_insecure_key_permissions(&config);
 
+    let modelcar = crate::modelcar_deployment::ModelCarDeployment::prepare(&config, config_path.as_deref())
+        .unwrap_or_else(|error| fatal(&error));
     let health_registry = build_health_registry(&config.clusters);
     #[cfg_attr(
         not(feature = "_store-backend"),
         expect(unused_mut, reason = "store_service is taken only with a store backend")
     )]
-    let mut state = build_server_state(&config, &registry, &health_registry, subrequest_client);
+    let mut state = build_server_state(&config, &registry, &health_registry, subrequest_client, modelcar);
 
     info!("initializing server");
     let mut server = PingoraServerRuntime::new(&config);
     let _cert_shutdowns = register_protocols(&mut server, &config, &state.pipelines);
-    register_admin_endpoints(&mut server, &config, health_registry, &state.kv_stores);
+    register_admin_endpoints(&mut server, &config, health_registry, &state);
+    state.modelcar.record_active_release();
     // Seed after the Prometheus recorder is installed so zero-valued attempt
     // series appear on `/metrics` before any NeMo traffic.
     praxis_ai_filters::seed_guardrail_callout_metrics();
@@ -140,9 +150,10 @@ fn boot_server(
         &mut server,
         state.store_readiness.clone(),
         Arc::clone(&state.health_slot),
+        config.admin.readiness,
     );
 
-    let _watcher = spawn_watcher(config_path, config, registry, state);
+    let _watcher = spawn_watcher(&mut server, config_path, config, registry, state);
 
     info!("starting server");
     server.run()
@@ -157,6 +168,10 @@ fn boot_server(
 struct ServerState {
     /// Resolved filter pipelines per listener.
     pipelines: Arc<ListenerPipelines>,
+    /// Verified `ModelCar` inputs fixed for the lifetime of the process.
+    modelcar: crate::modelcar_deployment::ModelCarDeployment,
+    /// Which bound listeners participate in readiness for this generation.
+    listener_meta: ListenerMetaStore,
     /// KV store registry.
     kv_stores: praxis_core::kv::KvStoreRegistry,
     /// In-flight per-model request tracker, preserved across reloads.
@@ -191,6 +206,7 @@ fn build_server_state(
     registry: &FilterRegistry,
     health_registry: &HealthRegistry,
     subrequest_client: praxis_core::subrequest::SubRequestClient,
+    modelcar: crate::modelcar_deployment::ModelCarDeployment,
 ) -> ServerState {
     info!("building filter pipelines");
     let kv_stores = praxis_core::kv::KvStoreRegistry::new();
@@ -238,6 +254,8 @@ fn build_server_state(
 
     ServerState {
         pipelines: Arc::new(pipelines),
+        modelcar,
+        listener_meta: new_listener_meta_store(listener_meta_from_config(config)),
         kv_stores,
         inflight_registry,
         subrequest_client,
@@ -282,21 +300,32 @@ fn register_protocols(
 
 /// Spawn the config file watcher if a config path is available.
 fn spawn_watcher(
+    server: &mut PingoraServerRuntime,
     config_path: Option<PathBuf>,
     config: Config,
     registry: FilterRegistry,
     state: ServerState,
 ) -> Option<std::thread::JoinHandle<()>> {
     let path = config_path?;
+    let shutdown = CancellationToken::new();
+    let drain = crate::watcher::WatcherDrain::new(server.lifecycle(), shutdown.clone());
+    server
+        .server_mut()
+        .add_service(pingora_core::services::background::background_service(
+            "config-watcher-drain",
+            drain,
+        ));
     let handle = crate::watcher::spawn_config_watcher(crate::watcher::WatcherParams {
         config_path: path,
+        modelcar: state.modelcar,
         health_shutdown: state.health_shutdown,
         initial_config: config,
         kv_stores: state.kv_stores,
         inflight_registry: state.inflight_registry,
         pipelines: state.pipelines,
+        listener_meta: state.listener_meta,
         registry: Arc::new(registry),
-        shutdown: CancellationToken::new(),
+        shutdown,
         subrequest_client: state.subrequest_client,
         store_reload: state.store_reload,
         health_slot: state.health_slot,
@@ -309,11 +338,12 @@ fn spawn_watcher(
 // -----------------------------------------------------------------------------
 
 /// Register admin/health endpoints with the Pingora server.
+#[expect(clippy::too_many_lines, reason = "bind the two admin listeners and one recorder")]
 fn register_admin_endpoints(
     server: &mut PingoraServerRuntime,
     config: &Config,
     health_registry: HealthRegistry,
-    kv_stores: &praxis_core::kv::KvStoreRegistry,
+    state: &ServerState,
 ) {
     use praxis_protocol::http::pingora::health;
 
@@ -330,7 +360,7 @@ fn register_admin_endpoints(
             admin_addr,
             health::AdminEndpointOptions {
                 health_registry: Some(Arc::clone(&health_registry)),
-                kv_registry: Some(kv_stores.clone()),
+                kv_registry: Some(state.kv_stores.clone()),
                 pipelines: None,
                 log_level: None,
                 stats: None,
@@ -344,12 +374,15 @@ fn register_admin_endpoints(
     }
 
     if let Some(metrics_addr) = &config.admin.metrics_address {
-        health::add_health_endpoint_to_pingora_server_with_pipelines(
-            server.server_mut(),
+        let lifecycle = server.lifecycle();
+        health::add_health_endpoint_with_pipelines_and_policy(
+            server,
             metrics_addr,
             Some(health_registry),
             config.admin.verbose,
-            None,
+            Some((Arc::clone(&state.pipelines), Arc::clone(&state.listener_meta))),
+            config.admin.readiness,
+            Some(lifecycle),
         );
     }
 }
@@ -365,12 +398,13 @@ fn register_store_readiness_endpoint(
     server: &mut PingoraServerRuntime,
     readiness: crate::store_provision::StoreReadinessHandle,
     health: crate::SharedHealthRegistry,
+    mode: praxis_core::config::ReadinessMode,
 ) {
     if std::env::var(crate::readiness::READINESS_ADDR_ENV).is_err() {
         return;
     }
     let addr = crate::readiness::readiness_addr();
-    let app = crate::readiness::StoreReadinessService::new(readiness, health);
+    let app = crate::readiness::StoreReadinessService::new(readiness, health).with_readiness(mode);
     let mut service = pingora_core::services::listening::Service::new("store-readiness".to_owned(), app);
     service.add_tcp(&addr);
     info!(address = %addr, path = crate::readiness::READINESS_PATH, "store readiness endpoint enabled");

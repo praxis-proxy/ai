@@ -56,7 +56,9 @@ pub(crate) fn reload_pipelines(
     subrequest_client: &praxis_core::subrequest::SubRequestClient,
     store_reload: &crate::StoreReloadHandle,
     health_slot: &crate::SharedHealthRegistry,
+    shutdown: &CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    check_reload_active(shutdown)?;
     #[cfg(not(feature = "_store-backend"))]
     let _ = store_reload;
     info!("building new pipelines from reloaded config");
@@ -92,6 +94,7 @@ pub(crate) fn reload_pipelines(
             &updated_client,
             &validation_registries,
         )?;
+        check_reload_active(shutdown)?;
         Some(store_reload.prepare(new_config)?)
     } else {
         None
@@ -130,7 +133,16 @@ pub(crate) fn reload_pipelines(
         inflight_registry,
         &updated_client,
     );
-    let new_pipelines = match build {
+    #[cfg(feature = "_store-backend")]
+    let old_pipelines = crate::store_provision::store_listener_names(old_config)
+        .into_iter()
+        .filter_map(|name| live.get(&name).map(|slot| Arc::downgrade(&slot.load_full())))
+        .collect();
+
+    let new_pipelines = match build.and_then(|pipelines| {
+        check_reload_active(shutdown)?;
+        Ok(pipelines)
+    }) {
         Ok(p) => p,
         Err(e) => {
             #[cfg(feature = "_store-backend")]
@@ -144,15 +156,6 @@ pub(crate) fn reload_pipelines(
         },
     };
 
-    log_restart_required_changes(old_config, new_config);
-    warn_stateful_filter_reset(new_config);
-
-    #[cfg(feature = "_store-backend")]
-    let old_pipelines = crate::store_provision::store_listener_names(old_config)
-        .into_iter()
-        .filter_map(|name| live.get(&name).map(|slot| Arc::downgrade(&slot.load_full())))
-        .collect();
-
     // Promotion cannot fail after this acknowledgement, and the ArcSwap stores
     // below are infallible. Commit before publication so shutdown can never
     // classify an already-published generation as unattached pending state.
@@ -160,6 +163,8 @@ pub(crate) fn reload_pipelines(
     if let Some(prepared) = prepared_stores {
         store_reload.commit(prepared, old_pipelines)?;
     }
+    log_restart_required_changes(old_config, new_config);
+    warn_stateful_filter_reset(new_config);
 
     let mut swapped = Vec::new();
     let mut skipped = Vec::new();
@@ -187,6 +192,14 @@ pub(crate) fn reload_pipelines(
         "config reload complete"
     );
 
+    Ok(())
+}
+
+/// Stop work on a candidate when the serving runtime begins to drain.
+fn check_reload_active(shutdown: &CancellationToken) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if shutdown.is_cancelled() {
+        return Err("gateway is shutting down".into());
+    }
     Ok(())
 }
 
@@ -244,6 +257,9 @@ fn log_restart_required_changes(old: &Config, new: &Config) {
     detect_listener_setting_changes(old, new);
     detect_subrequest_connector_changes(old, new);
     detect_process_limit_changes(old, new);
+    if old.admin.readiness != new.admin.readiness {
+        warn!("admin.readiness changed, restart required to apply");
+    }
 }
 
 /// Detect listener additions, removals, and address rebinds.
@@ -523,11 +539,45 @@ mod tests {
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
+            &CancellationToken::new(),
         );
 
         assert!(result.is_ok(), "valid reload should succeed");
         let new_ptr = Arc::as_ptr(&live.get("web").unwrap().load());
         assert_ne!(old_ptr, new_ptr, "pipeline pointer should change after reload");
+    }
+
+    #[test]
+    fn cancelled_reload_keeps_the_old_pipeline() {
+        let (live, old_config, registry, health_shutdown) = setup_live_pipelines();
+        let slot = live.get("web").unwrap();
+        let installed = slot.load_full();
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+
+        let result = reload_pipelines(
+            &valid_config(),
+            &old_config,
+            &registry,
+            &live,
+            &health_shutdown,
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &test_client(),
+            &crate::StoreReloadHandle::default(),
+            &crate::SharedHealthRegistry::default(),
+            &shutdown,
+        );
+
+        assert!(result.is_err(), "draining must reject a new generation");
+        assert!(
+            Arc::ptr_eq(&slot.load_full(), &installed),
+            "draining must retain the serving pipeline"
+        );
+        assert!(
+            !health_shutdown.lock().unwrap().is_cancelled(),
+            "a rejected candidate must preserve health probes"
+        );
     }
 
     #[test]
@@ -555,6 +605,7 @@ mod tests {
                 &client,
                 &crate::StoreReloadHandle::default(),
                 &crate::SharedHealthRegistry::default(),
+                &CancellationToken::new(),
             );
             if request_cap > cap {
                 let error = result.expect_err("reload must reject incompatible buffered limits");
@@ -609,6 +660,7 @@ mod tests {
                 &test_client(),
                 &crate::StoreReloadHandle::default(),
                 &crate::SharedHealthRegistry::default(),
+                &CancellationToken::new(),
             )
             .unwrap();
             let pipeline = live.get("web").unwrap().load();
@@ -656,6 +708,7 @@ filter_chains:
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
+            &CancellationToken::new(),
         );
         assert!(result.is_err(), "invalid filter should return Err");
 
@@ -713,6 +766,7 @@ filter_chains:
             &client,
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
+            &CancellationToken::new(),
         );
 
         let error = result
@@ -742,6 +796,7 @@ filter_chains:
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
+            &CancellationToken::new(),
         )
         .unwrap();
 
@@ -768,6 +823,7 @@ filter_chains:
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
+            &CancellationToken::new(),
         )
         .unwrap();
 
@@ -809,6 +865,7 @@ filter_chains:
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
+            &CancellationToken::new(),
         );
         assert!(
             !old_token.is_cancelled(),
@@ -849,6 +906,7 @@ filter_chains:
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
+            &CancellationToken::new(),
         );
         assert!(result.is_ok(), "reload with new listener should succeed");
         assert!(

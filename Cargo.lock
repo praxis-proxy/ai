@@ -3825,6 +3825,7 @@ dependencies = [
  "clap",
  "futures",
  "http",
+ "metrics",
  "nix 0.32.0",
  "notify",
  "percent-encoding",

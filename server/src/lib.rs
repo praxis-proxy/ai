@@ -6,6 +6,9 @@
 mod fd_limit;
 #[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector-filter"))]
 mod mcp_request_named;
+#[cfg(feature = "complexity-policy")]
+pub mod modelcar;
+mod modelcar_deployment;
 pub(crate) mod pipelines;
 #[cfg(feature = "_store-backend")]
 pub mod readiness;
@@ -17,6 +20,7 @@ mod server;
 pub mod store_provision;
 mod subrequest;
 pub(crate) mod watcher;
+pub use modelcar_deployment::validate_modelcar_deployment;
 pub use pipelines::resolve_pipelines;
 #[cfg(feature = "complexity-policy")]
 pub use pipelines::validate_complexity_policy_pipeline;

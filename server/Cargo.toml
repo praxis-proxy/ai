@@ -21,8 +21,12 @@ path = "src/lib.rs"
 name = "praxis-ai"
 path = "src/main.rs"
 
+[[example]]
+name = "verify_modelcar"
+required-features = ["complexity-policy"]
+
 [features]
-complexity-policy = ["praxis-ai-filters/complexity-policy", "experimental"]
+complexity-policy = ["praxis-ai-filters/complexity-policy", "experimental", "dep:metrics"]
 default = ["full"]
 # Default-on filters that sit behind a gate so minimal builds can drop them.
 standard = ["aws-sigv4-filter", "policy-engine"]
@@ -95,6 +99,7 @@ async-trait = { workspace = true }
 clap = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
+metrics = { workspace = true, optional = true }
 notify = { workspace = true }
 percent-encoding = { workspace = true }
 pingora-core = { workspace = true }
