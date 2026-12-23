@@ -53,7 +53,7 @@ its `paths:` filter or its `changes` job.
 
 | Lane | Checks | Workflow | Schedule | Owner page |
 | --- | --- | --- | --- | --- |
-| Nightly | `make lint`, `make test-unit`, and `make doc` on main | `nightly.yaml` | Daily | none |
+| Nightly | `make lint`, `make test-unit` (as parallel apis, filters, and proxy jobs), and `make doc` on main | `nightly.yaml` | Daily | none |
 | GPU suite | SDK and CLI client paths against vLLM on GPU | `vllm-integration.yaml`, `anthropic-vllm-vision.yaml` | Daily; on PRs, see below | [GPU testing](gpu-nightly-suite.md) |
 | vLLM embeddings | Embeddings qualification on CPU | `vllm-embeddings.yaml` | Daily, and on scoped PRs | [vLLM qualification](vllm-qualification.md#cpu-embeddings) |
 | Hosted passthrough | Native forwarding to hosted OpenAI, Bedrock Runtime, and Anthropic | `hosted-passthrough-nightly.yaml` | Daily and weekly | [Hosted passthrough nightly](hosted-passthrough-nightly.md) |
