@@ -351,3 +351,8 @@ jobs:
           RAYON_NUM_THREADS: "1"
           EMBEDDED_CLASSIFIER_MODEL_DIR: ${{ github.workspace }}/target/classifier-model
         run: cargo test --locked -p praxis-tests-integration --no-default-features --features llmd-semantic-classifier embedded_classifier_example -- --ignored --nocapture
+      - name: Real classifier routing trace and metric export
+        env:
+          RAYON_NUM_THREADS: "1"
+          EMBEDDED_CLASSIFIER_MODEL_DIR: ${{ github.workspace }}/target/classifier-model
+        run: cargo test --locked -p praxis-tests-integration --no-default-features --features llmd-semantic-classifier,opentelemetry --test semantic_otel -- --ignored

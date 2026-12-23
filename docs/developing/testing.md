@@ -70,6 +70,9 @@ Run `bedrock-runtime-smoke.yaml`, `oidc-smoke.yaml`, and
 `vllm-dev-endpoint.yaml` manually; they have no schedule or pull request
 trigger.
 
+Run the [semantic routing OTLP test](../architecture/semantic-pipeline.md#verification)
+locally to validate the gateway's exported events against its access log.
+
 ## Related pages
 
 - [FIPS tooling](fips.md#the-fips-host-run): the FIPS host run.

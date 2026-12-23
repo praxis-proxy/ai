@@ -69,9 +69,18 @@ model-catalog-filter = ["praxis-ai-proxy/model-catalog-filter"]
 llmd-ext-proc = ["praxis-test-utils/llmd-ext-proc"]
 no-mac-cert-rotation-tests = [] # We use this to disable testing cert rotation on macOS
 praxis-main = ["praxis-test-utils/praxis-main"]
+opentelemetry = ["praxis-ai-proxy/opentelemetry", "dep:opentelemetry-proto", "dep:tonic"]
+
+[[test]]
+name = "semantic_otel"
+required-features = ["complexity-policy", "opentelemetry"]
 
 [lints]
 workspace = true
+
+[dependencies]
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "trace"], optional = true }
+tonic = { workspace = true, optional = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }

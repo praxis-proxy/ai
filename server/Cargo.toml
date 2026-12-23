@@ -84,7 +84,12 @@ inflight-tracker-filter = ["praxis-ai-filters/inflight-tracker-filter", "experim
 model-catalog-filter = ["praxis-ai-filters/model-catalog-filter", "experimental"]
 # Marker feature activated transitively by any experimental feature.
 experimental = ["praxis-ai-filters/experimental"]
-opentelemetry = ["praxis-ai-filters/opentelemetry"]
+opentelemetry = [
+    "praxis-ai-filters/opentelemetry",
+    "praxis-core/otel",
+    "praxis-filter/otel",
+    "praxis-protocol/otel",
+]
 llmd-ext-proc = ["dep:praxis-ai-llmd-ext-proc"]
 praxis-main = ["praxis-ai-filters/praxis-main"]
 

@@ -78,9 +78,9 @@ pub struct RankedEvidence {
     /// Complete received order, preserved for downstream consumers.
     ranked: Box<[RankedComplexity]>,
     /// Top validated taxonomy label.
-    pub(super) top: Complexity,
+    pub(in crate::inference) top: Complexity,
     /// Raw top-minus-second difference, widened before subtraction.
-    pub(super) margin: f64,
+    pub(in crate::inference) margin: f64,
 }
 
 impl RankedEvidence {

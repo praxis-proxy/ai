@@ -100,6 +100,15 @@ Do not enable prompt-body logging when collecting benchmark receipts.
 snapshot. Queued depth includes canceled jobs awaiting worker discard;
 `.max_admitted` is the high-water bound across queued and started work.
 
+With OpenTelemetry enabled, the request trace includes `semantic_classify`.
+The span records the verified classifier, model, and taxonomy revisions.
+Ranked results include the top label and raw margin. `classify_ms` measures the
+classifier attempt, including queue time. The downstream complexity policy
+records `degrade_reason` on the same span when it evaluates the result.
+The telemetry contains no prompt content. Run the
+[collector test](../architecture/semantic-pipeline.md#verification) to check
+the trace and access log against the pinned model.
+
 Run `make test-embedded-classifier` for the named producer and native scheduler
 suites. For real-model filter checks, set `EMBEDDED_CLASSIFIER_MODEL_DIR` to
 an absolute path to the verified fixture, for example

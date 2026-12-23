@@ -9,7 +9,10 @@ use http::HeaderName;
 use praxis_ai_apis::RecordAiMetadata as _;
 use praxis_filter::{FilterAction, HttpFilterContext, PendingHeaderResult, Rejection};
 
-use crate::{inference::model_selection::error, routing::overlay::RouteSnapshot};
+use crate::{
+    inference::model_selection::{EFFECTIVE_MODEL, error},
+    routing::overlay::RouteSnapshot,
+};
 
 /// Proxy-owned binding; never serialized to a client-controlled header.
 #[derive(Clone)]
@@ -52,6 +55,14 @@ pub(crate) fn mark_route_binding(ctx: &mut HttpFilterContext<'_>, action: &Filte
         && let Some(binding) = ctx.extensions.get_mut::<PolicyRouteBinding>()
     {
         binding.routed_cluster.clone_from(&ctx.cluster);
+        if let Some(pool) = ctx.cluster.as_deref() {
+            tracing::debug!(
+                request_id = ctx.request_id(),
+                chosen_model = ctx.filter_metadata.get(EFFECTIVE_MODEL),
+                pool,
+                "semantic pool selected"
+            );
+        }
     }
 }
 

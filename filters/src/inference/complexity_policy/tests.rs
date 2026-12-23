@@ -19,7 +19,7 @@ use praxis_filter::{FilterAction, SelectedUpstreamBodyOutcome};
 use super::*;
 use crate::{
     IntelligentRouteFilter, ModelSelectionFilter,
-    test_utils::{make_filter_context, make_request},
+    test_utils::{capture_thread_tracing, make_filter_context, make_request},
 };
 
 const OVERLAY: &str = include_str!("../../../../examples/configs/data/complexity-routing-overlay.json");
@@ -29,7 +29,6 @@ const EXAMPLE: &str = include_str!("../../../../examples/configs/complexity-poli
 fn capture_log_output(run: impl FnOnce()) -> String {
     use std::fmt::Write as _;
 
-    use tracing_subscriber::layer::SubscriberExt as _;
     struct Capture(Arc<std::sync::Mutex<String>>);
     struct Fields<'a>(&'a mut String);
     impl tracing::field::Visit for Fields<'_> {
@@ -37,16 +36,45 @@ fn capture_log_output(run: impl FnOnce()) -> String {
             write!(self.0, " {}={value:?}", field.name()).unwrap();
         }
     }
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+    impl<S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>>
+        tracing_subscriber::Layer<S> for Capture
+    {
         fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-            event.record(&mut Fields(&mut self.0.lock().unwrap()));
+            let mut output = self.0.lock().unwrap();
+            event.record(&mut Fields(&mut output));
+            output.push('\n');
+        }
+
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _: &tracing::span::Id,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if attrs.metadata().name() == "semantic_classify" {
+                let mut output = self.0.lock().unwrap();
+                attrs.record(&mut Fields(&mut output));
+                output.push('\n');
+            }
+        }
+
+        fn on_record(
+            &self,
+            id: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if ctx.span(id).is_some_and(|span| span.name() == "semantic_classify") {
+                let mut output = self.0.lock().unwrap();
+                output.push_str("semantic_classify");
+                values.record(&mut Fields(&mut output));
+                output.push('\n');
+            }
         }
     }
-    // Keep callsite interest local even when another test registers a dispatcher.
-    let interest_guard = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let output = Arc::new(std::sync::Mutex::new(String::new()));
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(Capture(Arc::clone(&output))), run);
-    drop(interest_guard);
+    let _capture = capture_thread_tracing(Arc::new(Capture(Arc::clone(&output))));
+    run();
     std::mem::take(&mut *output.lock().unwrap())
 }
 
@@ -141,6 +169,109 @@ fn evidence(policy: &ComplexityPolicy, labels: &[(&str, f32)]) -> ComplexityEvid
             .collect(),
     )
     .map_or_else(ComplexityEvidence::InvalidEvidence, ComplexityEvidence::Classified)
+}
+
+#[cfg(feature = "llmd-semantic-classifier")]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "check producer and downstream policy fields for the same span"
+)]
+fn classifier_trace_keeps_ranking_and_reports_policy_fallback() {
+    use crate::inference::semantic_classifier::{classification_span, record_classification};
+
+    let (_file, config) = fixture();
+    let policy = policy(&config);
+    let metadata = trace_metadata(&policy.config.classifier);
+    let request = make_request(Method::POST, "/v1/chat/completions");
+    let mut ctx = make_filter_context(&request);
+    let evidence = evidence(&policy, &[("REASONING", 0.625), ("SIMPLE", 0.5)]);
+    let output = capture_log_output(|| {
+        let span = classification_span(Some("test-request-id"), &metadata);
+        record_classification(&span, &evidence, Duration::from_millis(4));
+        ctx.extensions.insert(evidence);
+        ctx.extensions.insert(ClassificationSpan(span));
+        let model = futures::executor::block_on(policy.select_model(&mut ctx, &Map::new())).unwrap();
+        assert_eq!(model, "small-model");
+        assert!(ctx.extensions.get::<ClassificationSpan>().is_none());
+    });
+    for field in [
+        "semantic_classify top_label=\"REASONING\"",
+        "semantic_classify margin=0.125",
+        "semantic_classify classify_ms=4.0",
+        "semantic_classify degrade_reason=\"low_margin\"",
+        "request_id=\"test-request-id\"",
+        "model_revision=\"fixture-model-1\"",
+        "taxonomy_revision=\"fixture-taxonomy-1\"",
+    ] {
+        assert!(output.contains(field), "missing {field}: {output}");
+    }
+}
+
+#[cfg(feature = "llmd-semantic-classifier")]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "compare both failure paths and the fields intentionally omitted"
+)]
+fn classifier_trace_distinguishes_deadline_from_overload_without_a_ranking() {
+    use crate::inference::semantic_classifier::{classification_span, record_classification};
+
+    let (_file, config) = fixture();
+    let policy = policy(&config);
+    let model = trace_metadata(&policy.config.classifier);
+    for (failure, cause, outcome, reason) in [
+        (
+            ClassificationFailure::Timeout,
+            ClassificationCause::LocalDeadline,
+            "deadline",
+            "timeout",
+        ),
+        (
+            ClassificationFailure::Overload,
+            ClassificationCause::LocalAdmission,
+            "overload",
+            "overload",
+        ),
+    ] {
+        let request = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = make_filter_context(&request);
+        let output = capture_log_output(|| {
+            let span = classification_span(ctx.request_id(), &model);
+            let evidence = ComplexityEvidence::Failed { failure, cause };
+            record_classification(&span, &evidence, Duration::from_millis(4));
+            ctx.extensions.insert(evidence);
+            ctx.extensions.insert(ClassificationSpan(span));
+            let rejected = futures::executor::block_on(policy.select_model(&mut ctx, &Map::new())).unwrap_err();
+            assert_eq!(rejected.status, 503);
+        });
+        assert!(
+            output.contains(&format!("semantic_classify outcome=\"{outcome}\"")),
+            "{output}"
+        );
+        assert!(
+            output.contains(&format!("semantic_classify degrade_reason=\"{reason}\"")),
+            "{output}"
+        );
+        assert!(
+            !output.contains(" top_label=") && !output.contains(" margin="),
+            "{output}"
+        );
+    }
+}
+
+/// Revision-qualified metadata for span tests that do not load model weights.
+#[cfg(feature = "llmd-semantic-classifier")]
+fn trace_metadata(revisions: &ClassifierRevision) -> llm_d_sc::classify::RuntimeMetadata {
+    llm_d_sc::classify::RuntimeMetadata {
+        classifier_id: revisions.classifier_id.clone(),
+        model_revision: revisions.model_revision.clone(),
+        tokenizer_revision: revisions.tokenizer_revision.clone(),
+        taxonomy_revision: revisions.taxonomy_revision.clone(),
+        signal: "complexity".into(),
+        artifact_digest: None,
+        ranking_mode: llm_d_sc::classify::RankingMode::AnchorCosine,
+    }
 }
 
 #[test]
@@ -404,14 +535,24 @@ async fn complexity_policy_requires_verified_pool_route_before_forwarding() {
     request
         .headers
         .insert("x-gateway-model-name", "small-model".parse().unwrap());
+    request
+        .headers
+        .insert("x-request-id", "semantic-route-test".parse().unwrap());
     let mut ctx = make_filter_context(&request);
     ctx.extensions
         .insert(evidence(&policy, &[("SIMPLE", 0.9), ("COMPLEX", 0.1)]));
-    let mut body = Some(Bytes::from_static(b"{\"model\":\"spoof\",\"messages\":[]}"));
-    assert!(matches!(
-        filter.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
-        FilterAction::Continue
+    let mut body = Some(Bytes::from_static(
+        br#"{"model":"spoof","messages":[{"role":"user","content":"private-semantic-route-test"}]}"#,
     ));
+    let stamp_log = capture_log_output(|| {
+        let action = futures::executor::block_on(filter.on_request_body(&mut ctx, &mut body, true)).unwrap();
+        assert!(matches!(action, FilterAction::Continue));
+    });
+    let decision = stamp_log.find("complexity policy decision").expect("policy event");
+    let stamp = stamp_log.find("semantic model stamped").expect("stamp event");
+    assert!(decision < stamp, "{stamp_log}");
+    assert!(!stamp_log.contains("semantic pool selected"), "{stamp_log}");
+    assert!(!stamp_log.contains("private-semantic-route-test"), "{stamp_log}");
     ctx.cluster = Some(Arc::from("remote"));
     assert!(matches!(
         filter
@@ -425,10 +566,24 @@ async fn complexity_policy_requires_verified_pool_route_before_forwarding() {
         serde_yaml::to_value(serde_json::json!({"overlay_file": file.path(), "model_header":"X-Gateway-Model-Name"}))
             .unwrap();
     let router = IntelligentRouteFilter::from_config(&router_config).unwrap();
-    assert!(matches!(
-        router.on_request(&mut ctx).await.unwrap(),
-        FilterAction::Continue
-    ));
+    let route_log = capture_log_output(|| {
+        let action = futures::executor::block_on(router.on_request(&mut ctx)).unwrap();
+        assert!(matches!(action, FilterAction::Continue));
+    });
+    let route_event = route_log
+        .lines()
+        .find(|line| line.contains("semantic pool selected"))
+        .expect("route event");
+    assert!(route_event.contains("pool=\"small\""), "{route_event}");
+    let stamp_event = stamp_log
+        .lines()
+        .find(|line| line.contains("semantic model stamped"))
+        .expect("stamp event");
+    for event in [stamp_event, route_event] {
+        assert!(event.contains("chosen_model=\"small-model\""), "{event}");
+        assert!(event.contains("request_id=\"semantic-route-test\""), "{event}");
+    }
+    assert!(!route_log.contains("private-semantic-route-test"), "{route_log}");
     assert_eq!(ctx.cluster.as_deref(), Some("small"));
     assert!(matches!(
         filter

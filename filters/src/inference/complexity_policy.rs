@@ -25,6 +25,10 @@ use serde_json::{Map, Value};
 use super::{SemanticModelSelector, model_selection::error};
 use crate::routing::overlay::{RouteSnapshot, read_overlay_bounded};
 
+/// Producer span retained only until policy can attach the actual degradation decision.
+#[cfg(feature = "llmd-semantic-classifier")]
+pub(super) struct ClassificationSpan(pub(super) tracing::Span);
+
 /// Compiled, immutable policy. Rebuilt by the existing configuration reload path.
 pub(crate) struct ComplexityPolicy {
     /// Validated configuration, including explicit failure decisions.
@@ -221,6 +225,10 @@ fn observe(
         ctx.record_ai_metadata("complexity_policy.chosen_model", model);
     }
     let reason = reason.map_or("none", DegradeReason::as_str);
+    #[cfg(feature = "llmd-semantic-classifier")]
+    if let Some(span) = ctx.extensions.remove::<ClassificationSpan>() {
+        span.0.record("degrade_reason", reason);
+    }
     ctx.record_ai_metadata("complexity_policy.degrade_reason", reason);
     classifier.record_metadata(ctx);
     metrics::counter!("praxis_ai_complexity_policy_decisions_total",
@@ -228,6 +236,7 @@ fn observe(
         "policy_revision" => revision.to_owned(), "outcome" => outcome, "degrade_reason" => reason)
     .increment(1);
     tracing::debug!(
+        request_id = ctx.request_id(),
         chosen_model = model,
         complexity_label = classifier.label,
         policy_revision = revision,

@@ -91,12 +91,34 @@ classifier call.
 
 The local HTTP/gRPC tests use controlled classifier evidence and an authorization
 witness, a Core LLM policy, the complexity policy, guardrails, quota, and
-distinct EPP/worker test servers. For deployment acceptance, enable DEBUG for
-Core's filter hooks (`praxis_filter::pipeline::http_utils=debug`) in the tracing
-filter and export a sampled request. The default INFO level omits these spans.
+distinct EPP/worker test servers.
+
+To verify exported traces locally, run the collector-backed test:
+
+```console
+cargo test -p praxis-tests-integration --features complexity-policy,opentelemetry --test semantic_otel
+```
+
+For the native classifier, set `EMBEDDED_CLASSIFIER_MODEL_DIR` to the
+[verified model directory](../guides/embedded-classifier.md) and run:
+
+```console
+cargo test -p praxis-tests-integration --no-default-features --features llmd-semantic-classifier,opentelemetry --test semantic_otel -- --ignored
+```
+
+For deployment acceptance, build `praxis-ai-proxy` with `opentelemetry` and
+set `telemetry.otlp_endpoint` to the collector. Enable DEBUG for
+`praxis_filter::pipeline::http_utils` and `praxis_ai_filters::inference`
+using `runtime.log_overrides`. Export a sampled request. The default INFO
+level omits the detailed filter spans and routing events.
+Forwarding a W3C `traceparent` works independently of export. The access-log
+`trace_id` field comes from the active OpenTelemetry span.
 Use `filter.name` and `filter.phase` to identify classification, selection,
-admission, screening, routing and EPP within that trace. Check the chosen
-worker against the authorized model. Check
+admission, screening, routing and EPP within that trace. On the complexity
+policy path, look for the `semantic model stamped` and `semantic pool selected`
+events. They carry the gateway request ID and the effective public model.
+The second event also shows the selected pool. Check the chosen worker
+against the authorized model. Check
 the disabled path has no classifier calls. The real classifier handoff and
 Authorino policy still need joined verification with #2338 and the serving
 integration.

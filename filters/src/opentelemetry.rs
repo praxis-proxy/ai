@@ -16,8 +16,10 @@ use tracing::field::Empty;
 use crate::routing::descriptor::RouteCandidate;
 
 /// Request-scoped token-rate-limit span retained until reconciliation.
+#[cfg(any(test, feature = "token-rate-limit-filter"))]
 pub(crate) struct TokenRateLimitSpan(tracing::Span);
 
+#[cfg(any(test, feature = "token-rate-limit-filter"))]
 impl TokenRateLimitSpan {
     /// Record actual weighted token cost once response usage is available.
     pub(crate) fn record_actual(&self, actual: u64) {
@@ -30,6 +32,7 @@ impl TokenRateLimitSpan {
 /// Rule and algorithm come from bounded configuration. No budget key,
 /// authenticated subject, model, prompt, body, credential, or raw request
 /// identifier is recorded.
+#[cfg(any(test, feature = "token-rate-limit-filter"))]
 pub(crate) fn token_rate_limit_span(
     rule: &str,
     algorithm: &'static str,
