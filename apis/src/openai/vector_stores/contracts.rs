@@ -967,13 +967,13 @@ pub(crate) struct VectorStoreSearchRequest {
     ranking_options: Option<SearchRankingOptions>,
 }
 
-/// A search query: one string or several.
+/// A search query: one string or an array of strings.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(untagged)]
 pub(crate) enum SearchQuery {
     /// A single query.
     One(String),
-    /// Several queries.
+    /// A possibly empty list of queries.
     Many(Vec<String>),
 }
 
@@ -2088,6 +2088,20 @@ mod tests {
     }
 
     #[test]
+    fn search_pages_without_matches_preserve_the_queries_used() {
+        for queries in [vec!["control".to_owned()], Vec::new()] {
+            let page = VectorStoreSearchResultsPage::new(queries.clone(), Vec::new(), None);
+            assert_eq!(
+                serde_json::to_value(page).unwrap(),
+                json!({
+                    "object": "vector_store.search_results.page", "search_query": queries,
+                    "data": [], "has_more": false, "next_page": null
+                })
+            );
+        }
+    }
+
+    #[test]
     fn compound_filter_deserializes_recursively() {
         let filter: CompoundFilter = serde_json::from_value(json!({
             "type": "and",
@@ -2160,6 +2174,8 @@ mod tests {
     fn search_query_accepts_string_and_array() {
         let one: VectorStoreSearchRequest = serde_json::from_value(json!({"query": "hello"})).unwrap();
         assert_eq!(one.query, SearchQuery::One("hello".to_owned()));
+        let empty: VectorStoreSearchRequest = serde_json::from_value(json!({"query": []})).unwrap();
+        assert_eq!(empty.query, SearchQuery::Many(Vec::new()));
         let many: VectorStoreSearchRequest = serde_json::from_value(json!({
             "query": ["a", "b"], "rewrite_query": true, "max_num_results": 5,
             "ranking_options": {"ranker": "default-2024-11-15", "score_threshold": 0.2},

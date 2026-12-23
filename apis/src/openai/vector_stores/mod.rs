@@ -71,8 +71,8 @@ pub use praxis_ai_store::{
 pub use reaper::Reaper;
 #[cfg(feature = "openai-vector-stores")]
 pub use search::{
-    DefaultSearcher, NonEmptyList, Ranker, RerankError, RerankResult, Reranker, RewriteError, RewriteResult, Rewriter,
-    SearchMatch, SearchPage, SearchRequest, Searcher,
+    DefaultSearcher, Ranker, RerankError, RerankResult, Reranker, RewriteError, RewriteResult, Rewriter, SearchMatch,
+    SearchPage, SearchRequest, Searcher,
 };
 #[cfg(feature = "openai-vector-stores")]
 pub use service::VectorStoreService;

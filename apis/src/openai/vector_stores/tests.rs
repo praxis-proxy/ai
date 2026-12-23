@@ -12,8 +12,8 @@ use http::StatusCode;
 use serde_json::{Value, json};
 
 use super::{
-    Change, ChunkSizes, CreateStore, DownloadError, FileLookupError, NonEmptyList, Operation, RequestedChunking,
-    ServiceError, SourceFile, UpdateStore, ValidationProblem,
+    Change, ChunkSizes, CreateStore, DownloadError, FileLookupError, IntegerIn, Operation, Ranker, RequestedChunking,
+    Score, SearchPage, SearchRequest, ServiceError, SourceFile, UpdateStore, ValidationProblem,
     contracts::{
         AttributeValue, DeleteVectorStoreFileResponse, DeleteVectorStoreResponse, ListVectorStoreFilesResponse,
         ListVectorStoresResponse, VectorStoreFileAttributes, VectorStoreFileContentItem,
@@ -406,10 +406,18 @@ fn store_requests_preserve_omission_and_explicit_clear() {
 }
 
 #[test]
-fn search_queries_require_at_least_one_item_and_preserve_order() {
-    assert!(NonEmptyList::<String>::new(Vec::new()).is_none());
-    let queries = NonEmptyList::new(vec![String::from("first"), String::from("second")]).unwrap();
-    assert_eq!(queries.as_slice(), ["first", "second"]);
+fn search_contract_represents_empty_queries_and_an_empty_page() {
+    let request = SearchRequest {
+        queries: Vec::new(),
+        filter: None,
+        rewrite_query: false,
+        ranker: Ranker::Auto,
+        score_threshold: Score::default(),
+        max_results: IntegerIn::new(10).unwrap(),
+    };
+    let page = SearchPage::default();
+    assert_eq!(page.queries_used, request.queries);
+    assert!(page.matches.is_empty());
 }
 
 #[test]

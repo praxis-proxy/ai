@@ -114,7 +114,7 @@ struct ListPage<T> { items: List<T>, has_more: Bool }
 type ServiceResult<T> = Result<T, ServiceError>
 struct TextPart { text: String }
 struct ContentPage { parts: Stream<TextPart, ServiceError> }
-struct SearchPage { queries_used: NonEmptyList<String>, matches: List<SearchMatch> }
+struct SearchPage { queries_used: List<String>, matches: List<SearchMatch> }
 
 trait VectorStoreService {
     create(owner: &StateOwner, request: CreateStore) -> ServiceResult<StoreInfo>
@@ -566,7 +566,7 @@ enum AttributeFilter {
 type Score = FiniteNumberInRange<0, 1>
 enum Ranker { None, Auto, Default2024_11_15 }
 struct SearchRequest {
-    queries: NonEmptyList<String>
+    queries: List<String>
     filter: Option<AttributeFilter>
     rewrite_query: Bool
     ranker: Ranker
@@ -588,21 +588,21 @@ struct DefaultSearcher {
     reranker: Option<Shared<Reranker>>
 }
 trait Rewriter {
-    rewrite(queries: &NonEmptyList<String>) -> RewriteResult<NonEmptyList<String>>
+    rewrite(queries: &List<String>) -> RewriteResult<List<String>>
 }
 trait Reranker {
-    rerank(queries: &NonEmptyList<String>, ranker: Ranker, candidates: List<Candidate>)
+    rerank(queries: &List<String>, ranker: Ranker, candidates: List<Candidate>)
         -> RerankResult<List<Candidate>>
 }
 ```
 
-Decode the wire `query` as one string or an array of strings and normalize it to
-`queries`. This proposal treats an empty array as invalid search input. Decode `filters`
-into the recursive filter and `max_num_results` into `max_results`. Defaults are 10 results,
+Normalize a single `query` string to a one-element list and preserve an array as
+supplied, including its order. Decode `filters` into the recursive filter and
+`max_num_results` into `max_results`. Defaults are 10 results,
 `rewrite_query: false`, `ranking_options.ranker: "auto"`, and `ranking_options.score_threshold: 0`.
 [Search contract](https://developers.openai.com/api/reference/resources/vector_stores/methods/search.md)
 
-| Request option | `DefaultSearcher` behavior |
+| Request option | `DefaultSearcher` behavior for nonempty queries |
 | --- | --- |
 | `rewrite_query: false` | Use the original queries. |
 | `rewrite_query: true` | Call `Rewriter`. If none is configured, return `UnsupportedOption` on `rewrite_query`. |
@@ -1125,7 +1125,9 @@ sequenceDiagram
         Q->>D: prepare_search(owner, store, filter)
         D->>D: Check store deadline and read search revision
         D-->>Q: Scope bound to filter and revision,<br/>plus embedding profile
-        Q->>Q: Retrieve and rank candidates in scope
+        opt At least one query
+            Q->>Q: Retrieve and rank candidates in scope
+        end
         Q->>D: finish_search with owner, scope, hit generations<br/>and revision policy for this attempt
         D->>D: Check deadline and compare search revisions
         alt Revision changed on the first attempt
