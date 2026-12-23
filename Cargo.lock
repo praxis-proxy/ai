@@ -4376,7 +4376,7 @@ dependencies = [
  "humantime-serde",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "yaml_serde",
  "zstd",
