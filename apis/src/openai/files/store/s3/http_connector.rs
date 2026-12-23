@@ -13,7 +13,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::{StreamExt as _, stream};
-use http::{Method, StatusCode, Uri, header};
+use http::{HeaderValue, Method, StatusCode, Uri, header};
 use http_body::Frame;
 use http_body_util::{BodyExt as _, StreamBody};
 use object_store::{
@@ -41,6 +41,8 @@ use crate::{
 /// Use [`Self::signing_endpoint`] for the SDK endpoint and pass this connector
 /// to [`AmazonS3Builder::with_http_connector`](object_store::aws::AmazonS3Builder::with_http_connector).
 /// The cluster supplies DNS, endpoint selection, TLS, and connection policy.
+/// The `User-Agent` from [`ClientOptions`] applies only when the request omits
+/// it ([RFC 9110, Section 10.1.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.5)).
 /// Outbound filters must preserve the signed request's method, URI, headers,
 /// and body. Use the cluster's retry policy for retries.
 #[derive(Clone)]
@@ -132,9 +134,15 @@ impl HttpConnector for SubRequestHttpConnector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
         validate_options(options)?;
         let timeout = option_duration(options, ClientConfigKey::Timeout)?.unwrap_or(Duration::from_secs(30));
+        let user_agent = options
+            .get_config_value(&ClientConfigKey::UserAgent)
+            .map(HeaderValue::try_from)
+            .transpose()
+            .map_err(|_error| invalid_option(ClientConfigKey::UserAgent))?;
         Ok(HttpClient::new(SubRequestHttpService {
             connector: self.clone(),
             timeout,
+            user_agent,
         }))
     }
 }
@@ -192,13 +200,21 @@ struct SubRequestHttpService {
     connector: SubRequestHttpConnector,
     /// Deadline for one S3 exchange, including streaming delivery.
     timeout: Duration,
+    /// Default identifier supplied by the SDK caller.
+    user_agent: Option<HeaderValue>,
 }
 
 #[async_trait]
 impl HttpService for SubRequestHttpService {
     async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         require_signed_origin(&req, self.connector.signing_endpoint())?;
-        let (parts, body) = req.into_parts();
+        let (mut parts, body) = req.into_parts();
+        if let Some(user_agent) = &self.user_agent {
+            parts
+                .headers
+                .entry(header::USER_AGENT)
+                .or_insert_with(|| user_agent.clone());
+        }
         let stream_download = parts.method == Method::GET && parts.extensions.get::<StreamFileDownload>().is_some();
         let mut extensions = RequestExtensions::default();
         extensions.insert(StagedCluster::new(&self.connector.cluster));

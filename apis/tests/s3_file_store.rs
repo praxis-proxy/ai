@@ -27,7 +27,11 @@ mod tests {
     use bytes::Bytes;
     use futures::{StreamExt as _, stream};
     use http::{Method, StatusCode, header};
-    use object_store::{RetryConfig, aws::AmazonS3Builder};
+    use object_store::{
+        ClientOptions, RetryConfig,
+        aws::AmazonS3Builder,
+        client::{HttpConnector as _, HttpErrorKind, HttpRequestBody},
+    };
     use praxis_ai_apis::openai::files::{FileStore as _, FileStoreError, S3FileStore, SubRequestHttpConnector};
     use praxis_core::{
         config::{ChainRef, Cluster, InsecureOptions},
@@ -131,6 +135,8 @@ mod tests {
         let endpoint = connector.signing_endpoint().to_string();
         AmazonS3Builder::new()
             .with_bucket_name("test-bucket")
+            .with_access_key_id("test-access-key")
+            .with_secret_access_key("test-secret-key")
             .with_endpoint(endpoint)
             .with_disable_bulk_delete(true)
             .with_retry(RetryConfig {
@@ -142,12 +148,7 @@ mod tests {
 
     fn signed_test_store(address: &str, authority: &str) -> S3FileStore {
         let connector = bind_connector(s3_cluster(address, authority), true).expect("bind S3 connector");
-        S3FileStore::new(
-            test_store_builder(connector)
-                .with_access_key_id("test-access-key")
-                .with_secret_access_key("test-secret-key"),
-        )
-        .expect("build S3 client with test credentials")
+        S3FileStore::new(test_store_builder(connector)).expect("build S3 client with test credentials")
     }
 
     const UPLOAD_CHUNK_BYTES: usize = 8192;
@@ -342,12 +343,7 @@ mod tests {
         let port = listener.local_addr().expect("stub address").port();
         let connector =
             bind_connector(s3_cluster(&format!("localhost:{port}"), "s3.test"), false).expect("bind cluster");
-        let store = S3FileStore::new(
-            test_store_builder(connector)
-                .with_access_key_id("test-access-key")
-                .with_secret_access_key("test-secret-key"),
-        )
-        .expect("build S3 client");
+        let store = S3FileStore::new(test_store_builder(connector)).expect("build S3 client");
         let Err(FileStoreError::Backend(source)) = store.read("files/key").await else {
             panic!("private endpoint should be blocked");
         };
@@ -356,12 +352,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signing_origin_mismatch_and_credential_requests_fail_before_dial() {
-        use object_store::{
-            ClientOptions,
-            client::{HttpConnector as _, HttpErrorKind, HttpRequestBody},
-        };
+    async fn configured_user_agent_is_only_a_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind S3 stub");
+        let address = listener.local_addr().expect("stub address").to_string();
+        let router = Router::new().fallback(any(|req: Request| async move {
+            let expected = match *req.method() {
+                Method::DELETE => "files-client/1.0",
+                Method::GET => "request-client/2.0",
+                _ => panic!("unexpected method"),
+            };
+            let agents = req.headers().get_all(header::USER_AGENT);
+            assert_eq!(agents.iter().collect::<Vec<_>>(), [expected]);
+            StatusCode::NO_CONTENT
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.expect("serve S3 stub") });
 
+        let connector = bind_connector(s3_cluster(&address, "s3.test"), true).expect("bind S3 connector");
+        let options = ClientOptions::new().with_user_agent(header::HeaderValue::from_static("files-client/1.0"));
+        let client = connector.connect(&options).expect("build SDK HTTP client");
+        let store =
+            S3FileStore::new(test_store_builder(connector).with_client_options(options)).expect("build S3 client");
+        store.delete("files/key").await.expect("send signed delete");
+
+        let request = http::Request::get("http://s3.test/test-bucket/files/key")
+            .header(header::AUTHORIZATION, "AWS4-HMAC-SHA256 test-signature")
+            .header(header::USER_AGENT, "request-client/2.0")
+            .body(HttpRequestBody::empty())
+            .expect("signed request");
+        client.execute(request).await.expect("send signed GET");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn signing_origin_mismatch_and_credential_requests_fail_before_dial() {
         let connector = bind_connector(s3_cluster("127.0.0.1:9", "s3.test"), true).expect("bind S3 connector");
         let client = connector.connect(&ClientOptions::new()).expect("build SDK HTTP client");
         let mismatch = http::Request::get("http://different.test/test-bucket/key")
