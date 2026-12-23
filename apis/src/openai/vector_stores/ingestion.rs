@@ -40,14 +40,15 @@ pub enum ParseError {
 /// Streaming source-to-text conversion.
 #[async_trait]
 pub trait FileParser: Send + Sync {
-    /// Emit text in document order and preserve whitespace. A successful
-    /// stream must consume the source through clean EOF, even if text
-    /// extraction finishes earlier.
+    /// Use the filename from the ingestion claim as a format hint when the
+    /// same bytes could represent different formats, such as plain text and HTML.
+    /// Emit text in document order and preserve whitespace. A successful stream
+    /// must consume the source through clean EOF, even if extraction finishes earlier.
     ///
     /// # Errors
     ///
     /// Return parser and download failures at open or as stream items.
-    async fn parse(&self, source: SourceStream) -> ParseResult<Stream<TextPart, ParseError>>;
+    async fn parse(&self, filename: &str, source: SourceStream) -> ParseResult<Stream<TextPart, ParseError>>;
 }
 
 /// Result of advancing or flushing a chunker.
@@ -136,7 +137,7 @@ pub struct IngestionWorker {
     pub catalog: Arc<dyn VectorStoreCatalog>,
     /// Source download using the claim's trusted owner.
     pub files: Arc<dyn FilesHttpClient>,
-    /// Streaming text extraction.
+    /// Streaming text extraction using the claim's filename.
     pub parser: Arc<dyn FileParser>,
     /// Batch embedding with the pinned profile.
     pub embedder: Arc<dyn Embedder>,

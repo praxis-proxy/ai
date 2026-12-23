@@ -156,8 +156,9 @@ pub trait VectorStoreCatalog: Send + Sync {
     async fn hide_attachment(&self, owner: &StateOwner, key: &AttachmentKey) -> CatalogResult<()>;
 
     /// Reserve a fresh generation and lease, retiring any previous attempt
-    /// in the same transaction. Only claim before the ingestion deadline and
-    /// cap the lease at that deadline. Return `None` when no job is due.
+    /// in the same transaction. Include the filename saved at admission on
+    /// every claim. Only claim before the ingestion deadline and cap the lease
+    /// at that deadline. Return `None` when no job is due.
     ///
     /// # Errors
     ///

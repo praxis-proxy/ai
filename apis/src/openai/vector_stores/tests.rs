@@ -448,6 +448,64 @@ fn admission_saves_verified_metadata_and_resolves_chunking() {
     assert_eq!(attached.chunking, sizes);
 }
 
+#[tokio::test]
+async fn parser_receives_the_admitted_filename_for_identical_downloads() {
+    use bytes::Bytes;
+    use futures::{StreamExt as _, stream};
+    use praxis_ai_store::{
+        StateOwner,
+        vector_stores::{IngestionClaim, IngestionInput, LeaseToken},
+    };
+
+    use super::{
+        AttachmentKey, EmbeddingProfile, FileParser, GenerationKey, ModelId, ParseError, ParseResult, ProfileId,
+        SourceStream, Stream, TextPart, TokenizerId, VectorStoreId,
+    };
+
+    struct ExpectFilename(&'static str);
+
+    #[async_trait::async_trait]
+    impl FileParser for ExpectFilename {
+        async fn parse(&self, filename: &str, mut source: SourceStream) -> ParseResult<Stream<TextPart, ParseError>> {
+            assert_eq!(filename, self.0);
+            assert_eq!(source.next().await.unwrap().unwrap(), "<p>hello</p>");
+            assert!(source.next().await.is_none());
+            Ok(stream::empty().boxed())
+        }
+    }
+
+    for filename in ["manual.txt", "manual.html"] {
+        let file = SourceFile {
+            id: "file_1".to_owned(),
+            filename: filename.to_owned(),
+        }
+        .into_attachment(None, RequestedChunking::Auto);
+        let claim = IngestionClaim {
+            generation: GenerationKey::new("generation"),
+            lease: LeaseToken::new("lease"),
+            input: IngestionInput {
+                owner: StateOwner::from_trusted_parts("tenant", "issuer", "subject").unwrap(),
+                key: AttachmentKey {
+                    store_id: VectorStoreId::new("vs_1"),
+                    file_id: file.file_id,
+                },
+                filename: file.filename,
+                chunking: file.chunking,
+                profile: EmbeddingProfile {
+                    id: ProfileId("profile".to_owned()),
+                    model: ModelId("model".to_owned()),
+                    dimensions: 1,
+                    tokenizer: TokenizerId("tokenizer".to_owned()),
+                },
+            },
+        };
+        let source = stream::iter([Ok(Bytes::from_static(b"<p>hello</p>"))]).boxed();
+        let parser: &dyn FileParser = &ExpectFilename(filename);
+        let mut parts = parser.parse(&claim.input.filename, source).await.unwrap();
+        assert!(parts.next().await.is_none());
+    }
+}
+
 #[test]
 fn lookup_not_found_identifies_the_original_parameter_by_operation() {
     assert!(matches!(

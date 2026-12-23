@@ -15,7 +15,7 @@ use super::{Attributes, ChunkSizes, DependencyError, FileId, NewAttachment, Requ
 pub struct SourceFile {
     /// Public identifier matching the requested file.
     pub id: FileId,
-    /// Filename to retain on the membership for search.
+    /// Filename to retain on the membership for ingestion and search.
     pub filename: String,
 }
 

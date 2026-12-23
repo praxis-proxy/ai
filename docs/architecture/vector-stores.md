@@ -202,7 +202,7 @@ opaque SearchScope          // shared by the catalog and its compatible index ba
 
 struct EmbeddingProfile { id: ProfileId, model: ModelId, dimensions: UInt, tokenizer: TokenizerId }
 struct NewAttachment { file_id: FileId, filename: String, attributes: Option<Attributes>, chunking: ChunkSizes }
-struct IngestionInput { owner: StateOwner, key: AttachmentKey, chunking: ChunkSizes, profile: EmbeddingProfile }
+struct IngestionInput { owner: StateOwner, key: AttachmentKey, filename: String, chunking: ChunkSizes, profile: EmbeddingProfile }
 struct IngestionClaim { generation: GenerationKey, lease: LeaseToken, input: IngestionInput }
 struct CleanupClaim { generation: GenerationKey, lease: LeaseToken }
 struct ContentManifest { chunk_count: UInt, parsed_text_bytes: UInt64 }
@@ -286,7 +286,7 @@ Vector Stores transaction (on PostgreSQL, [READ COMMITTED](https://www.postgresq
    [`statement_timestamp()`](https://www.postgresql.org/docs/current/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT)
    and count memberships. Enforce capacity for the whole request and one live
    membership per `(tenant, store, file)`.
-3. Insert each membership, including the filename for search, and its pending
+3. Save the filename on each membership for ingestion and search. Enqueue its
    job with the effective chunk sizes and store embedding profile. A rejected
    initial attachment rolls back the whole create.
 
@@ -409,7 +409,7 @@ struct IngestionWorker {
     embedder: Shared<Embedder>
     index: Shared<VectorIndex>
 }
-trait FileParser { parse(source: SourceStream) -> ParseResult<Stream<TextPart, ParseError>> }
+trait FileParser { parse(filename: &str, source: SourceStream) -> ParseResult<Stream<TextPart, ParseError>> }
 object Chunker {
     new(sizes: ChunkSizes, tokenizer: TokenizerId) -> Chunker
     push(text: &str) -> ChunkResult<List<Chunk>>
@@ -444,8 +444,11 @@ the entire text without gaps. Overlapping ranges contain identical bytes.
    renews the lease throughout ingestion. Renewal and the first application of any
    outcome require the current, unexpired lease.
 2. **Stream the file.** The worker calls [`FilesHttpClient::get_content`](#files-http-download)
-   with the claim's owner and file ID and passes the byte stream to `FileParser::parse`.
-   It initializes `Chunker` with the claim's chunk sizes and profile tokenizer.
+   with the claim's owner and file ID. It passes the filename saved at admission
+   and the byte stream to `FileParser::parse` on every attempt. The filename lets
+   the parser preserve literal tags in `.txt` files and extract text from `.html`
+   files with identical bytes. The worker initializes `Chunker` with the claim's
+   chunk sizes and profile tokenizer.
    For each text part, it adds the UTF-8 byte length to `parsed_text_bytes`
    before calling `push`. Each source token counts once, before chunk overlap,
    against the 5,000,000-token limit.
@@ -827,8 +830,8 @@ classDiagram
 
 ### IngestionWorker
 
-The worker calls [`FilesHttpClient`](#files-http-download) with
-the claim's owner and file ID, then passes the response byte stream to `FileParser`.
+The worker calls [`FilesHttpClient`](#files-http-download) with the claim's owner
+and file ID, then passes the claim's filename and the byte stream to `FileParser`.
 One `Chunker` assigns each chunk an ordinal and `start_byte` across successive
 text parts. The worker counts parsed bytes and chunks as it processes the file,
 including chunks returned by `finish()`. It embeds and indexes bounded batches.
@@ -857,7 +860,7 @@ classDiagram
 
     class FileParser {
         <<interface>>
-        +parse(source)
+        +parse(filename, source)
     }
 
     class Chunker {
@@ -1242,7 +1245,7 @@ sequenceDiagram
     participant I as VectorIndex
 
     W->>D: claim_ingestion
-    D-->>W: Fresh generation, lease and pinned inputs
+    D-->>W: Fresh generation, lease and pinned inputs including filename
     Note over D,W: The worker calls renew_ingestion throughout the attempt.
     W->>A: get_content(owner, file_id)
     A->>F: GET /v1/files/{file_id}/content
@@ -1252,7 +1255,7 @@ sequenceDiagram
     end
     F-->>A: 200 application/octet-stream
     A-->>W: SourceStream
-    W->>P: parse(source)
+    W->>P: parse(filename, source)
     P-->>W: Stream of text parts
     Note over F,P: The parser pulls bytes through the client on demand.
     W->>K: new(chunking, profile.tokenizer)

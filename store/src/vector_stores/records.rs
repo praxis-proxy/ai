@@ -69,7 +69,7 @@ pub struct StoreRecord {
 pub struct NewAttachment {
     /// Public identifier of the source file.
     pub file_id: FileId,
-    /// Filename returned by Files, saved with this membership for search.
+    /// Filename returned by Files, saved with this membership for ingestion and search.
     pub filename: String,
     /// Initial filterable attributes.
     pub attributes: Option<Attributes>,
@@ -120,6 +120,8 @@ pub struct IngestionInput {
     pub owner: StateOwner,
     /// Membership being indexed.
     pub key: AttachmentKey,
+    /// Filename saved at admission, used as a format hint on every attempt.
+    pub filename: String,
     /// Chunk sizes resolved at admission.
     pub chunking: ChunkSizes,
     /// Store profile used for both ingestion and search.
