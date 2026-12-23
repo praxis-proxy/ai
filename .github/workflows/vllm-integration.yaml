@@ -429,7 +429,7 @@ jobs:
       - name: Build Praxis
         run: |
           cargo build -p praxis-ai-proxy --no-default-features --features standard,openai-all,store-sqlite
-          cargo build -p praxis-test-utils --example conversations_tenant_proxy --example files_download_proxy --no-default-features --features standard,openai-all,store-sqlite
+          cargo build -p praxis-test-utils --example conversations_tenant_proxy --example files_download_proxy --no-default-features --features standard,openai-all,openai-files-s3,store-sqlite
 
       - name: Wait for inference simulator readiness
         run: |
@@ -4023,7 +4023,7 @@ jobs:
       - name: Build Praxis
         run: |
           cargo build -p praxis-ai-proxy --features full,openai-all,store-postgres
-          cargo build -p praxis-test-utils --example conversations_tenant_proxy --example files_download_proxy --features full,openai-all,store-postgres
+          cargo build -p praxis-test-utils --example conversations_tenant_proxy --example files_download_proxy --features full,openai-all,openai-files-s3,store-postgres
 
       - name: Wait for inference simulator readiness
         run: |
