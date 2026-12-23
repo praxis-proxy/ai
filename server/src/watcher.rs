@@ -80,6 +80,9 @@ pub(crate) struct WatcherParams {
     /// Token for clean watcher shutdown.
     pub(crate) shutdown: CancellationToken,
 
+    /// Server phase used to prevent publication after drain begins.
+    pub(crate) lifecycle: LifecycleHandle,
+
     /// Shared sub-request client, preserved across reloads.
     pub(crate) subrequest_client: praxis_core::subrequest::SubRequestClient,
 
@@ -117,7 +120,7 @@ impl BackgroundService for WatcherDrain {
         let mut phases = self.lifecycle.subscribe();
         tokio::select! {
             _ = phases.wait_for(|phase| matches!(phase, LifecyclePhase::Draining | LifecyclePhase::Stopped)) => {}
-            _ = shutdown.wait_for(|stopping| *stopping) => {}
+            _ = shutdown.wait_for(|stopping| *stopping) => { self.lifecycle.begin_drain(); }
         }
         self.shutdown.cancel();
     }
@@ -228,7 +231,7 @@ fn handle_reload(params: &WatcherParams, current_config: &mut Config) {
         &params.subrequest_client,
         &params.store_reload,
         &params.health_slot,
-        &params.shutdown,
+        &params.lifecycle,
     ) {
         Ok(()) => {
             // Removed listeners still have bound slots with their previous
@@ -375,6 +378,7 @@ mod tests {
             pipelines,
             registry,
             shutdown: shutdown.clone(),
+            lifecycle: LifecycleHandle::new(),
             subrequest_client: test_client(),
             store_reload: crate::StoreReloadHandle::default(),
             health_slot: crate::SharedHealthRegistry::default(),
@@ -456,6 +460,7 @@ filter_chains:
             kv_stores,
             inflight_registry: empty_inflight_registry(),
             shutdown: CancellationToken::new(),
+            lifecycle: LifecycleHandle::new(),
             subrequest_client: client,
             store_reload: crate::StoreReloadHandle::default(),
             health_slot: crate::SharedHealthRegistry::default(),
@@ -508,6 +513,7 @@ filter_chains:
             pipelines: Arc::clone(&pipelines),
             registry: Arc::clone(&registry),
             shutdown: shutdown.clone(),
+            lifecycle: LifecycleHandle::new(),
             subrequest_client: test_client(),
             store_reload: crate::StoreReloadHandle::default(),
             health_slot: crate::SharedHealthRegistry::default(),
@@ -565,6 +571,7 @@ filter_chains:
             pipelines: Arc::clone(&pipelines),
             registry: Arc::clone(&registry),
             shutdown: shutdown.clone(),
+            lifecycle: LifecycleHandle::new(),
             subrequest_client: test_client(),
             store_reload: crate::StoreReloadHandle::default(),
             health_slot: crate::SharedHealthRegistry::default(),
@@ -652,6 +659,7 @@ filter_chains:
             pipelines,
             registry,
             shutdown: shutdown.clone(),
+            lifecycle: LifecycleHandle::new(),
             subrequest_client: test_client(),
             store_reload: crate::StoreReloadHandle::default(),
             health_slot: crate::SharedHealthRegistry::default(),

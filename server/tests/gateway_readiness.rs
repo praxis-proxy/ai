@@ -178,6 +178,33 @@ mod tests {
     }
 
     #[test]
+    fn upstream_readiness_preserves_known_failure_across_reload() {
+        let gateway = Gateway::start("upstreams");
+        let config = |status| {
+            gateway.config(status, true).replace(
+                "interval_ms: 1000\n      timeout_ms: 250\n      unhealthy_threshold: 1",
+                "interval_ms: 2000\n      timeout_ms: 250\n      unhealthy_threshold: 2",
+            )
+        };
+        // Allow the initial probe configuration to be installed first. With two
+        // failures required, a reset would report healthy after the first probe.
+        gateway.wait_for(|| gateway.log().contains("config file watcher started") && gateway.ready() == Some(503));
+        gateway.reload(&config(202));
+        gateway.wait_for(|| status(gateway.ingress, "/") == Some(202) && gateway.ready() == Some(503));
+
+        gateway.reload(&config(203));
+        gateway.wait_for(|| {
+            status(gateway.ingress, "/") == Some(203) && gateway.log().matches("config reload complete").count() >= 2
+        });
+        assert_eq!(gateway.ready(), Some(503));
+        #[cfg(feature = "_store-backend")]
+        assert_eq!(status(gateway.store, "/ready"), Some(503));
+
+        gateway.upstream_healthy.store(true, Ordering::Relaxed);
+        gateway.wait_for(|| gateway.ready() == Some(200));
+    }
+
+    #[test]
     fn serving_readiness_ignores_upstream_failure() {
         let gateway = Gateway::start("serving");
         gateway.wait_for(|| gateway.probes.load(Ordering::Relaxed) >= 2 && gateway.ready() == Some(200));
@@ -190,6 +217,8 @@ mod tests {
 
     struct Gateway {
         dir: tempfile::TempDir,
+        // Keep process output outside the watched configuration directory.
+        log: tempfile::NamedTempFile,
         child: Option<Child>,
         ingress: SocketAddr,
         removed: SocketAddr,
@@ -217,6 +246,7 @@ mod tests {
             let store = bind();
             let mut gateway = Self {
                 dir: tempfile::tempdir().expect("temporary directory"),
+                log: tempfile::NamedTempFile::new().expect("gateway log file"),
                 child: None,
                 ingress: address(&ingress),
                 removed: address(&removed),
@@ -230,13 +260,13 @@ mod tests {
             };
             gateway.spawn_probe_server(upstream);
             gateway.reload(&gateway.config(201, true));
-            let log = fs::File::create(gateway.dir.path().join("gateway.log")).expect("log file");
+            let log = gateway.log.as_file();
             let mut command = Command::new(env!("CARGO_BIN_EXE_praxis-ai"));
             command
                 .arg("--config")
                 .arg(gateway.dir.path().join("praxis.yaml"))
                 .stdout(log.try_clone().expect("duplicate log file"))
-                .stderr(log)
+                .stderr(log.try_clone().expect("duplicate log file"))
                 .env("RUST_LOG", "info")
                 .env_remove("PRAXIS_STORE_READINESS_ADDR")
                 .env_remove("PRAXIS_MODELCAR_DIGEST")
@@ -331,7 +361,7 @@ clusters:
         }
 
         fn log(&self) -> String {
-            fs::read_to_string(self.dir.path().join("gateway.log")).expect("read gateway log")
+            fs::read_to_string(self.log.path()).expect("read gateway log")
         }
 
         #[track_caller]

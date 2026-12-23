@@ -3,11 +3,15 @@
 
 //! Hot config reload: validate, build, and atomically swap filter pipelines.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use praxis_core::{
-    config::Config,
-    health::{HealthRegistry, build_health_registry},
+    config::{Cluster, Config},
+    health::{ClusterHealthEntry, HealthRegistry, build_health_registry},
+    server::{LifecycleHandle, LifecyclePhase},
 };
 use praxis_filter::FilterRegistry;
 use praxis_protocol::ListenerPipelines;
@@ -25,13 +29,12 @@ use crate::pipelines::resolve_pipelines_with_stores;
 /// into the running server.
 ///
 /// On success, cancels old health check tasks and spawns replacements.
-/// On failure, logs the error and returns `Err` without modifying any
-/// live state.
+/// A rejected candidate leaves the serving pipelines and probes in place.
 ///
 /// # Errors
 ///
 /// Returns an error if the new config fails validation or pipeline
-/// construction. The running server is unaffected.
+/// construction, or if the server starts draining before publication.
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -56,9 +59,9 @@ pub(crate) fn reload_pipelines(
     subrequest_client: &praxis_core::subrequest::SubRequestClient,
     store_reload: &crate::StoreReloadHandle,
     health_slot: &crate::SharedHealthRegistry,
-    shutdown: &CancellationToken,
+    lifecycle: &LifecycleHandle,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    check_reload_active(shutdown)?;
+    check_reload_active(lifecycle.phase())?;
     #[cfg(not(feature = "_store-backend"))]
     let _ = store_reload;
     info!("building new pipelines from reloaded config");
@@ -94,7 +97,7 @@ pub(crate) fn reload_pipelines(
             &updated_client,
             &validation_registries,
         )?;
-        check_reload_active(shutdown)?;
+        check_reload_active(lifecycle.phase())?;
         Some(store_reload.prepare(new_config)?)
     } else {
         None
@@ -140,7 +143,7 @@ pub(crate) fn reload_pipelines(
         .collect();
 
     let new_pipelines = match build.and_then(|pipelines| {
-        check_reload_active(shutdown)?;
+        check_reload_active(lifecycle.phase())?;
         Ok(pipelines)
     }) {
         Ok(p) => p,
@@ -156,9 +159,9 @@ pub(crate) fn reload_pipelines(
         },
     };
 
-    // Promotion cannot fail after this acknowledgement, and the ArcSwap stores
-    // below are infallible. Commit before publication so shutdown can never
-    // classify an already-published generation as unattached pending state.
+    // The store coordinator must acknowledge promotion before pipelines become
+    // visible. If drain wins while it commits, the old leases still follow the
+    // old pipeline Arcs. Keep this wait outside the lifecycle read lock.
     #[cfg(feature = "_store-backend")]
     if let Some(prepared) = prepared_stores {
         store_reload.commit(prepared, old_pipelines)?;
@@ -166,25 +169,48 @@ pub(crate) fn reload_pipelines(
     log_restart_required_changes(old_config, new_config);
     warn_stateful_filter_reset(new_config);
 
+    let mut replacements = Vec::new();
     let mut swapped = Vec::new();
     let mut skipped = Vec::new();
-
     for name in new_pipelines.listener_names() {
-        if let Some(new_slot) = new_pipelines.get(name) {
-            let new_arc = new_slot.load_full();
-            if live.get(name).is_some() {
-                live.swap(name, new_arc);
-                swapped.push(name.to_owned());
-            } else {
-                skipped.push(name.to_owned());
-            }
+        let Some(new_slot) = new_pipelines.get(name) else {
+            continue;
+        };
+        let Some(slot) = live.get(name) else {
+            skipped.push(name);
+            continue;
+        };
+        let candidate = new_slot.load_full();
+        // Keep the adapter check performed by ListenerPipelines::swap outside
+        // the lifecycle lock, including its warning on an incompatible slot.
+        if let Err(error) =
+            praxis_protocol::http::validate_managed_websocket_support(name, live.protocol(name), &candidate)
+        {
+            warn!(%error, "refusing incompatible listener pipeline");
+            skipped.push(name);
+            continue;
         }
+        replacements.push((slot, candidate));
+        swapped.push(name);
     }
+    let previous_health = Arc::clone(&health_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    carry_over_health_state(old_config, new_config, &previous_health, &health_registry);
+
+    // The watch borrow shares the lock used by LifecycleHandle::begin_drain.
+    // Hold it only through publication. A late drain cannot split the swaps,
+    // and arbitrary filter destructors run after the guard is released.
+    let phases = lifecycle.subscribe();
+    let phase = phases.borrow();
+    check_reload_active(*phase)?;
+    let retired: Vec<_> = replacements
+        .into_iter()
+        .map(|(slot, candidate)| slot.swap(candidate))
+        .collect();
+    *health_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&health_registry);
+    drop(phase);
 
     respawn_health_checks(new_config, &health_registry, health_shutdown);
-    // Publish the freshly built registry so the readiness endpoint reflects the
-    // reloaded cluster health instead of the startup snapshot.
-    *health_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&health_registry);
+    drop(retired);
 
     info!(
         swapped = ?swapped,
@@ -196,8 +222,8 @@ pub(crate) fn reload_pipelines(
 }
 
 /// Stop work on a candidate when the serving runtime begins to drain.
-fn check_reload_active(shutdown: &CancellationToken) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if shutdown.is_cancelled() {
+fn check_reload_active(phase: LifecyclePhase) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if matches!(phase, LifecyclePhase::Draining | LifecyclePhase::Stopped) {
         return Err("gateway is shutting down".into());
     }
     Ok(())
@@ -206,6 +232,53 @@ fn check_reload_active(shutdown: &CancellationToken) -> Result<(), Box<dyn std::
 // -----------------------------------------------------------------------------
 // Health Check Lifecycle
 // -----------------------------------------------------------------------------
+
+/// Preserve known-down endpoints across a reload with the same probe settings.
+/// Mirrors Praxis Core's `carry_over_health_state`, which is private to its server.
+fn carry_over_health_state(
+    old_config: &Config,
+    new_config: &Config,
+    old_registry: &HealthRegistry,
+    new_registry: &HealthRegistry,
+) {
+    let old_checks: HashMap<_, _> = old_config
+        .clusters
+        .iter()
+        .filter_map(|cluster| Some((cluster.name.as_ref(), cluster.health_check.as_ref()?)))
+        .collect();
+
+    for cluster in &new_config.clusters {
+        let name = cluster.name.as_ref();
+        let (Some(old_check), Some(new_check), Some(old), Some(new)) = (
+            old_checks.get(name),
+            &cluster.health_check,
+            old_registry.get(name),
+            new_registry.get(name),
+        ) else {
+            continue;
+        };
+        // Compare serialized configs as Core does, including all probe fields.
+        let unchanged = serde_yaml::to_value(old_check)
+            .is_ok_and(|previous| serde_yaml::to_value(new_check).is_ok_and(|candidate| previous == candidate));
+        if unchanged {
+            carry_unhealthy_endpoints(cluster, old, new);
+        }
+    }
+}
+
+/// Match endpoints by address so a reordered list retains the right verdicts.
+fn carry_unhealthy_endpoints(cluster: &Cluster, old: &ClusterHealthEntry, new: &ClusterHealthEntry) {
+    for endpoint in &cluster.endpoints {
+        let address = endpoint.address();
+        let old_endpoint = old.endpoint_index(address).and_then(|index| old.endpoints().get(index));
+        let new_endpoint = new.endpoint_index(address).and_then(|index| new.endpoints().get(index));
+        if let (Some(old_endpoint), Some(new_endpoint)) = (old_endpoint, new_endpoint)
+            && !old_endpoint.is_healthy()
+        {
+            new_endpoint.mark_unhealthy();
+        }
+    }
+}
 
 /// Cancel old health check tasks and spawn new ones from the
 /// updated config.
@@ -539,7 +612,7 @@ mod tests {
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
-            &CancellationToken::new(),
+            &LifecycleHandle::new(),
         );
 
         assert!(result.is_ok(), "valid reload should succeed");
@@ -552,8 +625,8 @@ mod tests {
         let (live, old_config, registry, health_shutdown) = setup_live_pipelines();
         let slot = live.get("web").unwrap();
         let installed = slot.load_full();
-        let shutdown = CancellationToken::new();
-        shutdown.cancel();
+        let lifecycle = LifecycleHandle::new();
+        lifecycle.begin_drain();
 
         let result = reload_pipelines(
             &valid_config(),
@@ -566,7 +639,7 @@ mod tests {
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
-            &shutdown,
+            &lifecycle,
         );
 
         assert!(result.is_err(), "draining must reject a new generation");
@@ -578,6 +651,53 @@ mod tests {
             !health_shutdown.lock().unwrap().is_cancelled(),
             "a rejected candidate must preserve health probes"
         );
+    }
+
+    #[test]
+    fn drain_after_candidate_build_keeps_the_old_pipeline() {
+        struct DrainOnWarning(LifecycleHandle);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DrainOnWarning {
+            fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+                let mut message = MessageVisitor(String::new());
+                event.record(&mut message);
+                if message.0 == "admin.readiness changed, restart required to apply" {
+                    self.0.begin_drain();
+                }
+            }
+        }
+
+        let (live, old_config, registry, health_shutdown) = setup_live_pipelines();
+        let mut candidate = valid_config();
+        candidate.admin.readiness = praxis_core::config::ReadinessMode::Upstreams;
+        let slot = live.get("web").unwrap();
+        let installed = slot.load_full();
+        let lifecycle = LifecycleHandle::new();
+        let active_probes = health_shutdown.lock().unwrap().clone();
+        let health_slot = crate::SharedHealthRegistry::default();
+        let installed_health = Arc::clone(&health_slot.lock().unwrap());
+        let subscriber = tracing_subscriber::registry().with(DrainOnWarning(lifecycle.clone()));
+        let result = tracing::subscriber::with_default(subscriber, || {
+            reload_pipelines(
+                &candidate,
+                &old_config,
+                &registry,
+                &live,
+                &health_shutdown,
+                &empty_kv_stores(),
+                &empty_inflight_registry(),
+                &test_client(),
+                &crate::StoreReloadHandle::default(),
+                &health_slot,
+                &lifecycle,
+            )
+        });
+
+        assert_eq!(lifecycle.phase(), LifecyclePhase::Draining);
+        assert!(Arc::ptr_eq(&slot.load_full(), &installed), "published while draining");
+        assert_eq!(result.unwrap_err().to_string(), "gateway is shutting down");
+        assert!(Arc::ptr_eq(&health_slot.lock().unwrap(), &installed_health));
+        assert!(!active_probes.is_cancelled());
     }
 
     #[test]
@@ -605,7 +725,7 @@ mod tests {
                 &client,
                 &crate::StoreReloadHandle::default(),
                 &crate::SharedHealthRegistry::default(),
-                &CancellationToken::new(),
+                &LifecycleHandle::new(),
             );
             if request_cap > cap {
                 let error = result.expect_err("reload must reject incompatible buffered limits");
@@ -660,7 +780,7 @@ mod tests {
                 &test_client(),
                 &crate::StoreReloadHandle::default(),
                 &crate::SharedHealthRegistry::default(),
-                &CancellationToken::new(),
+                &LifecycleHandle::new(),
             )
             .unwrap();
             let pipeline = live.get("web").unwrap().load();
@@ -708,7 +828,7 @@ filter_chains:
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
-            &CancellationToken::new(),
+            &LifecycleHandle::new(),
         );
         assert!(result.is_err(), "invalid filter should return Err");
 
@@ -766,7 +886,7 @@ filter_chains:
             &client,
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
-            &CancellationToken::new(),
+            &LifecycleHandle::new(),
         );
 
         let error = result
@@ -796,7 +916,7 @@ filter_chains:
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
-            &CancellationToken::new(),
+            &LifecycleHandle::new(),
         )
         .unwrap();
 
@@ -823,7 +943,7 @@ filter_chains:
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
-            &CancellationToken::new(),
+            &LifecycleHandle::new(),
         )
         .unwrap();
 
@@ -865,7 +985,7 @@ filter_chains:
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
-            &CancellationToken::new(),
+            &LifecycleHandle::new(),
         );
         assert!(
             !old_token.is_cancelled(),
@@ -906,7 +1026,7 @@ filter_chains:
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
-            &CancellationToken::new(),
+            &LifecycleHandle::new(),
         );
         assert!(result.is_ok(), "reload with new listener should succeed");
         assert!(

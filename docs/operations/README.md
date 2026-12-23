@@ -51,7 +51,8 @@ Use `/healthy` for liveness and `/ready` for traffic eligibility on
 `admin.metrics_address`. The default `admin.readiness: serving` follows the
 gateway lifecycle and overload state. Select `upstreams` to also gate on
 checked cluster health. Restart to change the mode. A successful reload
-applies the new pipeline's cluster health inputs. When you configure a
+uses the new pipeline's cluster health inputs and preserves known-down state
+for the same endpoints with unchanged health checks. When you configure a
 separate `PRAXIS_STORE_READINESS_ADDR`, require HTTP 200 from both readiness
 endpoints before admitting traffic.
 
@@ -83,7 +84,8 @@ none should be assumed to coordinate across replicas. Validate the new
 configuration with the intended binary before deploying it, and exercise the
 affected paths afterward.
 
-For the embedded classifier delivery preview, see the [ModelCar package checks](modelcar-readiness.md).
+For the embedded classifier demo, see [Install and verify the ModelCar for
+Developer Preview](modelcar-readiness.md).
 
 Before upgrading, read the release notes and compare your features and
 configuration with the target version's docs. For persisted deployments, read

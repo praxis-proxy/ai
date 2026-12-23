@@ -308,7 +308,8 @@ fn spawn_watcher(
 ) -> Option<std::thread::JoinHandle<()>> {
     let path = config_path?;
     let shutdown = CancellationToken::new();
-    let drain = crate::watcher::WatcherDrain::new(server.lifecycle(), shutdown.clone());
+    let lifecycle = server.lifecycle();
+    let drain = crate::watcher::WatcherDrain::new(lifecycle.clone(), shutdown.clone());
     server
         .server_mut()
         .add_service(pingora_core::services::background::background_service(
@@ -326,6 +327,7 @@ fn spawn_watcher(
         listener_meta: state.listener_meta,
         registry: Arc::new(registry),
         shutdown,
+        lifecycle,
         subrequest_client: state.subrequest_client,
         store_reload: state.store_reload,
         health_slot: state.health_slot,
