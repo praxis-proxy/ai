@@ -162,7 +162,10 @@ struct ChatStreamOutputHandoff(usize);
 /// or use a backend that returns integer byte arrays.
 ///
 /// Requests that include `message.output_text.logprobs` enable Chat Completions
-/// `logprobs` independently of the optional `top_logprobs` count.
+/// `logprobs` independently of the optional `top_logprobs` count. In streaming
+/// responses, the translator omits choice logprobs from chunks that carry
+/// reasoning, refusals, tool calls, or audio because the probabilities cannot
+/// reliably be attributed to output text.
 ///
 /// Only `createResponse` has a Chat Completions translation. Any other
 /// Responses HTTP operation that reaches this filter (compact, count input

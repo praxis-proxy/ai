@@ -1590,6 +1590,37 @@ fn trailing_detached_logprobs_reach_done_and_terminal_events() {
 }
 
 #[test]
+fn non_text_logprobs_after_text_are_neither_validated_nor_appended() {
+    let text = r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"Hi","reasoning":"","reasoning_content":null,"refusal":"","tool_calls":[]},"logprobs":{"content":[{"token":"Hi","bytes":[72,105],"logprob":-0.1,"top_logprobs":[]}]}}]}"#;
+    for (delta, finish) in [
+        (json!({"reasoning": "think"}), "stop"),
+        (json!({"refusal": "No"}), "stop"),
+        (json!({"audio": {"data": "YQ=="}}), "stop"),
+        (
+            json!({"tool_calls":[{"index":0,"id":"call_1","type":"function",
+                "function":{"name":"lookup","arguments":"{}"}}]}),
+            "tool_calls",
+        ),
+    ] {
+        let final_chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish,
+            "logprobs":{"content":[{"token":"unrelated","bytes":null,"logprob":-0.2,"top_logprobs":[]}]}}]});
+        let events = run_stream(&[text, &final_chunk.to_string()], wide_limits());
+        let expected = json!([{"token":"Hi","bytes":[72,105],"logprob":-0.1,"top_logprobs":[]}]);
+        let (_, done) = events
+            .iter()
+            .find(|(name, _)| name == "response.output_text.done")
+            .unwrap();
+        let (terminal, event) = events.last().unwrap();
+        assert_eq!(terminal, "response.completed", "{delta}");
+        assert_eq!(done["logprobs"], expected, "{delta}");
+        assert_eq!(
+            event["response"]["output"][0]["content"][0]["logprobs"], expected,
+            "{delta}"
+        );
+    }
+}
+
+#[test]
 fn tool_only_stream_ignores_detached_unrepresentable_logprobs() {
     let events = run_stream(
         &[

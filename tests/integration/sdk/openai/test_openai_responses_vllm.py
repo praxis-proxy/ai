@@ -6926,6 +6926,46 @@ class TestResponsesToChatCompletionsVLLM:
         assert captured[-1]["logprobs"] is True, "include must enable Chat chosen-token probabilities"
         assert "top_logprobs" not in captured[-1], "include must not invent an alternatives count"
 
+    @pytest.mark.parametrize("reasoning_capture_client", ["none", "vllm"], indirect=True)
+    def test_streamed_reasoning_logprobs_do_not_reach_output_text(self, reasoning_capture_client):
+        def chunk(delta, token, finish_reason=None):
+            return {
+                "id": "chatcmpl_reasoning_logprobs",
+                "object": "chat.completion.chunk",
+                "model": VLLM_MODEL,
+                "choices": [{
+                    "index": 0,
+                    "delta": delta,
+                    "logprobs": {"content": [{
+                        "token": token, "bytes": list(token.encode()), "logprob": -0.1,
+                        "top_logprobs": [],
+                    }]},
+                    "finish_reason": finish_reason,
+                }],
+            }
+
+        chunks = [
+            chunk({"reasoning_content": "Think."}, "Think."),
+            chunk({"reasoning": "Decide.", "content": "H"}, "Decide."),
+            chunk({"content": "i"}, "i", "stop"),
+        ]
+        ChatCaptureHandler.raw_stream = b"".join(
+            f"data: {json.dumps(frame)}\n\n".encode() for frame in chunks
+        ) + b"data: [DONE]\n\n"
+        client, _ = reasoning_capture_client
+        events = _collect_stream(client.responses.create(
+            model=CHAT_TRANSLATION_MODEL, input="Say Hi.", stream=True, store=False,
+            include=["message.output_text.logprobs"],
+        ))
+        deltas = [event for event in events if event.type == "response.output_text.delta"]
+        assert "".join(event.delta for event in deltas) == "Hi"
+        assert [entry.token for event in deltas for entry in event.logprobs] == ["i"]
+        done = next(event for event in events if event.type == "response.output_text.done")
+        assert [entry.token for entry in done.logprobs] == ["i"]
+        assert events[-1].type == "response.completed"
+        message = next(item for item in events[-1].response.output if item.type == "message")
+        assert [entry.token for entry in message.content[0].logprobs] == ["i"]
+
     def test_openai_sdk_derives_missing_total_and_preserves_usage_details(
         self, reasoning_capture_client
     ):

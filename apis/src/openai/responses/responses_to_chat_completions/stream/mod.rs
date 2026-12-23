@@ -803,8 +803,14 @@ impl StreamConverter {
         inputs: &SnapshotInputs<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), ConvertError> {
+        // A choice can carry probabilities for reasoning or tool arguments.
+        // Only attribute them to text when the delta has no other output.
+        let logprobs = choice
+            .logprobs
+            .as_ref()
+            .filter(|_| choice.delta.as_ref().is_none_or(|delta| !delta.has_non_text_output()));
         if let Some(delta) = &choice.delta {
-            self.process_choice_delta(delta, choice.logprobs.as_ref(), inputs, out)?;
+            self.process_choice_delta(delta, logprobs, inputs, out)?;
             self.process_annotations(delta.annotations.as_ref())?;
         }
         let had_text_delta = choice
@@ -813,7 +819,7 @@ impl StreamConverter {
             .and_then(|delta| delta.content.as_deref())
             .is_some_and(|content| !content.is_empty());
         if !had_text_delta {
-            self.process_text_logprobs(choice.logprobs.as_ref())?;
+            self.process_text_logprobs(logprobs)?;
         }
         if let Some(finish) = choice.finish_reason.as_deref() {
             self.process_finish_reason(finish)?;

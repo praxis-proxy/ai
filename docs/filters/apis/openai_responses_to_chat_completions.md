@@ -15,7 +15,7 @@ Supported hosted web-search tools are exposed to the Chat backend as a private, 
 
 Token logprobs require integer arrays for `bytes` on both the token and every top alternative. Chat's nullable byte representation cannot be carried faithfully into Responses: finite translation fails closed, and streaming translation emits `response.failed` before emitting the unsupported token. Include-only requests can therefore fail when a backend returns `bytes: null` or other non-integer byte arrays; previously those requests did not ask Chat for probabilities. Retry without requesting `message.output_text.logprobs` or use a backend that returns integer byte arrays.
 
-Requests that include `message.output_text.logprobs` enable Chat Completions `logprobs` independently of the optional `top_logprobs` count.
+Requests that include `message.output_text.logprobs` enable Chat Completions `logprobs` independently of the optional `top_logprobs` count. In streaming responses, the translator omits choice logprobs from chunks that carry reasoning, refusals, tool calls, or audio because the probabilities cannot reliably be attributed to output text.
 
 Only `createResponse` has a Chat Completions translation. Any other Responses HTTP operation that reaches this filter (compact, count input tokens, cancel, get, delete, list input items) is rejected with a 400 naming the operation rather than forwarded to the Chat backend. An operation an earlier filter answers first (for example `openai_responses_store` serving the cancel, get, delete, and list-input-items operations where configured) never reaches this guard. WebSocket upgrades never reach it.
 
