@@ -2,9 +2,9 @@
 // Copyright (c) 2026 Praxis Contributors
 
 //! Shared peer TLS trust bundle and Kubernetes service account token helpers
-//! used by guardrail callouts (`NeMo` providers and `maas-api` selection).
-
-use std::path::PathBuf;
+//! used by `NeMo` guardrail callouts.
+//!
+//! **Planned:** reuse by `maas-api` selection callouts.
 
 use praxis_ai_apis::credential_source::{self, CredentialSource, DiagnosticContext, SecretHandle, WatchHandle};
 use praxis_core::connectivity::PreparedTarget;
@@ -33,14 +33,12 @@ pub(in crate::guardrails) struct PeerServiceAccount {
     pub(in crate::guardrails) authority: String,
 }
 
-/// Loaded TLS CA material, rotating bearer token, and referenced file paths.
+/// Loaded TLS CA material and rotating bearer token.
 pub(in crate::guardrails) struct LoadedPeerMaterial {
     /// Optional peer-specific trust store.
     pub ca: Option<CachedClusterTls>,
     /// Optional rotating service account token.
     pub service_account: Option<PeerServiceAccount>,
-    /// Filesystem paths referenced by `tls.ca_file` and `token_file`.
-    pub referenced_files: Vec<PathBuf>,
 }
 
 /// Load the peer CA bundle and service account token named in config.
@@ -56,12 +54,10 @@ pub(in crate::guardrails) fn load_peer_material(
     tls: Option<&PeerTlsConfig>,
     token_file: Option<&str>,
 ) -> Result<LoadedPeerMaterial, FilterError> {
-    let mut referenced_files = Vec::new();
     let ca = match tls {
         Some(tls) => {
             require_https_for_ca(owner, endpoint)?;
             let cached = load_provider_ca(owner, &tls.ca_file)?;
-            referenced_files.push(PathBuf::from(&tls.ca_file));
             Some(cached)
         },
         None => None,
@@ -69,16 +65,11 @@ pub(in crate::guardrails) fn load_peer_material(
     let service_account = match token_file {
         Some(path) => {
             let account = open_service_account(owner, path, endpoint)?;
-            referenced_files.push(PathBuf::from(path));
             Some(account)
         },
         None => None,
     };
-    Ok(LoadedPeerMaterial {
-        ca,
-        service_account,
-        referenced_files,
-    })
+    Ok(LoadedPeerMaterial { ca, service_account })
 }
 
 /// Read and watch `token_file`, publishing it as a `Bearer` header value.
@@ -231,4 +222,131 @@ pub(in crate::guardrails) fn stage_service_account_token(
     pending.push(credential);
     extensions.insert(pending);
     Ok(())
+}
+
+#[cfg(test)]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(clippy::unwrap_used, reason = "tests")]
+mod tests {
+    use praxis_ai_apis::credential_source::{self, SecretHandle};
+    use praxis_filter::PendingCredentials;
+    use zeroize::Zeroizing;
+
+    use super::*;
+
+    const TEST_OWNER: &str = "peer-auth-test";
+
+    fn fixed_account(payload: Option<&str>) -> PeerServiceAccount {
+        PeerServiceAccount {
+            header: SecretHandle::new(credential_source::SecretSnapshot {
+                payload: payload.map(|value| Zeroizing::new(value.to_owned())),
+            }),
+            _watch: None,
+            authority: "127.0.0.1:3001".to_owned(),
+        }
+    }
+
+    fn write_token(contents: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, contents).unwrap();
+        (dir, path.to_str().unwrap().to_owned())
+    }
+
+    #[test]
+    fn available_token_is_staged_as_a_deferred_credential() {
+        let account = fixed_account(Some("Bearer sa-jwt"));
+        let mut extensions = RequestExtensions::default();
+        stage_service_account_token(TEST_OWNER, Some(&account), &mut extensions).unwrap();
+        let pending = extensions.get::<PendingCredentials>().unwrap();
+        assert!(!pending.is_empty(), "credential staged");
+    }
+
+    #[test]
+    fn token_file_is_published_as_a_bearer_header_value() {
+        let (_dir, path) = write_token("sa-jwt\n");
+        let account = open_service_account(TEST_OWNER, &path, "http://127.0.0.1:3001/v1/checks").unwrap();
+        assert_eq!(
+            account.header.current().payload.as_deref().map(String::as_str),
+            Some("Bearer sa-jwt")
+        );
+        assert_eq!(account.authority, "127.0.0.1:3001");
+    }
+
+    #[test]
+    fn token_that_cannot_be_a_header_value_is_rejected_at_startup() {
+        let (_dir, path) = write_token("sa\u{7f}jwt\n");
+        let err = open_service_account(TEST_OWNER, &path, "http://127.0.0.1:3001/v1/checks")
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("not a valid header value"), "{err}");
+    }
+
+    #[test]
+    fn token_file_http_requires_a_loopback_host() {
+        assert!(require_token_transport(TEST_OWNER, "https://nemo.default.svc:8443/v1/checks").is_ok());
+        assert!(require_token_transport(TEST_OWNER, "http://127.0.0.1:3001/v1/checks").is_ok());
+        assert!(require_token_transport(TEST_OWNER, "http://localhost:3001/v1/checks").is_ok());
+        assert!(require_token_transport(TEST_OWNER, "http://[::1]:3001/v1/checks").is_ok());
+        assert!(require_token_transport(TEST_OWNER, "http://[::ffff:127.0.0.1]:3001/v1/checks").is_ok());
+        let err = require_token_transport(TEST_OWNER, "http://nemo:8000/v1/checks").unwrap_err();
+        assert!(err.to_string().contains("loopback"), "{err}");
+    }
+
+    #[test]
+    fn omitted_token_adds_no_authorization() {
+        let mut extensions = RequestExtensions::default();
+        stage_service_account_token(TEST_OWNER, None, &mut extensions).unwrap();
+        assert!(extensions.get::<PendingCredentials>().is_none());
+    }
+
+    #[test]
+    fn unavailable_token_refuses_the_call() {
+        let account = fixed_account(None);
+        let mut extensions = RequestExtensions::default();
+        let err = stage_service_account_token(TEST_OWNER, Some(&account), &mut extensions).unwrap_err();
+        assert!(err.to_string().contains("unavailable"), "{err}");
+        assert!(extensions.get::<PendingCredentials>().is_none());
+    }
+
+    #[test]
+    fn ca_file_requires_https() {
+        let error = require_https_for_ca(TEST_OWNER, "http://nemo.example/v1/checks").unwrap_err();
+        assert!(format!("{error}").contains("https"));
+        require_https_for_ca(TEST_OWNER, "https://nemo.example/v1/checks").unwrap();
+    }
+
+    #[test]
+    fn ca_file_loads_pem_and_keeps_verification() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ca.crt");
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.distinguished_name.push(rcgen::DnType::CommonName, "test-ca");
+        let certificate = params.self_signed(&key).unwrap();
+        std::fs::write(&path, certificate.pem()).unwrap();
+        let cached = load_provider_ca(TEST_OWNER, path.to_str().unwrap()).unwrap();
+        assert!(cached.verify(), "hostname verification stays enabled");
+        assert!(cached.ca().is_some(), "the provider bundle is this peer's trust store");
+        assert!(cached.sni().is_none(), "SNI is applied from the endpoint at call time");
+    }
+
+    #[test]
+    fn ca_file_rejects_missing_file() {
+        let error = load_provider_ca(TEST_OWNER, "/tmp/does-not-exist-nemo-ca.pem").unwrap_err();
+        assert!(format!("{error}").contains("tls.ca_file"));
+    }
+
+    #[test]
+    fn ca_file_rejects_parent_directory() {
+        let error = load_provider_ca(TEST_OWNER, "/tmp/../etc/passwd").unwrap_err();
+        assert!(format!("{error}").contains("tls.ca_file"));
+    }
+
+    #[test]
+    fn ca_file_rejects_empty_path() {
+        let error = load_provider_ca(TEST_OWNER, "").unwrap_err();
+        assert!(format!("{error}").contains("must not be empty"));
+    }
 }

@@ -3,12 +3,14 @@
 
 //! Typed in-process guardrail selection carrier.
 //!
-//! A trusted selection producer (such as `maas_guardrail_select`) publishes a
-//! [`GuardrailSelection`] into [`praxis_filter::HttpFilterContext::extensions`]
-//! during request processing. `ai_guardrails` in catalog mode consumes that
-//! extension to determine which catalog checks apply to the current request.
+//! **Planned:** a trusted selection producer (such as `maas_guardrail_select`)
+//! will publish a [`GuardrailSelection`] into
+//! [`praxis_filter::HttpFilterContext::extensions`] during request processing.
+//! `ai_guardrails` in catalog mode will consume that extension to determine
+//! which catalog checks apply to the current request.
 //!
-//! Presence in `ctx.extensions` is strictly distinct from absence:
+//! The planned catalog-mode contract distinguishes presence in `ctx.extensions`
+//! from absence:
 //! - **Absent (`None`)**: selection did not run or failed to publish; catalog mode fails closed (`500`).
 //! - **Present and empty (`GuardrailSelection::empty()`)**: selection ran and explicitly chose zero checks; catalog
 //!   mode skips body inspection and forwards the request/response without buffering.

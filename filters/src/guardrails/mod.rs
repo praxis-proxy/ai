@@ -2,8 +2,9 @@
 // Copyright (c) 2026 Praxis Contributors
 
 //! AI guardrails filter: calls external content safety providers
-//! (e.g. `NeMo` Guardrails) to evaluate request and response bodies, with
-//! catalog-driven per-request selection via [`GuardrailSelection`].
+//! (e.g. `NeMo` Guardrails) to evaluate request and response bodies.
+//!
+//! **Planned:** catalog-driven per-request selection via [`GuardrailSelection`].
 
 pub(crate) mod config;
 mod filter;

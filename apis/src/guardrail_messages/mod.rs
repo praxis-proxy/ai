@@ -59,15 +59,6 @@ pub enum GuardrailMessageExtractError {
     UnsupportedContent(&'static str),
 }
 
-/// Return whether `operation` is supported for text guardrail extraction.
-#[must_use]
-pub fn is_supported_guardrail_operation(operation: AiOperationMatch) -> bool {
-    operation.transport == Transport::Http
-        && (is_create_chat_completion(operation.application_protocol, operation.operation_id)
-            || is_create_response(operation.application_protocol, operation.operation_id)
-            || is_create_message(operation.application_protocol, operation.operation_id))
-}
-
 /// Extract canonical `NeMo` messages using a trusted operation identity.
 ///
 /// The operation match is produced from the request head by `ai_operation`.

@@ -4,10 +4,7 @@
 //! `NeMo` Guardrails provider: calls `/v1/checks` and maps the response
 //! to [`GuardResult`].
 
-use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::{StreamExt as _, stream::FuturesUnordered};
@@ -19,7 +16,8 @@ use praxis_ai_apis::{
 };
 use praxis_core::connectivity::{UrlResolutionPolicy, UrlTargetError, prepare_url_target_with_policy};
 use praxis_filter::{
-    CalloutOutcome, CalloutResponse, FilterError, FilteredSubrequestExecutor, RequestExtensions, StagedUpstreamFallback,
+    CalloutOutcome, CalloutResponse, CalloutTransportFailure, FilterError, FilteredSubrequestExecutor,
+    RequestExtensions, StagedUpstreamFallback,
 };
 use praxis_tls::CachedClusterTls;
 use serde::{Deserialize, Serialize};
@@ -204,9 +202,6 @@ pub(in crate::guardrails) struct NemoProvider {
 
     /// Service account token staged onto each call when `token_file` is set.
     service_account: Option<PeerServiceAccount>,
-
-    /// Filesystem paths referenced by `tls.ca_file` and `token_file`.
-    referenced_files: Vec<PathBuf>,
 }
 
 impl NemoProvider {
@@ -252,19 +247,12 @@ impl NemoProvider {
             max_message_checks: cfg.max_message_checks,
             ca: peer_material.ca,
             service_account: peer_material.service_account,
-            referenced_files: peer_material.referenced_files,
         })
     }
 
     /// Return the validated timeout used for the complete provider callout.
     pub(in crate::guardrails) fn callout_timeout(&self) -> Duration {
         self.timeout
-    }
-
-    /// Return filesystem paths (`tls.ca_file`, `token_file`) referenced by this provider.
-    #[expect(dead_code, reason = "consumed by catalog mode in follow-up branch")]
-    pub(in crate::guardrails) fn referenced_files(&self) -> &[PathBuf] {
-        &self.referenced_files
     }
 }
 
@@ -886,52 +874,7 @@ fn map_nemo_response(nemo: NemoResponse) -> Result<NemoVerdict, FilterError> {
     reason = "tests"
 )]
 mod tests {
-    use praxis_ai_apis::credential_source::{self, SecretHandle};
-    use praxis_filter::PendingCredentials;
-    use praxis_tls::CachedClusterTls;
-    use zeroize::Zeroizing;
-
     use super::{super::MessageRedaction, *};
-
-    fn open_service_account(token_file: &str, endpoint: &str) -> Result<PeerServiceAccount, FilterError> {
-        peer_auth::open_service_account(NEMO_OWNER, token_file, endpoint)
-    }
-
-    fn require_https_for_ca(endpoint: &str) -> Result<(), FilterError> {
-        peer_auth::require_https_for_ca(NEMO_OWNER, endpoint)
-    }
-
-    fn require_token_transport(endpoint: &str) -> Result<(), FilterError> {
-        peer_auth::require_token_transport(NEMO_OWNER, endpoint)
-    }
-
-    fn load_provider_ca(ca_file: &str) -> Result<CachedClusterTls, FilterError> {
-        peer_auth::load_provider_ca(NEMO_OWNER, ca_file)
-    }
-
-    fn stage_service_account_token(
-        account: Option<&PeerServiceAccount>,
-        extensions: &mut RequestExtensions,
-    ) -> Result<(), FilterError> {
-        peer_auth::stage_service_account_token(NEMO_OWNER, account, extensions)
-    }
-
-    fn fixed_account(payload: Option<&str>) -> PeerServiceAccount {
-        PeerServiceAccount {
-            header: SecretHandle::new(credential_source::SecretSnapshot {
-                payload: payload.map(|value| Zeroizing::new(value.to_owned())),
-            }),
-            _watch: None,
-            authority: "127.0.0.1:3001".to_owned(),
-        }
-    }
-
-    fn write_token(contents: &str) -> (tempfile::TempDir, String) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("token");
-        std::fs::write(&path, contents).unwrap();
-        (dir, path.to_str().unwrap().to_owned())
-    }
 
     fn synthetic_response(status: u16) -> SubResponse {
         SubResponse {
@@ -1012,62 +955,6 @@ mod tests {
             real_503.to_string().contains("provider returned HTTP status code 503"),
             "{real_503}"
         );
-    }
-
-    #[test]
-    fn available_token_is_staged_as_a_deferred_credential() {
-        let account = fixed_account(Some("Bearer sa-jwt"));
-        let mut extensions = RequestExtensions::default();
-        stage_service_account_token(Some(&account), &mut extensions).unwrap();
-        let pending = extensions.get::<PendingCredentials>().unwrap();
-        assert!(!pending.is_empty(), "credential staged");
-    }
-
-    #[test]
-    fn token_file_is_published_as_a_bearer_header_value() {
-        let (_dir, path) = write_token("sa-jwt\n");
-        let account = open_service_account(&path, "http://127.0.0.1:3001/v1/checks").unwrap();
-        assert_eq!(
-            account.header.current().payload.as_deref().map(String::as_str),
-            Some("Bearer sa-jwt")
-        );
-        assert_eq!(account.authority, "127.0.0.1:3001");
-    }
-
-    #[test]
-    fn token_that_cannot_be_a_header_value_is_rejected_at_startup() {
-        let (_dir, path) = write_token("sa\u{7f}jwt\n");
-        let err = open_service_account(&path, "http://127.0.0.1:3001/v1/checks")
-            .err()
-            .unwrap();
-        assert!(err.to_string().contains("not a valid header value"), "{err}");
-    }
-
-    #[test]
-    fn token_file_http_requires_a_loopback_host() {
-        assert!(require_token_transport("https://nemo.default.svc:8443/v1/checks").is_ok());
-        assert!(require_token_transport("http://127.0.0.1:3001/v1/checks").is_ok());
-        assert!(require_token_transport("http://localhost:3001/v1/checks").is_ok());
-        assert!(require_token_transport("http://[::1]:3001/v1/checks").is_ok());
-        assert!(require_token_transport("http://[::ffff:127.0.0.1]:3001/v1/checks").is_ok());
-        let err = require_token_transport("http://nemo:8000/v1/checks").unwrap_err();
-        assert!(err.to_string().contains("loopback"), "{err}");
-    }
-
-    #[test]
-    fn omitted_token_adds_no_authorization() {
-        let mut extensions = RequestExtensions::default();
-        stage_service_account_token(None, &mut extensions).unwrap();
-        assert!(extensions.get::<PendingCredentials>().is_none());
-    }
-
-    #[test]
-    fn unavailable_token_refuses_the_call() {
-        let account = fixed_account(None);
-        let mut extensions = RequestExtensions::default();
-        let err = stage_service_account_token(Some(&account), &mut extensions).unwrap_err();
-        assert!(err.to_string().contains("unavailable"), "{err}");
-        assert!(extensions.get::<PendingCredentials>().is_none());
     }
 
     #[test]
@@ -1457,47 +1344,6 @@ guardrails:
             message.contains("extra") || message.contains("unknown"),
             "unknown tls field should be rejected: {message}"
         );
-    }
-
-    #[test]
-    fn ca_file_requires_https() {
-        let error = require_https_for_ca("http://nemo.example/v1/checks").unwrap_err();
-        assert!(format!("{error}").contains("https"));
-        require_https_for_ca("https://nemo.example/v1/checks").unwrap();
-    }
-
-    #[test]
-    fn ca_file_loads_pem_and_keeps_verification() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("ca.crt");
-        let key = rcgen::KeyPair::generate().unwrap();
-        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        params.distinguished_name.push(rcgen::DnType::CommonName, "test-ca");
-        let certificate = params.self_signed(&key).unwrap();
-        std::fs::write(&path, certificate.pem()).unwrap();
-        let cached = load_provider_ca(path.to_str().unwrap()).unwrap();
-        assert!(cached.verify(), "hostname verification stays enabled");
-        assert!(cached.ca().is_some(), "the provider bundle is this peer's trust store");
-        assert!(cached.sni().is_none(), "SNI is applied from the endpoint at call time");
-    }
-
-    #[test]
-    fn ca_file_rejects_missing_file() {
-        let error = load_provider_ca("/tmp/does-not-exist-nemo-ca.pem").unwrap_err();
-        assert!(format!("{error}").contains("tls.ca_file"));
-    }
-
-    #[test]
-    fn ca_file_rejects_parent_directory() {
-        let error = load_provider_ca("/tmp/../etc/passwd").unwrap_err();
-        assert!(format!("{error}").contains("tls.ca_file"));
-    }
-
-    #[test]
-    fn ca_file_rejects_empty_path() {
-        let error = load_provider_ca("").unwrap_err();
-        assert!(format!("{error}").contains("must not be empty"));
     }
 
     #[test]
