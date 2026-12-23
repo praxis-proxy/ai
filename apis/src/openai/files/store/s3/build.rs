@@ -33,8 +33,8 @@ fn resolve(source: &CredentialSource, field: &str) -> Result<Zeroizing<String>, 
 /// Credentials are read now from `cfg.credentials`, so an unset variable or
 /// unreadable file fails here. They are passed to the builder explicitly: the
 /// ambient `AWS_*` variables are never read. Requests are path-style, and
-/// the cluster owns retries and request deadlines. Keys sit under `cfg.prefix`
-/// when it is set.
+/// the cluster owns transport retries and request deadlines. Keys sit under
+/// `cfg.prefix` when it is set.
 /// The signing endpoint comes from the cluster's fixed HTTP authority.
 ///
 /// # Errors
@@ -84,6 +84,8 @@ fn configure(
         )
         .with_access_key_id(access_key_id)
         .with_secret_access_key(secret_access_key)
+        // The SDK shares one budget for transport and embedded S3 errors.
+        // Only the connector retries transient errors inside a 200 completion.
         .with_retry(RetryConfig {
             max_retries: 0,
             ..RetryConfig::default()

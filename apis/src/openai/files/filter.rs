@@ -73,8 +73,10 @@ use crate::{
 /// the same `files_table` fails. The S3 cluster requires a fixed
 /// `http.authority` for signing and a root HTTP path. Configure `tls` on the
 /// cluster unless you explicitly set `store.s3.allow_http: true`. The cluster
-/// controls private endpoint policy and retries. The bucket must be unversioned
-/// and have a lifecycle rule that aborts incomplete multipart uploads.
+/// controls private endpoint policy and transport retries. If S3 returns HTTP
+/// 200 with a transient XML error, the store retries multipart completion once.
+/// The bucket must be unversioned and have a lifecycle rule that aborts
+/// incomplete multipart uploads.
 ///
 /// # YAML
 ///

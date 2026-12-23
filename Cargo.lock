@@ -4210,6 +4210,7 @@ dependencies = [
  "praxis-proxy-core",
  "praxis-proxy-filter",
  "praxis-proxy-tls",
+ "quick-xml",
  "regex",
  "rmcp",
  "schemars 1.2.3",

@@ -17,7 +17,7 @@ use http::{HeaderValue, Method, StatusCode, Uri, header};
 use http_body::Frame;
 use http_body_util::{BodyExt as _, StreamBody};
 use object_store::{
-    ClientConfigKey, ClientOptions,
+    BackoffConfig, ClientConfigKey, ClientOptions,
     client::{
         HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpRequestBody, HttpResponse,
         HttpResponseBody, HttpService,
@@ -25,9 +25,9 @@ use object_store::{
 };
 use praxis_core::config::ChainRef;
 use praxis_filter::{
-    CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, CalloutTransportFailure, ChainBindingContext, ClusterRef,
-    FilterError, FilterPipeline, FilteredSubrequestExecutor, RequestExtensions, StagedCluster, StagedResponseMode,
-    StreamingResponseBody, SubRequestResponseMode, SubrequestRuntime,
+    CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, CalloutTransportFailure, ChainBindingContext,
+    ClassifiedCallout, ClusterRef, FilterError, FilterPipeline, FilteredSubrequestExecutor, RequestExtensions,
+    StagedCluster, StagedResponseMode, StreamingResponseBody, SubRequestResponseMode, SubrequestRuntime,
 };
 use sync_wrapper::SyncStream;
 
@@ -50,7 +50,9 @@ const MAX_CLUSTER_REQUEST_TIMEOUT: Duration = Duration::from_hours(1);
 /// The `User-Agent` from [`ClientOptions`] applies only when the request omits
 /// it ([RFC 9110, Section 10.1.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.5)).
 /// Outbound filters must preserve the signed request's method, URI, headers,
-/// and body. Use the cluster's retry policy for retries.
+/// and body. Leave transport retries to the cluster and disable SDK retries.
+/// The connector retries `CompleteMultipartUpload` once if S3 returns HTTP 200
+/// with a transient XML error.
 ///
 /// [`ClientOptions::with_timeout`] limits the entire exchange, including the
 /// response body (30 seconds by default). With [`ClientOptions::with_timeout_disabled`],
@@ -240,11 +242,6 @@ impl HttpService for SubRequestHttpService {
                 .or_insert_with(|| user_agent.clone());
         }
         let stream_download = parts.method == Method::GET && parts.extensions.get::<StreamFileDownload>().is_some();
-        let mut extensions = RequestExtensions::default();
-        extensions.insert(StagedCluster::new(&self.connector.cluster));
-        if stream_download {
-            extensions.insert(StagedResponseMode(SubRequestResponseMode::Streaming));
-        }
         let request = SubRequest {
             method: parts.method,
             uri: Uri::from(
@@ -257,7 +254,7 @@ impl HttpService for SubRequestHttpService {
             headers: parts.headers,
             body: request_bytes(body).await?,
         };
-        self.send(&request, extensions).await
+        self.send(&request, stream_download).await
     }
 }
 
@@ -288,33 +285,89 @@ fn require_signed_origin(request: &HttpRequest, endpoint: &Uri) -> Result<(), Ht
 impl SubRequestHttpService {
     /// Run the signed origin-form request through the cluster's outbound pipeline.
     #[expect(clippy::large_stack_frames, reason = "the executor future is boxed before polling")]
-    async fn send(&self, request: &SubRequest, extensions: RequestExtensions) -> Result<HttpResponse, HttpError> {
+    async fn send(&self, request: &SubRequest, stream_download: bool) -> Result<HttpResponse, HttpError> {
         let now = Instant::now();
         let deadline = now
             .checked_add(self.timeout)
             .ok_or_else(|| http_error(HttpErrorKind::Unknown, "invalid S3 request timeout"))?;
         let buffered_limit = self.connector.client.max_response_bytes();
         let outbound = Arc::clone(&self.connector.outbound.lock().unwrap_or_else(PoisonError::into_inner));
-        let executor = FilteredSubrequestExecutor::for_callout_with_limits(
+        let executor = self.executor(now, buffered_limit);
+        let completion = is_multipart_completion(request);
+        let dispatch = async || {
+            let mut extensions = RequestExtensions::default();
+            extensions.insert(StagedCluster::new(&self.connector.cluster));
+            if stream_download {
+                extensions.insert(StagedResponseMode(SubRequestResponseMode::Streaming));
+            } else if completion {
+                extensions.insert(StagedResponseMode(SubRequestResponseMode::Buffered));
+            }
+            Box::pin(executor.run_classified_detailed(&outbound, request, extensions, deadline))
+                .await
+                .map_err(|_error| http_error(HttpErrorKind::Unknown, "S3 callout failed"))
+        };
+        let mut result = dispatch().await?;
+        let backoff = BackoffConfig::default().init_backoff;
+        if completion
+            && transient_completion_error(&result)
+            && deadline.saturating_duration_since(Instant::now()) > backoff
+        {
+            drop(result);
+            tokio::time::sleep(backoff).await;
+            result = dispatch().await?;
+        }
+        callout_response(result, buffered_limit)
+    }
+
+    /// Apply the same buffering and timeout limits to every callout.
+    fn executor(&self, now: Instant, buffered_limit: usize) -> FilteredSubrequestExecutor {
+        FilteredSubrequestExecutor::for_callout_with_limits(
             self.connector.client.clone(),
             SubrequestRuntime::new(None, false, None, now),
             0,
             buffered_limit,
             usize::MAX,
             self.timeout,
-        );
-        let result = Box::pin(executor.run_classified_detailed(&outbound, request, extensions, deadline))
-            .await
-            .map_err(|_error| http_error(HttpErrorKind::Unknown, "S3 callout failed"))?;
-        callout_response(result, buffered_limit)
+        )
     }
 }
 
+/// Only `CompleteMultipartUpload` uses POST with an upload ID. Part uploads
+/// use PUT, and initiating an upload uses `?uploads` instead.
+fn is_multipart_completion(request: &SubRequest) -> bool {
+    request.method == Method::POST
+        && request
+            .uri
+            .query()
+            .is_some_and(|query| query.split('&').any(|param| param.starts_with("uploadId=")))
+}
+
+/// S3 can send 200 OK before committing the upload. Match the SDK's transient
+/// error codes only under a root `Error`, never in a successful result's key.
+fn transient_completion_error(result: &ClassifiedCallout) -> bool {
+    #[derive(serde::Deserialize)]
+    enum Completion<'a> {
+        Error {
+            #[serde(rename = "Code")]
+            code: &'a str,
+        },
+    }
+
+    let CalloutOutcome::Response(CalloutResponse::Buffered(response)) = &result.outcome else {
+        return false;
+    };
+    if result.transport_failure.is_some() || response.status != StatusCode::OK {
+        return false;
+    }
+    let Ok(xml) = std::str::from_utf8(&response.body) else {
+        return false;
+    };
+    matches!(quick_xml::de::from_str::<Completion<'_>>(xml), Ok(Completion::Error { code })
+        if matches!(code.trim(), "InternalError" | "SlowDown" | "ServiceUnavailable" | "RequestTimeout"))
+}
+
 /// Convert the executor's result back into an SDK response or transport error.
-fn callout_response(
-    result: praxis_filter::ClassifiedCallout,
-    buffered_limit: usize,
-) -> Result<HttpResponse, HttpError> {
+fn callout_response(result: ClassifiedCallout, buffered_limit: usize) -> Result<HttpResponse, HttpError> {
     if let Some(failure) = result.transport_failure {
         return Err(exchange_error(failure));
     }

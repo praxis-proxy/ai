@@ -100,8 +100,8 @@ pub(crate) struct S3StoreConfig {
     /// fixed `http.authority` for `SigV4` using a lowercase host and any
     /// non-default port. Leave `http.base_path` unset. The cluster's
     /// `retry_policy.request_timeout_ms` covers each S3 request, including
-    /// retries and the full response body. If unset, the store allows up to
-    /// one hour per request.
+    /// transport retries and the full response body. If unset, the store allows
+    /// up to one hour per request.
     pub cluster: String,
 
     /// Allow plaintext HTTP when the cluster omits `tls`. Defaults to `false`.

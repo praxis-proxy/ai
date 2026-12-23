@@ -58,6 +58,7 @@ openai-files-s3 = [
     "dep:http-body-util",
     "dep:humantime",
     "dep:object_store",
+    "dep:quick-xml",
     "dep:sync_wrapper",
     "object_store/aws-core",
     # object_store 0.14.3 gates STRICT_PATH_ENCODE_SET on aws-base or gcp-base.
@@ -127,6 +128,7 @@ praxis-core = { workspace = true }
 # off-by-default experimental features in praxis 0.7.0.
 praxis-filter = { workspace = true, features = ["iterative-request-router", "bound-upstream-request-body", "chain-binding"] }
 praxis-tls = { workspace = true }
+quick-xml = { workspace = true, optional = true }
 regex = { workspace = true }
 rmcp = { workspace = true, optional = true }
 secrecy = { workspace = true }

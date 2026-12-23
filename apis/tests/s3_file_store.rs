@@ -21,7 +21,7 @@ mod tests {
         Router,
         body::Body,
         extract::Request,
-        response::Response,
+        response::{IntoResponse as _, Response},
         routing::{any, delete, get},
     };
     use bytes::Bytes;
@@ -277,6 +277,105 @@ mod tests {
         assert_eq!(received, UPLOAD_BYTES);
         store.delete("files/key").await.expect("send signed delete");
         server.abort();
+    }
+
+    #[derive(Default)]
+    struct MultipartRequests {
+        starts: usize,
+        parts: usize,
+        completions: Vec<Bytes>,
+    }
+
+    async fn serve_multipart(
+        req: Request,
+        requests: Arc<Mutex<MultipartRequests>>,
+        replies: &'static [(StatusCode, &str)],
+    ) -> Response {
+        assert!(req.headers().contains_key(header::AUTHORIZATION));
+        assert_eq!(req.headers().get("x-test-outbound").expect("outbound chain"), "ran");
+        let (parts, body) = req.into_parts();
+        let body = axum::body::to_bytes(body, PART_BYTES).await.expect("request body");
+        let mut requests = requests.lock().expect("multipart requests");
+        match (parts.method, parts.uri.query()) {
+            (Method::POST, Some("uploads=")) => {
+                requests.starts += 1;
+                "<InitiateMultipartUploadResult><UploadId>abc</UploadId></InitiateMultipartUploadResult>"
+                    .into_response()
+            },
+            (Method::PUT, Some("partNumber=1&uploadId=abc")) => {
+                requests.parts += 1;
+                assert_eq!(body.len(), PART_BYTES);
+                ([(header::ETAG, "\"part-one\"")], ()).into_response()
+            },
+            (Method::POST, Some("uploadId=abc")) => {
+                let reply = replies.get(requests.completions.len()).copied();
+                requests.completions.push(body);
+                reply
+                    .unwrap_or((StatusCode::BAD_REQUEST, "unexpected retry"))
+                    .into_response()
+            },
+            (Method::DELETE, _) => StatusCode::NO_CONTENT.into_response(),
+            other => panic!("unexpected multipart request: {other:?}"),
+        }
+    }
+
+    async fn finish_multipart(replies: &'static [(StatusCode, &str)]) -> Result<u64, FileStoreError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind S3 stub");
+        let address = listener.local_addr().expect("stub address").to_string();
+        let requests = Arc::new(Mutex::new(MultipartRequests::default()));
+        let recorded = Arc::clone(&requests);
+        let router = Router::new().route(
+            "/test-bucket/files/key",
+            any(move |req| serve_multipart(req, Arc::clone(&recorded), replies)),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.expect("serve S3 stub") });
+        let store = signed_test_store(&address, "s3.test");
+        let len = u64::try_from(PART_BYTES).expect("part length");
+        let mut upload = store
+            .begin_write("files/key", len)
+            .await
+            .expect("begin multipart upload");
+        upload
+            .write_chunk(Bytes::from(vec![b'x'; PART_BYTES]))
+            .await
+            .expect("upload part");
+        let result = upload.finish().await;
+        server.abort();
+
+        let requests = requests.lock().expect("multipart requests");
+        assert_eq!((requests.starts, requests.parts), (1, 1));
+        assert_eq!(requests.completions.len(), replies.len());
+        let first = requests.completions.first().expect("completion");
+        assert!(std::str::from_utf8(first).expect("completion XML").contains("part-one"));
+        assert!(requests.completions.iter().all(|body| body == first));
+        result
+    }
+
+    const SLOW_DOWN: &str = "<Error><Code>SlowDown</Code></Error>";
+
+    #[tokio::test]
+    async fn embedded_s3_error_retries_only_multipart_completion() {
+        const ERROR: &str = " \n<?xml version=\"1.0\"?><Error><Code>InternalError</Code></Error>";
+        const SUCCESS: &str = "<CompleteMultipartUploadResult><ETag>object</ETag></CompleteMultipartUploadResult>";
+        let len = finish_multipart(&[(StatusCode::OK, ERROR), (StatusCode::OK, SUCCESS)])
+            .await
+            .expect("commit after embedded error");
+        assert_eq!(len, u64::try_from(PART_BYTES).expect("part length"));
+    }
+
+    #[tokio::test]
+    async fn embedded_s3_error_retries_at_most_once() {
+        let result = finish_multipart(&[(StatusCode::OK, SLOW_DOWN); 2]).await;
+        assert!(matches!(result, Err(FileStoreError::Backend(_))));
+    }
+
+    #[tokio::test]
+    async fn permanent_and_http_errors_do_not_trigger_completion_retries() {
+        const INVALID: &str = "<Error><Code>InvalidPart</Code><Message>InternalError</Message></Error>";
+        let permanent = finish_multipart(&[(StatusCode::OK, INVALID)]).await;
+        assert!(matches!(permanent, Err(FileStoreError::Backend(_))));
+        let unavailable = finish_multipart(&[(StatusCode::SERVICE_UNAVAILABLE, SLOW_DOWN)]).await;
+        assert!(matches!(unavailable, Err(FileStoreError::Backend(_))));
     }
 
     fn paced_download(release: Arc<Notify>) -> Response {
