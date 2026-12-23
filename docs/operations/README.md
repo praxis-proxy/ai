@@ -54,7 +54,9 @@ checked cluster health. Restart to change the mode. A successful reload
 uses the new pipeline's cluster health inputs and preserves known-down state
 for the same endpoints with unchanged health checks. When you configure a
 separate `PRAXIS_STORE_READINESS_ADDR`, require HTTP 200 from both readiness
-endpoints before admitting traffic.
+endpoints before admitting traffic. The store endpoint also reports unready
+while the gateway initializes or drains. Its `lifecycle_ready: false` response
+field indicates that the gateway or a required runtime service is not ready.
 
 ## Troubleshoot by boundary
 
@@ -82,7 +84,9 @@ Configuration reload rebuilds filter pipelines, which can reset in-memory
 budgets and local routing affinity. Check each filter's lifetime contract;
 none should be assumed to coordinate across replicas. Validate the new
 configuration with the intended binary before deploying it, and exercise the
-affected paths afterward.
+affected paths afterward. Restart to change a bound listener's protocol or
+`http1_only` setting. If any bound listener rejects its replacement, the gateway
+keeps the serving pipelines, health probes and store retention policy together.
 
 For the embedded classifier demo, see [Install and verify the ModelCar for
 Developer Preview](modelcar-readiness.md).

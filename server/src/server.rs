@@ -406,7 +406,9 @@ fn register_store_readiness_endpoint(
         return;
     }
     let addr = crate::readiness::readiness_addr();
-    let app = crate::readiness::StoreReadinessService::new(readiness, health).with_readiness(mode);
+    let app = crate::readiness::StoreReadinessService::new(readiness, health)
+        .with_readiness(mode)
+        .with_lifecycle(server.lifecycle());
     let mut service = pingora_core::services::listening::Service::new("store-readiness".to_owned(), app);
     service.add_tcp(&addr);
     info!(address = %addr, path = crate::readiness::READINESS_PATH, "store readiness endpoint enabled");

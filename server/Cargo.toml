@@ -26,7 +26,7 @@ name = "verify_modelcar"
 required-features = ["complexity-policy"]
 
 [features]
-llmd-semantic-classifier = ["experimental", "complexity-policy", "praxis-ai-filters/llmd-semantic-classifier"]
+llmd-semantic-classifier = ["experimental", "complexity-policy", "praxis-ai-filters/llmd-semantic-classifier", "dep:toml"]
 complexity-policy = ["praxis-ai-filters/complexity-policy", "experimental", "dep:metrics"]
 default = ["full"]
 # Default-on filters that sit behind a gate so minimal builds can drop them.
@@ -130,6 +130,7 @@ tikv-jemallocator = { workspace = true }
 [build-dependencies]
 cargo_metadata = { workspace = true }
 praxis-ai-build-support = { workspace = true }
+toml = { workspace = true, optional = true }
 
 [dev-dependencies]
 bytes = { workspace = true }

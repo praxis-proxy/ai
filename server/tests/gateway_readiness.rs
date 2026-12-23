@@ -47,8 +47,10 @@ mod tests {
         };
         assert_eq!(status.code(), Some(1));
         assert_eq!(gateway.ready(), None);
-        let reason = if cfg!(feature = "complexity-policy") {
+        let reason = if cfg!(feature = "llmd-semantic-classifier") {
             "requires semantic_classifier before the complexity policy"
+        } else if cfg!(feature = "complexity-policy") {
+            "requires the gateway llmd-semantic-classifier feature"
         } else {
             "requires a gateway built with complexity-policy"
         };
@@ -57,20 +59,42 @@ mod tests {
 
     #[cfg(feature = "llmd-semantic-classifier")]
     #[test]
-    #[expect(
-        clippy::indexing_slicing,
-        clippy::too_many_lines,
-        reason = "builds a pinned release with matching declarations and an incompatible classifier revision"
-    )]
     fn managed_modelcar_rejects_incompatible_classifier_revision() {
+        check_managed_revision(
+            Some("incompatible-taxonomy"),
+            env!("PRAXIS_BUILD_CLASSIFIER_REVISION"),
+            "ModelCar revisions differ from the embedded classifier's qualified release",
+        );
+    }
+
+    #[cfg(feature = "llmd-semantic-classifier")]
+    #[test]
+    fn managed_modelcar_rejects_incompatible_implementation_revision() {
+        check_managed_revision(
+            None,
+            &"0".repeat(40),
+            "ModelCar implementation revision differs from the gateway build",
+        );
+    }
+
+    #[cfg(all(feature = "complexity-policy", not(feature = "llmd-semantic-classifier")))]
+    #[test]
+    fn managed_modelcar_requires_the_server_classifier_feature() {
+        check_managed_revision(
+            None,
+            &"0".repeat(40),
+            "ModelCar deployment requires the gateway llmd-semantic-classifier feature",
+        );
+    }
+
+    #[cfg(feature = "complexity-policy")]
+    fn stage_model_files(model: &std::path::Path) -> [serde_json::Value; 5] {
         use praxis_ai_apis::hash::{Sha256, hex};
         use serde_json::json;
 
-        let release = tempfile::tempdir().expect("temporary release");
-        let model = release.path().join("model");
         fs::create_dir_all(model.join("1_Pooling")).expect("create model directory");
         let file_hash = format!("sha256:{}", hex(&Sha256::digest(b"abc")));
-        let files = [
+        [
             "model.safetensors",
             "config.json",
             "tokenizer.json",
@@ -80,7 +104,16 @@ mod tests {
         .map(|path| {
             fs::write(model.join(path), b"abc").expect("stage fixture");
             json!({"path": path, "bytes": 3, "sha256": file_hash})
-        });
+        })
+    }
+
+    #[cfg(feature = "complexity-policy")]
+    #[expect(clippy::indexing_slicing, reason = "known example config structure")]
+    fn write_managed_config(
+        path: &std::path::Path,
+        model: &std::path::Path,
+        taxonomy: Option<&str>,
+    ) -> (serde_json::Value, String) {
         let mut config: serde_yaml::Value =
             serde_yaml::from_str(include_str!("../../examples/configs/embedded-classifier.yaml"))
                 .expect("parse example");
@@ -98,36 +131,40 @@ mod tests {
                 },
                 Some("model_selection") => {
                     let policy = &mut filter["complexity_policy"]["classifier"];
-                    policy["taxonomy_revision"] = "incompatible-taxonomy".into();
+                    if let Some(taxonomy) = taxonomy {
+                        policy["taxonomy_revision"] = taxonomy.into();
+                    }
                     classifier = Some(serde_json::to_value(policy).expect("serializable policy"));
                 },
                 _ => {},
             }
         }
-        let manifest = serde_json::to_vec(&json!({
-            "schema_version": 1,
-            "classifier": classifier.expect("classifier tuple"),
-            "implementation_revision": "a".repeat(40),
-            "expected_digest": digest.expect("qualified digest"),
-            "max_payload_bytes": 15,
-            "files": files,
+        fs::write(path, serde_yaml::to_string(&config).expect("serialize config")).expect("write config");
+        (classifier.expect("classifier tuple"), digest.expect("qualified digest"))
+    }
+
+    #[cfg(feature = "complexity-policy")]
+    fn check_managed_revision(taxonomy: Option<&str>, implementation: &str, expected_error: &str) {
+        use praxis_ai_apis::hash::{Sha256, hex};
+
+        let release = tempfile::tempdir().expect("temporary release");
+        let model = release.path().join("model");
+        let config_path = release.path().join("praxis.yaml");
+        let (classifier, digest) = write_managed_config(&config_path, &model, taxonomy);
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1, "classifier": classifier, "implementation_revision": implementation,
+            "expected_digest": digest, "max_payload_bytes": 15, "files": stage_model_files(&model),
         }))
         .expect("serialize manifest");
-        fs::write(release.path().join("delivery.json"), &manifest).expect("write manifest");
-        let config_path = release.path().join("praxis.yaml");
-        fs::write(&config_path, serde_yaml::to_string(&config).expect("serialize config"))
-            .expect("write configuration");
-
+        let manifest_pin = format!("sha256:{}", hex(&Sha256::digest(&manifest)));
+        fs::write(release.path().join("delivery.json"), manifest).expect("write manifest");
         for args in [["--validate"].as_slice(), &[]] {
             let output = Command::new(env!("CARGO_BIN_EXE_praxis-ai"))
                 .args(args)
                 .arg("--config")
                 .arg(&config_path)
                 .env("PRAXIS_MODELCAR_DIGEST", format!("sha256:{}", "a".repeat(64)))
-                .env(
-                    "PRAXIS_MODELCAR_MANIFEST_SHA256",
-                    format!("sha256:{}", hex(&Sha256::digest(&manifest))),
-                )
+                .env("PRAXIS_MODELCAR_MANIFEST_SHA256", &manifest_pin)
                 .output()
                 .expect("run gateway");
             assert_eq!(output.status.code(), Some(1));
@@ -136,10 +173,33 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(
-                diagnostics.contains("ModelCar revisions differ from the embedded classifier's qualified release"),
-                "{diagnostics}"
-            );
+            assert!(diagnostics.contains(expected_error), "{diagnostics}");
+        }
+    }
+
+    #[test]
+    fn incompatible_bound_listener_rejects_the_entire_reload() {
+        for (setting, error) in [
+            ("protocol: tcp", "protocol changed"),
+            ("http1_only: true", "http1_only changed"),
+        ] {
+            let gateway = Gateway::start("upstreams");
+            gateway.wait_for(|| gateway.ready() == Some(503) && gateway.log().contains("config file watcher started"));
+            let candidate = gateway
+                .config(202, true)
+                .replace("name: removed", &format!("name: removed\n    {setting}"));
+            gateway.reload(&candidate);
+            gateway.wait_for(|| {
+                gateway.log().contains("config reload failed") || status(gateway.ingress, "/") == Some(202)
+            });
+            assert_eq!(status(gateway.ingress, "/"), Some(201));
+            assert_eq!(status(gateway.removed, "/"), Some(201));
+            assert!(gateway.log().contains(error), "{}", gateway.log());
+            assert_eq!(gateway.ready(), Some(503));
+            gateway.upstream_healthy.store(true, Ordering::Relaxed);
+            gateway.wait_for(|| gateway.ready() == Some(200));
+            gateway.reload(&gateway.config(203, true));
+            gateway.wait_for(|| status(gateway.ingress, "/") == Some(203));
         }
     }
 
@@ -215,6 +275,26 @@ mod tests {
         gateway.wait_for(|| gateway.ready() != Some(200));
     }
 
+    #[cfg(feature = "_store-backend")]
+    #[test]
+    fn store_readiness_rejects_during_shutdown_drain() {
+        let gateway = Gateway::start_with_env_and_drain_delay("serving", &[], 15);
+        gateway.wait_for(|| gateway.ready() == Some(200) && status(gateway.store, "/ready") == Some(200));
+
+        gateway.shutdown();
+        gateway.wait_for(|| gateway.ready() == Some(503));
+        assert_eq!(
+            gateway.health(),
+            Some(200),
+            "the gateway must still serve health probes"
+        );
+        assert_eq!(
+            status(gateway.store, "/ready"),
+            Some(503),
+            "store readiness must reject traffic while the gateway is draining"
+        );
+    }
+
     struct Gateway {
         dir: tempfile::TempDir,
         // Keep process output outside the watched configuration directory.
@@ -236,8 +316,16 @@ mod tests {
             Self::start_with_env(mode, &[])
         }
 
-        #[expect(clippy::too_many_lines, reason = "sets up and starts the gateway process fixture")]
         fn start_with_env(mode: &'static str, environment: &[(&str, String)]) -> Self {
+            Self::start_with_env_and_drain_delay(mode, environment, 0)
+        }
+
+        #[expect(clippy::too_many_lines, reason = "sets up and starts the gateway process fixture")]
+        fn start_with_env_and_drain_delay(
+            mode: &'static str,
+            environment: &[(&str, String)],
+            shutdown_drain_delay_secs: u64,
+        ) -> Self {
             let upstream = bind();
             let ingress = bind();
             let removed = bind();
@@ -259,7 +347,13 @@ mod tests {
                 mode,
             };
             gateway.spawn_probe_server(upstream);
-            gateway.reload(&gateway.config(201, true));
+            let config = gateway.config(201, true);
+            let config = if shutdown_drain_delay_secs == 0 {
+                config
+            } else {
+                format!("shutdown_drain_delay_secs: {shutdown_drain_delay_secs}\n{config}")
+            };
+            gateway.reload(&config);
             let log = gateway.log.as_file();
             let mut command = Command::new(env!("CARGO_BIN_EXE_praxis-ai"));
             command

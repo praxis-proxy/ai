@@ -15,7 +15,8 @@ FIPS qualification, and conditional Konflux/RHOAI payload integration in the
 - Build the demo Gateway from the compatible Praxis AI revision. For the
   repository Containerfile, use
   `podman build --build-arg PRAXIS_AI_FEATURES=full,llmd-semantic-classifier -f Containerfile -t "$GATEWAY_TAG" .`.
-  Supply a writable registry tag as `GATEWAY_TAG`, publish the image and record
+  The managed deployment requires the gateway's `llmd-semantic-classifier`
+  feature. Supply a writable registry tag as `GATEWAY_TAG`, publish the image and record
   its registry digest.
 - Use the model files from the
   [embedded classifier guide](../guides/embedded-classifier.md). From the AI
@@ -43,7 +44,8 @@ alongside `praxis.yaml`.
 
 Set `schema_version` to `1` in `delivery.json`. Set `implementation_revision`
 to the classifier library Git commit pinned in the Gateway build's
-`Cargo.lock`. Set `classifier` to the five-field tuple used by the policy,
+`Cargo.lock`. The gateway checks this commit before warming the model at startup
+and during `--validate`. Set `classifier` to the five-field tuple used by the policy,
 `expected_digest` to the qualified `blake3:…` pin, and `max_payload_bytes` to
 the release's byte ceiling, at most 768 MiB. List each payload file in `files`
 with its relative `path`, byte count `bytes`, and prefixed `sha256`.

@@ -211,6 +211,7 @@ fn build_listener_pipelines(
     let chains = expanded_chains.as_slices();
 
     let mut pipelines = HashMap::with_capacity(config.listeners.len());
+    let mut protocols = HashMap::with_capacity(config.listeners.len());
 
     for listener in &config.listeners {
         let mut entries = expanded_chains.for_listener(listener)?;
@@ -283,10 +284,11 @@ fn build_listener_pipelines(
         validate_provider_boundary(listener, &entries, &chains)?;
         validate_pipeline(&pipeline, &entries, &listener.name, &config.insecure_options)?;
 
+        protocols.insert(listener.name.clone(), (listener.protocol, listener.http1_only));
         pipelines.insert(listener.name.clone(), Arc::new(pipeline));
     }
 
-    Ok(ListenerPipelines::new(pipelines))
+    Ok(ListenerPipelines::with_bound_protocols(pipelines, protocols))
 }
 
 /// Require Endpoint Picker Protocol `ext_proc` to observe the worker's response.

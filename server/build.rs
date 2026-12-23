@@ -29,6 +29,8 @@ use cargo_metadata::{CargoOpt, Metadata};
 const MANIFEST_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 
 fn main() {
+    #[cfg(feature = "llmd-semantic-classifier")]
+    emit_classifier_revision();
     let Some(metadata) = load_metadata() else {
         // `cargo metadata` could not resolve this package in isolation. That
         // happens whenever the manifest is read away from its workspace: notably a
@@ -53,6 +55,31 @@ fn main() {
     let code = build_support::generate_registration_code(&crates);
     write_generated_file(&code);
     emit_rerun_directives(&metadata);
+}
+
+/// Embed the resolved library commit in managed classifier builds. The lockfile
+/// remains available in hermetic builds that cannot run external filter discovery.
+#[cfg(feature = "llmd-semantic-classifier")]
+fn emit_classifier_revision() {
+    let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock");
+    let lock = std::fs::read_to_string(lock_path)
+        .expect("read workspace Cargo.lock")
+        .parse::<toml::Table>()
+        .expect("parse workspace Cargo.lock");
+    let mut packages = lock
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .expect("Cargo.lock packages")
+        .iter()
+        .filter(|pkg| pkg.get("name").and_then(toml::Value::as_str) == Some("llm-d-sc"));
+    let revision = packages
+        .next()
+        .and_then(|pkg| pkg.get("source")?.as_str()?.strip_prefix("git+")?.rsplit_once('#'))
+        .map(|(_, revision)| revision)
+        .filter(|rev| rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .expect("managed classifier builds require a resolved llm-d-sc Git commit in Cargo.lock");
+    assert!(packages.next().is_none(), "ambiguous llm-d-sc package in Cargo.lock");
+    println!("cargo::rustc-env=PRAXIS_BUILD_CLASSIFIER_REVISION={revision}");
 }
 
 /// Report that external filter discovery was skipped, naming the cause.

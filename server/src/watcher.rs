@@ -21,10 +21,7 @@ use praxis_core::{
     server::{LifecycleHandle, LifecyclePhase},
 };
 use praxis_filter::FilterRegistry;
-use praxis_protocol::{
-    ListenerPipelines,
-    http::pingora::health::{ListenerMetaStore, listener_meta_from_config},
-};
+use praxis_protocol::{ListenerPipelines, http::pingora::health::ListenerMetaStore};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -215,7 +212,7 @@ fn handle_reload(params: &WatcherParams, current_config: &mut Config) {
     let Some(new_config) = read_candidate(&params.config_path) else {
         return;
     };
-    if let Err(error) = params.modelcar.validate_reload(&new_config, &params.initial_config) {
+    if let Err(error) = params.modelcar.validate_reload(&new_config, &params.pipelines) {
         error!(%error, "config reload failed: incompatible ModelCar deployment");
         return;
     }
@@ -232,15 +229,9 @@ fn handle_reload(params: &WatcherParams, current_config: &mut Config) {
         &params.store_reload,
         &params.health_slot,
         &params.lifecycle,
+        &params.listener_meta,
     ) {
-        Ok(()) => {
-            // Removed listeners still have bound slots with their previous
-            // registries. Consider only configured slots for the health gate.
-            let mut meta = listener_meta_from_config(&new_config);
-            meta.retain(|name, _| params.pipelines.get(name).is_some());
-            params.listener_meta.store(Arc::new(meta));
-            *current_config = new_config;
-        },
+        Ok(()) => *current_config = new_config,
         Err(e) => {
             error!(error = %e, "config reload failed");
         },
@@ -304,6 +295,8 @@ fn watch_dir_for_path(path: &std::path::Path) -> PathBuf {
     reason = "tests"
 )]
 mod tests {
+    use praxis_protocol::http::health::listener_meta_from_config;
+
     use super::*;
     use crate::modelcar_deployment::ModelCarDeployment;
 
@@ -479,9 +472,13 @@ filter_chains:
     fn watcher_reloads_on_file_change() {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("praxis.yaml");
-        std::fs::write(&config_path, VALID_YAML).unwrap();
+        let mut config = Config::from_yaml(VALID_YAML).unwrap();
+        let mut retained = config.listeners[0].clone();
+        retained.name = "retained".into();
+        retained.address = "127.0.0.1:8081".into();
+        config.listeners.push(retained);
+        std::fs::write(&config_path, serde_yaml::to_string(&config).unwrap()).unwrap();
 
-        let config = Config::from_yaml(VALID_YAML).unwrap();
         let registry = Arc::new(FilterRegistry::with_builtins());
         let health_registry = Arc::new(std::collections::HashMap::new());
         let kv_stores = praxis_core::kv::KvStoreRegistry::new();
@@ -500,13 +497,12 @@ filter_chains:
         let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
         let shutdown = CancellationToken::new();
 
+        let meta = praxis_protocol::http::pingora::health::new_listener_meta_store(listener_meta_from_config(&config));
         let _handle = spawn_config_watcher(WatcherParams {
             config_path: config_path.clone(),
             modelcar: ModelCarDeployment::default(),
             health_shutdown,
-            listener_meta: praxis_protocol::http::pingora::health::new_listener_meta_store(listener_meta_from_config(
-                &config,
-            )),
+            listener_meta: Arc::clone(&meta),
             initial_config: config,
             kv_stores: praxis_core::kv::KvStoreRegistry::new(),
             inflight_registry: empty_inflight_registry(),
@@ -521,7 +517,13 @@ filter_chains:
 
         std::thread::sleep(Duration::from_millis(WATCHER_STARTUP_MS));
 
-        std::fs::write(&config_path, VALID_YAML_CHANGED).unwrap();
+        let mut candidate = Config::from_yaml(VALID_YAML_CHANGED).unwrap();
+        let listener = &mut candidate.listeners[0];
+        listener.address = "127.0.0.1:9080".into();
+        listener.tls = Some(serde_yaml::from_str("certificates: [{cert_path: cert.pem, key_path: key.pem}]").unwrap());
+        listener.filter_chains = vec!["updated".into()];
+        candidate.filter_chains[0].name = "updated".into();
+        std::fs::write(&config_path, serde_yaml::to_string(&candidate).unwrap()).unwrap();
 
         poll_until(Duration::from_secs(5), || {
             Arc::as_ptr(&pipelines.get("web").unwrap().load()) != old_ptr
@@ -530,6 +532,15 @@ filter_chains:
         let new_ptr = Arc::as_ptr(&pipelines.get("web").unwrap().load());
         assert_ne!(old_ptr, new_ptr, "pipeline should be swapped after config file change");
 
+        poll_until(Duration::from_secs(2), || meta.load()["web"].chain_names == ["updated"]);
+        let installed = meta.load();
+        assert_eq!(installed["web"].chain_names, ["updated"]);
+        assert_eq!(installed["web"].address, "127.0.0.1:8080");
+        assert!(!installed["web"].tls);
+        assert_eq!(installed["web"].protocol, praxis_core::config::ProtocolKind::Http);
+        assert!(installed["web"].configured_in_current_generation);
+        assert!(!installed["retained"].configured_in_current_generation);
+        assert_eq!(installed["retained"].chain_names, ["main"]);
         shutdown.cancel();
     }
 

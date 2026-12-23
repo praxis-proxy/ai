@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use praxis_core::config::Config;
+use praxis_protocol::ListenerPipelines;
 
 /// Deployment inputs rendered by the gateway installer.
 const OCI_PIN: &str = "PRAXIS_MODELCAR_DIGEST";
@@ -49,6 +50,12 @@ impl ModelCarDeployment {
         }
         #[cfg(feature = "complexity-policy")]
         {
+            // Cargo can enable the filter's classifier feature independently of
+            // this binary's feature. Managed delivery requires this binary's
+            // build-time implementation pin and its corresponding checks.
+            if !cfg!(feature = "llmd-semantic-classifier") {
+                return Err("ModelCar deployment requires the gateway llmd-semantic-classifier feature".into());
+            }
             let (Some(oci), Some(manifest)) = (oci.as_deref(), manifest.as_deref()) else {
                 return Err("ModelCar deployment requires both OCI and manifest pins".into());
             };
@@ -69,13 +76,13 @@ impl ModelCarDeployment {
         not(feature = "complexity-policy"),
         expect(clippy::unnecessary_wraps, reason = "matches the fallible feature-enabled signature")
     )]
-    pub(crate) fn validate_reload(&self, config: &Config, startup: &Config) -> Result<(), DeploymentError> {
+    pub(crate) fn validate_reload(&self, config: &Config, live: &ListenerPipelines) -> Result<(), DeploymentError> {
         #[cfg(feature = "complexity-policy")]
         if let Some(binding) = &self.binding {
-            binding.validate_reload(config, startup)?;
+            binding.validate_reload(config, live)?;
         }
         #[cfg(not(feature = "complexity-policy"))]
-        let _ = (self, config, startup);
+        let _ = (self, config, live);
         Ok(())
     }
 
@@ -102,7 +109,7 @@ mod managed {
     use praxis_core::config::{Config, ExpandedFilterChains, FilterEntry, Listener, ProtocolKind};
     use tokio_util::sync::CancellationToken;
 
-    use super::DeploymentError;
+    use super::{DeploymentError, ListenerPipelines};
     use crate::modelcar::{MANIFEST_NAME, ManifestPin, ModelCarManifest};
 
     /// Verified inputs shared by every classifier-enabled listener in this process.
@@ -124,7 +131,7 @@ mod managed {
             // The container runtime validates the OCI pull. Check the format
             // here so the managed contract cannot be enabled with a tag.
             crate::modelcar::validate_sha256_pin(oci_pin)?;
-            let configured = configured_classifier(config, |_| true)?;
+            let configured = configured_classifier(config, |listener| listener.protocol == ProtocolKind::Http)?;
             let directory = configured.directory;
             let manifest = ModelCarManifest::verify(
                 &directory,
@@ -146,16 +153,17 @@ mod managed {
             {
                 return Err("ModelCar revisions differ from the embedded classifier's qualified release".into());
             }
+            #[cfg(feature = "llmd-semantic-classifier")]
+            if manifest.implementation_revision() != env!("PRAXIS_BUILD_CLASSIFIER_REVISION") {
+                return Err("ModelCar implementation revision differs from the gateway build".into());
+            }
             Ok(Self { directory, manifest })
         }
 
         /// Refuse pending policy changes that the resident `ModelCar` cannot serve.
-        pub(super) fn validate_reload(&self, config: &Config, startup: &Config) -> Result<(), DeploymentError> {
-            let configured = configured_classifier(config, |candidate| {
-                startup
-                    .listeners
-                    .iter()
-                    .any(|bound| bound.name == candidate.name && bound.protocol == ProtocolKind::Http)
+        pub(super) fn validate_reload(&self, config: &Config, live: &ListenerPipelines) -> Result<(), DeploymentError> {
+            let configured = configured_classifier(config, |listener| {
+                live.protocol(&listener.name) == Some(ProtocolKind::Http)
             })?;
             // The data volume is immutable. The producer rechecks its native
             // digest on candidate construction. Keep the release identity fixed.
@@ -203,11 +211,7 @@ mod managed {
     ) -> Result<ConfiguredClassifier, DeploymentError> {
         let chains = ExpandedFilterChains::new(&config.filter_chains);
         let mut configured = None;
-        for listener in config
-            .listeners
-            .iter()
-            .filter(|listener| listener.protocol == ProtocolKind::Http && eligible(listener))
-        {
+        for listener in config.listeners.iter().filter(|listener| eligible(listener)) {
             let entries = chains.for_listener(listener)?;
             let Some(pair) = classifier_pair(&entries)? else {
                 continue;
@@ -337,19 +341,55 @@ filter_chains:
             .expect("parse fixture configuration")
         }
 
+        fn bound_http(names: &[&str]) -> ListenerPipelines {
+            use std::sync::Arc;
+
+            use praxis_filter::{FilterPipeline, FilterRegistry};
+
+            let pipeline =
+                Arc::new(FilterPipeline::build(&mut [], &FilterRegistry::with_builtins()).expect("bound pipeline"));
+            let slots = names
+                .iter()
+                .map(|&name| (name.to_owned(), Arc::clone(&pipeline)))
+                .collect();
+            let protocols = names
+                .iter()
+                .map(|&name| (name.to_owned(), ProtocolKind::Http))
+                .collect();
+            ListenerPipelines::with_protocols(slots, protocols)
+        }
+
+        #[test]
+        fn reload_validates_all_bound_http_listeners_even_after_a_protocol_edit() {
+            let live = bound_http(&["first", "second"]);
+            let first = candidate("first", "taxonomy-v1");
+            let mut next = candidate("second", "incompatible");
+            let edited = next.listeners.first_mut().expect("fixture listener");
+            edited.protocol = ProtocolKind::Tcp;
+            edited.filter_chains = vec!["other".into()];
+            next.filter_chains.first_mut().expect("fixture chain").name = "other".into();
+            next.listeners.extend(first.listeners);
+            next.filter_chains.extend(first.filter_chains);
+            let error = binding()
+                .validate_reload(&next, &live)
+                .expect_err("conflicting bound releases");
+            assert!(error.to_string().contains("must use the same mounted release"));
+        }
+
         #[test]
         fn reload_requires_the_installed_policy_tuple_on_a_bound_listener() {
             let binding = binding();
+            let live = bound_http(&["inference"]);
             let initial = candidate("inference", "taxonomy-v1");
-            assert!(binding.validate_reload(&initial, &initial).is_ok());
+            assert!(binding.validate_reload(&initial, &live).is_ok());
             let wrong_taxonomy = candidate("inference", "taxonomy-v2");
             let error = binding
-                .validate_reload(&wrong_taxonomy, &initial)
+                .validate_reload(&wrong_taxonomy, &live)
                 .expect_err("a different taxonomy requires a new release");
             assert!(error.to_string().contains("policy revisions differ"));
             let unbound = candidate("new-listener", "taxonomy-v1");
             let error = binding
-                .validate_reload(&unbound, &initial)
+                .validate_reload(&unbound, &live)
                 .expect_err("an unbound listener cannot carry the managed pipeline");
             assert!(error.to_string().contains("on a serving HTTP listener"));
         }
