@@ -8,7 +8,7 @@
 mod catalog;
 mod cleanup;
 mod request;
-pub(crate) mod retry;
+pub(crate) use crate::postgres_retry as retry;
 pub(crate) mod schema;
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]

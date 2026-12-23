@@ -40,6 +40,7 @@ clap = { version = "4.6.7", features = ["derive"] }
 crc32fast = "1.5.2"
 dashmap = "6.2.1"
 futures = "0.3.34"
+futures-core = "0.3.34"
 h2 = "0.4.19"
 http = "1.5.0"
 http-body-util = "0.1.5"
@@ -78,7 +79,7 @@ schemars = "1.2.2"
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json_canonicalizer = "0.4.1"
-serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 serde_json_path = "0.7.2"
 sha2 = "0.11.0"
 sse-stream = "0.2.6"

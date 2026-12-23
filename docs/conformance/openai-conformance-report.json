@@ -1160,6 +1160,50 @@
         },
         "upstream_spec_exceptions": [
           {
+            "kind": "response",
+            "operation": {
+              "method": "GET",
+              "path": "/vector_stores",
+              "operation": "GET /vector_stores"
+            },
+            "detail": "responses.200.content.application/json.schema.properties.data.items.properties.added",
+            "rationale": "The pinned VectorStoreObject schema omits description. Praxis declares it as an optional string on the shared response object to match the upstream examples.",
+            "evidence": "docs/conformance/specs/openai-openapi.yaml includes description in CreateVectorStoreRequest and in the listVectorStores, createVectorStore and modifyVectorStore response examples."
+          },
+          {
+            "kind": "response",
+            "operation": {
+              "method": "POST",
+              "path": "/vector_stores",
+              "operation": "POST /vector_stores"
+            },
+            "detail": "responses.200.content.application/json.schema.properties.added",
+            "rationale": "The pinned VectorStoreObject schema omits description. Praxis declares it as an optional string on the shared response object to match the upstream examples.",
+            "evidence": "docs/conformance/specs/openai-openapi.yaml includes description in CreateVectorStoreRequest and in the listVectorStores, createVectorStore and modifyVectorStore response examples."
+          },
+          {
+            "kind": "response",
+            "operation": {
+              "method": "GET",
+              "path": "/vector_stores/{vector_store_id}",
+              "operation": "GET /vector_stores/{vector_store_id}"
+            },
+            "detail": "responses.200.content.application/json.schema.properties.added",
+            "rationale": "The pinned VectorStoreObject schema omits description. Praxis declares it as an optional string on the shared response object to match the upstream examples.",
+            "evidence": "docs/conformance/specs/openai-openapi.yaml includes description in CreateVectorStoreRequest and in the listVectorStores, createVectorStore and modifyVectorStore response examples."
+          },
+          {
+            "kind": "response",
+            "operation": {
+              "method": "POST",
+              "path": "/vector_stores/{vector_store_id}",
+              "operation": "POST /vector_stores/{vector_store_id}"
+            },
+            "detail": "responses.200.content.application/json.schema.properties.added",
+            "rationale": "The pinned VectorStoreObject schema omits description. Praxis declares it as an optional string on the shared response object to match the upstream examples.",
+            "evidence": "docs/conformance/specs/openai-openapi.yaml includes description in CreateVectorStoreRequest and in the listVectorStores, createVectorStore and modifyVectorStore response examples."
+          },
+          {
             "kind": "request",
             "operation": {
               "method": "POST",

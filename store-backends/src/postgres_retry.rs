@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Error classification and bounded retry for the file catalog.
+//! Error classification and bounded retry for the `PostgreSQL` catalogs.
 //!
 //! `sqlx` errors are classified into [`PgFailure`] classes before they are
 //! mapped onto [`CatalogError`](praxis_ai_store::CatalogError), so the retry
