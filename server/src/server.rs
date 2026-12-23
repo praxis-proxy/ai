@@ -59,7 +59,7 @@ pub fn resolve_config_path(explicit: Option<&str>) -> Option<PathBuf> {
 #[expect(clippy::allow_attributes, reason = "lint is platform/config-dependent")]
 #[allow(clippy::needless_pass_by_value, reason = "server owns config")]
 pub fn run_server(config: Config, config_path: Option<PathBuf>) -> ! {
-    let subrequest_client = create_subrequest_client(&config).unwrap_or_else(|error| fatal(&error));
+    let subrequest_client = create_subrequest_client(&config);
     let registry = crate::build_full_registry(&subrequest_client);
     boot_server(config, registry, subrequest_client, config_path)
 }
@@ -76,7 +76,7 @@ pub fn run_server(config: Config, config_path: Option<PathBuf>) -> ! {
 #[expect(clippy::allow_attributes, reason = "lint is platform/config-dependent")]
 #[allow(clippy::needless_pass_by_value, reason = "server owns config")]
 pub fn run_server_with_registry(config: Config, registry: FilterRegistry, config_path: Option<PathBuf>) -> ! {
-    let subrequest_client = create_subrequest_client(&config).unwrap_or_else(|error| fatal(&error));
+    let subrequest_client = create_subrequest_client(&config);
     boot_server(config, registry, subrequest_client, config_path)
 }
 

@@ -64,10 +64,9 @@ picker access. For local testing with a literal loopback address, the
 `insecure_options.allow_private_endpoints: true`.
 
 Omit `client_cert` for server-only TLS. TLS verification defaults to enabled.
-When the cluster omits `tls.ca`, Praxis uses `runtime.upstream_ca_file` if
-configured, or the system roots otherwise. Praxis loads the runtime bundle at
-startup and warns on reload when its path changes. Restart Praxis to rotate
-that bundle. Rebuild the pipeline to reload cluster certificate files.
+Set `tls.ca.ca_path` on the picker cluster to trust a private CA. Praxis
+uses the system roots when the cluster omits `tls.ca`. Rebuild the pipeline to
+reload cluster certificate files.
 Set `ext_proc.status_on_error` and `endpoint_selector.status_on_required_failure`
 to 503 on the governed route. A failed handshake ends the request before
 forwarding to a worker.
@@ -224,8 +223,8 @@ by revision. Startup output records the actual pod image IDs.
 The ordinary-worker chat requests use the same Praxis route, configured with
 `status_on_error: 503` and `status_on_required_failure: 503` from the routing
 example. The runner gives EPP a certificate for its Service DNS name and
-requires a client certificate on the picker listener. Praxis uses the test CA
-as its runtime upstream CA. A request without a client certificate returns
+requires a client certificate on the picker listener. Praxis loads the test CA
+from the picker's cluster TLS settings. A request without a client certificate returns
 503. The runner checks for a fresh missing-certificate rejection in the EPP
 logs and verifies there was no pick or worker traffic. The replacement Praxis
 pod mounts a separate ConfigMap that enables its client certificate. The suite

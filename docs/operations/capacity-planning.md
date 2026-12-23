@@ -48,9 +48,13 @@ expected concurrency with the deployed TLS and timeout settings.
 When configured, the picker cluster's `max_connections` and the shared
 `runtime.subrequest_max_connections` each count an EPP stream for the life of
 the exchange. With response-body reporting, that can last through generation.
-Size the shared cap for simultaneous EPP streams and other callouts such as
-metering and guardrails to keep them from waiting behind long inference
-responses.
+
+When sizing the shared cap, count each picker cluster's `max_connections`
+once per listener that uses it. Two listeners using the same cluster with
+`max_connections: 1` can occupy two shared slots. Leave room for metering and
+guardrails, and for streams on old pipelines that still hold shared slots
+while a reload takes effect. Validate callouts under concurrent inference
+traffic at the configured limits.
 
 When `runtime.subrequest_circuit_breaker` is configured, EPP RPCs and HTTP
 callouts share a breaker for the same resolved address and TLS server name.

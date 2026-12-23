@@ -460,7 +460,7 @@ fn validate_pipeline(
     config: &praxis_core::config::Config,
     registry: &praxis_filter::FilterRegistry,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let client = praxis_ai::create_subrequest_client(config).unwrap();
+    let client = praxis_ai::create_subrequest_client(config);
     praxis_ai::resolve_pipelines(
         config,
         registry,

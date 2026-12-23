@@ -248,7 +248,7 @@ fn start_raw_worker(response: &'static [u8]) -> io::Result<(String, std::thread:
 // -----------------------------------------------------------------------------
 
 #[test]
-fn llmd_ext_proc_uses_runtime_ca_unless_the_cluster_overrides_it() {
+fn llmd_ext_proc_requires_cluster_ca_for_a_private_picker() {
     use praxis_test_utils::net::{TestCertificates, ext_proc_mock::start_tls_endpoint_picker};
     use serde_json::json;
 
@@ -259,7 +259,11 @@ fn llmd_ext_proc_uses_runtime_ca_unless_the_cluster_overrides_it() {
     let picker = start_tls_endpoint_picker(&destination, &runtime_ca, false);
 
     for (tls, expected) in [
-        (json!({"sni": "picker.example"}), 200),
+        (json!({"sni": "picker.example"}), 503),
+        (
+            json!({"sni": "picker.example", "ca": {"ca_path": runtime_ca.ca_cert_path}}),
+            200,
+        ),
         (
             json!({"sni": "picker.example", "ca": {"ca_path": other_ca.ca_cert_path}}),
             503,

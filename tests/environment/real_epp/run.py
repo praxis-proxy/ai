@@ -1318,13 +1318,12 @@ def deploy(cluster, image, directory):
             f'endpoints: ["{PICKER_HOST}:9002"]\n'
             f'    trusted_private_endpoints: ["{PICKER_HOST}"]',
         ),
-        (
-            "insecure_options:\n  allow_private_endpoints: true",
-            f"runtime:\n  upstream_ca_file: {PRAXIS_TLS_DIR}/ca.crt",
-        ),
+        ("insecure_options:\n  allow_private_endpoints: true\n\n", ""),
         (
             "    http: {version: h2}",
-            f"    http: {{version: h2}}\n    tls:\n      sni: {PICKER_HOST}",
+            "    http: {version: h2}\n"
+            f"    tls:\n      sni: {PICKER_HOST}\n"
+            f"      ca: {{ca_path: {PRAXIS_TLS_DIR}/ca.crt}}",
         ),
     ]:
         require(

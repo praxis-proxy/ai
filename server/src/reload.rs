@@ -69,7 +69,10 @@ pub(crate) fn reload_pipelines(
     let health_registry = build_health_registry(&new_config.clusters);
 
     let new_ceiling = crate::subrequest::buffered_response_limit(new_config);
-    let updated_client = subrequest_client.with_response_ceiling(new_ceiling);
+    let updated_client = praxis_core::subrequest::SubRequestClient::with_max_response_bytes(
+        subrequest_client.connector().clone(),
+        new_ceiling,
+    );
 
     // Validate the complete candidate pipeline before provisioning touches a
     // database. Factory validation alone cannot cover cross-filter contracts or
@@ -405,9 +408,6 @@ fn detect_subrequest_connector_changes(old: &Config, new: &Config) {
             "subrequest max connections changed; requires restart"
         );
     }
-    if old.runtime.upstream_ca_file != new.runtime.upstream_ca_file {
-        warn!("runtime.upstream_ca_file changed; requires restart (the upstream CA is loaded at startup)");
-    }
     detect_subrequest_circuit_breaker_change(old, new);
 }
 
@@ -589,8 +589,6 @@ mod tests {
     #[test]
     fn reload_updates_max_buffer_bytes_and_subrequest_ceiling() {
         let (live, mut old_config, registry, shutdown) = setup_live_pipelines();
-        let startup_ca = Arc::new(praxis_tls::CachedCaCerts::new(vec![vec![1, 2, 3]]));
-        let client = test_client().with_upstream_ca(Arc::clone(&startup_ca));
         for (buffer_cap, response_cap, expected) in [
             (4096, Some(8192), 4096),
             (134_217_728, None, 134_217_728),
@@ -608,7 +606,7 @@ mod tests {
                 &shutdown,
                 &empty_kv_stores(),
                 &empty_inflight_registry(),
-                &client,
+                &test_client(),
                 &crate::StoreReloadHandle::default(),
                 &crate::SharedHealthRegistry::default(),
             )
@@ -619,13 +617,11 @@ mod tests {
                 buffer_cap,
                 "reload must update the buffering cap"
             );
-            let reloaded_client = pipeline.subrequest_client().unwrap();
             assert_eq!(
-                reloaded_client.max_response_bytes(),
+                pipeline.subrequest_client().unwrap().max_response_bytes(),
                 expected,
                 "reloaded callouts must respect both response and buffering caps"
             );
-            assert!(Arc::ptr_eq(&reloaded_client.upstream_ca().unwrap(), &startup_ca));
             old_config = new_config;
         }
     }
@@ -992,34 +988,6 @@ filter_chains:
         new.runtime.subrequest_max_connections = Some(256);
 
         log_restart_required_changes(&old, &new);
-    }
-
-    #[test]
-    fn upstream_ca_path_changes_require_restart() {
-        for (old_path, new_path, expected_warnings) in [
-            (None, Some("old.pem"), 1),
-            (Some("old.pem"), Some("new.pem"), 1),
-            (Some("old.pem"), None, 1),
-            (Some("old.pem"), Some("old.pem"), 0),
-        ] {
-            let mut old = valid_config();
-            old.runtime.upstream_ca_file = old_path.map(str::to_owned);
-            let mut new = valid_config();
-            new.runtime.upstream_ca_file = new_path.map(str::to_owned);
-
-            let warnings = capture_warnings(|| log_restart_required_changes(&old, &new));
-            assert_eq!(
-                warnings.len(),
-                expected_warnings,
-                "CA path change: {old_path:?} to {new_path:?}"
-            );
-            for warning in warnings {
-                assert!(
-                    warning.contains("runtime.upstream_ca_file changed; requires restart"),
-                    "{warning}"
-                );
-            }
-        }
     }
 
     #[test]
