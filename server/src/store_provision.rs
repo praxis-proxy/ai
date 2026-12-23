@@ -30,7 +30,7 @@ use pingora_core::{
     services::{ServiceReadyNotifier, background::BackgroundService},
 };
 #[cfg(feature = "openai-files")]
-use praxis_ai_apis::openai::files::{FileCleanupPolicy, FileStore, build_cleanup_store};
+use praxis_ai_apis::openai::files::{FileStore, build_cleanup_store};
 #[cfg(feature = "openai-files")]
 use praxis_ai_apis::store::FILE_CATALOG_NAME;
 #[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
@@ -46,6 +46,8 @@ use praxis_ai_apis::store::{
     plan::{self, ReaperDeclaration},
     store_backend_factories,
 };
+#[cfg(feature = "openai-files")]
+use praxis_ai_store::FileCleanupPolicy;
 use praxis_ai_store::{
     BackendError, BackendNamespaceKey, EffectiveConfigKey, ReaperPolicy, StoreBackendFactory, StoreRegistry,
 };
@@ -387,6 +389,12 @@ fn listener_store_plan(
             Some(ReaperDeclaration::FileCleanup { policy, filter_config }) => {
                 let store = cleanup_store(&name, &filter_config, &config.clusters, subrequest_client)?;
                 reaper_bindings.push((name, ReaperSpec::FileCleanup { policy, store }));
+            },
+            // apis declares a files cleanup only when it is built with `openai-files`;
+            // this server build cannot run one, so say so instead of skipping silently.
+            #[cfg(not(feature = "openai-files"))]
+            Some(ReaperDeclaration::FileCleanup { .. }) => {
+                warn!(store = %name, "files cleanup declared but this build lacks openai-files; no reaper started");
             },
         }
     }

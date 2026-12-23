@@ -45,7 +45,9 @@ pub use files::{
     NewFile, POSTGRES_FILE_CATALOG_BACKEND_ID, SortDirection, StoredFile,
 };
 pub use owner::{StateOwner, StateOwnerError, validate_component};
-pub use reaper_config::{DEFAULT_SWEEP_BATCH_SIZE, DEFAULT_SWEEP_INTERVAL_SECS, ReaperConfig, ReaperPolicy};
+pub use reaper_config::{
+    DEFAULT_SWEEP_BATCH_SIZE, DEFAULT_SWEEP_INTERVAL_SECS, FileCleanupPolicy, ReaperConfig, ReaperPolicy,
+};
 pub use registry::{OwnerScopedStore, StoreRegistry};
 pub use retained_payload::{
     RETAINED_JSON_BYTE_MULTIPLIER, RETAINED_JSON_NODE_BYTES, json_payload_charge, json_values_charge, retained_charge,

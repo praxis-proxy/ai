@@ -14,7 +14,7 @@ use std::{collections::HashMap, sync::Arc};
 #[cfg(feature = "openai-conversations")]
 use praxis_ai_store::EffectiveConfigKey;
 use praxis_ai_store::{
-    BackendError, BackendNamespaceKey, ReaperConfig, ReaperPolicy, SchemaObject, StoreBackendFactory,
+    BackendError, BackendNamespaceKey, FileCleanupPolicy, ReaperConfig, ReaperPolicy, SchemaObject, StoreBackendFactory,
 };
 use praxis_ai_store_lifecycle::{ProvisionError, StoreRef};
 use praxis_core::config::FilterEntry;
@@ -27,7 +27,7 @@ use super::{DEFAULT_STORE_NAME, RESPONSE_STORE_FILTER_NAME, discovery::find_stor
 #[cfg(feature = "openai-files")]
 use super::{FILE_CATALOG_NAME, FILES_FILTER_NAME, files_catalog_backend_id, files_store_ref_config};
 #[cfg(feature = "openai-files")]
-use crate::openai::files::{FileCleanupPolicy, cleanup_policy_from_files};
+use crate::openai::files::cleanup_policy_from_files;
 
 /// Location of a store reference within a transport's registry plans.
 pub type StoreRefLocation = (usize, usize);
@@ -151,7 +151,6 @@ pub enum ReaperDeclaration {
     Ttl(ReaperPolicy),
     /// Purge of deleted, expired and failed files. Carries the filter's YAML so
     /// the runner can build the byte store it deletes from.
-    #[cfg(feature = "openai-files")]
     FileCleanup {
         /// Resolved cleanup policy of the filter.
         policy: FileCleanupPolicy,
@@ -166,7 +165,6 @@ impl ReaperDeclaration {
     pub const fn ttl(&self) -> Option<ReaperPolicy> {
         match self {
             Self::Ttl(policy) => Some(*policy),
-            #[cfg(feature = "openai-files")]
             Self::FileCleanup { .. } => None,
         }
     }

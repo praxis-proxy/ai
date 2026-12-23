@@ -102,6 +102,23 @@ pub struct ReaperPolicy {
     pub batch_size: NonZeroU32,
 }
 
+/// Resolved settings of the Files cleanup sweep.
+///
+/// Lives here, not with the Files code, so a store declaration can carry it in
+/// every build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileCleanupPolicy {
+    /// Time between passes.
+    pub sweep_interval: Duration,
+    /// Upper bound on rows handled by one catalog call.
+    pub batch_size: NonZeroU32,
+    /// Claim lease. It is also the retry delay after a failed byte deletion.
+    /// A pass stops handing out deletes half a lease after the claim.
+    pub lease: Duration,
+    /// Bound on one byte-store deletion.
+    pub store_delete_timeout: Duration,
+}
+
 #[cfg(test)]
 mod tests {
     #![expect(clippy::unwrap_used, clippy::expect_used, reason = "test fixtures")]

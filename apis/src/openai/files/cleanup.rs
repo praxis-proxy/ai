@@ -13,12 +13,11 @@
 
 use std::{
     future::Future,
-    num::NonZeroU32,
     time::{Duration, Instant},
 };
 
 use futures::future::join_all;
-use praxis_ai_store::{CatalogError, CleanupClaim, FileCatalog};
+use praxis_ai_store::{CatalogError, CleanupClaim, FileCatalog, FileCleanupPolicy};
 use praxis_filter::{FilterError, parse_filter_config};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -43,20 +42,6 @@ const ABANDON_MARGIN: Duration = Duration::from_mins(30);
 
 /// Shared cutoff for pending rows, including uploads started before a reload.
 const ABANDON_AFTER: Duration = FileServiceLimits::MAX_UPLOAD_DURATION.saturating_add(ABANDON_MARGIN);
-
-/// Resolved settings of the cleanup sweep.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileCleanupPolicy {
-    /// Time between passes.
-    pub sweep_interval: Duration,
-    /// Upper bound on rows handled by one catalog call.
-    pub batch_size: NonZeroU32,
-    /// Claim lease. It is also the retry delay after a failed byte deletion.
-    /// A pass stops handing out deletes half a lease after the claim.
-    pub lease: Duration,
-    /// Bound on one byte-store deletion.
-    pub store_delete_timeout: Duration,
-}
 
 /// Resolve the cleanup policy of one filter entry.
 ///
@@ -318,6 +303,382 @@ const fn store_error_variant(error: &FileStoreError) -> &'static str {
     match error {
         FileStoreError::UploadTooLarge => "upload_too_large",
         FileStoreError::Backend(_) => "backend",
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::tests_outside_test_module,
+    reason = "tests"
+)]
+mod sweep_tests {
+    //! The cleanup sweep against a scripted catalog and byte store, so every
+    //! branch runs without a database. The `PostgreSQL` suite is in `tests`.
+
+    use std::{
+        collections::VecDeque,
+        io,
+        num::NonZeroU32,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use async_trait::async_trait;
+    use praxis_ai_store::{
+        CatalogError, CleanupClaim, CleanupState, FileCatalog, FileCleanupPolicy, FileCompletion, FileListQuery,
+        FileRecord, FileRecordPage, NewFile, StateOwner, StoredFile,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    use super::{CleanupStats, catalog_error_variant, run_cleanup_pass, store_error_variant};
+    use crate::openai::files::{FileStore, FileStoreError, FileStoreWriter, FileStream};
+
+    /// One scripted catalog answer; `Hang` never resolves.
+    enum Step<T> {
+        Ok(T),
+        Err(CatalogError),
+        Hang,
+    }
+
+    /// Catalog answering each cleanup call from a queue, then with its idle
+    /// answer (nothing to do). Other operations are unused by the sweep.
+    #[derive(Default)]
+    struct ScriptedCatalog {
+        mark: Mutex<VecDeque<Step<u32>>>,
+        fail: Mutex<VecDeque<Step<u32>>>,
+        claims: Mutex<VecDeque<Step<Vec<CleanupClaim>>>>,
+        complete: Mutex<VecDeque<Step<bool>>>,
+        claim_calls: AtomicUsize,
+        complete_calls: AtomicUsize,
+    }
+
+    impl ScriptedCatalog {
+        fn script<T>(queue: &Mutex<VecDeque<Step<T>>>, steps: Vec<Step<T>>) {
+            queue.lock().unwrap().extend(steps);
+        }
+
+        async fn answer<T>(queue: &Mutex<VecDeque<Step<T>>>, idle: T) -> Result<T, CatalogError> {
+            let step = queue.lock().unwrap().pop_front();
+            match step {
+                None => Ok(idle),
+                Some(Step::Ok(value)) => Ok(value),
+                Some(Step::Err(error)) => Err(error),
+                Some(Step::Hang) => std::future::pending().await,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl FileCatalog for ScriptedCatalog {
+        async fn create_pending(&self, _file: &NewFile) -> Result<u64, CatalogError> {
+            Err(CatalogError::Conflict)
+        }
+
+        async fn complete_upload(
+            &self,
+            _owner: &StateOwner,
+            _id: &str,
+            _completion: FileCompletion,
+        ) -> Result<FileRecord, CatalogError> {
+            Err(CatalogError::Conflict)
+        }
+
+        async fn fail_upload(&self, _owner: &StateOwner, _id: &str) -> Result<(), CatalogError> {
+            Err(CatalogError::Conflict)
+        }
+
+        async fn get_ready(&self, _owner: &StateOwner, _id: &str) -> Result<Option<StoredFile>, CatalogError> {
+            Err(CatalogError::Conflict)
+        }
+
+        async fn list_ready(
+            &self,
+            _owner: &StateOwner,
+            _query: &FileListQuery,
+        ) -> Result<FileRecordPage, CatalogError> {
+            Err(CatalogError::Conflict)
+        }
+
+        async fn mark_for_deletion(&self, _owner: &StateOwner, _id: &str) -> Result<bool, CatalogError> {
+            Err(CatalogError::Conflict)
+        }
+
+        async fn mark_expired_for_deletion(&self, _limit: u32) -> Result<u32, CatalogError> {
+            Self::answer(&self.mark, 0).await
+        }
+
+        async fn fail_abandoned_uploads(&self, _after: Duration, _limit: u32) -> Result<u32, CatalogError> {
+            Self::answer(&self.fail, 0).await
+        }
+
+        async fn claim_cleanup(&self, _lease: Duration, _limit: u32) -> Result<Vec<CleanupClaim>, CatalogError> {
+            self.claim_calls.fetch_add(1, Ordering::SeqCst);
+            Self::answer(&self.claims, Vec::new()).await
+        }
+
+        async fn complete_cleanup(&self, _claim: &CleanupClaim) -> Result<bool, CatalogError> {
+            self.complete_calls.fetch_add(1, Ordering::SeqCst);
+            Self::answer(&self.complete, true).await
+        }
+    }
+
+    /// How the byte store answers a delete.
+    #[derive(Clone, Copy)]
+    enum Delete {
+        Succeed,
+        Fail,
+        Hang,
+    }
+
+    /// Byte store that records deleted keys and optionally cancels on delete.
+    struct ScriptedStore {
+        delete: Delete,
+        deleted: Mutex<Vec<String>>,
+        cancel_on_delete: Option<CancellationToken>,
+    }
+
+    impl ScriptedStore {
+        fn new(delete: Delete) -> Self {
+            Self {
+                delete,
+                deleted: Mutex::new(Vec::new()),
+                cancel_on_delete: None,
+            }
+        }
+
+        fn deleted(&self) -> Vec<String> {
+            self.deleted.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl FileStore for ScriptedStore {
+        async fn begin_write(
+            &self,
+            _key: &str,
+            _reserved_bytes: u64,
+        ) -> Result<Box<dyn FileStoreWriter + 'static>, FileStoreError> {
+            Err(FileStoreError::Backend(Box::new(io::Error::other("unused"))))
+        }
+
+        async fn read(&self, _key: &str) -> Result<FileStream<FileStoreError>, FileStoreError> {
+            Err(FileStoreError::Backend(Box::new(io::Error::other("unused"))))
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), FileStoreError> {
+            if let Some(cancel) = &self.cancel_on_delete {
+                cancel.cancel();
+            }
+            match self.delete {
+                Delete::Succeed => {
+                    self.deleted.lock().unwrap().push(key.to_owned());
+                    Ok(())
+                },
+                Delete::Fail => Err(FileStoreError::Backend(Box::new(io::Error::other("marker")))),
+                Delete::Hang => std::future::pending().await,
+            }
+        }
+    }
+
+    fn claim(key: &str) -> CleanupClaim {
+        CleanupClaim {
+            id: format!("file_{key}"),
+            owner: StateOwner::from_trusted_parts("tenant", "issuer", "subject").unwrap(),
+            storage_key: key.to_owned(),
+            state: CleanupState::DeletionPending,
+            claim_token: "token".to_owned(),
+        }
+    }
+
+    fn policy(batch: u32) -> FileCleanupPolicy {
+        FileCleanupPolicy {
+            sweep_interval: Duration::from_secs(1),
+            batch_size: NonZeroU32::new(batch).unwrap(),
+            lease: Duration::from_mins(5),
+            store_delete_timeout: Duration::from_secs(1),
+        }
+    }
+
+    async fn pass(catalog: &ScriptedCatalog, store: &ScriptedStore, batch: u32) -> CleanupStats {
+        run_cleanup_pass(catalog, store, &policy(batch), &CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn marking_repeats_until_a_short_batch() {
+        let catalog = ScriptedCatalog::default();
+        ScriptedCatalog::script(&catalog.mark, vec![Step::Ok(2), Step::Ok(2), Step::Ok(1)]);
+        ScriptedCatalog::script(&catalog.fail, vec![Step::Ok(2), Step::Ok(0)]);
+        let stats = pass(&catalog, &ScriptedStore::new(Delete::Succeed), 2).await;
+        assert_eq!(stats.marked_expired, 5, "full batches repeat");
+        assert_eq!(stats.failed_abandoned, 2, "a short batch stops the drain");
+        assert!(!stats.catalog_failed);
+    }
+
+    #[tokio::test]
+    async fn marking_failure_ends_the_pass_before_later_phases() {
+        let catalog = ScriptedCatalog::default();
+        ScriptedCatalog::script(&catalog.mark, vec![Step::Err(CatalogError::Conflict)]);
+        let stats = pass(&catalog, &ScriptedStore::new(Delete::Succeed), 10).await;
+        assert!(stats.catalog_failed);
+        assert_eq!(catalog.claim_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn abandoned_upload_failure_ends_the_pass_before_purging() {
+        let catalog = ScriptedCatalog::default();
+        ScriptedCatalog::script(
+            &catalog.fail,
+            vec![Step::Err(CatalogError::Backend(Box::new(io::Error::other("x"))))],
+        );
+        let stats = pass(&catalog, &ScriptedStore::new(Delete::Succeed), 10).await;
+        assert!(stats.catalog_failed);
+        assert_eq!(catalog.claim_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn claim_failure_fails_the_pass() {
+        let catalog = ScriptedCatalog::default();
+        ScriptedCatalog::script(&catalog.claims, vec![Step::Err(CatalogError::QuotaExceeded)]);
+        let stats = pass(&catalog, &ScriptedStore::new(Delete::Succeed), 10).await;
+        assert!(stats.catalog_failed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_call_timeout_fails_the_pass() {
+        let catalog = ScriptedCatalog::default();
+        ScriptedCatalog::script(&catalog.claims, vec![Step::Hang]);
+        let stats = pass(&catalog, &ScriptedStore::new(Delete::Succeed), 10).await;
+        assert!(stats.catalog_failed, "a hung catalog call is bounded");
+    }
+
+    #[tokio::test]
+    async fn purge_deletes_bytes_then_releases_the_row() {
+        let catalog = ScriptedCatalog::default();
+        ScriptedCatalog::script(&catalog.claims, vec![Step::Ok(vec![claim("a"), claim("b")])]);
+        let store = ScriptedStore::new(Delete::Succeed);
+        let stats = pass(&catalog, &store, 10).await;
+        assert_eq!(stats.purged, 2);
+        assert_eq!(store.deleted(), vec!["a".to_owned(), "b".to_owned()]);
+        assert_eq!(catalog.complete_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn full_claim_batches_repeat_until_a_short_one() {
+        let catalog = ScriptedCatalog::default();
+        ScriptedCatalog::script(
+            &catalog.claims,
+            vec![Step::Ok(vec![claim("a")]), Step::Ok(vec![claim("b")]), Step::Ok(vec![])],
+        );
+        let stats = pass(&catalog, &ScriptedStore::new(Delete::Succeed), 1).await;
+        assert_eq!(stats.purged, 2);
+        assert_eq!(catalog.claim_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn superseded_claim_counts_as_skipped() {
+        let catalog = ScriptedCatalog::default();
+        ScriptedCatalog::script(&catalog.claims, vec![Step::Ok(vec![claim("a")])]);
+        ScriptedCatalog::script(&catalog.complete, vec![Step::Ok(false)]);
+        let stats = pass(&catalog, &ScriptedStore::new(Delete::Succeed), 10).await;
+        assert_eq!((stats.purged, stats.skipped), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn completion_failure_fails_the_pass() {
+        let catalog = ScriptedCatalog::default();
+        ScriptedCatalog::script(&catalog.claims, vec![Step::Ok(vec![claim("a")])]);
+        ScriptedCatalog::script(&catalog.complete, vec![Step::Err(CatalogError::Conflict)]);
+        let stats = pass(&catalog, &ScriptedStore::new(Delete::Succeed), 10).await;
+        assert!(stats.catalog_failed);
+        assert_eq!(stats.purged, 0);
+    }
+
+    #[tokio::test]
+    async fn store_failure_keeps_the_row_and_stops_claiming() {
+        let catalog = ScriptedCatalog::default();
+        ScriptedCatalog::script(
+            &catalog.claims,
+            vec![Step::Ok(vec![claim("a")]), Step::Ok(vec![claim("a")])],
+        );
+        let stats = pass(&catalog, &ScriptedStore::new(Delete::Fail), 1).await;
+        assert_eq!(stats.store_failures, 1);
+        assert_eq!(
+            catalog.complete_calls.load(Ordering::SeqCst),
+            0,
+            "the row keeps its claim"
+        );
+        assert_eq!(catalog.claim_calls.load(Ordering::SeqCst), 1, "an outage ends the pass");
+        assert!(!stats.catalog_failed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn store_delete_timeout_counts_as_a_failure() {
+        let catalog = ScriptedCatalog::default();
+        ScriptedCatalog::script(&catalog.claims, vec![Step::Ok(vec![claim("a")])]);
+        let stats = pass(&catalog, &ScriptedStore::new(Delete::Hang), 10).await;
+        assert_eq!(stats.store_failures, 1);
+        assert_eq!(catalog.complete_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_sweep_starts_nothing() {
+        let catalog = ScriptedCatalog::default();
+        ScriptedCatalog::script(&catalog.mark, vec![Step::Ok(5)]);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let stats = run_cleanup_pass(&catalog, &ScriptedStore::new(Delete::Succeed), &policy(10), &cancel).await;
+        assert_eq!(stats, CleanupStats::default());
+        assert_eq!(catalog.claim_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_mid_batch_skips_deletes_not_yet_started() {
+        let catalog = ScriptedCatalog::default();
+        ScriptedCatalog::script(&catalog.claims, vec![Step::Ok(vec![claim("a"), claim("b")])]);
+        let cancel = CancellationToken::new();
+        let mut store = ScriptedStore::new(Delete::Succeed);
+        store.cancel_on_delete = Some(cancel.clone());
+        let stats = run_cleanup_pass(&catalog, &store, &policy(10), &cancel).await;
+        assert_eq!(stats.purged, 1, "the started delete finishes");
+        assert_eq!(store.deleted(), vec!["a".to_owned()], "the second never starts");
+    }
+
+    #[tokio::test]
+    async fn closed_delete_window_starts_nothing() {
+        let catalog = ScriptedCatalog::default();
+        ScriptedCatalog::script(&catalog.claims, vec![Step::Ok(vec![claim("a")])]);
+        let store = ScriptedStore::new(Delete::Succeed);
+        let zero_lease = FileCleanupPolicy {
+            lease: Duration::ZERO,
+            ..policy(1)
+        };
+        let stats = run_cleanup_pass(&catalog, &store, &zero_lease, &CancellationToken::new()).await;
+        assert_eq!(stats.purged, 0);
+        assert!(store.deleted().is_empty(), "the window closed before the delete");
+    }
+
+    #[test]
+    fn error_variants_never_carry_text() {
+        assert_eq!(catalog_error_variant(&CatalogError::Conflict), "conflict");
+        assert_eq!(catalog_error_variant(&CatalogError::QuotaExceeded), "quota_exceeded");
+        assert_eq!(catalog_error_variant(&CatalogError::InvalidCursor), "invalid_cursor");
+        assert_eq!(
+            catalog_error_variant(&CatalogError::Backend(Box::new(io::Error::other("secret")))),
+            "backend"
+        );
+        assert_eq!(store_error_variant(&FileStoreError::UploadTooLarge), "upload_too_large");
+        assert_eq!(
+            store_error_variant(&FileStoreError::Backend(Box::new(io::Error::other("secret")))),
+            "backend"
+        );
     }
 }
 

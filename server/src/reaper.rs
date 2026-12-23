@@ -31,7 +31,9 @@ use std::{
 
 use pingora_core::server::ShutdownWatch;
 #[cfg(feature = "openai-files")]
-use praxis_ai_apis::openai::files::{FileCatalog, FileCleanupPolicy, FileStore, run_cleanup_pass};
+use praxis_ai_apis::openai::files::{FileCatalog, FileStore, run_cleanup_pass};
+#[cfg(feature = "openai-files")]
+use praxis_ai_store::FileCleanupPolicy;
 use praxis_ai_store::{EffectiveConfigKey, PersistedStateBackend, ReaperPolicy};
 #[cfg(feature = "openai-files")]
 use tokio::sync::watch;
