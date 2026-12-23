@@ -11,7 +11,8 @@ readme = "../README.md"
 publish = false
 
 [package.metadata.cargo-machete]
-ignored = ["cargo_metadata"]
+# cargo-machete does not scan build.rs, where toml reads the classifier lockfile pin.
+ignored = ["cargo_metadata", "toml"]
 
 [lib]
 name = "praxis_ai"
