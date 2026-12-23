@@ -1339,6 +1339,7 @@ mod tests {
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
+                vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["messages_to_chat_completions"],
                 vec!["anthropic_messages_to_vertexai_anthropic"],
                 vec!["anthropic_messages_to_vertexai_anthropic"],
@@ -1456,6 +1457,7 @@ mod tests {
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1630,6 +1632,7 @@ mod tests {
                 "vertex/invalid-content",
                 "vertex/json-schema-wire-fields",
                 "vertex/no-argument-tool-call",
+                "vertex/prompt-block",
                 "vertex/thought-usage",
             ]
         );
@@ -2092,6 +2095,10 @@ mod tests {
                 (
                     &"vertex.gemini.response.cached_usage".to_owned(),
                     &vec!["vertex/cached-usage".to_owned()]
+                ),
+                (
+                    &"vertex.gemini.response.prompt_block".to_owned(),
+                    &vec!["vertex/prompt-block".to_owned()]
                 ),
                 (
                     &"vertex.gemini.response.reasoning_usage".to_owned(),
