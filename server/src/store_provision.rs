@@ -137,17 +137,6 @@ enum ReaperSpec {
     },
 }
 
-impl ReaperSpec {
-    /// The TTL policy, or `None` for any other kind.
-    const fn ttl(&self) -> Option<ReaperPolicy> {
-        match self {
-            Self::Ttl(policy) => Some(*policy),
-            #[cfg(feature = "openai-files")]
-            Self::FileCleanup { .. } => None,
-        }
-    }
-}
-
 /// A listener's shared store registry and the references provisioned into it.
 ///
 /// The registry handle is installed into the listener's pipeline (as a
@@ -708,7 +697,11 @@ fn validate_reaper_policy_conflicts(
                 .reaper_bindings
                 .iter()
                 .find(|(name, _)| name == store_name)
-                .and_then(|(_, spec)| spec.ttl());
+                .and_then(|(_, spec)| match spec {
+                    ReaperSpec::Ttl(policy) => Some(*policy),
+                    #[cfg(feature = "openai-files")]
+                    ReaperSpec::FileCleanup { .. } => None,
+                });
             let factory = binding_factory(store_ref, factories)?;
             let namespace = factory
                 .namespace_key(&store_ref.config)
