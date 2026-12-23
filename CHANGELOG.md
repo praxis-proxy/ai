@@ -38,6 +38,9 @@
   error formatting (#2429).
 - Stream file downloads from the Files API store instead of buffering the full
   content in memory (#2324).
+- Experimental in-process `semantic_classifier` producer with verified ModelCar
+  loading, bounded native inference, typed policy evidence, and reload reuse
+  behind the off-by-default `llmd-semantic-classifier` feature (#2405, #2437).
 
 ### Changed
 
@@ -76,6 +79,11 @@
 
 - Reject Chat token logprobs with unrepresentable bytes when translating
   to Responses, including top alternatives and streaming deltas (#2485).
+- Make experimental classifier worker startup fallible, cleaning up partial
+  pools on failure; run JSON extraction and native inference under one bounded
+  admission/deadline budget off Tokio network workers.
+- Bound experimental classifier JSON parsing before extraction and replace its
+  archived compile-time `paste` dependency with maintained `pastey`.
 - Preserve the opening Chat Completions text fragment when an upstream SSE
   stream starts with a UTF-8 byte order mark on Messages routes (#2480).
 - Allow multiple deferred request guardrails to screen a request in order (#2562).
