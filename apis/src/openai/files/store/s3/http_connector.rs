@@ -36,6 +36,11 @@ use crate::{
     subrequest::{SubRequest, SubRequestClient},
 };
 
+/// The executor needs a finite deadline even without an SDK timeout. Use the
+/// largest `retry_policy.request_timeout_ms` Core accepts; the staged cluster
+/// enforces any shorter deadline across retries and streaming delivery.
+const MAX_CLUSTER_REQUEST_TIMEOUT: Duration = Duration::from_hours(1);
+
 /// HTTP connector for S3 requests signed by `object_store` with explicit credentials.
 ///
 /// Use [`Self::signing_endpoint`] for the SDK endpoint and pass this connector
@@ -46,6 +51,10 @@ use crate::{
 /// it ([RFC 9110, Section 10.1.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.5)).
 /// Outbound filters must preserve the signed request's method, URI, headers,
 /// and body. Use the cluster's retry policy for retries.
+///
+/// [`ClientOptions::with_timeout`] limits the entire exchange, including the
+/// response body (30 seconds by default). With [`ClientOptions::with_timeout_disabled`],
+/// the cluster's `retry_policy.request_timeout_ms` applies, or one hour if unset.
 ///
 /// On a buffered outbound chain, direct `AmazonS3` object reads fail if the
 /// response exceeds the buffer limit. To stream file downloads, call
@@ -139,7 +148,7 @@ fn signing_endpoint(cluster: &ClusterRef) -> Result<Uri, FilterError> {
 impl HttpConnector for SubRequestHttpConnector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
         validate_options(&self.cluster, options)?;
-        let timeout = option_duration(options, ClientConfigKey::Timeout)?.unwrap_or(Duration::from_secs(30));
+        let timeout = option_duration(options, ClientConfigKey::Timeout)?.unwrap_or(MAX_CLUSTER_REQUEST_TIMEOUT);
         let user_agent = options
             .get_config_value(&ClientConfigKey::UserAgent)
             .map(HeaderValue::try_from)

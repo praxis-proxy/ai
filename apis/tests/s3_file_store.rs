@@ -279,6 +279,78 @@ mod tests {
         server.abort();
     }
 
+    fn paced_download(release: Arc<Notify>) -> Response {
+        let chunks = stream::iter([b"a", b"b", b"c"]).then(move |chunk| {
+            let release = Arc::clone(&release);
+            async move {
+                release.notified().await;
+                Ok::<_, std::io::Error>(Bytes::from_static(chunk))
+            }
+        });
+        Response::builder()
+            .header(header::ETAG, "\"test-object\"")
+            .header(header::LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")
+            .header(header::CONTENT_LENGTH, 3)
+            .body(Body::from_stream(chunks))
+            .expect("GET response")
+    }
+
+    /// Release `a`, `b`, `c` at 18, 36 and 54 seconds, below the per-read idle limit.
+    /// Return only the bytes that arrive before the first deadline.
+    async fn download_with_deadlines(options: ClientOptions, cluster_ms: u64) -> Vec<u8> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind S3 stub");
+        let address = listener.local_addr().expect("stub address").to_string();
+        let release = Arc::new(Notify::new());
+        let gate = Arc::clone(&release);
+        let router = Router::new().fallback(get(move || async move { paced_download(gate) }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.expect("serve S3 stub") });
+        let mut cluster = s3_cluster(&address, "s3.test");
+        cluster.retry_policy.get_or_insert_default().request_timeout_ms = Some(cluster_ms);
+        let connector = bind_connector(cluster, true).expect("bind S3 connector");
+        let builder = test_store_builder(connector).with_client_options(options.with_allow_http(true));
+        let store = S3FileStore::new(builder).expect("build S3 client");
+        let mut read = store.read("files/key").await.expect("open download");
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            // Advance only between reads: real socket I/O must not auto-advance Tokio's clock.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(18)).await;
+            tokio::time::resume();
+            release.notify_one();
+            match read.next().await.expect("streamed chunk") {
+                Ok(chunk) => received.extend_from_slice(&chunk),
+                Err(FileStoreError::Backend(source)) if source.to_string().contains("S3 exchange interrupted") => break,
+                Err(error) => panic!("unexpected stream error: {error:?}"),
+            }
+        }
+        assert!(read.next().await.is_none());
+        server.abort();
+        received
+    }
+
+    #[tokio::test]
+    async fn healthy_download_can_outlast_the_sdk_default() {
+        let options = ClientOptions::new().with_timeout_disabled();
+        assert_eq!(download_with_deadlines(options, 60_000).await, b"abc");
+    }
+
+    #[tokio::test]
+    async fn cluster_deadline_still_bounds_the_stream_without_an_sdk_timeout() {
+        let options = ClientOptions::new().with_timeout_disabled();
+        assert_eq!(download_with_deadlines(options, 45_000).await, b"ab");
+    }
+
+    #[tokio::test]
+    async fn sdk_default_limits_the_stream_for_direct_callers() {
+        assert_eq!(download_with_deadlines(ClientOptions::new(), 60_000).await, b"a");
+    }
+
+    #[tokio::test]
+    async fn explicit_sdk_timeout_can_shorten_the_cluster_deadline() {
+        let options = ClientOptions::new().with_timeout(Duration::from_secs(45));
+        assert_eq!(download_with_deadlines(options, 60_000).await, b"ab");
+    }
+
     async fn assert_read_hits_response_ceiling(store: &S3FileStore, key: &str) {
         let Err(FileStoreError::Backend(source)) = store.read(key).await else {
             panic!("expected a backend error for {key}");

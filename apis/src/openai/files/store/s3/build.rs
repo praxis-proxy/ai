@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use object_store::{RetryConfig, aws::AmazonS3Builder, client::HttpConnector};
+use object_store::{ClientOptions, RetryConfig, aws::AmazonS3Builder, client::HttpConnector};
 use praxis_filter::FilterError;
 use zeroize::Zeroizing;
 
@@ -33,7 +33,8 @@ fn resolve(source: &CredentialSource, field: &str) -> Result<Zeroizing<String>, 
 /// Credentials are read now from `cfg.credentials`, so an unset variable or
 /// unreadable file fails here. They are passed to the builder explicitly: the
 /// ambient `AWS_*` variables are never read. Requests are path-style, and
-/// the cluster owns retries. Keys sit under `cfg.prefix` when it is set.
+/// the cluster owns retries and request deadlines. Keys sit under `cfg.prefix`
+/// when it is set.
 /// The signing endpoint comes from the cluster's fixed HTTP authority.
 ///
 /// # Errors
@@ -76,7 +77,11 @@ fn configure(
     AmazonS3Builder::new()
         .with_bucket_name(&cfg.bucket)
         .with_region(&cfg.region)
-        .with_allow_http(cfg.allow_http)
+        .with_client_options(
+            ClientOptions::new()
+                .with_allow_http(cfg.allow_http)
+                .with_timeout_disabled(),
+        )
         .with_access_key_id(access_key_id)
         .with_secret_access_key(secret_access_key)
         .with_retry(RetryConfig {
@@ -104,7 +109,7 @@ fn with_signing_origin(builder: AmazonS3Builder, endpoint: String, token: Option
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 mod tests {
-    use object_store::{ClientOptions, client::HttpClient};
+    use object_store::{ClientConfigKey, aws::AmazonS3ConfigKey, client::HttpClient};
 
     use super::*;
 
@@ -133,6 +138,16 @@ mod tests {
             .map(|_| ())
             .unwrap_err()
             .to_string()
+    }
+
+    #[test]
+    fn configured_store_leaves_the_request_deadline_to_the_cluster() {
+        let cfg = config("{ value: k }", "{ value: s }", "");
+        let builder = configure(&cfg, "k", "s", UnusedConnector);
+        assert_eq!(
+            builder.get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::Timeout)),
+            None
+        );
     }
 
     #[test]

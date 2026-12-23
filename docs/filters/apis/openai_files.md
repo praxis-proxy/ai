@@ -39,7 +39,7 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
 | `catalog.postgres.allow_private_database_url` | bool | no | Allow `PostgreSQL` URLs that target local-sensitive addresses (local development and tests only). |
 | `store` | object | yes | Byte store settings: exactly one backend key. |
 | `store.s3` | object | yes | An S3-compatible object store reached through a top-level `clusters:` entry. |
-| `store.s3.cluster` | string | yes | Name of the top-level cluster that carries the store endpoint. Set a fixed `http.authority` for `SigV4` using a lowercase host and any non-default port. Leave `http.base_path` unset. |
+| `store.s3.cluster` | string | yes | Name of the top-level cluster that carries the store endpoint. Set a fixed `http.authority` for `SigV4` using a lowercase host and any non-default port. Leave `http.base_path` unset. The cluster's `retry_policy.request_timeout_ms` covers each S3 request, including retries and the full response body. If unset, the store allows up to one hour per request. |
 | `store.s3.allow_http` | bool | no | Allow plaintext HTTP when the cluster omits `tls`. Defaults to `false`. `SigV4` does not encrypt requests or file contents. |
 | `store.s3.bucket` | string | yes | Bucket name. Part of the store identity. |
 | `store.s3.prefix` | string | no | Optional key prefix inside the bucket. Part of the store identity. Normalized on parse: one trailing `/` is removed. |
