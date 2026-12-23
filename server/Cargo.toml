@@ -26,6 +26,7 @@ name = "verify_modelcar"
 required-features = ["complexity-policy"]
 
 [features]
+llmd-semantic-classifier = ["experimental", "complexity-policy", "praxis-ai-filters/llmd-semantic-classifier"]
 complexity-policy = ["praxis-ai-filters/complexity-policy", "experimental", "dep:metrics"]
 default = ["full"]
 # Default-on filters that sit behind a gate so minimal builds can drop them.

@@ -384,7 +384,7 @@ backend validate, or ends the Anthropic contract.
 |---|---|---|---|---|
 | Native passthrough (`anthropic_messages_protocol`) | The caller's version; `default_version` only when the caller sends none | Forwarded unless the chain removes it | Forwarded; a `2026-10-21` backend rejects them | Forwarded; a `2026-10-21` backend rejects them |
 | Messages to Chat Completions (`anthropic_messages_to_chat_completions`) | None; the header is removed | `x-api-key` and `authorization` removed | `temperature` and `top_p` mapped, `top_k` forwarded, under either version | Rejected with a 400 under either version: Chat Completions cannot represent them |
-| Chat Completions to Messages (`openai_chat_completions_to_anthropic`) | The operator's `api_version` (default `2023-06-01`); caller headers ignored | `authorization` and `x-api-key` removed; `credential_inject` adds the provider key | `temperature` and `top_p` forwarded; a `2026-10-21` backend rejects them; `top_k` rejected by the bridge | Never produced: the translator emits only text, image, and tool blocks |
+| Chat Completions to Messages (`openai_chat_completions_to_anthropic`) | The operator's `api_version` (default `2023-06-01`); caller headers ignored | `authorization` and `x-api-key` removed; a later `policy` filter sets the provider key | `temperature` and `top_p` forwarded; a `2026-10-21` backend rejects them; `top_k` rejected by the bridge | Never produced: the translator emits only text, image, and tool blocks |
 
 On native passthrough, `default_version` never overrides the caller, so an
 SDK v1 client reaches the backend with `2023-06-01` and an SDK v2 client with

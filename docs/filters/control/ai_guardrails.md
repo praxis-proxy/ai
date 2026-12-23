@@ -11,9 +11,9 @@ Registered as a security filter. Pipeline validation rejects `failure_mode: open
 
 Request `conditions:` are rejected for the same reason: a security filter must not be skipped for non-matching requests. Body hooks do not run inside a branch, so a router branch is not a substitute. A guarded pipeline must run `ai_operation` before this filter. The operation match selects the protocol-specific extractor for request and response bodies; guardrails never classifies arbitrary JSON itself. A missing match, unsupported operation, or malformed body fails closed.
 
-Every provider callout runs through Praxis's filtered-subrequest executor. The optional `outbound_chain` adds destination-bound authentication, authorization, audit, and static service credentials; when omitted it defaults to an empty pass-through chain. Parent and child contexts stay isolated; user-scoped credential projection is handled separately in #880.
+Every provider callout runs through Praxis's filtered-subrequest executor. The optional `outbound_chain` adds destination-bound authentication, authorization, audit, and static service credentials; when omitted it defaults to an empty pass-through chain. Parent and child contexts stay isolated; the provider callout carries no per-user request credentials.
 
-Because this filter reads the request body before the header-phase security filters on the main chain run, operators should treat the pre-read body as untrusted input and configure an outbound chain whenever the provider requires destination-bound policy enforcement.
+By default this filter screens the request body before the header-phase security filters on the main chain run. Treat the pre-read body as untrusted input and configure an outbound chain whenever the provider requires destination-bound policy enforcement.
 
 **Wire format:** client request/response evaluation dispatches from the authoritative `ai_operation` match. Chat Completions, selected OpenAI Responses operations, and selected Anthropic Messages text content are supported by the shared extractor. MCP requires its protocol filter to publish `mcp_jsonrpc` identity before it can be extracted (see ai#1043). `phase.tool_results` separately evaluates canonical local Responses tool results inside an IRR step. For `phase.tool_results`, a provider verdict that modifies text fails closed with `502 guardrail_error`; sanitized text is not forwarded because it cannot yet be safely mapped back to the canonical tool-result items. Only a `passed` verdict permits model re-entry.
 
@@ -29,7 +29,7 @@ Request checks retain the conversation prefix through each user turn. Response c
 
 Redaction supports native Chat Completions, Responses, and Anthropic Messages text. For Responses and Anthropic, a user or assistant message must have an unambiguous answer or input text field for masking. Multiple answer blocks cannot share one replacement. A single answer text block can be masked after reasoning. Changing reasoning itself or an answer before retained reasoning rejects the entire response. Native output annotations, log probabilities, citations, and Anthropic refusal explanations associated with rewritten content are cleared. When a Responses output is rewritten, annotations and log probabilities on unmodified blocks, including empty-text siblings, must be absent, null, or empty arrays; otherwise the entire response is replaced with an `evaluation_failed` error. All-passed and unchanged-modified responses retain their metadata. Metadata is not screened by `NeMo`. Unknown fields on a rewritten message fail closed. Structured text output cannot be safely rewritten. Responses refusals can still be rewritten when every replacement targets a refusal block. Responses function-call responses cannot be safely rewritten. A request rewrite failure returns HTTP 502. A response rewrite failure replaces the body with an `evaluation_failed` document at the original response status. Response framing uses the new body length.
 
-When `phase.response` is enabled, Chat Completions requests with `"stream": true` are rejected with HTTP 422 until incremental SSE response evaluation is supported (see #1108).
+When `phase.response` is enabled, Chat Completions requests with `"stream": true` are rejected with HTTP 422 because streaming output cannot be evaluated incrementally.
 
 The response phase screens only 2xx responses to requests that carried a body. Responses to bodyless requests (for example `GET /v1/models`) and non-2xx responses are forwarded unevaluated, with their original status and body, so upstream errors and management endpoints sharing the listener still reach the client. For response screening, the upstream request asks for identity encoding. An encoded model response is rejected with HTTP 502 before its body is read.
 
@@ -39,10 +39,13 @@ In production, set `provider.endpoint` to `https://`. Set `provider.tls.ca_file`
 
 `provider.token_file` is optional. When set, Praxis reads that Kubernetes service account token at startup and sends it on the call to this `NeMo` address. The token is not on the request the outbound chain sees. Praxis adds `Authorization` after that chain runs, so a filter there cannot remove or replace it. An `http` endpoint is refused unless its host is loopback. A file that is missing, empty, or not a valid header value refuses to start. If the file later becomes unreadable, the `NeMo` call is refused and handled as a provider error.
 
+To screen after model-aware authorization/quota, set `defer_request_processing: true` and place this filter after admission but before routing/EPP. This opt-in requires request-only screening. It reuses Core's bounded pre-read body, publishes redactions for subsequent request hooks, and commits them through the selected-upstream body hook. Keep later body transformations in that hook order; do not mutate an already screened payload before inference without another guardrail check. The default retains pre-read screening. See the model-selection-guardrails example.
+
 ## Configuration
 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
+| `defer_request_processing` | bool | no | Screen the buffered request during the normal request hook, after admission. Requires request-only screening; deferred redactions use Core's selected-body hook. |
 | `outbound_chain` | string \| object | no | Outbound filter chain executed for every `NeMo` callout. Optional. Callouts always run through the filtered-subrequest executor; omitting this field uses an empty inline chain (pure passthrough). |
 | `provider` | object | yes | External provider configuration (required). |
 | `provider.type` | `nemo` | yes | Provider type selector. |

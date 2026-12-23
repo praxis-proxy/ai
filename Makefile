@@ -30,7 +30,7 @@ LINT_FMT_CARGO = PATH="$$(dirname "$$(rustup which --toolchain nightly cargo)"):
 # Basic Auth is exposed by praxis-ai-proxy and forwarded by the integration-test
 # crate; it is not a praxis-ai-filters feature.
 FILTER_EXPERIMENTAL_FEATURES := complexity-policy,azure-ad-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
-INTEGRATION_EXPERIMENTAL_FEATURES := complexity-policy,azure-ad-filter,basic-auth-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
+INTEGRATION_EXPERIMENTAL_FEATURES := complexity-policy,llmd-ext-proc,azure-ad-filter,basic-auth-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
 # Experimental praxis-ai-apis features, whose unit tests live in that crate.
 APIS_EXPERIMENTAL_FEATURES := vertex-anthropic,anthropic-mcp-connector
 # Release and container builds exclude experimental Responses and agents.
@@ -290,7 +290,7 @@ test-integration-experimental:
 	PRAXIS_AI_BIN=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) \
 	cargo test -p praxis-tests-integration --features openai-all,store-all,$(INTEGRATION_EXPERIMENTAL_FEATURES) --test suite \
 		-- examples::azure_ad examples::gcp_adc examples::lakera_guard examples::token_rate_limit examples::token_quota examples::token_ceiling examples::inflight_tracking \
-		examples::complexity_policy examples::model_catalog examples::vertex_anthropic examples::anthropic_mcp_connector examples::anthropic_mcp_request_named_servers body_contracts \
+		examples::complexity_policy examples::model_catalog examples::vertex_anthropic examples::anthropic_mcp_connector examples::anthropic_mcp_request_named_servers body_contracts route_decision \
 		$(if $(V),--nocapture)
 
 test-inference-fixtures: test-inference-fixtures-core test-inference-xtask
@@ -428,6 +428,8 @@ test-environment-real-epp:
 # split into its own parallel CI job so it no longer serializes behind the
 # ext-proc and environment crates.
 test-environment-suite:
+	cargo build -p praxis-ai-proxy --bin praxis-ai --features llmd-ext-proc
+	PRAXIS_AI_BIN=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) \
 	cargo test -p praxis-tests-integration --features llmd-ext-proc llmd_ext_proc $(_NOCAPTURE)
 
 # -------------------------------------------------------------------
@@ -466,8 +468,9 @@ setup-lint-toolchains:
 	rustup toolchain install $(LINT_RUST_VERSION) --profile minimal --component clippy --no-self-update
 	rustup toolchain install nightly --profile minimal --component rustfmt --allow-downgrade --no-self-update
 
-# xtask-driven meta lints (dep semver, separators, filter/example docs, markdown
-# links, README/registry/coverage sync checks) plus the FIPS dependency guard.
+# xtask-driven meta lints (dep semver and single Praxis copies, separators,
+# filter/example docs, markdown links, README/registry/coverage sync checks)
+# plus the FIPS dependency guard.
 # The first `cargo xtask` builds the full product tree once; grouping these
 # isolates that build from the clippy passes so the two halves run in parallel.
 lint-xtask: lint-license-headers
@@ -896,6 +899,7 @@ fips-host-facts:
 	@echo "kernel fips_enabled: $$(cat /proc/sys/crypto/fips_enabled 2>/dev/null || echo unreadable)"
 	@echo "kernel cmdline fips=1: $$(tr ' ' '\n' < /proc/cmdline | grep -qx 'fips=1' && echo yes || echo no)"
 	@echo "crypto policy: $$(grep -v '^#' /etc/crypto-policies/config 2>/dev/null | grep -m1 . || echo none)"
+	@echo "rustc: $$(rustc --version 2>/dev/null || echo 'no rustc command')"
 	@echo "packages: $$(rpm -q openssl-libs openssl-fips-provider-so 2>/dev/null | tr '\n' ' ')"
 	@echo "openssl: $$(openssl version 2>/dev/null || echo 'no openssl command')"
 	@openssl list -providers 2>/dev/null | sed 's/^/  /'
@@ -1149,3 +1153,10 @@ help:
 	@echo "Praxis override:"
 	@echo "  patch-praxis         use ../praxis path deps instead of the pinned git revision"
 	@echo "  unpatch-praxis       restore the pinned Praxis git dependencies"
+
+.PHONY: test-embedded-classifier
+# Experimental native producer and scheduler contracts.
+test-embedded-classifier:
+	cargo test --locked -p praxis-ai-filters --no-default-features --features llmd-semantic-classifier --lib semantic_classifier
+	cargo test --locked -p praxis-ai-proxy --no-default-features --features llmd-semantic-classifier --lib
+	cargo test --locked -p praxis-ai-proxy --no-default-features --features llmd-semantic-classifier --test gateway_readiness

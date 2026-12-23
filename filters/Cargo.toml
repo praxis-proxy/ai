@@ -13,6 +13,8 @@ publish = false
 name = "praxis_ai_filters"
 
 [features]
+# Experimental in-process producer; omitted from standard and FIPS profiles.
+llmd-semantic-classifier = ["complexity-policy", "dep:llm-d-sc", "dep:tokenizers", "dep:rayon"]
 complexity-policy = ["experimental"]
 default = ["standard"]
 # Default-on filters that sit behind a gate so minimal builds can drop them.
@@ -33,6 +35,10 @@ policy-engine = [
     "praxis-filter/policy-delegator-vault",
     "praxis-filter/policy-elicitation-ciba",
     "praxis-filter/policy-secrets-vault",
+    # Praxis has no feature for this builtin yet. Narrowing provider
+    # credentials by a fetched subscription needs it.
+    "dep:ppe",
+    "ppe/metadata-http",
 ]
 # aws_sigv4_sign: AWS Signature V4 request signing. The signature is computed
 # over the system OpenSSL (praxis-ai-apis' hash seam); aws-sigv4 itself is a
@@ -112,6 +118,9 @@ praxis-main = ["praxis-ai-apis/praxis-main"]
 workspace = true
 
 [dependencies]
+llm-d-sc = { workspace = true, optional = true }
+tokenizers = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
 aws-credential-types = { workspace = true, optional = true }
@@ -130,8 +139,9 @@ percent-encoding = { workspace = true }
 praxis-ai-apis = { workspace = true, features = ["mcp-client"] }
 praxis-core = { workspace = true }
 # chain-binding: ChainBindingContext for register.rs outbound-chain wiring.
-# Off-by-default experimental feature in praxis 0.7.0 (no extra dependencies).
-praxis-filter = { workspace = true, features = ["chain-binding"] }
+# upstream-binding: the routers bind the upstream with their decision.
+# Off-by-default experimental features in praxis (no extra dependencies).
+praxis-filter = { workspace = true, features = ["chain-binding", "upstream-binding"] }
 ppe = { workspace = true, optional = true }
 praxis-tls = { workspace = true }
 redis = { workspace = true, optional = true }

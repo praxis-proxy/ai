@@ -26,14 +26,9 @@ filter_chains:
       - filter: openai_chat_completions_to_anthropic
         max_body_bytes: 1048576
 
-      - filter: credential_inject
-        credentials:
-          - name: anthropic-fixture-secret
-            namespace: grid-fixture
-            key: api-key
-            strategy: apikey
-            header: x-api-key
-            value: fixture-only-dummy-token
+      # Sets the key of the Secret the overlay names.
+      - filter: policy
+        config_path: examples/configs/openai-selected-provider-fixture.ppe.yaml
 
       - filter: load_balancer
         clusters:

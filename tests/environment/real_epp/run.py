@@ -6,6 +6,7 @@
 import concurrent.futures
 import contextlib
 import dataclasses
+from http.client import parse_headers
 import json
 import os
 from pathlib import Path
@@ -189,6 +190,26 @@ def is_engine_dead_error(payload):
     }
 
 
+def chat_command(port, request_id, timeout):
+    return [
+        "curl",
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--noproxy",
+        "127.0.0.1",
+        "--max-time",
+        str(timeout),
+        "--header",
+        "Content-Type: application/json",
+        "--header",
+        f"X-Request-ID: {request_id}",
+        "--data-binary",
+        "@-",
+        f"http://127.0.0.1:{port}/v1/chat/completions",
+    ]
+
+
 def chat(
     port, case, prompt, *, max_tokens=1, ignore_eos=False, timeout=COMPLETION_TIMEOUT
 ):
@@ -204,23 +225,9 @@ def chat(
     start = time.monotonic()
     try:
         output = run(
-            "curl",
-            "--disable",
-            "--silent",
-            "--show-error",
-            "--noproxy",
-            "127.0.0.1",
-            "--max-time",
-            str(timeout),
-            "--header",
-            "Content-Type: application/json",
-            "--header",
-            f"X-Request-ID: {request_id}",
-            "--data-binary",
-            "@-",
+            *chat_command(port, request_id, timeout),
             "--write-out",
             "\n%{http_code}\n%header{x-llm-d-request-dropped-reason}\n%header{x-request-id}",
-            f"http://127.0.0.1:{port}/v1/chat/completions",
             capture=True,
             input_text=json.dumps(body),
             timeout=timeout,
@@ -249,6 +256,133 @@ def chat(
         f"{case} request {request_id} exceeded its {timeout}s deadline",
     )
     return result
+
+
+def read_chat_events(stream, label, start):
+    completion_id = None
+    first_text = None
+    text_events = 0
+    finished = False
+    done = False
+    data = []
+    for line in stream:
+        line = line.rstrip(b"\r\n")
+        if line.startswith(b"data:"):
+            data.append(line.removeprefix(b"data:").removeprefix(b" "))
+        if line or not data:
+            continue
+        require(not done, f"{label}: received another event after [DONE]")
+        event = b"\n".join(data)
+        data.clear()
+        if event == b"[DONE]":
+            require(
+                finished,
+                f"{label}: received [DONE] before choice 0 reported a finish reason",
+            )
+            done = True
+            continue
+        try:
+            chunk = json.loads(event)
+        except ValueError as error:
+            raise RuntimeError(f"{label}: invalid SSE JSON") from error
+        require(
+            isinstance(chunk, dict)
+            and chunk.get("object") == "chat.completion.chunk"
+            and "error" not in chunk,
+            f"{label}: expected a chat completion chunk",
+        )
+        chunk_id = chunk.get("id")
+        require(
+            isinstance(chunk_id, str) and chunk_id,
+            f"{label}: expected a nonempty completion ID",
+        )
+        if completion_id is None:
+            completion_id = chunk_id
+        require(
+            chunk_id == completion_id,
+            f"{label}: completion ID changed within the stream",
+        )
+        choices = chunk.get("choices")
+        require(
+            isinstance(choices, list) and len(choices) == 1,
+            f"{label}: expected exactly one choice per chat chunk",
+        )
+        require(not finished, f"{label}: received a choice after it finished")
+        choice = choices[0]
+        index = choice.get("index") if isinstance(choice, dict) else None
+        require(type(index) is int and index == 0, f"{label}: expected choice 0")
+        delta = choice.get("delta")
+        require(isinstance(delta, dict), f"{label}: expected a choice delta")
+        content = delta.get("content")
+        require(
+            content is None or isinstance(content, str),
+            f"{label}: expected text or null in delta.content",
+        )
+        if content:
+            if first_text is None:
+                first_text = time.monotonic() - start
+            text_events += 1
+        reason = choice.get("finish_reason")
+        if reason is not None:
+            require(
+                reason in ("stop", "length"), f"{label}: invalid text finish reason"
+            )
+            finished = True
+    require(done and not data, f"{label}: missing terminal [DONE] or incomplete SSE")
+    require(text_events >= 2, f"{label}: expected multiple generated text events")
+    return first_text, text_events
+
+
+def stream_chat(port, case, prompt):
+    request_id = str(uuid.uuid4())
+    label = f"{case} request {request_id}"
+    body = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": True,
+        "n": 1,
+        "temperature": 0,
+        "max_tokens": 24,
+        "ignore_eos": True,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    start = time.monotonic()
+    with subprocess.Popen(
+        [
+            *chat_command(port, request_id, COMPLETION_TIMEOUT),
+            "--include",
+            "--no-buffer",
+        ],
+        cwd=REPO,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as client:
+        try:
+            with client.stdin:
+                client.stdin.write(json.dumps(body).encode())
+            status_line = client.stdout.readline().split()
+            require(
+                status_line[1:2] == [b"200"],
+                f"{label}: expected HTTP 200, got {status_line}",
+            )
+            headers = parse_headers(client.stdout)
+            require(
+                headers.get_content_type() == "text/event-stream",
+                f"{label}: expected a text/event-stream response",
+            )
+            first_text, text_events = read_chat_events(client.stdout, label, start)
+            code = client.wait()
+            require(code == 0, f"{label}: curl exited with status {code}")
+        finally:
+            if client.poll() is None:
+                client.kill()
+    elapsed = time.monotonic() - start
+    print(
+        f"{label}: text_events={text_events} first_text={first_text:.3f}s "
+        f"elapsed={elapsed:.3f}s done=True",
+        flush=True,
+    )
+    return Response(request_id, 200, elapsed, None, headers.get("x-request-id"), True)
 
 
 class Cluster:
@@ -538,12 +672,14 @@ def worker_counters(cluster, pods, *, deadline=None):
     return counters
 
 
-def checked_pick(cluster, port, case, prompt):
+def checked_pick(cluster, port, case, prompt, *, request=None):
+    if request is None:
+        request = chat
     pods = cluster.ready_pods("worker")
     require(len(pods) == 2, f"{case}: expected two ready workers, got {pods}")
     before = worker_counters(cluster, pods)
     picks_before = picker_counts(cluster.picker_metrics())
-    response = chat(port, case, prompt)
+    response = request(port, case, prompt)
     require(response.has_completion, f"{case}: expected HTTP 200 with a completion")
     require(
         response.response_id == response.request_id,
@@ -1109,13 +1245,20 @@ def main():
             with cluster.gateway_port() as port:
                 checked_pick(cluster, port, "healthy pick", "Say yes.")
                 check_affinity(cluster, port)
+                checked_pick(
+                    cluster,
+                    port,
+                    "streaming pick",
+                    "Count from one to ten.",
+                    request=stream_chat,
+                )
                 check_empty_pool(cluster, port)
                 check_picker_outage(cluster, port)
                 check_queue(cluster, port, picker, full=True)
                 check_queue(cluster, port, picker, full=False)
             check_pd_contract(cluster)
     print(
-        f"PASS: all seven real-EPP cases in {time.monotonic() - started:.1f}s",
+        f"PASS: all eight real-EPP cases in {time.monotonic() - started:.1f}s",
         flush=True,
     )
 

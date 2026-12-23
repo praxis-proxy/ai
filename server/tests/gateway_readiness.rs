@@ -55,6 +55,94 @@ mod tests {
         assert!(gateway.log().contains(reason));
     }
 
+    #[cfg(feature = "llmd-semantic-classifier")]
+    #[test]
+    #[expect(
+        clippy::indexing_slicing,
+        clippy::too_many_lines,
+        reason = "builds a pinned release with matching declarations and an incompatible classifier revision"
+    )]
+    fn managed_modelcar_rejects_incompatible_classifier_revision() {
+        use praxis_ai_apis::hash::{Sha256, hex};
+        use serde_json::json;
+
+        let release = tempfile::tempdir().expect("temporary release");
+        let model = release.path().join("model");
+        fs::create_dir_all(model.join("1_Pooling")).expect("create model directory");
+        let file_hash = format!("sha256:{}", hex(&Sha256::digest(b"abc")));
+        let files = [
+            "model.safetensors",
+            "config.json",
+            "tokenizer.json",
+            "modules.json",
+            "1_Pooling/config.json",
+        ]
+        .map(|path| {
+            fs::write(model.join(path), b"abc").expect("stage fixture");
+            json!({"path": path, "bytes": 3, "sha256": file_hash})
+        });
+        let mut config: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../../examples/configs/embedded-classifier.yaml"))
+                .expect("parse example");
+        config["insecure_options"]["allow_root"] = nix::unistd::geteuid().is_root().into();
+        let filters = config["filter_chains"][0]["filters"]
+            .as_sequence_mut()
+            .expect("source filters");
+        let mut digest = None;
+        let mut classifier = None;
+        for filter in filters {
+            match filter["filter"].as_str() {
+                Some("semantic_classifier") => {
+                    filter["model_dir"] = model.to_str().expect("model directory").into();
+                    digest = filter["expected_digest"].as_str().map(str::to_owned);
+                },
+                Some("model_selection") => {
+                    let policy = &mut filter["complexity_policy"]["classifier"];
+                    policy["taxonomy_revision"] = "incompatible-taxonomy".into();
+                    classifier = Some(serde_json::to_value(policy).expect("serializable policy"));
+                },
+                _ => {},
+            }
+        }
+        let manifest = serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "classifier": classifier.expect("classifier tuple"),
+            "implementation_revision": "a".repeat(40),
+            "expected_digest": digest.expect("qualified digest"),
+            "max_payload_bytes": 15,
+            "files": files,
+        }))
+        .expect("serialize manifest");
+        fs::write(release.path().join("delivery.json"), &manifest).expect("write manifest");
+        let config_path = release.path().join("praxis.yaml");
+        fs::write(&config_path, serde_yaml::to_string(&config).expect("serialize config"))
+            .expect("write configuration");
+
+        for args in [["--validate"].as_slice(), &[]] {
+            let output = Command::new(env!("CARGO_BIN_EXE_praxis-ai"))
+                .args(args)
+                .arg("--config")
+                .arg(&config_path)
+                .env("PRAXIS_MODELCAR_DIGEST", format!("sha256:{}", "a".repeat(64)))
+                .env(
+                    "PRAXIS_MODELCAR_MANIFEST_SHA256",
+                    format!("sha256:{}", hex(&Sha256::digest(&manifest))),
+                )
+                .output()
+                .expect("run gateway");
+            assert_eq!(output.status.code(), Some(1));
+            let diagnostics = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                diagnostics.contains("ModelCar revisions differ from the embedded classifier's qualified release"),
+                "{diagnostics}"
+            );
+        }
+    }
+
     #[test]
     fn upstream_readiness_tracks_the_serving_pipeline() {
         let gateway = Gateway::start("upstreams");

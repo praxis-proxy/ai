@@ -326,9 +326,9 @@
         {
           "feature": "cache-accounting",
           "label": "Prompt-cache token accounting",
-          "status": "translated-lossy",
-          "note": "cache_read_input_tokens maps correctly; cache_creation_input_tokens is hardcoded null because Chat Completions has no cache-write counter, so cache-write billing is invisible.",
-          "evidence": "apis/src/anthropic/wire.rs:200-214; apis/src/anthropic/messages_to_chat_completions/response.rs:285-309; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1074-1094",
+          "status": "translated",
+          "note": "prompt_tokens_details.cached_tokens maps to cache_read_input_tokens and prompt_tokens_details.cache_write_tokens maps to cache_creation_input_tokens on the finite response, message_start, and the terminal message_delta. input_tokens excludes both counts. A counter absent upstream stays null.",
+          "evidence": "apis/src/anthropic/wire.rs:201-251; apis/src/anthropic/messages_to_chat_completions/response.rs:309-333; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:822-838; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1228-1256",
           "blocker": null
         },
         {
@@ -336,7 +336,7 @@
           "label": "Reasoning / thinking content",
           "status": "translated-lossy",
           "note": "Upstream message reasoning (the vLLM `reasoning` field, falling back to the deprecated `reasoning_content` alias) is surfaced as a leading Anthropic thinking block on both the finite and the streaming path, so billed reasoning output stays visible. The translated block has an empty signature, which the native Anthropic API rejects. On a translated route, replay maps unsigned assistant thinking to Chat `reasoning` without requiring an opt-in. The finite path rejects non-string reasoning and non-null `refusal` fields with a 500. A non-null streaming `delta.refusal` emits a terminal Anthropic error.",
-          "evidence": "apis/src/anthropic/messages_to_chat_completions/request.rs:991-995; apis/src/anthropic/messages_to_chat_completions/request.rs:1526-1548; apis/src/anthropic/messages_to_chat_completions/request.rs:1674-1702; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:858-882; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1212-1292",
+          "evidence": "apis/src/anthropic/messages_to_chat_completions/request.rs:1041-1045; apis/src/anthropic/messages_to_chat_completions/request.rs:1614-1622; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1287-1345",
           "blocker": null
         },
         {
@@ -693,8 +693,8 @@
           "feature": "function-tools",
           "label": "Client function tools",
           "status": "translated-lossy",
-          "note": "parameters JSON Schema is copied verbatim with no conversion to Gemini's OpenAPI subset, so unsupported keywords reach Vertex unchanged and fail upstream rather than at the edge. function.strict true is rejected 400.",
-          "evidence": "apis/src/vertex/gemini/request.rs:1005-1060",
+          "note": "Parameters are forwarded unchanged through Vertex's parametersJsonSchema field, but Vertex may ignore unsupported JSON Schema keywords such as allOf, const, and type arrays. function.strict true is rejected 400.",
+          "evidence": "apis/src/vertex/gemini/request.rs:1051-1053; apis/src/vertex/gemini/request.rs:1060-1065",
           "blocker": null
         },
         {
@@ -702,7 +702,7 @@
           "label": "Tool choice",
           "status": "translated",
           "note": null,
-          "evidence": "apis/src/vertex/gemini/request.rs:1072-1101",
+          "evidence": "apis/src/vertex/gemini/request.rs:1093-1121",
           "blocker": null
         },
         {
@@ -718,16 +718,16 @@
           "label": "Provider-hosted tools (web search, file search, MCP, code interpreter)",
           "status": "rejected",
           "note": null,
-          "evidence": "apis/src/vertex/gemini/request.rs:1016-1019",
+          "evidence": "apis/src/vertex/gemini/request.rs:1031-1035",
           "blocker": null
         },
         {
           "feature": "structured-output",
           "label": "Structured output / JSON schema",
-          "status": "dropped",
-          "note": "Maps json_schema.schema to responseSchema. Requests with json_schema.strict set to true are rejected with HTTP 400 because the translator cannot preserve strictness. The administrator can opt in with allow_lossy_features: [strict_json_schema]. Malformed strict values are rejected even with the opt-in. The cell is dropped because name and description are silently omitted. Some JSON Schema shapes, such as nullable type unions, are incompatible with Vertex responseSchema.",
-          "evidence": "apis/src/vertex/gemini/request.rs:148-172",
-          "blocker": "https://github.com/praxis-proxy/ai/issues/1754"
+          "status": "translated-lossy",
+          "note": "Maps json_schema.schema to responseJsonSchema with responseMimeType application/json. Praxis forwards JSON Schema unchanged, but Vertex may ignore unsupported keywords such as allOf, const, and type arrays. Requests with json_schema.strict set to true are rejected with HTTP 400 by default; the administrator can opt in with allow_lossy_features: [strict_json_schema], which forwards the schema without a strictness guarantee. Malformed strict values are rejected even with the opt-in. json_schema.name and description are omitted.",
+          "evidence": "apis/src/vertex/gemini/request.rs:148-172; apis/src/vertex/gemini/request.rs:971-1000",
+          "blocker": null
         },
         {
           "feature": "streaming",
@@ -798,7 +798,7 @@
           "label": "Stop sequences",
           "status": "translated",
           "note": null,
-          "evidence": "apis/src/vertex/gemini/request.rs:129-136; apis/src/vertex/gemini/request.rs:923-933",
+          "evidence": "apis/src/vertex/gemini/request.rs:129-136; apis/src/vertex/gemini/request.rs:958-969",
           "blocker": null
         },
         {
@@ -806,7 +806,7 @@
           "label": "Sampling parameters",
           "status": "translated-lossy",
           "note": "Values are copied verbatim with no range validation. top_logprobs is copied even when logprobs is absent or false, which OpenAI forbids; there is no coupling check.",
-          "evidence": "apis/src/vertex/gemini/request.rs:902-920",
+          "evidence": "apis/src/vertex/gemini/request.rs:938-956",
           "blocker": null
         },
         {
@@ -1300,15 +1300,6 @@
   ],
   "cross_surface_gaps": [
     {
-      "id": "reasoning-and-cache-tokens-vanish",
-      "affects": [
-        "anthropic-messages-to-chat-completions",
-        "chat-completions-to-bedrock-converse"
-      ],
-      "summary": "Both translations surface reasoning text, but neither carries a replayable reasoning signature, so extended-thinking tool loops cannot continue against the native provider API. Anthropic also maps cache reads while omitting the cache-write counter.",
-      "blocker": "https://github.com/praxis-proxy/ai/issues/2555"
-    },
-    {
       "id": "oversized-body-generic-413",
       "affects": [
         "anthropic-messages-to-chat-completions",
@@ -1331,11 +1322,11 @@
     }
   ],
   "status_totals": {
-    "dropped": 9,
+    "dropped": 8,
     "n-a": 10,
     "passthrough": 21,
     "rejected": 21,
-    "translated": 43,
+    "translated": 44,
     "translated-lossy": 26
   }
 }

@@ -6,7 +6,9 @@
 
 FROM docker.io/vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
 
-RUN pip install --no-cache-dir "huggingface-hub[cli]==1.*"
+# Keep the base image's compatible Hub client; installing 1.x downgrades
+# vLLM 0.34's required huggingface_hub>=2.0.0. Verify its CLI is available.
+RUN hf --help > /dev/null
 
 ARG INFERENCE_MODEL=""
 ARG INFERENCE_REVISION=""
@@ -20,10 +22,10 @@ RUN if [ -z "${INFERENCE_MODEL}" ]; then \
     fi
 
 # Hugging Face rate-limits anonymous downloads from CI runner ranges, and the
-# repo tree listing `hf download` performs first does not retry on its own
-# (huggingface_hub retries file transfers, not that metadata call). Retrying
-# the whole command is safe: `--local-dir` resumes, so each attempt only
-# re-fetches what the previous one did not finish.
+# metadata request or a file transfer can fail after client-level retries.
+# Retrying the whole command is safe: `--local-dir` resumes, so each attempt only
+# re-fetches what the previous one did not finish. Allow several five-minute
+# rate-limit windows to reset, with a bounded five-minute maximum delay.
 RUN --mount=type=secret,id=hf_token \
     set -e && \
     model_path="${MODEL_CACHE_DIR}/${INFERENCE_MODEL}" && \
@@ -36,7 +38,7 @@ RUN --mount=type=secret,id=hf_token \
     if [ -f /run/secrets/hf_token ]; then \
         set -- --token "$(cat /run/secrets/hf_token)" "$@"; \
     fi && \
-    attempt=1 && delay=15 && \
+    attempt=1 && delay=60 && \
     until hf download "${INFERENCE_MODEL}" --local-dir "${model_path}" "$@"; do \
         if [ "$attempt" -ge 6 ]; then \
             echo "ERROR: hf download still failing after ${attempt} attempts" >&2; \
@@ -46,6 +48,7 @@ RUN --mount=type=secret,id=hf_token \
         sleep "$delay"; \
         attempt=$((attempt + 1)); \
         delay=$((delay * 2)); \
+        if [ "$delay" -gt 300 ]; then delay=300; fi; \
     done && \
     rm -rf "${MODEL_CACHE_DIR}/.huggingface" "${model_path}/original"
 

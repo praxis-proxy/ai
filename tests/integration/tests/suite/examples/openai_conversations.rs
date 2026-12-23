@@ -770,6 +770,140 @@ fn error_envelopes_cover_declared_client_errors() {
     assert_eq!(body["metadata"], serde_json::json!({"keep":"original"}));
 }
 
+#[test]
+fn function_call_output_image_detail_defaults_to_auto_on_create_and_append() {
+    let proxy = start_test_proxy();
+    for explicit in [true, false] {
+        for initial in [true, false] {
+            let (path, conversation_id) = if initial {
+                ("/v1/conversations".to_owned(), None)
+            } else {
+                let id = create_conversation(&proxy, "{}");
+                (format!("/v1/conversations/{id}/items"), Some(id))
+            };
+            let mut image = serde_json::json!({
+                "type": "input_image",
+                "image_url": "https://example.com/image.png",
+                "prompt_cache_breakpoint": null
+            });
+            if explicit {
+                image["detail"] = serde_json::json!("auto");
+            }
+            let request = serde_json::json!({
+                "items": [{
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [image]
+                }]
+            });
+            let raw = http_send(proxy.addr(), &json_post(&path, &request.to_string()));
+            assert_eq!(parse_status(&raw), 200, "{raw}");
+            if !initial {
+                let appended: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+                assert_eq!(appended["data"][0]["output"][0]["detail"], "auto");
+                assert!(
+                    appended["data"][0]["output"][0]
+                        .get("prompt_cache_breakpoint")
+                        .is_none()
+                );
+            }
+            let conversation_id = conversation_id.unwrap_or_else(|| {
+                let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+                body["id"].as_str().unwrap().to_owned()
+            });
+            let raw = http_send(
+                proxy.addr(),
+                &format!(
+                    "GET /v1/conversations/{conversation_id}/items?order=asc HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                ),
+            );
+            assert_eq!(parse_status(&raw), 200, "{raw}");
+            let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+            assert_eq!(body["data"][0]["output"][0]["detail"], "auto");
+        }
+    }
+}
+
+#[test]
+fn optional_shell_and_tool_search_fields_normalize_on_create_and_append() {
+    let proxy = start_test_proxy();
+    let payload = serde_json::json!({"items": [
+        {
+            "type": "shell_call", "call_id": "shell_1",
+            "action": {"commands": ["echo hello"]}
+        },
+        {"type": "shell_call_output", "call_id": "shell_1", "output": []},
+        {"type": "tool_search_call", "arguments": {}},
+        {
+            "type": "tool_search_output",
+            "tools": [{
+                "type": "namespace", "name": "weather", "description": "Weather tools",
+                "tools": [{"type": "function", "name": "lookup.v2"}]
+            }]
+        },
+        {
+            "type": "computer_call_output", "call_id": "computer_1",
+            "output": {"type": "computer_screenshot"}
+        },
+        {
+            "type": "computer_call_output", "call_id": "computer_2",
+            "output": {"type": "computer_screenshot"},
+            "acknowledged_safety_checks": null
+        }
+    ]})
+    .to_string();
+
+    for initial in [true, false] {
+        let (path, conversation_id) = if initial {
+            ("/v1/conversations".to_owned(), None)
+        } else {
+            let id = create_conversation(&proxy, "{}");
+            (format!("/v1/conversations/{id}/items"), Some(id))
+        };
+        let raw = http_send(proxy.addr(), &json_post(&path, &payload));
+        assert_eq!(parse_status(&raw), 200, "{raw}");
+        if !initial {
+            let appended: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+            let items = appended["data"].as_array().unwrap();
+            assert_eq!(items.len(), 6);
+            assert_eq!(items[0]["action"]["timeout_ms"], serde_json::Value::Null);
+            assert_eq!(items[1]["max_output_length"], serde_json::Value::Null);
+            assert_eq!(items[2]["execution"], "server");
+            assert_eq!(items[3]["execution"], "server");
+            assert_eq!(items[3]["tools"][0]["tools"][0]["name"], "lookup.v2");
+            assert!(items[4].get("acknowledged_safety_checks").is_none());
+            assert!(items[5].get("acknowledged_safety_checks").is_none());
+        }
+        let conversation_id = conversation_id.unwrap_or_else(|| {
+            let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+            body["id"].as_str().unwrap().to_owned()
+        });
+        let raw = http_send(
+            proxy.addr(),
+            &format!(
+                "GET /v1/conversations/{conversation_id}/items?order=asc HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(parse_status(&raw), 200, "{raw}");
+        let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        let items = body["data"].as_array().unwrap();
+        assert_eq!(items.len(), 6);
+        assert_eq!(items[0]["environment"], serde_json::Value::Null);
+        assert_eq!(items[0]["action"]["timeout_ms"], serde_json::Value::Null);
+        assert_eq!(items[0]["action"]["max_output_length"], serde_json::Value::Null);
+        assert_eq!(items[0]["status"], "completed");
+        assert_eq!(items[1]["max_output_length"], serde_json::Value::Null);
+        assert_eq!(items[1]["status"], "completed");
+        assert_eq!(items[2]["execution"], "server");
+        assert_eq!(items[2]["status"], "completed");
+        assert_eq!(items[3]["execution"], "server");
+        assert_eq!(items[3]["status"], "completed");
+        assert_eq!(items[3]["tools"][0]["tools"][0]["name"], "lookup.v2");
+        assert!(items[4].get("acknowledged_safety_checks").is_none());
+        assert!(items[5].get("acknowledged_safety_checks").is_none());
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Test Helpers
 // -----------------------------------------------------------------------------

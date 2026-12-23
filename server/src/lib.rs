@@ -21,13 +21,13 @@ pub mod store_provision;
 mod subrequest;
 pub(crate) mod watcher;
 pub use modelcar_deployment::validate_modelcar_deployment;
-pub use pipelines::resolve_pipelines;
 #[cfg(feature = "complexity-policy")]
 pub use pipelines::validate_complexity_policy_pipeline;
 #[cfg(feature = "_store-backend")]
 pub use pipelines::validate_pipelines_with_store_wiring;
 #[cfg(feature = "openai-responses")]
 pub use pipelines::{agentic_request_body_cap, prepare_agentic_budget_entries};
+pub use pipelines::{build_listener_pipeline, resolve_pipelines};
 pub use praxis_ai_filters::{InFlightRegistry, install_pipeline_extensions, seed_guardrail_callout_metrics};
 pub use praxis_core::logging::init_tracing;
 pub use server::{
@@ -153,6 +153,17 @@ mod tests {
     use praxis_core::config::Config;
 
     use super::*;
+
+    #[cfg(feature = "llmd-semantic-classifier")]
+    #[test]
+    fn native_classifier_feature_enables_server_policy_validation() {
+        const {
+            assert!(
+                cfg!(feature = "complexity-policy"),
+                "native-only builds must retain pipeline validation"
+            );
+        }
+    }
 
     fn test_subrequest_client() -> praxis_core::subrequest::SubRequestClient {
         praxis_tls::provider::install();

@@ -27,8 +27,9 @@ these fields.
 Verify the Gateway and ModelCar OCI subjects and provenance using the
 publisher's approved procedure. Record both independent OCI digests and the
 SHA-256 of the exact `delivery.json` bytes with the compatible immutable
-`praxis.yaml` and overlay. Confirm with the producer that the recorded
-classifier revisions describe the runtime in the pinned Gateway image.
+`praxis.yaml` and overlay. The Gateway checks the manifest and policy tuple
+against the producer's qualified artifact identity, and the producer checks
+that same identity against the loaded model before warmup.
 Use the configured policy's `classifier` object as `POLICY_CLASSIFIER_JSON`.
 
 ```sh

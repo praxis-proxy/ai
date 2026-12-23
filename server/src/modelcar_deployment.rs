@@ -139,6 +139,13 @@ mod managed {
             if manifest.expected_digest() != configured.digest {
                 return Err("ModelCar expected_digest differs from the verified release manifest".into());
             }
+            #[cfg(feature = "llmd-semantic-classifier")]
+            if praxis_ai_filters::inference::semantic_classifier::qualified_model_revision(manifest.expected_digest())
+                .as_ref()
+                != Some(manifest.classifier())
+            {
+                return Err("ModelCar revisions differ from the embedded classifier's qualified release".into());
+            }
             Ok(Self { directory, manifest })
         }
 
