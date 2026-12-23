@@ -11,7 +11,7 @@ use crate::inference::complexity_policy::{
 };
 
 /// Name the loaded decision rule, never assuming that all artifacts ship a head.
-fn score_semantics(mode: RankingMode) -> &'static str {
+pub(super) fn score_semantics(mode: RankingMode) -> &'static str {
     match mode {
         RankingMode::TrainedHead => "llmd-trained-head-softmax-f32-v1",
         RankingMode::AnchorCosine => "llmd-anchor-cosine-f32-v1",

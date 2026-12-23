@@ -3,14 +3,18 @@
 
 //! Hot config reload: validate, build, and atomically swap filter pipelines.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use praxis_core::{
-    config::Config,
-    health::{HealthRegistry, build_health_registry},
+    config::{Cluster, Config},
+    health::{ClusterHealthEntry, HealthRegistry, build_health_registry},
+    server::{LifecycleHandle, LifecyclePhase},
 };
 use praxis_filter::FilterRegistry;
-use praxis_protocol::ListenerPipelines;
+use praxis_protocol::{ListenerPipelines, http::health::ListenerMetaStore};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -25,13 +29,12 @@ use crate::pipelines::resolve_pipelines_with_stores;
 /// into the running server.
 ///
 /// On success, cancels old health check tasks and spawns replacements.
-/// On failure, logs the error and returns `Err` without modifying any
-/// live state.
+/// A rejected candidate leaves the serving pipelines and probes in place.
 ///
 /// # Errors
 ///
 /// Returns an error if the new config fails validation or pipeline
-/// construction. The running server is unaffected.
+/// construction, or if the server starts draining before publication.
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -56,10 +59,27 @@ pub(crate) fn reload_pipelines(
     subrequest_client: &praxis_core::subrequest::SubRequestClient,
     store_reload: &crate::StoreReloadHandle,
     health_slot: &crate::SharedHealthRegistry,
+    lifecycle: &LifecycleHandle,
+    listener_meta: &ListenerMetaStore,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    check_reload_active(lifecycle.phase())?;
     #[cfg(not(feature = "_store-backend"))]
     let _ = store_reload;
     info!("building new pipelines from reloaded config");
+    for listener in &new_config.listeners {
+        if live
+            .protocol(&listener.name)
+            .is_some_and(|bound| bound != listener.protocol)
+        {
+            return Err(format!("listener '{}' protocol changed; requires restart", listener.name).into());
+        }
+        if live
+            .http1_only(&listener.name)
+            .is_some_and(|bound| bound != listener.http1_only)
+        {
+            return Err(format!("listener '{}' http1_only changed; requires restart", listener.name).into());
+        }
+    }
 
     if let Err(e) = praxis_core::logging::validate_log_overrides(new_config) {
         error!(error = %e, "config reload failed: invalid log_overrides");
@@ -92,6 +112,7 @@ pub(crate) fn reload_pipelines(
             &updated_client,
             &validation_registries,
         )?;
+        check_reload_active(lifecycle.phase())?;
         Some(store_reload.prepare(new_config)?)
     } else {
         None
@@ -130,56 +151,84 @@ pub(crate) fn reload_pipelines(
         inflight_registry,
         &updated_client,
     );
-    let new_pipelines = match build {
-        Ok(p) => p,
-        Err(e) => {
-            #[cfg(feature = "_store-backend")]
-            if let Some(prepared) = prepared_stores
-                && let Err(abort_error) = store_reload.abort(prepared)
-            {
-                error!(error = %abort_error, "failed to release rejected store reload generation");
-            }
-            error!(error = %e, "config reload failed: pipeline build error");
-            return Err(e);
-        },
-    };
-
-    log_restart_required_changes(old_config, new_config);
-    warn_stateful_filter_reset(new_config);
-
     #[cfg(feature = "_store-backend")]
     let old_pipelines = crate::store_provision::store_listener_names(old_config)
         .into_iter()
         .filter_map(|name| live.get(&name).map(|slot| Arc::downgrade(&slot.load_full())))
         .collect();
 
-    // Promotion cannot fail after this acknowledgement, and the ArcSwap stores
-    // below are infallible. Commit before publication so shutdown can never
-    // classify an already-published generation as unattached pending state.
-    #[cfg(feature = "_store-backend")]
-    if let Some(prepared) = prepared_stores {
-        store_reload.commit(prepared, old_pipelines)?;
-    }
-
+    let mut replacements = Vec::new();
     let mut swapped = Vec::new();
     let mut skipped = Vec::new();
+    let plan = build.and_then(|pipelines| {
+        check_reload_active(lifecycle.phase())?;
+        for listener in &new_config.listeners {
+            let name = listener.name.as_str();
+            let Some(slot) = live.get(name) else {
+                skipped.push(name);
+                continue;
+            };
+            let candidate = pipelines
+                .get(name)
+                .ok_or("missing candidate listener pipeline")?
+                .load_full();
+            praxis_protocol::http::validate_managed_websocket_support(name, live.protocol(name), &candidate)?;
+            replacements.push((slot, candidate));
+            swapped.push(name);
+        }
+        Ok(())
+    });
+    if let Err(e) = plan {
+        #[cfg(feature = "_store-backend")]
+        if let Some(prepared) = prepared_stores
+            && let Err(abort_error) = store_reload.abort(prepared)
+        {
+            error!(error = %abort_error, "failed to release rejected store reload generation");
+        }
+        error!(error = %e, "config reload failed: pipeline build error");
+        return Err(e);
+    }
 
-    for name in new_pipelines.listener_names() {
-        if let Some(new_slot) = new_pipelines.get(name) {
-            let new_arc = new_slot.load_full();
-            if live.get(name).is_some() {
-                live.swap(name, new_arc);
-                swapped.push(name.to_owned());
-            } else {
-                skipped.push(name.to_owned());
-            }
+    log_restart_required_changes(old_config, new_config);
+    warn_stateful_filter_reset(new_config);
+
+    // Bound sockets keep their startup transport. Only configured membership and
+    // the chains of listeners whose pipeline was replaced change on reload.
+    let mut meta = (**listener_meta.load()).clone();
+    for bound in meta.values_mut() {
+        bound.configured_in_current_generation = false;
+    }
+    for listener in &new_config.listeners {
+        if let Some(bound) = meta.get_mut(&listener.name) {
+            bound.configured_in_current_generation = true;
+            bound.chain_names.clone_from(&listener.filter_chains);
         }
     }
 
+    let mut retired = Vec::with_capacity(replacements.len());
+    let publish = || {
+        // Store retention may wait for an outstanding batch. Read the serving
+        // health verdicts after that wait and immediately before the swap.
+        let previous_health = Arc::clone(&health_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        carry_over_health_state(old_config, new_config, &previous_health, &health_registry);
+        let phases = lifecycle.subscribe();
+        let phase = phases.borrow();
+        check_reload_active(*phase)?;
+        retired.extend(replacements.into_iter().map(|(slot, candidate)| slot.swap(candidate)));
+        *health_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&health_registry);
+        listener_meta.store(Arc::new(meta));
+        drop(phase);
+        Ok::<(), String>(())
+    };
+    #[cfg(feature = "_store-backend")]
+    match prepared_stores {
+        Some(prepared) => store_reload.commit(prepared, old_pipelines, publish)?,
+        None => publish()?,
+    }
+    #[cfg(not(feature = "_store-backend"))]
+    publish()?;
     respawn_health_checks(new_config, &health_registry, health_shutdown);
-    // Publish the freshly built registry so the readiness endpoint reflects the
-    // reloaded cluster health instead of the startup snapshot.
-    *health_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&health_registry);
+    drop(retired);
 
     info!(
         swapped = ?swapped,
@@ -190,9 +239,64 @@ pub(crate) fn reload_pipelines(
     Ok(())
 }
 
+/// Stop work on a candidate when the serving runtime begins to drain.
+fn check_reload_active(phase: LifecyclePhase) -> Result<(), &'static str> {
+    if matches!(phase, LifecyclePhase::Draining | LifecyclePhase::Stopped) {
+        return Err("gateway is shutting down");
+    }
+    Ok(())
+}
+
 // -----------------------------------------------------------------------------
 // Health Check Lifecycle
 // -----------------------------------------------------------------------------
+
+/// Preserve known-down endpoints across a reload with the same probe settings.
+/// Mirrors Praxis Core's `carry_over_health_state`, which is private to its server.
+fn carry_over_health_state(
+    old_config: &Config,
+    new_config: &Config,
+    old_registry: &HealthRegistry,
+    new_registry: &HealthRegistry,
+) {
+    let old_checks: HashMap<_, _> = old_config
+        .clusters
+        .iter()
+        .filter_map(|cluster| Some((cluster.name.as_ref(), cluster.health_check.as_ref()?)))
+        .collect();
+
+    for cluster in &new_config.clusters {
+        let name = cluster.name.as_ref();
+        let (Some(old_check), Some(new_check), Some(old), Some(new)) = (
+            old_checks.get(name),
+            &cluster.health_check,
+            old_registry.get(name),
+            new_registry.get(name),
+        ) else {
+            continue;
+        };
+        // Compare serialized configs as Core does, including all probe fields.
+        let unchanged = serde_yaml::to_value(old_check)
+            .is_ok_and(|previous| serde_yaml::to_value(new_check).is_ok_and(|candidate| previous == candidate));
+        if unchanged {
+            carry_unhealthy_endpoints(cluster, old, new);
+        }
+    }
+}
+
+/// Match endpoints by address so a reordered list retains the right verdicts.
+fn carry_unhealthy_endpoints(cluster: &Cluster, old: &ClusterHealthEntry, new: &ClusterHealthEntry) {
+    for endpoint in &cluster.endpoints {
+        let address = endpoint.address();
+        let old_endpoint = old.endpoint_index(address).and_then(|index| old.endpoints().get(index));
+        let new_endpoint = new.endpoint_index(address).and_then(|index| new.endpoints().get(index));
+        if let (Some(old_endpoint), Some(new_endpoint)) = (old_endpoint, new_endpoint)
+            && !old_endpoint.is_healthy()
+        {
+            new_endpoint.mark_unhealthy();
+        }
+    }
+}
 
 /// Cancel old health check tasks and spawn new ones from the
 /// updated config.
@@ -244,6 +348,9 @@ fn log_restart_required_changes(old: &Config, new: &Config) {
     detect_listener_setting_changes(old, new);
     detect_subrequest_connector_changes(old, new);
     detect_process_limit_changes(old, new);
+    if old.admin.readiness != new.admin.readiness {
+        warn!("admin.readiness changed, restart required to apply");
+    }
 }
 
 /// Detect listener additions, removals, and address rebinds.
@@ -523,11 +630,123 @@ mod tests {
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
         );
 
         assert!(result.is_ok(), "valid reload should succeed");
         let new_ptr = Arc::as_ptr(&live.get("web").unwrap().load());
         assert_ne!(old_ptr, new_ptr, "pipeline pointer should change after reload");
+    }
+
+    #[test]
+    fn changing_bound_http1_only_rejects_the_candidate() {
+        let (live, old_config, registry, shutdown) = setup_live_pipelines();
+        let slot = live.get("web").unwrap();
+        let installed = slot.load_full();
+        let mut candidate = old_config.clone();
+        candidate.listeners[0].http1_only = true;
+
+        let error = reload_pipelines(
+            &candidate,
+            &old_config,
+            &registry,
+            &live,
+            &shutdown,
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &test_client(),
+            &crate::StoreReloadHandle::default(),
+            &crate::SharedHealthRegistry::default(),
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect_err("a bound listener cannot change its HTTP protocol support");
+        assert!(error.to_string().contains("http1_only changed"));
+        assert!(Arc::ptr_eq(&slot.load_full(), &installed));
+        assert!(!shutdown.lock().unwrap().is_cancelled());
+    }
+
+    #[test]
+    fn cancelled_reload_keeps_the_old_pipeline() {
+        let (live, old_config, registry, health_shutdown) = setup_live_pipelines();
+        let slot = live.get("web").unwrap();
+        let installed = slot.load_full();
+        let lifecycle = LifecycleHandle::new();
+        lifecycle.begin_drain();
+
+        let result = reload_pipelines(
+            &valid_config(),
+            &old_config,
+            &registry,
+            &live,
+            &health_shutdown,
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &test_client(),
+            &crate::StoreReloadHandle::default(),
+            &crate::SharedHealthRegistry::default(),
+            &lifecycle,
+            &ListenerMetaStore::default(),
+        );
+
+        assert!(result.is_err(), "draining must reject a new generation");
+        assert!(
+            Arc::ptr_eq(&slot.load_full(), &installed),
+            "draining must retain the serving pipeline"
+        );
+        assert!(
+            !health_shutdown.lock().unwrap().is_cancelled(),
+            "a rejected candidate must preserve health probes"
+        );
+    }
+
+    #[test]
+    fn drain_after_candidate_build_keeps_the_old_pipeline() {
+        struct DrainOnWarning(LifecycleHandle);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DrainOnWarning {
+            fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+                let mut message = MessageVisitor(String::new());
+                event.record(&mut message);
+                if message.0 == "admin.readiness changed, restart required to apply" {
+                    self.0.begin_drain();
+                }
+            }
+        }
+
+        let (live, old_config, registry, health_shutdown) = setup_live_pipelines();
+        let mut candidate = valid_config();
+        candidate.admin.readiness = praxis_core::config::ReadinessMode::Upstreams;
+        let slot = live.get("web").unwrap();
+        let installed = slot.load_full();
+        let lifecycle = LifecycleHandle::new();
+        let active_probes = health_shutdown.lock().unwrap().clone();
+        let health_slot = crate::SharedHealthRegistry::default();
+        let installed_health = Arc::clone(&health_slot.lock().unwrap());
+        let subscriber = tracing_subscriber::registry().with(DrainOnWarning(lifecycle.clone()));
+        let result = tracing::subscriber::with_default(subscriber, || {
+            reload_pipelines(
+                &candidate,
+                &old_config,
+                &registry,
+                &live,
+                &health_shutdown,
+                &empty_kv_stores(),
+                &empty_inflight_registry(),
+                &test_client(),
+                &crate::StoreReloadHandle::default(),
+                &health_slot,
+                &lifecycle,
+                &ListenerMetaStore::default(),
+            )
+        });
+
+        assert_eq!(lifecycle.phase(), LifecyclePhase::Draining);
+        assert!(Arc::ptr_eq(&slot.load_full(), &installed), "published while draining");
+        assert_eq!(result.unwrap_err().to_string(), "gateway is shutting down");
+        assert!(Arc::ptr_eq(&health_slot.lock().unwrap(), &installed_health));
+        assert!(!active_probes.is_cancelled());
     }
 
     #[test]
@@ -555,6 +774,8 @@ mod tests {
                 &client,
                 &crate::StoreReloadHandle::default(),
                 &crate::SharedHealthRegistry::default(),
+                &LifecycleHandle::new(),
+                &ListenerMetaStore::default(),
             );
             if request_cap > cap {
                 let error = result.expect_err("reload must reject incompatible buffered limits");
@@ -609,6 +830,8 @@ mod tests {
                 &test_client(),
                 &crate::StoreReloadHandle::default(),
                 &crate::SharedHealthRegistry::default(),
+                &LifecycleHandle::new(),
+                &ListenerMetaStore::default(),
             )
             .unwrap();
             let pipeline = live.get("web").unwrap().load();
@@ -656,6 +879,8 @@ filter_chains:
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
         );
         assert!(result.is_err(), "invalid filter should return Err");
 
@@ -713,6 +938,8 @@ filter_chains:
             &client,
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
         );
 
         let error = result
@@ -742,6 +969,8 @@ filter_chains:
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
         )
         .unwrap();
 
@@ -768,6 +997,8 @@ filter_chains:
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
         )
         .unwrap();
 
@@ -809,6 +1040,8 @@ filter_chains:
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
         );
         assert!(
             !old_token.is_cancelled(),
@@ -849,6 +1082,8 @@ filter_chains:
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
         );
         assert!(result.is_ok(), "reload with new listener should succeed");
         assert!(

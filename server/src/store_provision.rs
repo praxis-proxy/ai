@@ -555,6 +555,9 @@ fn validate_reaper_policy_conflicts(
 /// an enabled-vs-disabled overlap is caught like any other policy mismatch.
 type ReaperTableOwners = HashMap<(BackendNamespaceKey, String), (Option<ReaperPolicy>, Arc<str>)>;
 
+/// Retention policy and live backend for each physical store in a generation.
+type DesiredReapers = HashMap<EffectiveConfigKey, (ReaperPolicy, Arc<dyn PersistedStateBackend>)>;
+
 /// Record a store's swept tables, rejecting a different policy on any physical table
 /// another store in the same database already claimed. A `None` policy (no `ttl`)
 /// conflicts with any TTL-enabled policy on the same table.
@@ -838,23 +841,30 @@ impl StoreReloadHandle {
             .map_err(|_recv_error| "store provisioner dropped the reload preparation response".to_owned())?
     }
 
-    /// Promote a prepared generation immediately before the replacement
-    /// pipelines are published.
+    /// Publish the pipelines between stopping obsolete retention policies and starting new ones.
     pub(crate) fn commit(
         &self,
         prepared: PreparedStoreReload,
         old_pipelines: Vec<Weak<FilterPipeline>>,
+        publish: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         let PreparedStoreReload { generation, registries } = prepared;
         drop(registries);
+        let (handoff, ready) = std_mpsc::sync_channel(1);
         let (reply, response) = std_mpsc::sync_channel(1);
         self.commands
             .send(StoreCommand::Commit {
                 generation,
                 old_pipelines,
+                handoff,
                 reply,
             })
             .map_err(|_send_error| "store provisioner stopped before reload commit".to_owned())?;
+        // The coordinator has finished the last obsolete sweep. Keep publication
+        // on the watcher thread and acknowledge its decision before any new sweep.
+        if let Ok(decision) = ready.recv() {
+            let _sent = decision.send(publish());
+        }
         response
             .recv()
             .map_err(|_recv_error| "store provisioner dropped the reload commit response".to_owned())?
@@ -883,13 +893,15 @@ enum StoreCommand {
         /// Completion sent after provisioning succeeds or fails.
         reply: std_mpsc::SyncSender<Result<PreparedStoreReload, String>>,
     },
-    /// Make a prepared generation active after pipeline swap.
+    /// Activate a prepared generation if its pipelines can still be published.
     Commit {
         /// Prepared generation identifier.
         generation: u64,
         /// Weak observers of previous pipelines whose request-held `Arc`s must
         /// drain. Weak references cannot keep each other alive across reloads.
         old_pipelines: Vec<Weak<FilterPipeline>>,
+        /// Return the decision channel once obsolete retention work has stopped.
+        handoff: std_mpsc::SyncSender<tokio::sync::oneshot::Sender<Result<(), String>>>,
         /// Completion acknowledgement.
         reply: std_mpsc::SyncSender<Result<(), String>>,
     },
@@ -996,16 +1008,13 @@ impl StoreProvisionService {
     /// Conflicting policies on one `effective_key` are rejected earlier by
     /// [`validate_reaper_policy_conflicts`], so the first binding per key wins and
     /// later equal bindings reuse it.
-    fn desired_reapers(
-        &self,
-        plans: &[ListenerStorePlan],
-    ) -> HashMap<EffectiveConfigKey, (ReaperPolicy, Arc<dyn PersistedStateBackend>)> {
+    fn desired_reapers(&self, plans: &[ListenerStorePlan]) -> DesiredReapers {
         let factories: HashMap<&str, &dyn StoreBackendFactory> = self
             .factories
             .iter()
             .map(|factory| (factory.backend_id(), factory.as_ref()))
             .collect();
-        let mut desired: HashMap<EffectiveConfigKey, (ReaperPolicy, Arc<dyn PersistedStateBackend>)> = HashMap::new();
+        let mut desired = DesiredReapers::new();
         for plan in plans {
             for (store_name, policy) in &plan.reaper_bindings {
                 let Some(backend) = plan.registry.backend(store_name) else {
@@ -1033,42 +1042,8 @@ impl StoreProvisionService {
         desired
     }
 
-    /// Reconcile running TTL reapers to a committed generation's policies.
-    ///
-    /// Stops (cancel + await) any reaper whose backend identity (`effective_key`)
-    /// left the generation or whose policy changed, then spawns a reaper for every
-    /// desired backend not already running. Stopping before spawning gives the
-    /// design's handoff: the outgoing reaper finishes its current batch and is
-    /// acknowledged stopped before the replacement sweeps, so two policies never
-    /// share one backend.
-    ///
-    /// A reload that changes only `pool`/`compression` produces a new
-    /// `effective_key`, so [`BackendCache`] builds a fresh backend `Arc` under a
-    /// new reaper key: the old key is absent from the desired set and its reaper is
-    /// retired, while a new reaper is spawned on the rebuilt backend. A ttl-only
-    /// reload keeps the same `effective_key`, so the same reaper key sees a changed
-    /// policy and hands off in place while the pool is reused. The retained
-    /// `Arc::ptr_eq` backend check stays correct because the same `effective_key`
-    /// resolves to the same cached backend `Arc`.
-    ///
-    /// Called only for an accepted generation (initial provisioning and
-    /// `Commit`), never for a prepared-but-aborted one, so a rejected reload
-    /// activates no policy and deletes nothing.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "staleness detection (policy or backend swap), handoff await, and respawn are one reconciliation step"
-    )]
-    async fn reconcile_reapers(
-        &self,
-        reapers: &mut HashMap<EffectiveConfigKey, ReaperHandle>,
-        plans: &[ListenerStorePlan],
-        shutdown: &ShutdownWatch,
-    ) {
-        let desired = self.desired_reapers(plans);
-
-        // Stop reapers whose backend identity left the committed generation or
-        // whose policy changed. Either hands off: the outgoing task is cancelled
-        // and awaited here before its replacement is spawned below.
+    /// Finish the outgoing policy's bounded batch before publishing its replacement.
+    async fn stop_stale_reapers(reapers: &mut HashMap<EffectiveConfigKey, ReaperHandle>, desired: &DesiredReapers) {
         let stale: Vec<EffectiveConfigKey> = reapers
             .iter()
             .filter(|&(key, handle)| match desired.get(key) {
@@ -1083,8 +1058,14 @@ impl StoreProvisionService {
                 let _joined = handle.join.await;
             }
         }
+    }
 
-        // Spawn a reaper for every desired backend not already running.
+    /// Start only missing policies; an unchanged backend and policy keep the same task.
+    fn start_missing_reapers(
+        reapers: &mut HashMap<EffectiveConfigKey, ReaperHandle>,
+        desired: DesiredReapers,
+        shutdown: &ShutdownWatch,
+    ) {
         for (key, (policy, backend)) in desired {
             if reapers.contains_key(&key) {
                 continue;
@@ -1155,9 +1136,7 @@ impl StoreProvisionService {
         };
         let mut active_plans = self.plans.clone();
         let mut reapers: HashMap<EffectiveConfigKey, ReaperHandle> = HashMap::new();
-        // Box the reconcile future so the cold reload path does not inflate this
-        // long-lived task's stack frame.
-        Box::pin(self.reconcile_reapers(&mut reapers, &active_plans, &shutdown)).await;
+        Self::start_missing_reapers(&mut reapers, self.desired_reapers(&active_plans), &shutdown);
         let mut pending: HashMap<u64, (Vec<BackendLease>, Vec<ListenerStorePlan>)> = HashMap::new();
         let mut next_generation = 1_u64;
 
@@ -1196,22 +1175,28 @@ impl StoreProvisionService {
                             };
                             let _sent = reply.send(result);
                         },
-                        StoreCommand::Commit { generation, old_pipelines, reply } => {
-                            let result = if let Some((new_leases, new_plans)) = pending.remove(&generation) {
-                                let old_leases = std::mem::replace(&mut active_leases, new_leases);
-                                active_plans = new_plans;
-                                // The handoff cancels and awaits each stale reaper inline (finishing
-                                // its current bounded batch), so this commit can block the command
-                                // loop up to DB_WAIT_BOUND (30s) per stale reaper before the swap
-                                // completes. Acceptable: it runs only on a policy/backend change.
-                                Box::pin(self.reconcile_reapers(&mut reapers, &active_plans, &shutdown)).await;
-                                tokio::spawn(release_after_drain(old_pipelines, old_leases));
-                                let _sent = self.readiness.send(StoreReadiness::Ready);
-                                Ok(())
-                            } else {
-                                Err(format!("unknown prepared store generation {generation}"))
+                        StoreCommand::Commit { generation, old_pipelines, handoff, reply } => {
+                            let Some((leases, plans)) = pending.remove(&generation) else {
+                                let _sent = reply.send(Err(format!("unknown prepared store generation {generation}")));
+                                continue;
                             };
-                            let _sent = reply.send(result);
+                            let desired = self.desired_reapers(&plans);
+                            Box::pin(Self::stop_stale_reapers(&mut reapers, &desired)).await;
+                            let (decision, published) = tokio::sync::oneshot::channel();
+                            drop(handoff.send(decision));
+                            let result = published.await.unwrap_or_else(|_| Err("watcher stopped before publication".into()));
+                            if let Err(error) = result {
+                                Self::start_missing_reapers(&mut reapers, self.desired_reapers(&active_plans), &shutdown);
+                                release_leases(leases).await;
+                                let _sent = reply.send(Err(error));
+                                continue;
+                            }
+                            let old_leases = std::mem::replace(&mut active_leases, leases);
+                            active_plans = plans;
+                            Self::start_missing_reapers(&mut reapers, desired, &shutdown);
+                            tokio::spawn(release_after_drain(old_pipelines, old_leases));
+                            let _sent = self.readiness.send(StoreReadiness::Ready);
+                            let _sent = reply.send(Ok(()));
                         },
                         StoreCommand::Abort { generation, reply } => {
                             let result = if let Some((leases, _plans)) = pending.remove(&generation) {
@@ -2913,7 +2898,7 @@ filter_chains:
         let old_pipeline_observer = Arc::downgrade(&old_pipeline);
         tokio::task::spawn_blocking({
             let handle = handle.clone();
-            move || handle.commit(prepared, vec![old_pipeline_observer])
+            move || handle.commit(prepared, vec![old_pipeline_observer], || Ok(()))
         })
         .await
         .expect("commit task")
@@ -3592,7 +3577,7 @@ filter_chains:
         );
         tokio::task::spawn_blocking({
             let handle = handle.clone();
-            move || handle.commit(prepared, Vec::new())
+            move || handle.commit(prepared, Vec::new(), || Ok(()))
         })
         .await
         .expect("commit task")
@@ -3683,7 +3668,7 @@ filter_chains:
         );
         tokio::task::spawn_blocking({
             let handle = handle.clone();
-            move || handle.commit(prepared, Vec::new())
+            move || handle.commit(prepared, Vec::new(), || Ok(()))
         })
         .await
         .expect("commit task")
@@ -3917,6 +3902,56 @@ filter_chains:
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejected_publication_preserves_serving_retention() {
+        let spy = Arc::new(SweepSpy::default());
+        let factory = Arc::new(ReaperFactory {
+            builds: Arc::new(AtomicUsize::new(0)),
+            spy: Arc::clone(&spy),
+            gate: None,
+        });
+        let url = "sqlite:///reload_retention.db";
+        let (service, handle, mut ready) = reaper_service(&single_store_config("sqlite", url), factory);
+        let (shutdown, signal) = watch::channel(false);
+        let task = tokio::spawn(async move { service.start(signal).await });
+        ready
+            .wait_for(|state| *state == StoreReadiness::Ready)
+            .await
+            .expect("store ready");
+        let attempt = |ttl: &'static str, decision: Result<(), String>| {
+            let handle = handle.clone();
+            tokio::task::spawn_blocking(move || {
+                let prepared = handle.prepare(&reaper_store_config(url, ttl, "50ms"))?;
+                handle.commit(prepared, Vec::new(), || decision)
+            })
+        };
+        let reject = || Err("gateway is shutting down".into());
+        assert_eq!(attempt("10s", reject()).await.expect("refuse first policy"), reject());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(spy.committed(), 0, "a rejected candidate activated retention");
+
+        attempt("100000s", Ok(()))
+            .await
+            .expect("publish")
+            .expect("activate long retention");
+        assert_eq!(attempt("10s", reject()).await.expect("refuse shorter policy"), reject());
+        let marker = spy.committed();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while spy.committed() < marker + 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the serving retention policy must resume");
+        let now = unix_now_secs();
+        assert!(
+            spy.cutoffs().iter().all(|&cutoff| cutoff < now - 1000),
+            "only the published long retention policy may sweep"
+        );
+        shutdown.send(true).expect("stop store service");
+        task.await.expect("store service exited");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shutdown_during_active_batch_stops_promptly() {
         let builds = Arc::new(AtomicUsize::new(0));
         let spy = Arc::new(SweepSpy::default());
@@ -4003,7 +4038,7 @@ filter_chains:
         .expect("identical reload should provision");
         tokio::task::spawn_blocking({
             let handle = handle.clone();
-            move || handle.commit(prepared, Vec::new())
+            move || handle.commit(prepared, Vec::new(), || Ok(()))
         })
         .await
         .expect("commit task")
@@ -4731,7 +4766,7 @@ filter_chains:
             drop(old_pipeline);
             tokio::task::spawn_blocking({
                 let handle = self.handle.clone();
-                move || handle.commit(prepared, vec![observer])
+                move || handle.commit(prepared, vec![observer], || Ok(()))
             })
             .await
             .expect("commit task")

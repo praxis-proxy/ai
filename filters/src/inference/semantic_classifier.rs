@@ -35,6 +35,7 @@ use praxis_filter::{
     parse_filter_config,
 };
 use resident::Resident;
+pub use resident::qualified_model_revision;
 use serde::Deserialize;
 
 use super::complexity_policy::{

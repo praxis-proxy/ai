@@ -61,6 +61,25 @@ pub struct ClassifierRevision {
     pub score_semantics: String,
 }
 
+impl ClassifierRevision {
+    /// Apply the same identity bounds to the configured policy and delivery manifest.
+    ///
+    /// # Errors
+    /// Returns an error if any identity is blank, oversized, or unsafe to promote.
+    pub fn validate(&self) -> Result<(), praxis_filter::FilterError> {
+        for value in [
+            &self.classifier_id,
+            &self.model_revision,
+            &self.tokenizer_revision,
+            &self.taxonomy_revision,
+            &self.score_semantics,
+        ] {
+            super::config::validate_name(value)?;
+        }
+        Ok(())
+    }
+}
+
 /// One received ranking entry; a score is not assumed to be a probability.
 #[derive(Clone, Debug)]
 pub struct RankedComplexity {

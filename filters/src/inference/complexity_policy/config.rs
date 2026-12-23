@@ -163,7 +163,6 @@ impl ComplexityPolicyConfig {
 
     /// Require explicit, bounded identity and residency configuration.
     fn validate_identity(&self) -> Result<(), FilterError> {
-        let classifier = &self.classifier;
         let scope = &self.expected_overlay_scope;
         for field in [&scope.network, &scope.gateway, &scope.namespace, &scope.local_site] {
             validate_name(
@@ -172,16 +171,8 @@ impl ComplexityPolicyConfig {
                     .ok_or("complexity_policy: complete expected_overlay_scope is required")?,
             )?;
         }
-        for value in [
-            &self.revision,
-            &classifier.classifier_id,
-            &classifier.model_revision,
-            &classifier.tokenizer_revision,
-            &classifier.taxonomy_revision,
-            &classifier.score_semantics,
-        ] {
-            validate_name(value)?;
-        }
+        validate_name(&self.revision)?;
+        self.classifier.validate()?;
         if self.allowed_sites.is_empty() || self.allowed_sites.len() > 128 || self.mappings.is_empty() {
             return Err("complexity_policy: mappings and 1..128 allowed_sites are required".into());
         }
@@ -213,7 +204,7 @@ impl ComplexityPolicyConfig {
 }
 
 /// Bound configured values before they reach headers or observation labels.
-fn validate_name(value: &str) -> Result<(), FilterError> {
+pub(super) fn validate_name(value: &str) -> Result<(), FilterError> {
     if value.trim().is_empty() || !is_promotable_value(value) || value.chars().any(char::is_control) {
         return Err(
             "complexity_policy: identities must be nonblank, control-free, header-safe and at most 256 bytes".into(),

@@ -15,9 +15,13 @@ use std::{
 };
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
-use praxis_core::config::Config;
+use pingora_core::{server::ShutdownWatch, services::background::BackgroundService};
+use praxis_core::{
+    config::Config,
+    server::{LifecycleHandle, LifecyclePhase},
+};
 use praxis_filter::FilterRegistry;
-use praxis_protocol::ListenerPipelines;
+use praxis_protocol::{ListenerPipelines, http::pingora::health::ListenerMetaStore};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -44,6 +48,9 @@ pub(crate) struct WatcherParams {
     /// Path to the config file to watch.
     pub(crate) config_path: PathBuf,
 
+    /// Mounted release shared by the live and candidate classifier pipelines.
+    pub(crate) modelcar: crate::modelcar_deployment::ModelCarDeployment,
+
     /// Health check shutdown token, swapped on each reload.
     pub(crate) health_shutdown: Arc<Mutex<CancellationToken>>,
 
@@ -61,11 +68,17 @@ pub(crate) struct WatcherParams {
     /// Live pipeline storage, swapped atomically on reload.
     pub(crate) pipelines: Arc<ListenerPipelines>,
 
+    /// Current bound listeners used by the admin health service.
+    pub(crate) listener_meta: ListenerMetaStore,
+
     /// Filter registry for building new pipelines.
     pub(crate) registry: Arc<FilterRegistry>,
 
     /// Token for clean watcher shutdown.
     pub(crate) shutdown: CancellationToken,
+
+    /// Server phase used to prevent publication after drain begins.
+    pub(crate) lifecycle: LifecycleHandle,
 
     /// Shared sub-request client, preserved across reloads.
     pub(crate) subrequest_client: praxis_core::subrequest::SubRequestClient,
@@ -82,6 +95,33 @@ pub(crate) struct WatcherParams {
 // -----------------------------------------------------------------------------
 // Watcher
 // -----------------------------------------------------------------------------
+
+/// Cancel the watcher from the serving runtime even during a candidate build.
+pub(crate) struct WatcherDrain {
+    /// The server lifecycle that also drives gateway readiness.
+    lifecycle: LifecycleHandle,
+    /// The reload cancellation token.
+    shutdown: CancellationToken,
+}
+
+impl WatcherDrain {
+    /// Connect the watcher's cancellation to this server.
+    pub(crate) fn new(lifecycle: LifecycleHandle, shutdown: CancellationToken) -> Self {
+        Self { lifecycle, shutdown }
+    }
+}
+
+#[async_trait::async_trait]
+impl BackgroundService for WatcherDrain {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        let mut phases = self.lifecycle.subscribe();
+        tokio::select! {
+            _ = phases.wait_for(|phase| matches!(phase, LifecyclePhase::Draining | LifecyclePhase::Stopped)) => {}
+            _ = shutdown.wait_for(|stopping| *stopping) => { self.lifecycle.begin_drain(); }
+        }
+        self.shutdown.cancel();
+    }
+}
 
 /// Spawn a background thread that watches the config file and
 /// triggers pipeline reloads on changes.
@@ -125,30 +165,19 @@ async fn watch_loop(params: WatcherParams) {
 /// Process filesystem events until shutdown is requested.
 async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: &WatcherParams) {
     let mut current_config = params.initial_config.clone();
-    loop {
+    while !params.shutdown.is_cancelled() {
         tokio::select! {
             Some(()) = rx.recv() => {
                 tracing::debug!(debounce_ms = DEBOUNCE_MS, "config file change detected, debouncing");
-                drain_and_debounce(rx).await;
-                handle_reload(
-                    &params.config_path,
-                    &mut current_config,
-                    &params.registry,
-                    &params.pipelines,
-                    &params.health_shutdown,
-                    &params.kv_stores,
-                    &params.inflight_registry,
-                    &params.subrequest_client,
-                    &params.store_reload,
-                    &params.health_slot,
-                );
+                if params.shutdown.run_until_cancelled(drain_and_debounce(rx)).await.is_none() {
+                    break;
+                }
+                handle_reload(params, &mut current_config);
             }
-            () = params.shutdown.cancelled() => {
-                info!("config file watcher shutting down");
-                return;
-            }
+            () = params.shutdown.cancelled() => break,
         }
     }
+    info!("config file watcher shutting down");
 }
 
 /// Read and parse the candidate configuration.
@@ -179,38 +208,30 @@ fn read_candidate(config_path: &PathBuf) -> Option<Config> {
 }
 
 /// Read the config file, parse it, and attempt a reload.
-#[expect(clippy::too_many_arguments, reason = "orchestration function")]
-fn handle_reload(
-    config_path: &PathBuf,
-    current_config: &mut Config,
-    registry: &FilterRegistry,
-    pipelines: &ListenerPipelines,
-    health_shutdown: &Arc<Mutex<CancellationToken>>,
-    kv_stores: &praxis_core::kv::KvStoreRegistry,
-    inflight_registry: &praxis_ai_filters::InFlightRegistry,
-    subrequest_client: &praxis_core::subrequest::SubRequestClient,
-    store_reload: &crate::StoreReloadHandle,
-    health_slot: &crate::SharedHealthRegistry,
-) {
-    let Some(new_config) = read_candidate(config_path) else {
+fn handle_reload(params: &WatcherParams, current_config: &mut Config) {
+    let Some(new_config) = read_candidate(&params.config_path) else {
         return;
     };
+    if let Err(error) = params.modelcar.validate_reload(&new_config, &params.pipelines) {
+        error!(%error, "config reload failed: incompatible ModelCar deployment");
+        return;
+    }
 
     match reload_pipelines(
         &new_config,
         current_config,
-        registry,
-        pipelines,
-        health_shutdown,
-        kv_stores,
-        inflight_registry,
-        subrequest_client,
-        store_reload,
-        health_slot,
+        &params.registry,
+        &params.pipelines,
+        &params.health_shutdown,
+        &params.kv_stores,
+        &params.inflight_registry,
+        &params.subrequest_client,
+        &params.store_reload,
+        &params.health_slot,
+        &params.lifecycle,
+        &params.listener_meta,
     ) {
-        Ok(()) => {
-            *current_config = new_config;
-        },
+        Ok(()) => *current_config = new_config,
         Err(e) => {
             error!(error = %e, "config reload failed");
         },
@@ -274,7 +295,10 @@ fn watch_dir_for_path(path: &std::path::Path) -> PathBuf {
     reason = "tests"
 )]
 mod tests {
+    use praxis_protocol::http::health::listener_meta_from_config;
+
     use super::*;
+    use crate::modelcar_deployment::ModelCarDeployment;
 
     #[test]
     fn is_relevant_event_create() {
@@ -336,13 +360,18 @@ mod tests {
 
         let handle = spawn_config_watcher(WatcherParams {
             config_path,
+            modelcar: ModelCarDeployment::default(),
             health_shutdown,
+            listener_meta: praxis_protocol::http::pingora::health::new_listener_meta_store(listener_meta_from_config(
+                &config,
+            )),
             initial_config: config,
             kv_stores: praxis_core::kv::KvStoreRegistry::new(),
             inflight_registry: empty_inflight_registry(),
             pipelines,
             registry,
             shutdown: shutdown.clone(),
+            lifecycle: LifecycleHandle::new(),
             subrequest_client: test_client(),
             store_reload: crate::StoreReloadHandle::default(),
             health_slot: crate::SharedHealthRegistry::default(),
@@ -410,18 +439,26 @@ filter_chains:
         let old_ptr = Arc::as_ptr(&pipelines.get("web").unwrap().load());
         let mut current_config = startup.clone();
 
-        handle_reload(
-            &config_path,
-            &mut current_config,
-            &registry,
-            &pipelines,
-            &Arc::new(Mutex::new(CancellationToken::new())),
-            &kv_stores,
-            &empty_inflight_registry(),
-            &client,
-            &crate::StoreReloadHandle::default(),
-            &crate::SharedHealthRegistry::default(),
-        );
+        let pipelines = Arc::new(pipelines);
+        let params = WatcherParams {
+            config_path,
+            modelcar: ModelCarDeployment::default(),
+            listener_meta: praxis_protocol::http::pingora::health::new_listener_meta_store(listener_meta_from_config(
+                &startup,
+            )),
+            initial_config: startup,
+            registry: Arc::new(registry),
+            pipelines: Arc::clone(&pipelines),
+            health_shutdown: Arc::new(Mutex::new(CancellationToken::new())),
+            kv_stores,
+            inflight_registry: empty_inflight_registry(),
+            shutdown: CancellationToken::new(),
+            lifecycle: LifecycleHandle::new(),
+            subrequest_client: client,
+            store_reload: crate::StoreReloadHandle::default(),
+            health_slot: crate::SharedHealthRegistry::default(),
+        };
+        handle_reload(&params, &mut current_config);
 
         assert_ne!(
             Arc::as_ptr(&pipelines.get("web").unwrap().load()),
@@ -435,9 +472,13 @@ filter_chains:
     fn watcher_reloads_on_file_change() {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("praxis.yaml");
-        std::fs::write(&config_path, VALID_YAML).unwrap();
+        let mut config = Config::from_yaml(VALID_YAML).unwrap();
+        let mut retained = config.listeners[0].clone();
+        retained.name = "retained".into();
+        retained.address = "127.0.0.1:8081".into();
+        config.listeners.push(retained);
+        std::fs::write(&config_path, serde_yaml::to_string(&config).unwrap()).unwrap();
 
-        let config = Config::from_yaml(VALID_YAML).unwrap();
         let registry = Arc::new(FilterRegistry::with_builtins());
         let health_registry = Arc::new(std::collections::HashMap::new());
         let kv_stores = praxis_core::kv::KvStoreRegistry::new();
@@ -456,15 +497,19 @@ filter_chains:
         let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
         let shutdown = CancellationToken::new();
 
+        let meta = praxis_protocol::http::pingora::health::new_listener_meta_store(listener_meta_from_config(&config));
         let _handle = spawn_config_watcher(WatcherParams {
             config_path: config_path.clone(),
+            modelcar: ModelCarDeployment::default(),
             health_shutdown,
+            listener_meta: Arc::clone(&meta),
             initial_config: config,
             kv_stores: praxis_core::kv::KvStoreRegistry::new(),
             inflight_registry: empty_inflight_registry(),
             pipelines: Arc::clone(&pipelines),
             registry: Arc::clone(&registry),
             shutdown: shutdown.clone(),
+            lifecycle: LifecycleHandle::new(),
             subrequest_client: test_client(),
             store_reload: crate::StoreReloadHandle::default(),
             health_slot: crate::SharedHealthRegistry::default(),
@@ -472,7 +517,13 @@ filter_chains:
 
         std::thread::sleep(Duration::from_millis(WATCHER_STARTUP_MS));
 
-        std::fs::write(&config_path, VALID_YAML_CHANGED).unwrap();
+        let mut candidate = Config::from_yaml(VALID_YAML_CHANGED).unwrap();
+        let listener = &mut candidate.listeners[0];
+        listener.address = "127.0.0.1:9080".into();
+        listener.tls = Some(serde_yaml::from_str("certificates: [{cert_path: cert.pem, key_path: key.pem}]").unwrap());
+        listener.filter_chains = vec!["updated".into()];
+        candidate.filter_chains[0].name = "updated".into();
+        std::fs::write(&config_path, serde_yaml::to_string(&candidate).unwrap()).unwrap();
 
         poll_until(Duration::from_secs(5), || {
             Arc::as_ptr(&pipelines.get("web").unwrap().load()) != old_ptr
@@ -481,6 +532,15 @@ filter_chains:
         let new_ptr = Arc::as_ptr(&pipelines.get("web").unwrap().load());
         assert_ne!(old_ptr, new_ptr, "pipeline should be swapped after config file change");
 
+        poll_until(Duration::from_secs(2), || meta.load()["web"].chain_names == ["updated"]);
+        let installed = meta.load();
+        assert_eq!(installed["web"].chain_names, ["updated"]);
+        assert_eq!(installed["web"].address, "127.0.0.1:8080");
+        assert!(!installed["web"].tls);
+        assert_eq!(installed["web"].protocol, praxis_core::config::ProtocolKind::Http);
+        assert!(installed["web"].configured_in_current_generation);
+        assert!(!installed["retained"].configured_in_current_generation);
+        assert_eq!(installed["retained"].chain_names, ["main"]);
         shutdown.cancel();
     }
 
@@ -511,13 +571,18 @@ filter_chains:
 
         let _handle = spawn_config_watcher(WatcherParams {
             config_path: config_path.clone(),
+            modelcar: ModelCarDeployment::default(),
             health_shutdown,
+            listener_meta: praxis_protocol::http::pingora::health::new_listener_meta_store(listener_meta_from_config(
+                &config,
+            )),
             initial_config: config,
             kv_stores: praxis_core::kv::KvStoreRegistry::new(),
             inflight_registry: empty_inflight_registry(),
             pipelines: Arc::clone(&pipelines),
             registry: Arc::clone(&registry),
             shutdown: shutdown.clone(),
+            lifecycle: LifecycleHandle::new(),
             subrequest_client: test_client(),
             store_reload: crate::StoreReloadHandle::default(),
             health_slot: crate::SharedHealthRegistry::default(),
@@ -594,13 +659,18 @@ filter_chains:
 
         let handle = spawn_config_watcher(WatcherParams {
             config_path: PathBuf::from("praxis.yaml"),
+            modelcar: ModelCarDeployment::default(),
             health_shutdown,
+            listener_meta: praxis_protocol::http::pingora::health::new_listener_meta_store(listener_meta_from_config(
+                &config,
+            )),
             initial_config: config,
             kv_stores,
             inflight_registry,
             pipelines,
             registry,
             shutdown: shutdown.clone(),
+            lifecycle: LifecycleHandle::new(),
             subrequest_client: test_client(),
             store_reload: crate::StoreReloadHandle::default(),
             health_slot: crate::SharedHealthRegistry::default(),
