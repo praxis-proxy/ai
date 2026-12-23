@@ -1188,8 +1188,7 @@ mod tests {
         translated(&mut ctx, "gemini-2.0-flash", Some(ResponseTranslation::Success));
 
         let mut body = Some(Bytes::from(raw));
-        let (action, logs) =
-            crate::test_utils::capture_log_output_async(filter.on_response_body(&mut ctx, &mut body, true)).await;
+        let (action, logs) = capture_log_output_async(filter.on_response_body(&mut ctx, &mut body, true)).await;
         let action = action.unwrap();
         assert!(
             matches!(action, FilterAction::Reject(_)),
@@ -1226,8 +1225,7 @@ mod tests {
         translated(&mut ctx, "gemini-2.0-flash", Some(ResponseTranslation::Success));
 
         let mut body = Some(Bytes::from(raw));
-        let (action, logs) =
-            crate::test_utils::capture_log_output_async(filter.on_response_body(&mut ctx, &mut body, true)).await;
+        let (action, logs) = capture_log_output_async(filter.on_response_body(&mut ctx, &mut body, true)).await;
         let action = action.unwrap();
         assert!(
             matches!(action, FilterAction::Reject(_)),
