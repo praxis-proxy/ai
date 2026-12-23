@@ -150,6 +150,17 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "llmd-semantic-classifier")]
+    #[test]
+    fn native_classifier_feature_enables_server_policy_validation() {
+        const {
+            assert!(
+                cfg!(feature = "complexity-policy"),
+                "native-only builds must retain pipeline validation"
+            );
+        }
+    }
+
     fn test_subrequest_client() -> praxis_core::subrequest::SubRequestClient {
         praxis_tls::provider::install();
         praxis_core::subrequest::SubRequestClient::new(praxis_core::subrequest::SubRequestConnector::new(8, None))
