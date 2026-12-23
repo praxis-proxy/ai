@@ -101,6 +101,11 @@ pub(crate) struct S3StoreConfig {
     /// non-default port. Leave `http.base_path` unset.
     pub cluster: String,
 
+    /// Allow plaintext HTTP when the cluster omits `tls`. Defaults to `false`.
+    /// `SigV4` does not encrypt requests or file contents.
+    #[serde(default)]
+    pub allow_http: bool,
+
     /// Bucket name. Part of the store identity.
     pub bucket: String,
 
@@ -531,6 +536,14 @@ mod tests {
     #[test]
     fn unknown_store_backend_is_rejected() {
         assert!(parse(&store_with("  s3:", "  filesystem:")).is_err());
+    }
+
+    #[test]
+    fn s3_http_is_disabled_by_default() {
+        let cfg = parse(&minimal()).expect("parse");
+        assert!(!s3(&cfg).allow_http);
+        let cfg = parse(&store_with("cluster: s3", "cluster: s3\n    allow_http: true")).expect("parse");
+        assert!(s3(&cfg).allow_http);
     }
 
     #[test]

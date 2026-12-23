@@ -76,6 +76,7 @@ fn configure(
     AmazonS3Builder::new()
         .with_bucket_name(&cfg.bucket)
         .with_region(&cfg.region)
+        .with_allow_http(cfg.allow_http)
         .with_access_key_id(access_key_id)
         .with_secret_access_key(secret_access_key)
         .with_retry(RetryConfig {

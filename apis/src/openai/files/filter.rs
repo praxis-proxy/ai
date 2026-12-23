@@ -71,8 +71,9 @@ use crate::{
 /// The `store` identity is `s3:{bucket}/{prefix}`. The catalog binds to it on
 /// first start, and a start or reload with a different bucket or prefix against
 /// the same `files_table` fails. The S3 cluster requires a fixed
-/// `http.authority` for signing and a root HTTP path. The cluster supplies
-/// TLS, private endpoint policy, and retries. The bucket must be unversioned
+/// `http.authority` for signing and a root HTTP path. Configure `tls` on the
+/// cluster unless you explicitly set `store.s3.allow_http: true`. The cluster
+/// controls private endpoint policy and retries. The bucket must be unversioned
 /// and have a lifecycle rule that aborts incomplete multipart uploads.
 ///
 /// # YAML
@@ -831,13 +832,14 @@ mod tests {
     }
 
     /// Build a pipeline with `openai_files` registered the way the server will,
-    /// over a top-level cluster named `s3`.
+    /// with TLS and plaintext S3 clusters.
     #[cfg(all(feature = "_store-postgres", feature = "openai-files-s3"))]
     fn build_pipeline(yaml: &str) -> Result<FilterPipeline, FilterError> {
-        let clusters = [serde_yaml::from_str(
-            "name: s3\nendpoints: [\"s3.example.com:443\"]\nhttp: { authority: s3.example.com }\ntls: {}",
-        )
-        .unwrap()];
+        let clusters = [
+            "name: s3\nendpoints: ['s3.example.com:443']\nhttp: { authority: s3.example.com }\ntls: {}",
+            "name: s3-http\nendpoints: ['s3.example.com:80']\nhttp: { authority: s3.example.com }",
+        ]
+        .map(|cluster| serde_yaml::from_str(cluster).unwrap());
         let mut registry = FilterRegistry::with_builtins();
         registry
             .register_chain_binding(
@@ -861,6 +863,15 @@ mod tests {
     #[test]
     fn builds_with_a_known_cluster_and_resolvable_credentials() {
         build_pipeline(&filter_yaml("s3", "{ value: AKIA }")).unwrap();
+    }
+
+    #[cfg(all(feature = "_store-postgres", feature = "openai-files-s3"))]
+    #[test]
+    fn plaintext_s3_cluster_requires_http_opt_in() {
+        let yaml = filter_yaml("s3-http", "{ value: AKIA }");
+        let error = build_pipeline(&yaml).err().expect("reject plaintext S3").to_string();
+        assert!(error.contains("store.s3.allow_http"), "{error}");
+        build_pipeline(&format!("{yaml}    allow_http: true\n")).unwrap();
     }
 
     #[cfg(all(feature = "_store-postgres", feature = "openai-files-s3"))]

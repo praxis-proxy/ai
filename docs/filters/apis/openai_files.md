@@ -17,7 +17,7 @@ Place `state_owner` earlier in the chain to establish a trusted owner. Local req
 
 Registration of the filter is tracked in #504.
 
-The `store` identity is `s3:{bucket}/{prefix}`. The catalog binds to it on first start, and a start or reload with a different bucket or prefix against the same `files_table` fails. The S3 cluster requires a fixed `http.authority` for signing and a root HTTP path. The cluster supplies TLS, private endpoint policy, and retries. The bucket must be unversioned and have a lifecycle rule that aborts incomplete multipart uploads.
+The `store` identity is `s3:{bucket}/{prefix}`. The catalog binds to it on first start, and a start or reload with a different bucket or prefix against the same `files_table` fails. The S3 cluster requires a fixed `http.authority` for signing and a root HTTP path. Configure `tls` on the cluster unless you explicitly set `store.s3.allow_http: true`. The cluster controls private endpoint policy and retries. The bucket must be unversioned and have a lifecycle rule that aborts incomplete multipart uploads.
 
 Unknown fields are rejected so a misspelled setting fails at pipeline construction.
 
@@ -40,6 +40,7 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
 | `store` | object | yes | Byte store settings: exactly one backend key. |
 | `store.s3` | object | yes | An S3-compatible object store reached through a top-level `clusters:` entry. |
 | `store.s3.cluster` | string | yes | Name of the top-level cluster that carries the store endpoint. Set a fixed `http.authority` for `SigV4` using a lowercase host and any non-default port. Leave `http.base_path` unset. |
+| `store.s3.allow_http` | bool | no | Allow plaintext HTTP when the cluster omits `tls`. Defaults to `false`. `SigV4` does not encrypt requests or file contents. |
 | `store.s3.bucket` | string | yes | Bucket name. Part of the store identity. |
 | `store.s3.prefix` | string | no | Optional key prefix inside the bucket. Part of the store identity. Normalized on parse: one trailing `/` is removed. |
 | `store.s3.region` | string | yes | Region used for request signing. |

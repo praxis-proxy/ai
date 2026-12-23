@@ -138,6 +138,7 @@ mod tests {
             .with_access_key_id("test-access-key")
             .with_secret_access_key("test-secret-key")
             .with_endpoint(endpoint)
+            .with_allow_http(true)
             .with_disable_bulk_delete(true)
             .with_retry(RetryConfig {
                 max_retries: 0,
@@ -368,7 +369,9 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, router).await.expect("serve S3 stub") });
 
         let connector = bind_connector(s3_cluster(&address, "s3.test"), true).expect("bind S3 connector");
-        let options = ClientOptions::new().with_user_agent(header::HeaderValue::from_static("files-client/1.0"));
+        let options = ClientOptions::new()
+            .with_allow_http(true)
+            .with_user_agent(header::HeaderValue::from_static("files-client/1.0"));
         let client = connector.connect(&options).expect("build SDK HTTP client");
         let store =
             S3FileStore::new(test_store_builder(connector).with_client_options(options)).expect("build S3 client");
@@ -386,7 +389,9 @@ mod tests {
     #[tokio::test]
     async fn signing_origin_mismatch_and_credential_requests_fail_before_dial() {
         let connector = bind_connector(s3_cluster("127.0.0.1:9", "s3.test"), true).expect("bind S3 connector");
-        let client = connector.connect(&ClientOptions::new()).expect("build SDK HTTP client");
+        let client = connector
+            .connect(&ClientOptions::new().with_allow_http(true))
+            .expect("build SDK HTTP client");
         let mismatch = http::Request::get("http://different.test/test-bucket/key")
             .header(header::AUTHORIZATION, "AWS4-HMAC-SHA256 test-signature")
             .body(HttpRequestBody::empty())
@@ -430,6 +435,18 @@ mod tests {
     }
 
     #[test]
+    fn plaintext_cluster_requires_http_opt_in() {
+        let connector = bind_connector(s3_cluster("127.0.0.1:9000", "s3.test"), true).expect("bind S3 connector");
+        for options in [ClientOptions::new(), ClientOptions::new().with_allow_http(false)] {
+            let error = connector.connect(&options).expect_err("reject plaintext S3");
+            assert!(error.to_string().contains("allow_http"), "{error}");
+        }
+        connector
+            .connect(&ClientOptions::new().with_allow_http(true))
+            .expect("explicitly allow plaintext S3");
+    }
+
+    #[test]
     fn resolved_tls_and_authority_supply_the_signing_endpoint() {
         let cluster = serde_yaml::from_str(
             "name: files-s3\nendpoints: ['127.0.0.1:9000']\nhttp: { authority: 's3.test:8443', base_path: '/' }\ntls: {}",
@@ -437,6 +454,9 @@ mod tests {
         .expect("test cluster");
         let connector = bind_connector(cluster, true).expect("bind S3 connector");
         assert_eq!(connector.signing_endpoint(), "https://s3.test:8443/");
+        connector
+            .connect(&ClientOptions::new())
+            .expect("TLS is allowed by default");
     }
 
     fn listing_keys(response: &Value, field: &str) -> Vec<String> {
@@ -494,6 +514,7 @@ mod tests {
             let connector = bind_connector(s3_cluster(authority, authority), true).expect("bind RustFS");
             let builder = AmazonS3Builder::new()
                 .with_endpoint(connector.signing_endpoint().to_string())
+                .with_allow_http(true)
                 .with_region(&self.region)
                 .with_bucket_name(&self.bucket)
                 .with_access_key_id(access_key)

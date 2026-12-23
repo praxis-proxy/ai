@@ -41,6 +41,7 @@ use crate::{
 /// Use [`Self::signing_endpoint`] for the SDK endpoint and pass this connector
 /// to [`AmazonS3Builder::with_http_connector`](object_store::aws::AmazonS3Builder::with_http_connector).
 /// The cluster supplies DNS, endpoint selection, TLS, and connection policy.
+/// A cluster without TLS requires an explicit opt-in via [`ClientOptions::with_allow_http`].
 /// The `User-Agent` from [`ClientOptions`] applies only when the request omits
 /// it ([RFC 9110, Section 10.1.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.5)).
 /// Outbound filters must preserve the signed request's method, URI, headers,
@@ -132,7 +133,7 @@ fn signing_endpoint(cluster: &ClusterRef) -> Result<Uri, FilterError> {
 
 impl HttpConnector for SubRequestHttpConnector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        validate_options(options)?;
+        validate_options(&self.cluster, options)?;
         let timeout = option_duration(options, ClientConfigKey::Timeout)?.unwrap_or(Duration::from_secs(30));
         let user_agent = options
             .get_config_value(&ClientConfigKey::UserAgent)
@@ -147,8 +148,17 @@ impl HttpConnector for SubRequestHttpConnector {
     }
 }
 
-/// Reject settings that would replace cluster DNS or TLS policy or add a proxy.
-fn validate_options(options: &ClientOptions) -> object_store::Result<()> {
+/// Enforce the SDK's HTTPS policy and reject overrides of cluster connection settings.
+fn validate_options(cluster: &ClusterRef, options: &ClientOptions) -> object_store::Result<()> {
+    if !cluster.uses_tls() && !option_enabled(options, ClientConfigKey::AllowHttp)? {
+        return Err(object_store::Error::NotSupported {
+            source: format!(
+                "S3 cluster '{}' requires TLS unless store.s3.allow_http is true",
+                cluster.name()
+            )
+            .into(),
+        });
+    }
     let proxy_keys = [
         ClientConfigKey::ProxyUrl,
         ClientConfigKey::ProxyCaCertificate,
