@@ -49,8 +49,8 @@ openai-conversations = ["store", "dep:jsonschema", "dep:utoipa"]
 # Files API contract, service-layer traits and the `openai_files` filter. It
 # needs `store`: the catalog is provisioned through the store registry.
 openai-files = ["store", "experimental", "dep:utoipa"]
-# Vector Stores API contract: wire DTOs, generated OpenAPI and conformance checks.
-openai-vector-stores = ["experimental", "dep:utoipa"]
+# Vector Stores contracts, search, token-based chunking and generated OpenAPI.
+openai-vector-stores = ["experimental", "dep:tiktoken-rs", "dep:utoipa"]
 # Streaming S3 byte storage for Files with OpenSSL signing and caller-supplied
 # HTTP transport.
 openai-files-s3 = [
