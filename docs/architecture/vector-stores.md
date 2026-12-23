@@ -1,4 +1,4 @@
-# OpenAI Vector Stores service design
+# OpenAI Vector Stores
 
 This proposal covers the twelve store, search, and attached-file operations. One
 `VectorStoreService` serves the HTTP handlers and delegates search to a `Searcher`.
@@ -12,11 +12,13 @@ retrieves file metadata to verify access before attaching a file, and
 `IngestionWorker` streams the contents from the Files API to build the index.
 [API reference](https://developers.openai.com/api/reference/resources/vector_stores/index.md), [Route registry](../../apis/src/openai/vector_stores/routes/mod.rs#L118)
 
-See the [endpoint flows](#vector-stores-endpoint-flows) for requests, responses,
-and catalog changes, and the [component interfaces](#vector-stores-interfaces-and-dependencies)
+See the [endpoint flows](#endpoint-flows) for requests, responses,
+and catalog changes, and the [component interfaces](#interfaces-and-dependencies)
 for the service and its workers.
 
-## Handler-facing types
+## Service design
+
+### Handler-facing types
 
 The sketches use Rust-like pseudocode. I/O methods are async and shared traits are
 `Send + Sync`. `Stream<T, E>` means an owned, backpressured `BoxStream<'static, Result<T, E>>`.
@@ -108,7 +110,7 @@ struct ListPage<T> { items: List<T>, has_more: Bool }
 | Attachment state | Emit `id = key.file_id`, `vector_store_id = key.store_id`, and `object = "vector_store.file"`. Every state emits `status`, `usage_bytes`, and `last_error`. Completed reports published usage. The other states report zero. Failed supplies its error. The other states emit `last_error: null`. |
 | Lists | Default to 20 items in descending order. Resolve cursors within the tenant and, for files, the requested store. Map the file-list query parameter `filter` to `ListFiles.status`. Order by `(created_at, id)`. A `before` request returns the adjacent preceding page in the requested order. Emit `object: "list"`, `data`, and `has_more`. Derive `first_id` and `last_id` from the items, using empty strings for an empty page as Files does. [File list contract](https://developers.openai.com/api/reference/resources/vector_stores/subresources/files/methods/list.md), [Files list mapping](../../apis/src/openai/files/contracts.rs#L375) |
 
-## Service and response pages
+### Service and response pages
 
 ```text
 type ServiceResult<T> = Result<T, ServiceError>
@@ -153,7 +155,7 @@ SearchPage  -> { object: "vector_store.search_results.page", search_query: queri
                  has_more: false, next_page: null }
 ```
 
-### Files HTTP client
+#### Files HTTP client
 
 ```text
 struct SourceFile { id: FileId, filename: String }
@@ -183,7 +185,7 @@ into headers for Files. The Files endpoint authenticates the calling service bef
 [`state_owner`](../filters/core/state_owner.md) accepts those headers and restores
 the tenant context. Jobs retain no client headers or credentials.
 
-## SQL catalog and visibility
+### SQL catalog and visibility
 
 The `store` crate owns the catalog trait, its records, and shared value types. The SQL
 implementation lives in `store-backends`. The API crate owns the service requests,
@@ -248,7 +250,7 @@ trait VectorStoreCatalog {
 files is `in_progress`. All other live stores are `completed`, including empty stores.
 Failed files count toward `file_counts.failed` and store capacity until detached.
 
-### Admission and source deletion
+#### Admission and source deletion
 
 To attach a file, `VectorStoreService` first calls
 [`FilesHttpClient::get_file`](#files-http-client) with the caller's trusted
@@ -323,7 +325,7 @@ Two files competing for the last slot must yield exactly one membership and one
 job. Race detach against publication: a revoked lease cannot publish, and a
 generation published first must be hidden when detach commits.
 
-### Ingestion deadlines and failure retention
+#### Ingestion deadlines and failure retention
 
 The catalog uses its own clock and two configurable, finite, positive durations:
 
@@ -357,7 +359,7 @@ deadline, verify that publication is rejected even before the sweep. Run the
 sweep late and verify both attachments become `failed` and receive the full
 retention period starting at the sweep.
 
-### Store expiry
+#### Store expiry
 
 The catalog clock supplies `created_at` and `last_active_at`. The catalog adds
 the policy's days to `last_active_at` to compute `expires_at`, using `created_at`
@@ -391,7 +393,7 @@ and in-flight generations for cleanup and advances the search revision once.
 The store remains readable and deletable. Source files and their memberships
 in other stores are unaffected.
 
-## Ingestion and content
+### Ingestion and content
 
 `IngestionWorker` shares `FilesHttpClient`, `FileParser`, and `Embedder` across jobs.
 It creates one `Chunker` per claim so chunks can span text part boundaries.
@@ -482,7 +484,7 @@ the entire text without gaps. Overlapping ranges contain identical bytes.
    cleanup lease token. If the reaper stops, its successor can safely repeat the discard.
    An ambiguous publication response alone never authorizes cleanup.
 
-### Files HTTP download
+#### Files HTTP download
 
 The worker calls [`get_content`](#files-http-client) directly, without repeating
 the metadata lookup. If the source disappears before download, the worker handles
@@ -499,7 +501,7 @@ the source stream ends. Before reporting success, it must consume the source
 through clean EOF and propagate any download error. If the [download fails](#errors),
 the worker skips sealing and the catalog retires the generation for cleanup.
 
-### Streaming parsed content
+#### Streaming parsed content
 
 `VectorStoreService::content` calls `published_content(owner, key)` to read the
 generation and its manifest together from the catalog. It calls
@@ -548,7 +550,7 @@ count mismatch, or index read failure is a backend error. After HTTP headers
 have been sent, the handler terminates the body on error without closing the
 JSON page.
 
-## Search
+### Search
 
 `VectorStoreService::search` passes the trusted owner, store ID, and normalized
 request to `Searcher::search` and returns its `SearchPage`. The default implementation,
@@ -644,7 +646,7 @@ A deployment that rejects a documented option provides partial search compatibil
    in `SearchPage`. Each match retains its full chunk text, including any overlap
    with other hits. The handler maps `queries_used` to `search_query`.
 
-## Errors
+### Errors
 
 ```text
 enum ServiceError {
@@ -686,12 +688,12 @@ has its own code and message. [Files error rendering](../../apis/src/openai/file
 | Files download failure | Retry timeouts, interrupted streams, 429 and 5xx responses within the job budget. Each new claim starts the download from the beginning. Other non-200 responses, including 404 for a missing or inaccessible file, end the job without retry. Permanent or exhausted download failures map to `server_error` for a still-live attachment. Discard HTTP error bodies. |
 | Worker failure | An unsupported format maps to `unsupported_file`. Malformed content or a document exceeding the token limit maps to `invalid_file`. Retry transient parser, embedding, or index failures within the job budget. An exhausted dependency failure maps to `server_error`. Persist only controlled messages. Lease loss ends that worker attempt. [File failure codes](../conformance/specs/openai-openapi.yaml#L81653) |
 
-# Vector Stores interfaces and dependencies
+## Interfaces and dependencies
 
 Each diagram shows the operations its caller uses. See the
-[service design](#openai-vector-stores-service-design) for the full trait signatures.
+[service design](#service-design) for the full trait signatures.
 
-## VectorStoreService
+### VectorStoreService
 
 HTTP handlers pass a trusted `StateOwner`. For [admission](#admission-and-source-deletion),
 the service uses `FilesHttpClient` to verify file access before passing the
@@ -771,7 +773,7 @@ classDiagram
     VectorStoreService ..> Searcher : search
 ```
 
-## DefaultSearcher
+### DefaultSearcher
 
 `DefaultSearcher` implements `Searcher`. It prepares and finalizes each attempt
 through the catalog, embeds the queries, and retrieves candidates from the
@@ -823,7 +825,7 @@ classDiagram
     DefaultSearcher ..> Reranker : optional reranking
 ```
 
-## IngestionWorker
+### IngestionWorker
 
 The worker calls [`FilesHttpClient`](#files-http-download) with
 the claim's owner and file ID, then passes the response byte stream to `FileParser`.
@@ -884,7 +886,7 @@ classDiagram
     IngestionWorker ..> VectorIndex : embedded chunks
 ```
 
-## Reaper
+### Reaper
 
 On each scheduled tick, `Reaper` calls `expire_due_stores(limit)` and
 `sweep_due_attachments(limit)` even when no cleanup claims are pending. The
@@ -921,17 +923,17 @@ classDiagram
     Reaper ..> VectorIndex : discard indexed chunks
 ```
 
-# Vector Stores endpoint flows
+## Endpoint flows
 
-These diagrams trace the [proposed local service](#openai-vector-stores-service-design). The
+These diagrams trace the [proposed local service](#service-design). The
 [route registry](../../apis/src/openai/vector_stores/routes/mod.rs#L118) marks
 these endpoints `Passthrough`. The handler supplies a trusted `StateOwner` and
 the SQL catalog scopes access by tenant. See the [error mapping](#errors)
 for HTTP status codes and OpenAI error envelopes.
 
-## Stores
+### Stores
 
-### Create a store
+#### Create a store
 
 `POST /v1/vector_stores`
 
@@ -986,7 +988,7 @@ sequenceDiagram
 A store with initial files starts `in_progress`. An empty store starts `completed`.
 The committed jobs follow the [background ingestion flow](#background-ingestion).
 
-### List stores
+#### List stores
 
 `GET /v1/vector_stores`
 
@@ -1006,7 +1008,7 @@ sequenceDiagram
     H-->>C: 200 list with data, first_id, last_id and has_more
 ```
 
-### Retrieve a store
+#### Retrieve a store
 
 `GET /v1/vector_stores/{vector_store_id}`
 
@@ -1032,7 +1034,7 @@ sequenceDiagram
     end
 ```
 
-### Modify a store
+#### Modify a store
 
 `POST /v1/vector_stores/{vector_store_id}`
 
@@ -1069,7 +1071,7 @@ At or after the existing deadline, clearing or extending the policy returns
 yet to run. If a new policy immediately expires a live store, the update returns
 200 with `status: "expired"`. See [store expiry](#store-expiry).
 
-### Delete a store
+#### Delete a store
 
 `DELETE /v1/vector_stores/{vector_store_id}`
 
@@ -1102,7 +1104,7 @@ sequenceDiagram
     end
 ```
 
-### Search a store
+#### Search a store
 
 `POST /v1/vector_stores/{vector_store_id}/search`
 
@@ -1147,7 +1149,7 @@ sequenceDiagram
 An expired store yields a 400 during preparation or finalization. Only a
 successful finalization records activity. [Search semantics](#search)
 
-#### Candidate retrieval and ranking
+##### Candidate retrieval and ranking
 
 `DefaultSearcher` uses the original queries unless the request enables rewriting.
 The queries it embeds also supply `search_query` in the response.
@@ -1178,9 +1180,9 @@ sequenceDiagram
     Q->>Q: Apply score threshold and order by final score<br/>with a stable tie-breaker
 ```
 
-## Attached files
+### Attached files
 
-### Attach a file
+#### Attach a file
 
 `POST /v1/vector_stores/{vector_store_id}/files`
 
@@ -1220,7 +1222,7 @@ sequenceDiagram
 An invalid source returns 400 on `file_id`. A missing store returns 404.
 [Admission and source deletion](#admission-and-source-deletion)
 
-#### Background ingestion
+##### Background ingestion
 
 Once create or attach commits, `IngestionWorker` can claim the job independently
 of the HTTP response. It uses the claim's owner to
@@ -1289,7 +1291,7 @@ sequenceDiagram
     end
 ```
 
-### List attached files
+#### List attached files
 
 `GET /v1/vector_stores/{vector_store_id}/files`
 
@@ -1310,7 +1312,7 @@ sequenceDiagram
     H-->>C: 200 list with data, first_id, last_id and has_more
 ```
 
-### Retrieve an attachment
+#### Retrieve an attachment
 
 `GET /v1/vector_stores/{vector_store_id}/files/{file_id}`
 
@@ -1330,7 +1332,7 @@ sequenceDiagram
     H-->>C: 200 vector_store.file with status,<br/>usage_bytes and last_error
 ```
 
-### Replace attachment attributes
+#### Replace attachment attributes
 
 `POST /v1/vector_stores/{vector_store_id}/files/{file_id}`
 
@@ -1356,7 +1358,7 @@ sequenceDiagram
 
 Search reads the new attributes from the catalog using the existing embeddings.
 
-### Detach a file
+#### Detach a file
 
 `DELETE /v1/vector_stores/{vector_store_id}/files/{file_id}`
 
@@ -1378,7 +1380,7 @@ sequenceDiagram
     Note over D: Cleanup discards only this membership's<br/>retired generations from the index.
 ```
 
-### Retrieve parsed file content
+#### Retrieve parsed file content
 
 `GET /v1/vector_stores/{vector_store_id}/files/{file_id}/content`
 
