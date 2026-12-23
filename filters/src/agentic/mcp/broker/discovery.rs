@@ -463,7 +463,10 @@ impl DiscoveryCache {
             return DiscoveryLookup::InFlight(job.outcome.clone());
         }
         // Another discovery may have finished since the request read the cache.
-        if let Some(cached) = self.read(&mut inner, key, self.cache_time()).filter(|cached| cached.fresh) {
+        if let Some(cached) = self
+            .read(&mut inner, key, self.cache_time())
+            .filter(|cached| cached.fresh)
+        {
             return DiscoveryLookup::Cached(cached);
         }
         let Ok(permit) = Arc::clone(&self.admission).try_acquire_owned() else {
@@ -551,8 +554,14 @@ impl DiscoveryCache {
     )]
     fn cache_time(&self) -> Instant {
         #[cfg(test)]
-        if let Some(now) = *self.cache_clock.lock().unwrap() {
-            return now;
+        {
+            let now = *self
+                .cache_clock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(now) = now {
+                return now;
+            }
         }
         Instant::now()
     }
@@ -1349,8 +1358,12 @@ impl Discovery {
 
     /// Advance cache age and retry windows without depending on test scheduling.
     #[cfg(test)]
-    pub(super) fn set_cache_time(&mut self, now: Instant) {
-        *self.cache.cache_clock.lock().unwrap() = Some(now);
+    pub(super) fn set_cache_time(&self, now: Instant) {
+        *self
+            .cache
+            .cache_clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
     }
 
     /// The caller's catalog and the discovery failures relevant to this request.

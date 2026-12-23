@@ -917,20 +917,17 @@ async fn a_failing_server_keeps_the_last_good_tools_and_is_counted() {
     let backend = Arc::new(ScriptedBackend::default());
     backend.serve("weather-mcp", &["radar"]);
     let yaml = CURRENT_YAML.replace("backend_sessions:", "discovery:\n  max_age_ms: 20\nbackend_sessions:");
-    let mut filter = current_broker(&backend, &yaml);
+    let filter = current_broker(&backend, &yaml);
+    let discovery = filter.discovery.as_ref().unwrap();
     let start = Instant::now();
-    filter.discovery.as_mut().unwrap().set_cache_time(start);
+    discovery.set_cache_time(start);
     let gateway = issue(&filter).await;
     let req = request(Some(&gateway), "Bearer alice");
     let before = listed_names(&filter, &req).await;
     assert!(before.contains(&"weather_radar".to_owned()));
 
     backend.fail("weather-mcp", McpBackendError::Rejected { status: 503 });
-    filter
-        .discovery
-        .as_mut()
-        .unwrap()
-        .set_cache_time(start + Duration::from_millis(30));
+    discovery.set_cache_time(start + Duration::from_millis(30));
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let (action, ..) = {
@@ -973,11 +970,7 @@ async fn a_failing_server_keeps_the_last_good_tools_and_is_counted() {
     assert_eq!(backend.page_requests("weather-mcp").len(), 3);
 
     // Failed discovery at 30 ms defers each caller's next attempt until 50 ms.
-    filter
-        .discovery
-        .as_mut()
-        .unwrap()
-        .set_cache_time(start + Duration::from_millis(49));
+    discovery.set_cache_time(start + Duration::from_millis(49));
     assert_eq!(listed_names(&filter, &req).await, before);
     listed_names(&filter, &request(Some(&gateway), "Bearer bob")).await;
     assert_eq!(
@@ -986,11 +979,7 @@ async fn a_failing_server_keeps_the_last_good_tools_and_is_counted() {
         "a failed server is not retried on every request"
     );
 
-    filter
-        .discovery
-        .as_mut()
-        .unwrap()
-        .set_cache_time(start + Duration::from_millis(50));
+    discovery.set_cache_time(start + Duration::from_millis(50));
     assert_eq!(listed_names(&filter, &req).await, before);
     assert_eq!(
         listed_names(&filter, &request(Some(&gateway), "Bearer bob")).await,
