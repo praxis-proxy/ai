@@ -87,9 +87,21 @@ record the release/FIPS owner's disposition; do not weaken the check or infer
 the container module's status from the host module's status.
 
 Run the existing [embedded producer checks](../guides/embedded-classifier.md)
-against the same source and compatible pinned artifact. They cover real
-inference, warmup/reload recovery, bypass, policy and representative degradation.
-Record results separately from the image/FIPS results.
+against the same source and compatible pinned artifact. Also run the ignored
+real-model integration check explicitly from the repository root, using an
+absolute path to the verified fixture:
+
+```console
+export EMBEDDED_CLASSIFIER_MODEL_DIR="$PWD/target/classifier-model"
+RAYON_NUM_THREADS=1 cargo test --locked -p praxis-tests-integration \
+  --no-default-features --features "$FIPS_FEATURES" \
+  embedded_classifier_example -- --ignored --nocapture
+```
+
+Together these checks cover real inference, warmup/reload recovery, bypass,
+policy and representative degradation. Record the integration check's output
+and exit status separately from the image/FIPS results; the host suite skips
+this ignored test.
 
 ## Verify on a FIPS-enabled target
 
@@ -99,11 +111,15 @@ exported settings and load the image archive with its saved identity file:
 
 ```console
 make fips-image-load
-make fips-host-check
+make fips-host-check FIPS_HOST_CHECK_ARGS=--require-certified
 make fips-toolchain
 make test-fips-host
 make fips-runtime-probe
 ```
+
+Retain the strict attestation's output and exit status. If it fails, record the
+finding and release/FIPS owner's disposition; later runtime test passes do not
+clear that gate.
 
 The runtime probe forwards `FIPS_FEATURES` to its locked, no-default-features
 listener tests. It verifies TLS/provider behavior of the exact image; its

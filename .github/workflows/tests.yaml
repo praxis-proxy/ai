@@ -332,6 +332,8 @@ jobs:
         with:
           cache-suffix: embedded-classifier-cargo
           cache-target: "false"
+      - name: Verify container test fixtures
+        run: bash scripts/check-container-test-fixtures.sh
       - name: Build native classifier without protoc
         shell: bash
         run: |
