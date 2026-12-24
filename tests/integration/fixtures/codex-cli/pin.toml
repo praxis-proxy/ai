@@ -23,7 +23,7 @@
 # loads `fixtures/openai/responses/websocket-codex-<version>.json`, a
 # recording of this version's wire protocol, so a bump must recapture it
 # rather than rename it.
-version = "0.174.0"
+version = "0.179.0"
 # Target triple of the pinned release archive.
 platform = "x86_64-unknown-linux-musl"
 # How CI obtains the executable.
@@ -36,7 +36,7 @@ release_tag_prefix = "rust-v"
 archive = "codex-x86_64-unknown-linux-musl.tar.gz"
 # Exact `codex --version` output. Observed: the product prefix is `codex-cli`,
 # not `codex`.
-version_output = "codex-cli 0.174.0"
+version_output = "codex-cli 0.179.0"
 
 [codex.apply_patch_grammar]
 # Codex release the vendored `apply_patch.lark` grammar was transcribed from.
@@ -97,7 +97,7 @@ sanitized = true
 # `baked_image` is the vllm/images.json entry the lane serves, with the weights
 # already inside. The model and its Hugging Face revision are owned by that
 # entry. The lane records the baked image it served in its acceptance results.
-base_image = "docker.io/vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1"
+base_image = "docker.io/vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56"
 baked_image = "text"
 # Slash-free alias the Codex provider config addresses.
 served_model_name = "qwen3-8b"
