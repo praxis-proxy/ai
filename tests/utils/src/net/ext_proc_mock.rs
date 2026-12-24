@@ -605,6 +605,39 @@ impl ExternalProcessor for EndpointPickerProcessor {
 pub fn start_mock_endpoint_picker_processor(destination: &str) -> EndpointPickerProcessorGuard {
     start_epp(destination, destination, BodyBehavior::Continue)
 }
+
+/// Serve the picker protocol over HTTP/2 with optional required client authentication.
+///
+/// # Panics
+///
+/// Panics if the test listener or its certificate files cannot be loaded.
+#[must_use]
+pub fn start_tls_endpoint_picker(
+    destination: &str,
+    certs: &super::TestCertificates,
+    require_client: bool,
+) -> EndpointPickerProcessorGuard {
+    let mut tls =
+        praxis_tls::ListenerTls::new_validated(certs.cert_path.to_str().unwrap(), certs.key_path.to_str().unwrap())
+            .unwrap();
+    if require_client {
+        tls.client_cert_mode = praxis_tls::ClientCertMode::Require;
+        tls.client_ca = Some(praxis_tls::CaConfig {
+            ca_path: certs.ca_cert_path.to_str().unwrap().to_owned(),
+            crl_paths: Vec::new(),
+        });
+    }
+    let acceptor = praxis_tls::setup::build_server_config(&tls, true).expect("picker HTTP/2 TLS");
+    start_epp_with(
+        destination,
+        destination,
+        BodyBehavior::Continue,
+        body_continue(),
+        None,
+        Some(acceptor.into()),
+    )
+}
+
 /// Start EPP with independently controlled header and metadata destinations.
 #[must_use]
 pub fn start_mock_endpoint_picker_processor_with_metadata(
@@ -674,6 +707,7 @@ pub fn start_mock_endpoint_picker_processor_overwriting_response_header(
         BodyBehavior::Continue,
         body_continue(),
         Some(header),
+        None,
     )
 }
 
@@ -687,15 +721,21 @@ fn start_epp_with_request_body_response(
     behavior: BodyBehavior,
     request_body_response: ProcessingResponse,
 ) -> EndpointPickerProcessorGuard {
-    start_epp_with(destination, metadata, behavior, request_body_response, None)
+    start_epp_with(destination, metadata, behavior, request_body_response, None, None)
 }
 
+/// Start an EPP fixture with an optional response header and listener TLS policy.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the test fixture takes explicit protocol responses and TLS settings"
+)]
 fn start_epp_with(
     destination: &str,
     metadata: &str,
     behavior: BodyBehavior,
     request_body_response: ProcessingResponse,
     response_header: Option<HeaderValueOption>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> EndpointPickerProcessorGuard {
     let state = State::new();
     let processor = EndpointPickerProcessor {
@@ -706,7 +746,7 @@ fn start_epp_with(
         behavior,
         response_header,
     };
-    let (addr, shutdown) = serve(processor);
+    let (addr, shutdown) = serve(processor, tls);
     EndpointPickerProcessorGuard {
         addr,
         state,
@@ -714,7 +754,11 @@ fn start_epp_with(
     }
 }
 
-fn serve<P: ExternalProcessor + Send + 'static>(processor: P) -> (SocketAddr, oneshot::Sender<()>)
+/// Bind the picker and run the gRPC listener on a background thread.
+fn serve<P: ExternalProcessor + Send + 'static>(
+    processor: P,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> (SocketAddr, oneshot::Sender<()>)
 where
     P::ProcessStream: Send,
 {
@@ -728,18 +772,38 @@ where
     let addr = listener.local_addr().expect("mock address");
     let (shutdown, shutdown_rx) = oneshot::channel();
     std::thread::spawn(move || {
-        runtime.block_on(async {
-            Server::builder()
-                .add_service(ExternalProcessorServer::new(processor))
-                .serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener), async {
-                    drop(shutdown_rx.await);
-                })
-                .await
-                .expect("mock serve");
-        })
+        runtime.block_on(Box::pin(serve_picker(processor, listener, shutdown_rx, tls)));
     });
     wait_for_tcp(&addr.to_string());
     (addr, shutdown)
+}
+
+/// Deliver authenticated connections to Tonic only after the TLS handshake.
+async fn serve_picker<P: ExternalProcessor>(
+    processor: P,
+    listener: tokio::net::TcpListener,
+    shutdown: oneshot::Receiver<()>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) {
+    let router = Server::builder().add_service(ExternalProcessorServer::new(processor));
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let shutdown = async { drop(shutdown.await) };
+    let result = if let Some(acceptor) = tls {
+        use futures::StreamExt as _;
+        let authenticated = incoming.filter_map(move |connection| {
+            let acceptor = acceptor.clone();
+            Box::pin(async move {
+                match connection {
+                    Ok(socket) => acceptor.accept(socket).await.ok().map(Ok::<_, std::io::Error>),
+                    Err(error) => Some(Err(error)),
+                }
+            })
+        });
+        Box::pin(router.serve_with_incoming_shutdown(authenticated, shutdown)).await
+    } else {
+        Box::pin(router.serve_with_incoming_shutdown(incoming, shutdown)).await
+    };
+    result.expect("mock serve");
 }
 
 /// Validate the request message order and retain its complete payload.

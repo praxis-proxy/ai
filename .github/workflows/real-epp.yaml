@@ -38,7 +38,7 @@ jobs:
           df -h .
           free -h
 
-      - name: Run real-EPP routing, streaming, failure, and P/D contract cases on kind
+      - name: Run real-EPP mutual TLS, routing, streaming, failure, and P/D cases on kind
         # Use rootful Podman for both the image build and the kind node.
         run: |
           sudo install -d /etc/containers/registries.conf.d

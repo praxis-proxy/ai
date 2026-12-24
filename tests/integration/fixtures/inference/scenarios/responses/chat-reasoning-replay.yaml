@@ -6,6 +6,7 @@ example_config: openai/responses/responses-to-chat-completions-reasoning.yaml
 upstream_authority: 127.0.0.1:3001
 features:
   - responses.chat.reasoning.replay
+  - responses.chat.reasoning.controls
 turns:
   - name: initial
     request:
@@ -38,6 +39,9 @@ turns:
         value:
           model: "${MODEL}"
           input: "Now answer."
+          reasoning:
+            context: all_turns
+            mode: standard
           store: false
           stream: false
           previous_response_id: "${PREVIOUS_RESPONSE_ID}"
@@ -70,6 +74,28 @@ turns:
       client_body_kind: json
       upstream_path: /v1/chat/completions
       upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []
+  - name: unsupported_mode
+    request:
+      method: POST
+      path: /v1/responses
+      headers:
+        content-type: [application/json]
+      body:
+        kind: json
+        value:
+          model: "${MODEL}"
+          input: "Pick a number."
+          reasoning:
+            mode: pro
+          store: false
+          stream: false
+    expect:
+      client_status: 400
+      client_body_kind: json
+      upstream_path: ''
+      upstream_body_kind: empty
       client_sse_events: []
       upstream_sse_events: []
   - name: encrypted

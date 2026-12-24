@@ -39,7 +39,7 @@ llmd-ext-proc = [
     "praxis-ai-proxy/llmd-ext-proc",
     "dep:praxis-ai-llmd-ext-proc",
     "dep:tokio-stream",
-    "dep:tonic",
+    "tonic/tls-connect-info",
     "dep:prost-wkt-types",
 ]
 vertex-anthropic-filter = ["praxis-ai-proxy/vertex-anthropic-filter"]

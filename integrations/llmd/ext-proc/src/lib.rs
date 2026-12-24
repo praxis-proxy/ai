@@ -40,11 +40,9 @@
 //! use praxis_filter::FilterRegistry;
 //!
 //! let mut registry = FilterRegistry::with_builtins();
-//! registry.register(
+//! registry.register_chain_binding(
 //!     "ext_proc",
-//!     praxis_filter::http_builtin(
-//!         praxis_ai_llmd_ext_proc::ExtProcFilter::from_config,
-//!     ),
+//!     std::sync::Arc::new(praxis_ai_llmd_ext_proc::ExtProcFilter::from_config),
 //! ).unwrap();
 //! ```
 //!
@@ -71,12 +69,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http::header::CONTENT_LENGTH;
 use praxis_filter::{
-    BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection,
-    SelectedUpstreamBodyOutcome, TrustedHeaderMutation, parse_filter_config,
+    BodyAccess, BodyMode, ChainBindingContext, ClusterRef, FilterAction, FilterError, HttpFilter, HttpFilterContext,
+    Rejection, SelectedUpstreamBodyOutcome, TrustedHeaderMutation, cluster_grpc::GrpcCluster, parse_filter_config,
 };
 use serde::Deserialize;
 use tokio::sync::{mpsc as TokioMpsc, oneshot as TokioOneshot};
-use tonic::transport::{Channel, Endpoint};
 
 use crate::{
     duplex::{ExchangeConfig, ExchangeError, ExchangeEvent, ExtProcExchange},
@@ -165,7 +162,7 @@ impl std::fmt::Display for Phase {
 ///
 /// ```yaml
 /// filter: ext_proc
-/// target: "http://127.0.0.1:50051"
+/// cluster: picker
 /// message_timeout_ms: 200
 /// processing_mode:
 ///   request_header_mode: send
@@ -184,7 +181,7 @@ impl std::fmt::Display for Phase {
 /// because they are tied to Envoy-internal subsystems with no Praxis
 /// equivalent:
 ///
-/// - `grpc_service` / `http_service` - Envoy service discovery config; use `target` URI instead
+/// - `grpc_service` / `http_service` - Envoy service discovery config; use a named `cluster`
 /// - `request_attributes` / `response_attributes` - Envoy attribute system
 /// - `stat_prefix` - Envoy stats scoping
 /// - `filter_metadata` - Envoy filter state for access logging
@@ -305,8 +302,8 @@ struct ExtProcConfig {
     #[serde(default = "default_status_on_error")]
     status_on_error: u16,
 
-    /// gRPC endpoint URI of the external processing server.
-    target: String,
+    /// Name of the top-level cluster serving the external processor.
+    cluster: String,
 }
 
 /// Returns the default message timeout in milliseconds.
@@ -690,14 +687,14 @@ fn validate_trailer_modes(pm: ProcessingModeConfig) -> Result<(), FilterError> {
 
 /// External processing filter using the Envoy `ext_proc` gRPC protocol.
 ///
-/// Validates the target URI and config at construction time (fail-fast)
-/// and builds a lazily-connecting gRPC channel.
+/// Validates the cluster reference and configuration at construction time.
+/// Opens a gRPC exchange through the named cluster when processing a request.
 ///
 /// # YAML configuration
 ///
 /// ```yaml
 /// filter: ext_proc
-/// target: "http://127.0.0.1:50051"
+/// cluster: picker
 /// message_timeout_ms: 200
 /// status_on_error: 500
 /// processing_mode:
@@ -713,20 +710,8 @@ pub struct ExtProcFilter {
     /// This processor's configured pool, compared with Core's selected cluster.
     required_pool: Option<String>,
 
-    /// Parsed gRPC endpoint for deferred channel construction.
-    ///
-    /// The channel is created lazily via [`channel`] on the first
-    /// request, inside the Tokio runtime that will drive I/O.
-    /// Constructing it eagerly in `from_config` would bind it to
-    /// the pipeline-construction runtime, which may differ from
-    /// the request-processing runtime (e.g. Pingora).
-    ///
-    /// [`channel`]: Self::channel
-    endpoint: Endpoint,
-
-    /// Lazily-initialized gRPC channel, created on first use
-    /// inside the request-processing Tokio runtime.
-    lazy_channel: std::sync::OnceLock<Channel>,
+    /// Picker transport bound when the pipeline is built.
+    rpc: GrpcCluster,
 
     /// Per-message timeout for gRPC calls.
     message_timeout: Duration,
@@ -758,14 +743,14 @@ pub struct ExtProcFilter {
     /// HTTP status code returned on processor errors.
     status_on_error: u16,
 
-    /// gRPC endpoint URI (retained for diagnostics).
-    target: String,
+    /// Configured cluster name for diagnostics.
+    cluster: String,
 }
 
 impl std::fmt::Debug for ExtProcFilter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExtProcFilter")
-            .field("target", &self.target)
+            .field("cluster", &self.cluster)
             .field("defer_request_processing", &self.defer_request_processing)
             .field("message_timeout", &self.message_timeout)
             .field("request_body_mode", &self.request_body_mode)
@@ -778,24 +763,32 @@ impl std::fmt::Debug for ExtProcFilter {
 impl ExtProcFilter {
     /// Create from parsed YAML config.
     ///
-    /// Validates the target URI and all config fields at construction
+    /// Validates the cluster reference and all config fields at construction
     /// time. Unsupported non-default values are rejected with a clear
     /// error message.
     ///
     /// # Errors
     ///
     /// Returns [`FilterError`] if the YAML config is malformed, the
-    /// target URI is invalid, or an unsupported feature is requested.
-    pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
+    /// cluster reference is invalid, or an unsupported feature is requested.
+    pub fn from_config(
+        config: &serde_yaml::Value,
+        binding: &ChainBindingContext<'_>,
+    ) -> Result<Box<dyn HttpFilter>, FilterError> {
+        Self::build(config, |name| binding.cluster(name))
+    }
+
+    /// Validate filter settings and bind the processor to its declared cluster.
+    fn build(
+        config: &serde_yaml::Value,
+        resolve: impl FnOnce(&str) -> Result<ClusterRef, FilterError>,
+    ) -> Result<Box<dyn HttpFilter>, FilterError> {
+        if config.get("target").is_some() {
+            return Err("ext_proc.target was removed; configure ext_proc.cluster with a top-level cluster name".into());
+        }
         let cfg: ExtProcConfig = parse_filter_config("ext_proc", config)?;
         validate_config(&cfg)?;
-
-        let target_uri: http::Uri = cfg.target.parse().map_err(|e| -> FilterError {
-            let target = &cfg.target;
-            format!("ext_proc: invalid target URI '{target}': {e}").into()
-        })?;
-        let endpoint = Channel::builder(target_uri);
-
+        let rpc = GrpcCluster::new(resolve(&cfg.cluster)?)?;
         let message_timeout = Duration::from_millis(cfg.message_timeout_ms);
 
         Ok(Box::new(Self {
@@ -803,8 +796,7 @@ impl ExtProcFilter {
             required_pool: cfg.required_pool,
             deferred_close_timeout: Duration::from_millis(cfg.deferred_close_timeout_ms),
             endpoint_picker_protocol: cfg.endpoint_picker_protocol,
-            endpoint,
-            lazy_channel: std::sync::OnceLock::new(),
+            rpc,
             lifecycle_timeout: Duration::from_millis(cfg.lifecycle_timeout_ms),
             max_message_timeout: cfg.max_message_timeout_ms.map(Duration::from_millis),
             message_timeout,
@@ -812,7 +804,7 @@ impl ExtProcFilter {
             response_body_mode: cfg.processing_mode.response_body_mode,
             response_header_mode: cfg.processing_mode.response_header_mode,
             status_on_error: cfg.status_on_error,
-            target: cfg.target,
+            cluster: cfg.cluster,
         }))
     }
 
@@ -831,7 +823,7 @@ impl ExtProcFilter {
             Ok(action) => action,
             Err(e) => {
                 tracing::warn!(
-                    target = %self.target,
+                    cluster = %self.cluster,
                     status = self.status_on_error,
                     error = %e,
                     "ext_proc: processor error, rejecting with status_on_error"
@@ -839,18 +831,6 @@ impl ExtProcFilter {
                 FilterAction::Reject(Rejection::status(self.status_on_error))
             },
         }
-    }
-
-    /// Get the gRPC channel, creating it lazily on first use.
-    ///
-    /// Uses [`OnceLock`] so initialization happens exactly once.
-    /// `connect_lazy` defers the actual TCP/TLS handshake until
-    /// the first gRPC call, so this method always returns a
-    /// [`Channel`] without blocking.
-    ///
-    /// [`OnceLock`]: std::sync::OnceLock
-    fn channel(&self) -> Channel {
-        self.lazy_channel.get_or_init(|| self.endpoint.connect_lazy()).clone()
     }
 
     /// Convert an [`ExchangeError`] into a [`FilterError`].
@@ -895,7 +875,7 @@ impl ExtProcFilter {
             .is_err()
         {
             tracing::debug!(
-                target = %self.target,
+                cluster = %self.cluster,
                 "ext_proc: deferred close timeout during trailing drain"
             );
         }
@@ -913,18 +893,25 @@ impl ExtProcFilter {
             return Ok(());
         }
 
-        let state = self.open_duplex_exchange(mutations::request_to_proto_headers(ctx))?;
+        let state = self.open_duplex_exchange(ctx, mutations::request_to_proto_headers(ctx))?;
         ctx.insert_filter_state(state);
         Ok(())
     }
 
     /// Open the full-duplex exchange with its first request message queued.
-    fn open_duplex_exchange(&self, headers: HttpHeaders) -> Result<ExtProcState, FilterError> {
+    fn open_duplex_exchange(
+        &self,
+        ctx: &HttpFilterContext<'_>,
+        headers: HttpHeaders,
+    ) -> Result<ExtProcState, FilterError> {
         let headers_request = processing_request::Request::RequestHeaders(headers);
 
-        let exchange =
-            ExtProcExchange::open_with_request_headers(self.channel(), &self.exchange_config(), headers_request)
-                .map_err(Self::exchange_err)?;
+        let exchange = ExtProcExchange::open_with_request_headers(
+            self.rpc.prepare(ctx)?,
+            &self.exchange_config(),
+            headers_request,
+        )
+        .map_err(Self::exchange_err)?;
 
         Ok(ExtProcState {
             exchange_owner: ExchangeOwner::Request(exchange),
@@ -956,7 +943,7 @@ impl ExtProcFilter {
         let body = ctx.buffered_request_body.as_deref().ok_or_else(|| -> FilterError {
             "ext_proc: deferred request processing requires a buffered request body".into()
         })?;
-        let mut state = self.open_duplex_exchange(headers)?;
+        let mut state = self.open_duplex_exchange(ctx, headers)?;
         self.send_deferred_request_body(state.exchange_mut()?, body).await?;
 
         let finish_after_request = self.response_header_mode == HeaderSendMode::Skip;
@@ -1002,7 +989,10 @@ impl ExtProcFilter {
         let headers_request = processing_request::Request::RequestHeaders(headers);
 
         let mut state = ExtProcState {
-            exchange_owner: ExchangeOwner::Request(ExtProcExchange::open(self.channel(), &self.exchange_config())),
+            exchange_owner: ExchangeOwner::Request(ExtProcExchange::open(
+                self.rpc.prepare(ctx)?,
+                &self.exchange_config(),
+            )),
             headers_sent: false,
             request_phase_complete: false,
             body_replacement: None,
@@ -1236,11 +1226,11 @@ impl ExtProcFilter {
     async fn finish_request_body(&self, exchange: &mut ExtProcExchange) -> Result<(), ExchangeError> {
         match exchange.send(request_body_message(Bytes::new(), true)).await {
             Err(ExchangeError::Closed) => {
-                tracing::debug!(target = %self.target, "ext_proc: EOS body send skipped (exchange closed); proceeding to drain");
+                tracing::debug!(cluster = %self.cluster, "ext_proc: EOS body send skipped (exchange closed); proceeding to drain");
                 Ok(())
             },
             Err(ExchangeError::SendFailed) => {
-                tracing::warn!(target = %self.target, "ext_proc: EOS body send failed (channel closed); proceeding to drain");
+                tracing::warn!(cluster = %self.cluster, "ext_proc: EOS body send failed (channel closed); proceeding to drain");
                 Ok(())
             },
             result => result,
@@ -1361,7 +1351,7 @@ impl ExtProcFilter {
                     // still reaches the regular fail-closed path.
                     state.release_exchange();
                     tracing::debug!(
-                        target = %self.target,
+                        cluster = %self.cluster,
                         "ext_proc: EPP closed cleanly after request processing; skipping response reporting"
                     );
                     return Ok(FilterAction::Continue);
@@ -2284,13 +2274,13 @@ impl HttpFilter for ExtProcFilter {
             Ok(()) => {},
             Err(ExchangeError::Closed) => {
                 tracing::debug!(
-                    target = %self.target,
+                    cluster = %self.cluster,
                     "ext_proc: EOS body send skipped (exchange closed); proceeding to drain"
                 );
             },
             Err(ExchangeError::SendFailed) => {
                 tracing::warn!(
-                    target = %self.target,
+                    cluster = %self.cluster,
                     "ext_proc: EOS body send failed (channel closed); proceeding to drain"
                 );
             },
@@ -2308,7 +2298,7 @@ impl HttpFilter for ExtProcFilter {
             Ok(Err(e)) => Ok(self.call_or_reject(Err(e))),
             Err(_elapsed) => {
                 tracing::warn!(
-                    target = %self.target,
+                    cluster = %self.cluster,
                     timeout_ms = drain_timeout.as_millis(),
                     "ext_proc: lifecycle timeout during response drain"
                 );
