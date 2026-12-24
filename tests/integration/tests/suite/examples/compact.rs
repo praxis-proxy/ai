@@ -285,7 +285,16 @@ async fn compact_multi_turn_compaction() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compact_verifies_summarization_call_and_compacted_state() {
-    let backend1 = Backend::fixed(FIRST_RESPONSE_JSON)
+    let mut cited_response: serde_json::Value = serde_json::from_str(FIRST_RESPONSE_JSON).unwrap();
+    cited_response["output"][0]["role"] = serde_json::json!("assistant");
+    cited_response["output"][0]["content"][0]["annotations"] = serde_json::json!([{
+        "type": "url_citation",
+        "title": "TCP reference",
+        "url": "https://example.test/tcp",
+        "start_index": 0,
+        "end_index": 2,
+    }]);
+    let backend1 = Backend::fixed(&cited_response.to_string())
         .header("content-type", "application/json")
         .start_with_shutdown();
     let proxy_port = free_port();
@@ -306,10 +315,13 @@ async fn compact_verifies_summarization_call_and_compacted_state() {
     drop(proxy1);
 
     // Second turn: sequenced backend - first call is summarization, second is inference.
-    let (backend_port, captured_inference_body) =
-        start_sequenced_backend(CHAT_COMPLETIONS_RESPONSE, INFERENCE_RESPONSE);
+    let backend2 = StatefulCapturingBackend::new(vec![
+        (200, CHAT_COMPLETIONS_RESPONSE.to_owned()),
+        (200, INFERENCE_RESPONSE.to_owned()),
+    ])
+    .start_with_shutdown();
 
-    let config2 = load_compact_config(&yaml, db.url(), proxy_port, backend_port);
+    let config2 = load_compact_config(&yaml, db.url(), proxy_port, backend2.port());
     let proxy2 = start_proxy(&config2);
 
     let raw2 = http_send(
@@ -322,14 +334,13 @@ async fn compact_verifies_summarization_call_and_compacted_state() {
     assert_eq!(parse_status(&raw2), 200, "second request should succeed");
     drop(proxy2);
 
-    // The inference request body must contain the compacted state.
-    let inference_body = captured_inference_body
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("inference request body should have been captured");
+    let requests = backend2.requests();
+    let callouts: Vec<_> = requests.iter().filter(|request| request.method == "POST").collect();
+    assert_eq!(callouts.len(), 2, "compaction should summarize before inference");
+    assert!(callouts[0].body.contains("TCP is a connection-oriented protocol"));
+    assert!(!callouts[0].body.contains("https://example.test/tcp"));
     let inference_json: serde_json::Value =
-        serde_json::from_str(&inference_body).expect("inference body should be valid JSON");
+        serde_json::from_str(&callouts[1].body).expect("inference body should be valid JSON");
 
     // The input should have exactly 2 items: the compacted summary + the current input.
     let input = inference_json["input"].as_array().expect("input should be an array");
@@ -1385,18 +1396,15 @@ async fn compact_explicit_endpoint_rejects_non_text_content_before_callout() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compact_explicit_endpoint_rejects_output_text_annotations_before_callout() {
+async fn compact_explicit_endpoint_rejects_malformed_url_citations_before_callout() {
     let (raw, callouts, rows) = run_inline_compact(
         "compact_reject_output_annotations",
         r#"{"model":"gpt-4.1","input":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"source","annotations":[{"type":"url_citation","url":"https://example.test"}]}]}]}"#,
     )
     .await;
     assert_rejected_400(&raw, "annotations");
-    assert_eq!(
-        callouts, 0,
-        "annotated text must not trigger a lossy summarization callout"
-    );
-    assert_eq!(rows, 0, "rejected annotated text must not be persisted");
+    assert_eq!(callouts, 0, "a malformed citation must not reach the summarizer");
+    assert_eq!(rows, 0, "rejected malformed citations must not be persisted");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1507,7 +1515,7 @@ async fn compact_explicit_endpoint_valid_inline_input_makes_one_callout_and_pers
         proxy.addr(),
         &json_post(
             "/v1/responses/compact",
-            r#"{"model":"gpt-4.1","input":[{"role":"user","content":"Explain TCP vs UDP"},{"role":"assistant","content":"TCP is reliable."}]}"#,
+            r#"{"model":"gpt-4.1","input":[{"role":"user","content":"Explain TCP vs UDP"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"TCP is reliable.","annotations":[{"type":"url_citation","title":"TCP reference","url":"https://example.test/tcp","start_index":0,"end_index":16}]}]}]}"#,
         ),
     );
     assert_eq!(parse_status(&raw), 200, "valid inline compact should succeed: {raw}");
@@ -1524,6 +1532,8 @@ async fn compact_explicit_endpoint_valid_inline_input_makes_one_callout_and_pers
         "the summarization callout must carry the inline conversation: {}",
         callouts[0].body
     );
+    assert_eq!(callouts[0].body.matches("TCP is reliable.").count(), 1);
+    assert!(!callouts[0].body.contains("https://example.test/tcp"));
     drop(proxy);
 
     assert_eq!(

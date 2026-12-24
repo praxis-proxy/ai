@@ -19,7 +19,7 @@ pub(crate) mod reasoning;
 mod tests {
     use serde_json::{Value, json};
 
-    use super::reasoning::ReasoningOptions;
+    use super::reasoning::{ReasoningLossyFeature, ReasoningOptions, ReasoningTranslationOptions};
 
     fn map(request: &Value) -> Value {
         super::chat_completions::responses_request_to_chat_request(request, &ReasoningOptions::default()).unwrap()
@@ -3262,8 +3262,19 @@ mod tests {
     }
 
     fn validate_reasoning(request: &Value, reasoning: &ReasoningOptions) -> Result<(), String> {
-        super::reasoning::validate_requested_reasoning(request.as_object().unwrap(), reasoning)
-            .map_err(|error| error.to_string())
+        validate_reasoning_with_features(request, reasoning, &[])
+    }
+
+    fn validate_reasoning_with_features(
+        request: &Value,
+        reasoning: &ReasoningOptions,
+        allow_lossy_features: &[ReasoningLossyFeature],
+    ) -> Result<(), String> {
+        super::reasoning::validate_requested_reasoning(
+            request.as_object().unwrap(),
+            ReasoningTranslationOptions::new(reasoning, allow_lossy_features),
+        )
+        .map_err(|error| error.to_string())
     }
 
     fn map_with_reasoning(request: &Value, reasoning: &ReasoningOptions) -> Value {
@@ -3715,6 +3726,112 @@ mod tests {
         .expect("null reasoning block is not a request");
     }
 
+    #[test]
+    fn nondefault_reasoning_mode_requires_the_named_opt_in() {
+        for mode in ["pro", "future"] {
+            let request = json!({"model": "m", "input": "hi", "reasoning": {"mode": mode}});
+            let error = validate_reasoning(&request, &vllm_options()).unwrap_err();
+            assert!(error.contains("cannot honor an explicit"), "{error}");
+            assert!(error.contains(&format!("`reasoning.mode` {mode:?}")), "{error}");
+
+            validate_reasoning_with_features(&request, &vllm_options(), &[ReasoningLossyFeature::ReasoningMode])
+                .expect("the operator explicitly permits dropping the mode");
+        }
+    }
+
+    #[test]
+    fn standard_reasoning_mode_leaves_the_chat_request_unchanged() {
+        let default = json!({"model": "m", "input": "hi", "reasoning": {"effort": "high"}});
+        let mut standard = default.clone();
+        standard["reasoning"]["mode"] = json!("standard");
+        for options in [ReasoningOptions::default(), vllm_options()] {
+            let translate =
+                |request| super::chat_completions::responses_request_to_chat_request(request, &options).unwrap();
+            assert_eq!(translate(&standard), translate(&default));
+        }
+    }
+
+    #[test]
+    fn omitted_and_null_reasoning_controls_remain_accepted() {
+        for reasoning in [
+            json!({"effort": "medium"}),
+            json!({"mode": Value::Null}),
+            json!({"context": Value::Null}),
+            json!({"mode": Value::Null, "context": Value::Null}),
+        ] {
+            for options in [vllm_options(), ReasoningOptions::default()] {
+                validate_reasoning(&json!({"model": "m", "input": "hi", "reasoning": reasoning}), &options)
+                    .expect("omitted and null controls do not request behavior the adapter cannot honor");
+            }
+        }
+    }
+
+    #[test]
+    fn reasoning_mode_opt_in_does_not_allow_malformed_values() {
+        for mode in [json!(true), json!(1), json!([]), json!({})] {
+            let error = validate_reasoning_with_features(
+                &json!({"model": "m", "input": "hi", "reasoning": {"mode": mode}}),
+                &vllm_options(),
+                &[ReasoningLossyFeature::ReasoningMode],
+            )
+            .unwrap_err();
+            assert!(error.contains("reasoning mode must be a string or null"), "{error}");
+        }
+    }
+
+    #[test]
+    fn replay_context_validation_matches_the_configured_dialect() {
+        let vllm = vllm_options();
+        let disabled = ReasoningOptions::default();
+
+        validate_reasoning(
+            &json!({"model": "m", "input": "hi", "reasoning": {"context": "all_turns"}}),
+            &vllm,
+        )
+        .expect("all-turn replay is honored by an enabled reasoning dialect");
+
+        let current_turn = json!({"model": "m", "input": "hi", "reasoning": {"context": "current_turn"}});
+        let error = validate_reasoning(&current_turn, &vllm).unwrap_err();
+        assert!(error.contains("cannot honor the requested"), "{error}");
+
+        validate_reasoning_with_features(&current_turn, &vllm, &[ReasoningLossyFeature::ReasoningContext])
+            .expect("the operator explicitly permits a different replay policy");
+
+        let all_turns = json!({"model": "m", "input": "hi", "reasoning": {"context": "all_turns"}});
+        assert!(validate_reasoning(&all_turns, &disabled).is_err());
+        validate_reasoning_with_features(&all_turns, &disabled, &[ReasoningLossyFeature::ReasoningContext])
+            .expect("the opt-in permits the disabled dialect to ignore all_turns");
+
+        validate_reasoning(
+            &json!({"model": "m", "input": "hi", "reasoning": {"context": "auto"}}),
+            &disabled,
+        )
+        .expect("auto leaves replay selection to the configured backend behavior");
+    }
+
+    #[test]
+    fn reasoning_context_opt_in_does_not_allow_malformed_or_unknown_values() {
+        for context in [json!(true), json!(1), json!([]), json!({})] {
+            let error = validate_reasoning_with_features(
+                &json!({"model": "m", "input": "hi", "reasoning": {"context": context}}),
+                &vllm_options(),
+                &[ReasoningLossyFeature::ReasoningContext],
+            )
+            .unwrap_err();
+            assert!(error.contains("reasoning context must be a string or null"), "{error}");
+        }
+
+        let error = validate_reasoning(
+            &json!({"model": "m", "input": "hi", "reasoning": {"context": "future"}}),
+            &vllm_options(),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("must be `auto`, `current_turn`, `all_turns`, or null"),
+            "{error}"
+        );
+    }
+
     // -------------------------------------------------------------------------
     // Response translation: reasoning extraction
     // -------------------------------------------------------------------------
@@ -3983,6 +4100,31 @@ mod tests {
 
         assert_eq!(mapped["reasoning"]["effort"], "high");
         assert_eq!(mapped["reasoning"]["summary"], Value::Null);
+    }
+
+    #[test]
+    fn response_reasoning_reports_effective_context_without_echoing_mode() {
+        use super::chat_completions::{
+            chat_response_to_response_resource, in_progress_response_resource_with_service_tier,
+        };
+
+        let response = simple_chat_response("stop", "answer");
+        for options in [ReasoningOptions::default(), vllm_options()] {
+            for context in [Value::Null, json!("auto"), json!("all_turns"), json!("current_turn")] {
+                let request = json!({
+                    "model": "m", "input": "hi", "reasoning": {"context": context, "mode": "pro"},
+                });
+                let ctx = make_response_context(&request).with_reasoning_options(options);
+                let expected = (options.dialect.is_enabled() && !context.is_null()).then(|| json!("all_turns"));
+                for resource in [
+                    in_progress_response_resource_with_service_tier(&ctx, None).unwrap(),
+                    chat_response_to_response_resource(&response, &ctx).unwrap(),
+                ] {
+                    assert_eq!(resource["reasoning"].get("context"), expected.as_ref());
+                    assert!(resource["reasoning"].get("mode").is_none());
+                }
+            }
+        }
     }
 
     #[test]
@@ -5235,6 +5377,236 @@ mod tests {
 
         assert_eq!(mapped["output"][0]["content"][0]["annotations"], json!([]));
         assert_eq!(mapped["output"][0]["content"][0]["logprobs"], json!([]));
+    }
+
+    #[test]
+    fn chat_url_citations_map_to_responses_annotations() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "Source and Source");
+        response["choices"][0]["message"]["annotations"] = json!([
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 5,
+                    "url": "https://example.com/a",
+                    "title": "First source",
+                    "provider_metadata": {"source_id": "search-1"}
+                },
+                "provider_extension": "retained"
+            },
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 11,
+                    "end_index": 16,
+                    "url": "https://example.com/b",
+                    "title": "Second source"
+                }
+            }
+        ]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+
+        assert_eq!(
+            mapped["output"][0]["content"][0]["annotations"],
+            json!([
+                {
+                    "type": "url_citation",
+                    "url": "https://example.com/a",
+                    "start_index": 0,
+                    "end_index": 5,
+                    "title": "First source",
+                    "provider_metadata": {"source_id": "search-1"},
+                    "provider_extension": "retained"
+                },
+                {
+                    "type": "url_citation",
+                    "url": "https://example.com/b",
+                    "start_index": 11,
+                    "end_index": 16,
+                    "title": "Second source"
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn chat_url_citation_integral_float_offsets_are_normalized_to_unsigned_integers() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "Source");
+        response["choices"][0]["message"]["annotations"] = json!([{
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": 0.0,
+                "end_index": 5.0,
+                "url": "https://example.com",
+                "title": "Example"
+            }
+        }]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+        let annotation = &mapped["output"][0]["content"][0]["annotations"][0];
+
+        assert_eq!(annotation["start_index"].as_u64(), Some(0));
+        assert_eq!(annotation["end_index"].as_u64(), Some(5));
+    }
+
+    #[test]
+    fn invalid_chat_url_citation_offsets_are_dropped_without_failing_response() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let out_of_range = Value::Number(serde_json::Number::from_f64(f64::from_bits(0x43F0_0000_0000_0000)).unwrap());
+
+        for offset in [json!(-1), json!(1.5), out_of_range] {
+            let mut response = simple_chat_response("stop", "Source");
+            let mut annotation = json!({
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 5,
+                    "url": "https://example.com",
+                    "title": "Example"
+                }
+            });
+            annotation["url_citation"]["start_index"] = offset;
+            response["choices"][0]["message"]["annotations"] = json!([annotation]);
+
+            let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+            assert_eq!(mapped["output"][0]["content"][0]["text"], "Source");
+            assert_eq!(mapped["output"][0]["content"][0]["annotations"], json!([]));
+        }
+    }
+
+    #[test]
+    fn chat_url_citation_offsets_accept_inclusive_and_exclusive_ends() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+
+        for (start_index, end_index, valid) in [(6, 6, false), (5, 4, false), (0, 7, false), (0, 6, true), (2, 2, true)]
+        {
+            let mut response = simple_chat_response("stop", "Source");
+            response["choices"][0]["message"]["annotations"] = json!([{
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": start_index,
+                    "end_index": end_index,
+                    "url": "https://example.com",
+                    "title": "Example"
+                }
+            }]);
+
+            let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+            let annotations = mapped["output"][0]["content"][0]["annotations"].as_array().unwrap();
+            assert_eq!(annotations.len(), usize::from(valid), "{start_index}..{end_index}");
+            if let Some(annotation) = annotations.first() {
+                assert_eq!(annotation["start_index"], start_index);
+                assert_eq!(annotation["end_index"], end_index);
+            }
+        }
+    }
+
+    #[test]
+    fn chat_url_citation_offsets_count_unicode_characters() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "éx");
+        response["choices"][0]["message"]["annotations"] = json!([{
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": 1,
+                "end_index": 1,
+                "url": "https://example.com",
+                "title": "Example"
+            }
+        }]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+        assert_eq!(mapped["output"][0]["content"][0]["annotations"][0]["start_index"], 1);
+        assert_eq!(mapped["output"][0]["content"][0]["annotations"][0]["end_index"], 1);
+    }
+
+    #[test]
+    fn null_chat_annotations_map_to_no_responses_annotations() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "Source");
+        response["choices"][0]["message"]["annotations"] = Value::Null;
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+
+        assert_eq!(mapped["output"][0]["content"][0]["annotations"], json!([]));
+    }
+
+    #[test]
+    fn malformed_and_unknown_chat_annotations_are_dropped_individually() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "Source");
+        response["choices"][0]["message"]["annotations"] = json!([
+            {"type": "other_annotation"},
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 5,
+                    "url": "https://example.com"
+                }
+            },
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 99,
+                    "url": "https://example.com",
+                    "title": "Out of range"
+                }
+            },
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 5,
+                    "url": "https://valid.example",
+                    "title": "Valid"
+                }
+            }
+        ]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+        assert_eq!(mapped["output"][0]["content"][0]["text"], "Source");
+        assert_eq!(
+            mapped["output"][0]["content"][0]["annotations"],
+            json!([{
+                "type": "url_citation",
+                "url": "https://valid.example",
+                "start_index": 0,
+                "end_index": 5,
+                "title": "Valid"
+            }])
+        );
+    }
+
+    #[test]
+    fn chat_url_citations_with_content_parts_are_dropped() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "Source");
+        response["choices"][0]["message"]["content"] = json!([{"type": "text", "text": "Source"}]);
+        response["choices"][0]["message"]["annotations"] = json!([{
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": 0,
+                "end_index": 5,
+                "url": "https://example.com",
+                "title": "Example"
+            }
+        }]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+        assert_eq!(mapped["output"][0]["content"][0]["annotations"], json!([]));
     }
 
     // -------------------------------------------------------------------------

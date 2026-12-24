@@ -14,14 +14,17 @@ use serde_json::json;
 
 use super::{
     Exchange, FiniteResponse, ResponseTranslation, ResponsesToChatCompletionsFilter, error::normalize_provider_error,
-    recorded_created_at, reject_incompatible_reasoning,
+    recorded_created_at, translate_canonical_state,
 };
 use crate::openai::{
     responses::{
         agentic_loop::{AgenticBudgetPolicy, budget::SimpleBudget},
         state::ResponsesState,
     },
-    translation::reasoning::{ReasoningDialect, ReasoningOptions},
+    translation::{
+        chat_completions::responses_request_to_chat_request,
+        reasoning::{ReasoningDialect, ReasoningOptions},
+    },
 };
 
 /// A filter context with a filter ID, as in a pipeline.
@@ -810,15 +813,20 @@ fn streaming_with_reasoning_dialect_is_allowed() {
         ..ReasoningOptions::default()
     };
 
-    reject_incompatible_reasoning(&request, &vllm).expect("streaming reasoning translation is supported");
+    assert_eq!(
+        responses_request_to_chat_request(&request, &vllm).unwrap()["stream"],
+        true
+    );
 }
 
 #[test]
 fn streaming_without_reasoning_dialect_is_allowed() {
     let request = json!({"model": "m", "input": "hi", "stream": true});
 
-    reject_incompatible_reasoning(&request, &ReasoningOptions::default())
-        .expect("the default dialect performs no reasoning translation and permits streaming");
+    assert_eq!(
+        responses_request_to_chat_request(&request, &ReasoningOptions::default()).unwrap()["stream"],
+        true
+    );
 }
 
 #[test]
@@ -829,7 +837,12 @@ fn non_streaming_with_reasoning_dialect_is_allowed() {
         ..ReasoningOptions::default()
     };
 
-    reject_incompatible_reasoning(&request, &vllm).expect("non-streaming reasoning translation is supported");
+    assert!(
+        responses_request_to_chat_request(&request, &vllm)
+            .unwrap()
+            .get("stream")
+            .is_none()
+    );
 }
 
 #[test]
@@ -1794,6 +1807,31 @@ async fn streaming_translation_error_uses_responses_json_error() {
         recorded_created_at(&context).is_none(),
         "streaming translation error must not set created_at"
     );
+}
+
+#[test]
+fn unsupported_reasoning_mode_is_returned_to_client_without_logging_it() {
+    const MODE: &str = "reasoning-mode-log-marker";
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let mut context = filter_context(&request);
+    context.extensions.insert(ResponsesState::from_request_body(json!({
+        "model": "gpt-4.1-mini",
+        "input": "hello",
+        "reasoning": {"mode": MODE}
+    })));
+
+    let logs = crate::test_utils::capture_log_output(|| {
+        let Err(SelectedUpstreamBodyOutcome::Reject(rejection)) =
+            translate_canonical_state(&context, &ReasoningOptions::default(), &[])
+        else {
+            panic!("unsupported reasoning mode must be rejected");
+        };
+        assert_eq!(rejection.status, 400);
+        let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+        assert!(body["error"]["message"].as_str().unwrap().contains(MODE));
+    });
+    assert!(logs.contains("reasoning.mode"), "{logs}");
+    assert!(!logs.contains(MODE), "{logs}");
 }
 
 fn assert_responses_json_translation_error(rejection: &praxis_filter::Rejection) {
@@ -2887,6 +2925,7 @@ async fn successful_sse_chunks_translate_to_responses_events() {
         "stream": true,
         "tool_choice": "auto"
     }));
+    state.citation_files.insert("file-q4".to_owned(), "q4.txt".to_owned());
     state.original_tool_choice = Some(json!({"type": "web_search"}));
     state.simple_budget = SimpleBudget::new_with_store(8_388_608, 2_000, false);
     context.extensions.insert(state);
@@ -2920,11 +2959,11 @@ async fn successful_sse_chunks_translate_to_responses_events() {
 
     let chunks: [(&[u8], bool); 3] = [
         (
-            b"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+            b"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<|file-q4|>Hello\"}}]}\n\n",
             false,
         ),
         (
-            b"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            b"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"start_index\":11,\"end_index\":16,\"url\":\"https://example.com\",\"title\":\"Example\"}}]},\"finish_reason\":\"stop\"}]}\n\n",
             false,
         ),
         (b"data: [DONE]\n\n", true),
@@ -2981,7 +3020,23 @@ async fn successful_sse_chunks_translate_to_responses_events() {
     let data = completed.lines().nth(1).unwrap().strip_prefix("data: ").unwrap();
     let parsed: serde_json::Value = serde_json::from_str(data).unwrap();
     assert_eq!(parsed["response"]["status"], "completed");
-    assert_eq!(parsed["response"]["output"][0]["content"][0]["text"], "Hello");
+    let part = &parsed["response"]["output"][0]["content"][0];
+    assert_eq!(part["text"], "Hello");
+    let citation_event = text
+        .split("\n\n")
+        .find(|frame| frame.starts_with("event: response.output_text.annotation.added\n"))
+        .unwrap();
+    let data = citation_event.lines().nth(1).unwrap().strip_prefix("data: ").unwrap();
+    let citation: serde_json::Value = serde_json::from_str(data).unwrap();
+    assert_eq!(citation["annotation"], part["annotations"][0]);
+    assert_eq!(citation["annotation"]["start_index"], 0);
+    assert_eq!(citation["annotation"]["end_index"], 5);
+    let state = context.extensions.get::<ResponsesState>().unwrap();
+    assert!(
+        state
+            .streamed_file_citation_rewrites
+            .contains("msg_resp_stream_chatcmpl_1")
+    );
     assert_eq!(
         parsed["response"]["tool_choice"],
         json!({"type": "web_search"}),

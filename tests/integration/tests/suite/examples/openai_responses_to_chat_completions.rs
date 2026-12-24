@@ -224,6 +224,114 @@ fn openai_responses_to_chat_completions_translates_request_and_response() {
 }
 
 #[test]
+fn openai_responses_to_chat_completions_preserves_finite_url_citations() {
+    let chat_response = serde_json::json!({
+        "id": "chatcmpl_search",
+        "object": "chat.completion",
+        "model": "gpt-5-search-api",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": "Source",
+                "annotations": [{
+                    "type": "url_citation",
+                    "url_citation": {
+                        "start_index": 0,
+                        "end_index": 5,
+                        "url": "https://example.com",
+                        "title": "Example"
+                    }
+                }]
+            },
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    });
+    let backend = StatefulCapturingBackend::new(vec![(200, chat_response.to_string())]).start_with_shutdown();
+    let (config, _db) = load_test_config(
+        "finite_chat_url_citation",
+        free_port(),
+        &HashMap::from([("127.0.0.1:3001", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"gpt-5-search-api","input":"Source","stream":false,"store":false}"#,
+        ),
+    );
+
+    assert_eq!(parse_status(&raw), 200, "finite Chat translation should succeed: {raw}");
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("response should be JSON");
+    assert_eq!(
+        response["output"][0]["content"][0]["annotations"],
+        serde_json::json!([{
+            "type": "url_citation",
+            "url": "https://example.com",
+            "start_index": 0,
+            "end_index": 5,
+            "title": "Example"
+        }])
+    );
+}
+
+#[test]
+fn openai_responses_to_chat_completions_drops_out_of_range_url_citations() {
+    let chat_response = serde_json::json!({
+        "id": "chatcmpl_bad_citation",
+        "object": "chat.completion",
+        "model": "gpt-5-search-api",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": "Source",
+                "annotations": [{
+                    "type": "url_citation",
+                    "url_citation": {
+                        "start_index": 0,
+                        "end_index": 7,
+                        "url": "https://example.com",
+                        "title": "Example"
+                    }
+                }]
+            },
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    });
+    let backend = StatefulCapturingBackend::new(vec![(200, chat_response.to_string())]).start_with_shutdown();
+    let (config, _db) = load_test_config(
+        "finite_chat_bad_url_citation",
+        free_port(),
+        &HashMap::from([("127.0.0.1:3001", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"gpt-5-search-api","input":"Hello","stream":false,"store":false}"#,
+        ),
+    );
+
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "an invalid citation must not fail the response: {raw}"
+    );
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("response should be JSON");
+    assert_eq!(response["output"][0]["content"][0]["text"], "Source");
+    assert_eq!(
+        response["output"][0]["content"][0]["annotations"],
+        serde_json::json!([])
+    );
+    assert_eq!(backend.requests().len(), 1, "one Chat response should be translated");
+}
+
+#[test]
 fn openai_responses_to_chat_completions_rejects_malformed_input_before_upstream() {
     let backend = StatefulCapturingBackend::new(vec![(200, r#"{}"#.to_owned())]).start_with_shutdown();
     let proxy_port = free_port();
@@ -390,6 +498,7 @@ fn openai_responses_to_chat_completions_rejects_malformed_finite_success() {
 fn openai_responses_to_chat_completions_translates_streaming_sse() {
     let chunks = vec![
         "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n".to_owned(),
+        "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"start_index\":0,\"end_index\":1,\"url\":\"https://example.com\",\"title\":\"Example\"}}]}}]}\n\n".to_owned(),
         "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".to_owned(),
         "data: [DONE]\n\n".to_owned(),
     ];
@@ -425,6 +534,10 @@ fn openai_responses_to_chat_completions_translates_streaming_sse() {
         "missing output_text.delta: {body}"
     );
     assert!(
+        body.contains("event: response.output_text.annotation.added\n"),
+        "missing citation annotation event: {body}"
+    );
+    assert!(
         body.contains("event: response.completed\n"),
         "missing response.completed: {body}"
     );
@@ -441,6 +554,16 @@ fn openai_responses_to_chat_completions_translates_streaming_sse() {
     let parsed: serde_json::Value = serde_json::from_str(data).expect("terminal event data should be JSON");
     assert_eq!(parsed["response"]["status"], "completed");
     assert_eq!(parsed["response"]["output"][0]["content"][0]["text"], "Hi");
+    assert_eq!(
+        parsed["response"]["output"][0]["content"][0]["annotations"],
+        serde_json::json!([{
+            "type": "url_citation",
+            "url": "https://example.com",
+            "start_index": 0,
+            "end_index": 1,
+            "title": "Example"
+        }])
+    );
 }
 
 #[test]

@@ -10,6 +10,15 @@
 # reverse filter order, so a filter that rewrites the response body, such as
 # anthropic_messages_to_chat_completions, goes before ext_proc. Praxis AI
 # rejects a pipeline that lists one after it.
+# This local h2c example contacts a loopback picker.
+insecure_options:
+  allow_private_endpoints: true
+
+clusters:
+  - name: picker
+    endpoints: ["127.0.0.1:3001"]
+    http: {version: h2}
+
 listeners:
   - name: llmd-ext-proc
     address: "127.0.0.1:8080"
@@ -28,7 +37,7 @@ filter_chains:
           - x-gateway-model-name-rewrite
           - x-llm-d-model-name-rewrite
       - filter: ext_proc
-        target: "http://127.0.0.1:3001"
+        cluster: picker
         defer_request_processing: true
         endpoint_picker_protocol: true
         message_timeout_ms: 5000

@@ -566,9 +566,9 @@
         {
           "feature": "request-reasoning-cache-controls",
           "label": "Request-side thinking / prompt-cache controls",
-          "status": "translated",
-          "note": "reasoning.effort maps to reasoning_effort regardless of dialect. prompt_cache_key, prompt_cache_retention and prompt_cache_options are copied verbatim. reasoning.summary `auto` translates as a best-effort request; explicit summary values are rejected 400 (see reasoning-content).",
-          "evidence": "apis/src/openai/translation/chat_completions.rs:577-581; apis/src/openai/translation/chat_completions.rs:473-476",
+          "status": "translated-lossy",
+          "note": "reasoning.effort maps to reasoning_effort regardless of dialect. prompt_cache_key, prompt_cache_retention and prompt_cache_options are copied verbatim. reasoning.summary `auto` translates as a best-effort request; explicit summary values are rejected 400 (see reasoning-content). reasoning.mode `standard` uses the backend default; other explicit modes are rejected 400 unless allow_lossy_features includes reasoning_mode. The adapter omits mode from responses. reasoning.context `auto` is accepted; `all_turns` requires an enabled dialect, and `current_turn` requires allow_lossy_features: [reasoning_context]. That opt-in also allows ignoring `all_turns` when the dialect is none. For an explicit context, finite and streaming responses report `all_turns` with the vLLM dialect and omit context when replay is disabled. Malformed controls are rejected.",
+          "evidence": "apis/src/openai/translation/chat_completions.rs:577-581; apis/src/openai/translation/reasoning.rs:200-278",
           "blocker": null
         },
         {
@@ -1326,7 +1326,7 @@
     "n-a": 10,
     "passthrough": 21,
     "rejected": 21,
-    "translated": 44,
-    "translated-lossy": 26
+    "translated": 43,
+    "translated-lossy": 27
   }
 }

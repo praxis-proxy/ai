@@ -32,6 +32,11 @@
 #     the next non-assistant item or at the end of input.
 #   - Reasoning input requires an enabled dialect and non-empty raw reasoning_text
 #     content. Encrypted, summary-only, and malformed items are rejected with 400.
+#   - reasoning.mode: standard leaves the backend default in place. Other modes
+#     are rejected unless allow_lossy_features: [reasoning_mode] is enabled.
+#   - current_turn replay is rejected unless allow_lossy_features:
+#     [reasoning_context] is enabled. This dialect reports all_turns in responses
+#     to explicit context requests, including current_turn with that opt-in.
 #
 # Streaming requests use the same dialect and limits. delta.reasoning (or the
 # deprecated delta.reasoning_content) becomes response.reasoning_text.delta,
@@ -113,6 +118,8 @@ filter_chains:
                 timeout_secs: 600
 
               - filter: openai_responses_to_chat_completions
+                # Optional lossy exceptions (empty by default):
+                # allow_lossy_features: [reasoning_context]
                 # The converter is the authority on stream bounds and fails closed
                 # when it exceeds them. Keep every limit at or below
                 # openai_stream_events' above so any stream the client receives is

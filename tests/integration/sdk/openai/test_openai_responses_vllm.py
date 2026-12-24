@@ -1675,6 +1675,11 @@ class SimulatorBackendHandler(BaseHTTPRequestHandler):
         request_body = json.loads(body)
         type(self).recorded_requests.append((self.path, request_body))
 
+        annotation_fixture = self._scripted_annotation_response(request_body)
+        if annotation_fixture is not None:
+            self._send_json_response(annotation_fixture)
+            return
+
         scripted_tool = self._scripted_tool_name(request_body)
         if scripted_tool is not None:
             self._send_scripted_chat_response(request_body, scripted_tool)
@@ -1707,6 +1712,71 @@ class SimulatorBackendHandler(BaseHTTPRequestHandler):
                     if chunk:
                         self.wfile.write(chunk)
                         self.wfile.flush()
+
+    def _scripted_annotation_response(
+        self, request_body: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        if not self.path.rstrip("/").endswith("/v1/chat/completions"):
+            return None
+        messages = request_body.get("messages", [])
+        marker_message = next(
+            (
+                message
+                for message in messages
+                if isinstance(message, dict)
+                and message.get("role") == "user"
+                and message.get("content")
+                in ("SDK-CITATION-FIXTURE", "SDK-NULL-ANNOTATIONS-FIXTURE")
+            ),
+            None,
+        )
+        if marker_message is None:
+            return None
+
+        citation_case = marker_message["content"] == "SDK-CITATION-FIXTURE"
+        message: dict[str, Any] = {"role": "assistant", "content": "Source"}
+        if citation_case:
+            message["annotations"] = [
+                {
+                    "type": "url_citation",
+                    "url_citation": {
+                        "start_index": 0.0,
+                        "end_index": 6.0,
+                        "url": "https://example.com/source",
+                        "title": "Example source",
+                        "provider_metadata": {"source_id": "search-1"},
+                    },
+                }
+            ]
+        else:
+            message["annotations"] = None
+
+        return {
+            "id": f"chatcmpl_annotations_{time.time_ns()}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": request_body.get("model", VLLM_MODEL),
+            "choices": [
+                {
+                    "index": 0,
+                    "message": message,
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+                "total_tokens": 2,
+            },
+        }
+
+    def _send_json_response(self, response_body: dict[str, Any]) -> None:
+        payload = json.dumps(response_body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
     def _scripted_tool_name(self, request_body: dict[str, Any]) -> str | None:
         if not self.path.rstrip("/").endswith("/v1/chat/completions"):
@@ -2584,7 +2654,13 @@ def _reasoning_capture_session(
     # openai_responses_to_chat_completions (so the "agentic" param needs no extra
     # wiring). Map that param onto the vLLM dialect; "none" disables it.
     param = getattr(request, "param", "vllm")
-    dialect = reasoning_dialect or ("vllm" if param == "agentic" else param)
+    if isinstance(param, dict):
+        param_dialect = param.get("dialect", "vllm")
+        allow_lossy_features = param.get("allow_lossy_features", [])
+    else:
+        param_dialect = param
+        allow_lossy_features = []
+    dialect = reasoning_dialect or ("vllm" if param_dialect == "agentic" else param_dialect)
     if translation_only:
         config = _load_example_config(
             "examples/configs/openai/responses/responses-to-chat-completions.yaml",
@@ -2604,6 +2680,18 @@ def _reasoning_capture_session(
             chat_translation_model=VLLM_MODEL,
             reasoning_dialect=dialect,
         )
+    if allow_lossy_features:
+        with open(config_path) as config_file:
+            config = config_file.read()
+        reasoning_anchor = f"                reasoning:\n                  dialect: {dialect}\n"
+        assert config.count(reasoning_anchor) == 1, config
+        feature_list = ", ".join(allow_lossy_features)
+        config = config.replace(
+            reasoning_anchor,
+            f"                allow_lossy_features: [{feature_list}]\n" + reasoning_anchor,
+        )
+        with open(config_path, "w") as config_file:
+            config_file.write(config)
     if not pre_routing_filter:
         with open(config_path) as config_file:
             config = config_file.read()
@@ -6039,6 +6127,192 @@ class TestResponsesReasoningVLLM:
         assert f"`reasoning.{field}`" in exc_info.value.response.json()["error"]["message"]
         assert forwarded[before:] == [], "a rejected summary must not reach the backend"
 
+    @pytest.mark.parametrize("mode", ["pro", "future"])
+    def test_explicit_reasoning_mode_is_rejected_before_inference(
+        self, reasoning_capture_client, mode,
+    ):
+        client, forwarded = reasoning_capture_client
+        with pytest.raises(BadRequestError) as exc_info:
+            client.responses.create(
+                model=CHAT_TRANSLATION_MODEL,
+                input="What is 2+2?",
+                extra_body={"reasoning": {"mode": mode}},
+                store=False,
+                stream=False,
+            )
+        assert exc_info.value.status_code == 400
+        message = exc_info.value.response.json()["error"]["message"]
+        assert f'`reasoning.mode` "{mode}"' in message
+        assert forwarded == [], "an unsupported execution mode must fail before inference"
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["finite", "streaming"])
+    def test_standard_reasoning_mode_uses_backend_default(self, reasoning_capture_client, streaming):
+        client, forwarded = reasoning_capture_client
+        result = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="What is 2+2?",
+            extra_body={"reasoning": {"mode": "standard"}},
+            store=False,
+            stream=streaming,
+        )
+        resource = result
+        if streaming:
+            resource = next(
+                event.response for event in _collect_stream(result)
+                if event.type == "response.completed"
+            )
+        assert resource.status == "completed"
+        assert "mode" not in resource.reasoning.model_dump(exclude_unset=True)
+        assert len(forwarded) == 1
+        assert "reasoning" not in forwarded[0]
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["finite", "streaming"])
+    @pytest.mark.parametrize(
+        "reasoning_capture_client",
+        [{"dialect": "vllm", "allow_lossy_features": ["reasoning_mode"]}],
+        indirect=True,
+    )
+    def test_reasoning_mode_can_be_discarded_only_with_operator_opt_in(
+        self, reasoning_capture_client, streaming,
+    ):
+        client, forwarded = reasoning_capture_client
+        result = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="What is 2+2?",
+            extra_body={"reasoning": {"mode": "pro"}},
+            store=False,
+            stream=streaming,
+        )
+        resource = result
+        if streaming:
+            resource = next(
+                event.response for event in _collect_stream(result)
+                if event.type == "response.completed"
+            )
+        assert resource.status == "completed"
+        assert "mode" not in resource.reasoning.model_dump(exclude_unset=True)
+        assert len(forwarded) == 1
+        assert "reasoning" not in forwarded[0]
+
+    def test_all_turns_context_is_supported_by_enabled_dialect(self, reasoning_capture_client):
+        client, forwarded = reasoning_capture_client
+        response = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="What is 2+2?",
+            extra_body={"reasoning": {"context": "all_turns"}},
+            store=False,
+            stream=False,
+        )
+        assert response.status == "completed"
+        assert response.reasoning.context == "all_turns"
+        assert len(forwarded) == 1
+        assert "reasoning" not in forwarded[0]
+
+    def test_current_turn_continuation_is_rejected_before_old_reasoning_replay(
+        self, reasoning_capture_client,
+    ):
+        client, forwarded = reasoning_capture_client
+        first = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="Pick a number.",
+            store=True,
+            stream=False,
+        )
+        assert any(item.type == "reasoning" for item in first.output)
+
+        with pytest.raises(BadRequestError) as exc_info:
+            client.responses.create(
+                model=CHAT_TRANSLATION_MODEL,
+                previous_response_id=first.id,
+                input="Now answer.",
+                extra_body={"reasoning": {"context": "current_turn"}},
+                store=False,
+                stream=False,
+            )
+        assert exc_info.value.status_code == 400
+        assert "cannot honor the requested" in exc_info.value.response.json()["error"]["message"]
+        assert len(forwarded) == 1, "the continuation with an unsupported policy must not reach inference"
+
+    @pytest.mark.parametrize("context", ["current_turn", "all_turns"])
+    @pytest.mark.parametrize("reasoning_capture_client", ["none"], indirect=True)
+    def test_context_policy_without_reasoning_dialect_is_rejected(
+        self, reasoning_capture_client, context,
+    ):
+        client, forwarded = reasoning_capture_client
+        with pytest.raises(BadRequestError) as exc_info:
+            client.responses.create(
+                model=CHAT_TRANSLATION_MODEL,
+                input="What is 2+2?",
+                extra_body={"reasoning": {"context": context}},
+                store=False,
+                stream=False,
+            )
+        assert exc_info.value.status_code == 400
+        assert "cannot honor the requested" in exc_info.value.response.json()["error"]["message"]
+        assert forwarded == [], "an unsupported replay policy must fail before inference"
+
+    @pytest.mark.parametrize(
+        "reasoning_capture_client",
+        [{"dialect": "none", "allow_lossy_features": ["reasoning_context"]}],
+        indirect=True,
+    )
+    def test_ignored_all_turns_context_is_not_echoed(self, reasoning_capture_client):
+        client, forwarded = reasoning_capture_client
+        ChatCaptureHandler.finite_choices = [{
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "42"},
+        }]
+        result = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="Answer with a number.",
+            extra_body={"reasoning": {"context": "all_turns"}},
+            store=False,
+        )
+        assert result.status == "completed"
+        assert "context" not in result.reasoning.model_dump(exclude_unset=True)
+        assert len(forwarded) == 1
+        assert "reasoning" not in forwarded[0]
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["finite", "streaming"])
+    @pytest.mark.parametrize(
+        "reasoning_capture_client",
+        [{"dialect": "vllm", "allow_lossy_features": ["reasoning_context"]}],
+        indirect=True,
+    )
+    def test_current_turn_opt_in_still_replays_stored_reasoning(
+        self, reasoning_capture_client, streaming,
+    ):
+        client, forwarded = reasoning_capture_client
+        first = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="Pick a number.",
+            store=True,
+            stream=False,
+        )
+        result = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            previous_response_id=first.id,
+            input="Now answer.",
+            extra_body={"reasoning": {"context": "current_turn"}},
+            store=False,
+            stream=streaming,
+        )
+        if streaming:
+            events = _collect_stream(result)
+            for name in ("response.created", "response.in_progress", "response.completed"):
+                assert next(event.response for event in events if event.type == name).reasoning.context == "all_turns"
+        else:
+            assert result.status == "completed"
+            assert result.reasoning.context == "all_turns"
+        assert len(forwarded) == 2
+        prior_reasoning = [
+            message.get("reasoning")
+            for message in forwarded[1]["messages"]
+            if message.get("role") == "assistant"
+        ]
+        assert "I picked 42." in prior_reasoning
+
     def test_reasoning_only_stored_continuation(self, reasoning_capture_client):
         client, forwarded = reasoning_capture_client
         first = client.responses.create(
@@ -6239,6 +6513,37 @@ class TestResponsesCompactionVLLM:
         assert len(CompactionHandler.requests) == before, (
             "rejected opaque compaction state must never reach the summarizer"
         )
+
+    def test_explicit_compact_summarizes_cited_text(self, compact_client):
+        text = "TCP provides reliable delivery."
+        url = "https://example.test/tcp"
+        before = len(CompactionHandler.requests)
+        result = compact_client.responses.compact(
+            model=VLLM_MODEL,
+            extra_body={
+                "input": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": text,
+                        "annotations": [{
+                            "type": "url_citation",
+                            "start_index": 0,
+                            "end_index": len(text),
+                            "url": url,
+                            "title": "TCP reference",
+                        }],
+                    }],
+                }],
+            },
+        )
+
+        assert result.object == "response.compaction"
+        assert len(CompactionHandler.requests) == before + 1
+        conversation = CompactionHandler.requests[-1]["messages"][1]["content"]
+        assert conversation.count(text) == 1
+        assert url not in conversation
 
     def test_explicit_compact_preserves_reasoning_summary_without_raw_content(
         self, compact_client
@@ -6462,12 +6767,93 @@ def backend_error_client(tmp_path_factory, request):
 
 
 class TestResponsesToChatCompletionsVLLM:
-    """Live SDK coverage for Chat Completions SSE translation."""
+    """SDK coverage for Responses-to-Chat Completions translation."""
 
     # The external OpenResponses conformance runner is intentionally parked.
     # When it is added, its target must be this Responses-to-Chat-Completions
     # pipeline, not native Responses passthrough, so it measures the contract
     # owned by the translation filter.
+
+    @requires_simulator
+    def test_openai_sdk_receives_chat_url_citations(self, chat_streaming_client):
+        response = chat_streaming_client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="SDK-CITATION-FIXTURE",
+            store=False,
+        )
+
+        annotations = response.model_dump()["output"][0]["content"][0]["annotations"]
+        assert annotations == [
+            {
+                "type": "url_citation",
+                "url": "https://example.com/source",
+                "start_index": 0,
+                "end_index": 6,
+                "title": "Example source",
+                "provider_metadata": {"source_id": "search-1"},
+            }
+        ]
+
+    @requires_simulator
+    def test_openai_sdk_accepts_null_chat_annotations(self, chat_streaming_client):
+        response = chat_streaming_client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="SDK-NULL-ANNOTATIONS-FIXTURE",
+            store=False,
+        )
+
+        annotations = response.model_dump()["output"][0]["content"][0]["annotations"]
+        assert annotations == []
+
+    def test_openai_sdk_receives_streamed_chat_citation_batch(self, reasoning_capture_client):
+        client, _ = reasoning_capture_client
+        ChatCaptureHandler.stream_deltas = [
+            {"content": "Two sources"},
+            {"annotations": [
+                {
+                    "type": "url_citation",
+                    "url_citation": {
+                        "start_index": 0, "end_index": 11, "title": source, "url": url,
+                    },
+                }
+                for source, url in [
+                    ("First", "https://example.com/first"),
+                    ("Second", "https://example.com/second"),
+                ]
+            ]},
+        ]
+        events = _collect_stream(client.responses.create(
+            model=CHAT_TRANSLATION_MODEL, input="Find two sources", stream=True, store=False,
+        ))
+        assert events[-1].type == "response.completed"
+        annotations = [
+            event for event in events if event.type == "response.output_text.annotation.added"
+        ]
+        assert [event.annotation_index for event in annotations] == [0, 1]
+        terminal = events[-1].response.model_dump()["output"][0]["content"][0]["annotations"]
+        assert [event.model_dump()["annotation"] for event in annotations] == terminal
+        assert [annotation["title"] for annotation in terminal] == ["First", "Second"]
+
+    def test_openai_sdk_omits_chat_citations_on_multipart_content(self, reasoning_capture_client):
+        client, _ = reasoning_capture_client
+        ChatCaptureHandler.finite_choices = [{
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "First"}, {"type": "text", "text": "Second"}],
+                "annotations": [{
+                    "type": "url_citation",
+                    "url_citation": {
+                        "start_index": 0, "end_index": 4,
+                        "title": "Source", "url": "https://example.com/source",
+                    },
+                }],
+            },
+        }]
+        response = client.responses.create(model=CHAT_TRANSLATION_MODEL, input="Find sources", store=False)
+        parts = response.model_dump()["output"][0]["content"]
+        assert [(part["text"], part["annotations"]) for part in parts] == [("First", []), ("Second", [])]
 
     def test_openai_sdk_derives_missing_total_and_preserves_usage_details(
         self, reasoning_capture_client
