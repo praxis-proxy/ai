@@ -5379,6 +5379,236 @@ mod tests {
         assert_eq!(mapped["output"][0]["content"][0]["logprobs"], json!([]));
     }
 
+    #[test]
+    fn chat_url_citations_map_to_responses_annotations() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "Source and Source");
+        response["choices"][0]["message"]["annotations"] = json!([
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 5,
+                    "url": "https://example.com/a",
+                    "title": "First source",
+                    "provider_metadata": {"source_id": "search-1"}
+                },
+                "provider_extension": "retained"
+            },
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 11,
+                    "end_index": 16,
+                    "url": "https://example.com/b",
+                    "title": "Second source"
+                }
+            }
+        ]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+
+        assert_eq!(
+            mapped["output"][0]["content"][0]["annotations"],
+            json!([
+                {
+                    "type": "url_citation",
+                    "url": "https://example.com/a",
+                    "start_index": 0,
+                    "end_index": 5,
+                    "title": "First source",
+                    "provider_metadata": {"source_id": "search-1"},
+                    "provider_extension": "retained"
+                },
+                {
+                    "type": "url_citation",
+                    "url": "https://example.com/b",
+                    "start_index": 11,
+                    "end_index": 16,
+                    "title": "Second source"
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn chat_url_citation_integral_float_offsets_are_normalized_to_unsigned_integers() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "Source");
+        response["choices"][0]["message"]["annotations"] = json!([{
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": 0.0,
+                "end_index": 5.0,
+                "url": "https://example.com",
+                "title": "Example"
+            }
+        }]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+        let annotation = &mapped["output"][0]["content"][0]["annotations"][0];
+
+        assert_eq!(annotation["start_index"].as_u64(), Some(0));
+        assert_eq!(annotation["end_index"].as_u64(), Some(5));
+    }
+
+    #[test]
+    fn invalid_chat_url_citation_offsets_are_dropped_without_failing_response() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let out_of_range = Value::Number(serde_json::Number::from_f64(f64::from_bits(0x43F0_0000_0000_0000)).unwrap());
+
+        for offset in [json!(-1), json!(1.5), out_of_range] {
+            let mut response = simple_chat_response("stop", "Source");
+            let mut annotation = json!({
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 5,
+                    "url": "https://example.com",
+                    "title": "Example"
+                }
+            });
+            annotation["url_citation"]["start_index"] = offset;
+            response["choices"][0]["message"]["annotations"] = json!([annotation]);
+
+            let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+            assert_eq!(mapped["output"][0]["content"][0]["text"], "Source");
+            assert_eq!(mapped["output"][0]["content"][0]["annotations"], json!([]));
+        }
+    }
+
+    #[test]
+    fn chat_url_citation_offsets_accept_inclusive_and_exclusive_ends() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+
+        for (start_index, end_index, valid) in [(6, 6, false), (5, 4, false), (0, 7, false), (0, 6, true), (2, 2, true)]
+        {
+            let mut response = simple_chat_response("stop", "Source");
+            response["choices"][0]["message"]["annotations"] = json!([{
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": start_index,
+                    "end_index": end_index,
+                    "url": "https://example.com",
+                    "title": "Example"
+                }
+            }]);
+
+            let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+            let annotations = mapped["output"][0]["content"][0]["annotations"].as_array().unwrap();
+            assert_eq!(annotations.len(), usize::from(valid), "{start_index}..{end_index}");
+            if let Some(annotation) = annotations.first() {
+                assert_eq!(annotation["start_index"], start_index);
+                assert_eq!(annotation["end_index"], end_index);
+            }
+        }
+    }
+
+    #[test]
+    fn chat_url_citation_offsets_count_unicode_characters() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "éx");
+        response["choices"][0]["message"]["annotations"] = json!([{
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": 1,
+                "end_index": 1,
+                "url": "https://example.com",
+                "title": "Example"
+            }
+        }]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+        assert_eq!(mapped["output"][0]["content"][0]["annotations"][0]["start_index"], 1);
+        assert_eq!(mapped["output"][0]["content"][0]["annotations"][0]["end_index"], 1);
+    }
+
+    #[test]
+    fn null_chat_annotations_map_to_no_responses_annotations() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "Source");
+        response["choices"][0]["message"]["annotations"] = Value::Null;
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+
+        assert_eq!(mapped["output"][0]["content"][0]["annotations"], json!([]));
+    }
+
+    #[test]
+    fn malformed_and_unknown_chat_annotations_are_dropped_individually() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "Source");
+        response["choices"][0]["message"]["annotations"] = json!([
+            {"type": "other_annotation"},
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 5,
+                    "url": "https://example.com"
+                }
+            },
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 99,
+                    "url": "https://example.com",
+                    "title": "Out of range"
+                }
+            },
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 5,
+                    "url": "https://valid.example",
+                    "title": "Valid"
+                }
+            }
+        ]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+        assert_eq!(mapped["output"][0]["content"][0]["text"], "Source");
+        assert_eq!(
+            mapped["output"][0]["content"][0]["annotations"],
+            json!([{
+                "type": "url_citation",
+                "url": "https://valid.example",
+                "start_index": 0,
+                "end_index": 5,
+                "title": "Valid"
+            }])
+        );
+    }
+
+    #[test]
+    fn chat_url_citations_with_content_parts_are_dropped() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "Source");
+        response["choices"][0]["message"]["content"] = json!([{"type": "text", "text": "Source"}]);
+        response["choices"][0]["message"]["annotations"] = json!([{
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": 0,
+                "end_index": 5,
+                "url": "https://example.com",
+                "title": "Example"
+            }
+        }]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+        assert_eq!(mapped["output"][0]["content"][0]["annotations"], json!([]));
+    }
+
     // -------------------------------------------------------------------------
     // Response translation: echoed function tools normalization
     // -------------------------------------------------------------------------

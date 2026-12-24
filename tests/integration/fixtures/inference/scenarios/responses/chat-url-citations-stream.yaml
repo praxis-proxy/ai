@@ -1,0 +1,44 @@
+version: 1
+id: responses/chat-url-citations-stream
+description: A batch of streamed Chat URL citations preserves order and exclusive end offsets at the text boundary in annotation events and the terminal response.
+protocol: openai_responses
+example_config: openai/responses/responses-to-chat-completions.yaml
+upstream_authority: 127.0.0.1:3001
+features:
+  - responses.chat.response.annotations
+  - responses.chat.response.annotations.streaming
+turns:
+  - name: initial
+    request:
+      method: POST
+      path: /v1/responses
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          input: Hi
+          store: false
+          stream: true
+    expect:
+      client_status: 200
+      client_body_kind: sse
+      upstream_path: /v1/chat/completions
+      upstream_body_kind: json
+      client_sse_events:
+        - response.created
+        - response.in_progress
+        - response.output_item.added
+        - response.content_part.added
+        - response.output_text.delta
+        - response.output_text.annotation.added
+        - response.output_text.done
+        - response.content_part.done
+        - response.output_item.done
+        - response.completed
+      client_sse_repeatable_events:
+        - response.output_text.delta
+        - response.output_text.annotation.added
+      upstream_sse_events: []

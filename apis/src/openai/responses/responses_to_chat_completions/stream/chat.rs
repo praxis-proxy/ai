@@ -93,6 +93,9 @@ pub(super) struct ChatDelta<'a> {
     /// Incremental refusal text.
     #[serde(default, borrow, deserialize_with = "option_cow_str")]
     pub refusal: Option<Cow<'a, str>>,
+    /// Citation annotations attached to streamed assistant text.
+    #[serde(default)]
+    pub annotations: Option<Value>,
     /// Incremental tool-call fragments keyed by their own index.
     #[serde(default)]
     pub tool_calls: Vec<ChatToolCallFragment<'a>>,

@@ -1175,6 +1175,10 @@ fn compaction_source_rejects_text_part_semantic_metadata() {
             "annotations",
             json!([{"type": "url_citation", "url": "https://example.test"}]),
         ),
+        (
+            "annotations",
+            json!([{"type": "file_citation", "file_id": "file-example", "index": 0}]),
+        ),
         ("logprobs", json!([{"token": "hello", "logprob": -0.1}])),
         ("prompt_cache_breakpoint", json!({"mode": "explicit"})),
     ] {
