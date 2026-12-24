@@ -335,6 +335,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Install native lint component
         run: rustup component add clippy
+      - name: Controlled-evidence routing trace export
+        run: cargo test --locked -p praxis-tests-integration --no-default-features --features complexity-policy,opentelemetry --test semantic_otel
       - name: Native producer and scheduler contracts
         run: make test-embedded-classifier
       - name: Verify pinned real-model fixture
@@ -351,3 +353,8 @@ jobs:
           RAYON_NUM_THREADS: "1"
           EMBEDDED_CLASSIFIER_MODEL_DIR: ${{ github.workspace }}/target/classifier-model
         run: cargo test --locked -p praxis-tests-integration --no-default-features --features llmd-semantic-classifier embedded_classifier_example -- --ignored --nocapture
+      - name: Real classifier routing trace and metric export
+        env:
+          RAYON_NUM_THREADS: "1"
+          EMBEDDED_CLASSIFIER_MODEL_DIR: ${{ github.workspace }}/target/classifier-model
+        run: cargo test --locked -p praxis-tests-integration --no-default-features --features llmd-semantic-classifier,opentelemetry --test semantic_otel -- --ignored

@@ -121,9 +121,9 @@ store-backed groups need a backend at runtime, so pair them with
 These features are also experimental and opt-in: `http-callout-filter`,
 `azure-ad-filter`, `gcp-adc-filter`, `token-rate-limit-filter`,
 `token-ceiling-filter`, `inflight-tracker-filter`, `vertex-anthropic-filter`,
-and `basic-auth-filter`. `llmd-ext-proc` and `opentelemetry` are opt-in as
-well. A configuration that names a filter the binary was built without fails
-at startup with an unknown filter type error.
+and `basic-auth-filter`. `llmd-ext-proc`, `opentelemetry`, and `otlp-export` are
+opt-in as well. A configuration that names a filter the binary was built without
+fails at startup with an unknown filter type error.
 
 The S3 byte store (`openai-files-s3`) requires an unversioned bucket. Use a
 bucket that has never had versioning enabled and keep it unversioned. The

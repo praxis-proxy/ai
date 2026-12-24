@@ -28,7 +28,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use llm_d_sc::classify::ContextCompleteness;
+use llm_d_sc::classify::{ContextCompleteness, RuntimeMetadata};
 use praxis_ai_apis::RecordAiMetadata as _;
 use praxis_filter::{
     BodyAccess, BodyMode, BodyRequirement, FilterAction, FilterError, HttpFilter, HttpFilterContext,
@@ -36,9 +36,11 @@ use praxis_filter::{
 };
 use resident::Resident;
 use serde::Deserialize;
+use tracing::{Instrument as _, field::Empty};
 
 use super::complexity_policy::{
-    ClassificationCause, ClassificationFailure, ClassificationRequestBudget, ComplexityEvidence, NotAttemptedReason,
+    ClassificationCause, ClassificationFailure, ClassificationRequestBudget, ClassificationSpan, ComplexityEvidence,
+    NotAttemptedReason,
 };
 
 /// Read-only, experimental classifier for text Chat Completions.
@@ -175,12 +177,10 @@ impl SemanticClassifierFilter {
     }
 
     /// Publish bounded observations; request text and identifiers are never labels.
-    fn observe(&self, ctx: &mut HttpFilterContext<'_>, evidence: &ComplexityEvidence, started: Instant) {
+    fn observe(&self, ctx: &mut HttpFilterContext<'_>, evidence: &ComplexityEvidence, elapsed: Duration) {
         let outcome = result::outcome(evidence);
-        if let ComplexityEvidence::Classified(value) = evidence
-            && let Some(top) = value.ranked().first()
-        {
-            ctx.record_ai_metadata("semantic_classifier.label", top.label.as_str());
+        if let ComplexityEvidence::Classified(value) = evidence {
+            ctx.record_ai_metadata("semantic_classifier.label", value.top.as_str());
         }
         ctx.record_ai_metadata("semantic_classifier.outcome", outcome);
         ctx.record_ai_metadata(
@@ -191,14 +191,35 @@ impl SemanticClassifierFilter {
                 "false"
             },
         );
-        ctx.record_ai_metadata(
-            "semantic_classifier.elapsed_us",
-            started.elapsed().as_micros().to_string(),
-        );
+        ctx.record_ai_metadata("semantic_classifier.elapsed_us", elapsed.as_micros().to_string());
         metrics::counter!("praxis_ai_classifier_outcomes_total", "outcome" => outcome).increment(1);
-        metrics::histogram!("praxis_ai_classifier_seconds", "outcome" => outcome)
-            .record(started.elapsed().as_secs_f64());
+        metrics::histogram!("praxis_ai_classifier_seconds", "outcome" => outcome).record(elapsed.as_secs_f64());
         self.resident.observe(ctx);
+    }
+}
+
+/// Create a child span with only verified identity and bounded result fields.
+pub(super) fn classification_span(model: &RuntimeMetadata) -> tracing::Span {
+    tracing::info_span!(
+        "semantic_classify",
+        classifier_id = model.classifier_id.as_str(),
+        model_revision = model.model_revision.as_str(),
+        taxonomy_revision = model.taxonomy_revision.as_str(),
+        top_label = Empty,
+        margin = Empty,
+        classify_ms = Empty,
+        outcome = Empty,
+        degrade_reason = Empty,
+    )
+}
+
+/// Record classifier time once and leave ranking fields empty for unranked outcomes.
+pub(super) fn record_classification(span: &tracing::Span, evidence: &ComplexityEvidence, elapsed: Duration) {
+    span.record("classify_ms", elapsed.as_secs_f64() * 1_000.0);
+    span.record("outcome", result::outcome(evidence));
+    if let ComplexityEvidence::Classified(value) = evidence {
+        span.record("top_label", value.top.as_str());
+        span.record("margin", value.margin);
     }
 }
 
@@ -234,22 +255,31 @@ impl HttpFilter for SemanticClassifierFilter {
         }
         let started = Instant::now();
         let deadline = self.deadline(ctx, started);
-        let evidence = if deadline <= started {
-            result::failure(ClassificationFailure::Timeout, ClassificationCause::LocalDeadline)
-        } else if body.as_deref().unwrap_or_default().len() > input::MAX_BODY_BYTES {
-            ComplexityEvidence::NotAttempted(NotAttemptedReason::InputLimit)
-        } else {
-            // A worker may outlive this request; Bytes shares its immutable allocation.
-            self.resident
-                .classify(body.as_ref().cloned().unwrap_or_default(), self.completeness, deadline)
-                .await
-        };
-        self.observe(ctx, &evidence, started);
+        let span = classification_span(self.resident.metadata());
+        let evidence = async {
+            if deadline <= started {
+                result::failure(ClassificationFailure::Timeout, ClassificationCause::LocalDeadline)
+            } else if body.as_deref().unwrap_or_default().len() > input::MAX_BODY_BYTES {
+                ComplexityEvidence::NotAttempted(NotAttemptedReason::InputLimit)
+            } else {
+                // A worker may outlive this request; Bytes shares its immutable allocation.
+                self.resident
+                    .classify(body.as_ref().cloned().unwrap_or_default(), self.completeness, deadline)
+                    .await
+            }
+        }
+        .instrument(span.clone())
+        .await;
+        let elapsed = started.elapsed();
+        record_classification(&span, &evidence, elapsed);
+        if !span.is_disabled() {
+            ctx.extensions.insert(ClassificationSpan(span));
+        }
+        self.observe(ctx, &evidence, elapsed);
         ctx.extensions.insert(evidence);
         Ok(FilterAction::Continue)
     }
 }
-
 
 /// Deadline expiry takes precedence even when extraction declines the input.
 fn checked_extraction(

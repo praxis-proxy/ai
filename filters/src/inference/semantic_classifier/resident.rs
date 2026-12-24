@@ -63,6 +63,11 @@ pub(super) struct Resident {
 }
 
 impl Resident {
+    /// Identity of the verified artifact, including on declined requests.
+    pub(super) fn metadata(&self) -> &RuntimeMetadata {
+        &self.metadata
+    }
+
     /// Verify the mounted content even when reusing the previous warmed runtime.
     pub(super) fn get(cfg: &Config) -> Result<Arc<Self>, FilterError> {
         let digest = llm_d_sc::runtime::modelcar_digest(

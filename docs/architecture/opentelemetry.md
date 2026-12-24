@@ -7,9 +7,14 @@ creates and exports. Build the proxy with:
 cargo build --release -p praxis-ai-proxy --features opentelemetry
 ```
 
-The feature is off by default. It installs no exporter and parses no
-OpenTelemetry environment variables. Configure exporting, propagation,
-sampling, and request lifecycle tracing through Praxis core.
+The `opentelemetry` feature enables AI instrumentation and is off by default.
+Build with `otlp-export` to enable both AI instrumentation and the Praxis Core
+exporter. With `otlp-export`, Core exports sampled gateway traces to
+`telemetry.otlp_endpoint`, falling back to `OTEL_EXPORTER_OTLP_ENDPOINT` when the
+YAML endpoint is unset. With neither endpoint configured, Core starts no
+exporter. Exported gateway spans can include request paths, client addresses,
+user agents, and upstream routing metadata. Configure propagation, sampling,
+and request lifecycle tracing through Praxis Core.
 
 No span from this feature records request or response bodies, prompts,
 credentials, authorization headers, cookies, or session keys. `provider.route`
