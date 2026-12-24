@@ -204,17 +204,24 @@ fn semantic_routing_events_match_the_trace_in_access_logs() {
 
     let log = std::fs::read_to_string(log_path).expect("access log contents");
     let exported = receive.try_iter().collect::<Vec<_>>();
+    let exported_text = format!("{exported:?}");
     let records: Vec<serde_json::Value> = log
         .lines()
         .map(|line| serde_json::from_str(line).expect("access log record"))
         .collect();
     assert_eq!(records.len(), cases.len(), "each request must reach the access log");
     for (case, record) in cases.iter().zip(records) {
+        let prompt = case.prompt.trim_end();
+        assert!(!log.contains(prompt), "routing case prompt found in access log");
+        assert!(
+            !exported_text.contains(prompt),
+            "routing case prompt found in decoded OTLP export"
+        );
         assert_eq!(record["trace_id"], case.trace_id, "{record}");
         assert_eq!(record["request_id"], case.request_id, "{record}");
         assert_exported_routing(&exported, case, model.is_some());
     }
-    assert_prompt_privacy(&default_log_path, &exported, model.is_some());
+    assert_prompt_privacy(&default_log_path, &exported, &exported_text, model.is_some());
 }
 
 /// Send a traceable chat request through the real listener.
@@ -228,7 +235,12 @@ fn send_prompt(address: &str, request_id: &str, trace_id: &str, prompt: &str) ->
 }
 
 /// Check the dedicated request was logged and exported without a prompt excerpt.
-fn assert_prompt_privacy(log_path: &std::path::Path, exported: &[ExportTraceServiceRequest], native: bool) {
+fn assert_prompt_privacy(
+    log_path: &std::path::Path,
+    exported: &[ExportTraceServiceRequest],
+    exported_text: &str,
+    native: bool,
+) {
     let log = std::fs::read_to_string(log_path).expect("default access log contents");
     let record: serde_json::Value = serde_json::from_str(&log).expect("one default access log record");
     assert_eq!(record["request_id"], PRIVACY_REQUEST_ID);
@@ -249,7 +261,7 @@ fn assert_prompt_privacy(log_path: &std::path::Path, exported: &[ExportTraceServ
         "prompt excerpt found in default access log"
     );
     assert!(
-        !format!("{exported:?}").contains(PRIVACY_MARKER),
+        !exported_text.contains(PRIVACY_MARKER),
         "prompt excerpt found in decoded OTLP export"
     );
 }
