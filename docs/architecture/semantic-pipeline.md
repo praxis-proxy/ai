@@ -96,14 +96,14 @@ distinct EPP/worker test servers.
 To verify exported traces locally, run the collector-backed test:
 
 ```console
-cargo test -p praxis-tests-integration --features complexity-policy,opentelemetry --test semantic_otel
+cargo test --locked -p praxis-tests-integration --no-default-features --features complexity-policy,opentelemetry --test semantic_otel
 ```
 
 For the native classifier, set `EMBEDDED_CLASSIFIER_MODEL_DIR` to the
 [verified model directory](../guides/embedded-classifier.md) and run:
 
 ```console
-cargo test -p praxis-tests-integration --no-default-features --features llmd-semantic-classifier,opentelemetry --test semantic_otel -- --ignored
+cargo test --locked -p praxis-tests-integration --no-default-features --features llmd-semantic-classifier,opentelemetry --test semantic_otel -- --ignored
 ```
 
 For deployment acceptance, build `praxis-ai-proxy` with `otlp-export` and

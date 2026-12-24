@@ -16,7 +16,7 @@ its `paths:` filter or its `changes` job.
 | Lane | Checks | Make target | Workflow | Runs on |
 | --- | --- | --- | --- | --- |
 | Unit | Each crate's tests under its feature permutations | `make test-unit` (CI: `test-unit-apis`, `test-unit-filters`, `test-unit-proxy`) | `tests.yaml` | PR, push, merge queue |
-| Embedded classifier | Opt-in native producer, executor, policy integration, reload, pinned real-model and fresh-process Rayon startup rejection/retry regressions | `make test-embedded-classifier` plus the real-model checks in CI | `tests.yaml` | PR, push, merge queue |
+| Embedded classifier | Opt-in native producer, executor, policy integration, reload, fresh-process Rayon startup rejection/retry, OTLP trace export with controlled evidence and the pinned ModelCar, and classifier metrics with the real model | `make test-embedded-classifier` plus the OTLP and real-model checks in CI (`test-embedded-classifier`) | `tests.yaml` | PR, push, merge queue |
 | Store feature graph | Store backend dependency graphs, per-group Clippy, and store API tests | `make test-store-features` | `tests.yaml` | PR, push, merge queue |
 | Lint | Clippy, rustfmt, dependency budget, and the xtask docs and registry sync checks | `make lint` (CI: `lint-clippy`, `lint-xtask`) | `tests.yaml` | PR, push, merge queue |
 | Microbenchmarks | Routing lookup latency | `make bench-model-to-provider`, `make bench-model-to-header` | `tests.yaml` | PR, push, merge queue |
@@ -70,8 +70,10 @@ Run `bedrock-runtime-smoke.yaml`, `oidc-smoke.yaml`, and
 `vllm-dev-endpoint.yaml` manually; they have no schedule or pull request
 trigger.
 
-Run the [semantic routing OTLP test](../architecture/semantic-pipeline.md#verification)
-locally to validate the gateway's exported events against its access log.
+The `test-embedded-classifier` CI job runs both variants of the
+[semantic routing OTLP test](../architecture/semantic-pipeline.md#verification).
+Use the same commands locally to validate exported events against the gateway's
+access log.
 
 ## Related pages
 

@@ -335,6 +335,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Install native lint component
         run: rustup component add clippy
+      - name: Controlled-evidence routing trace export
+        run: cargo test --locked -p praxis-tests-integration --no-default-features --features complexity-policy,opentelemetry --test semantic_otel
       - name: Native producer and scheduler contracts
         run: make test-embedded-classifier
       - name: Verify pinned real-model fixture

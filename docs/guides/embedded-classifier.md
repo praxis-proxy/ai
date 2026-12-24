@@ -105,7 +105,9 @@ The span records the verified `classifier_id`, `model_revision`, and
 `taxonomy_revision`.
 Ranked results include the top label and raw margin. `classify_ms` measures the
 classifier attempt, including queue time. The downstream complexity policy
-records `degrade_reason` on the same span when it evaluates the result.
+records `degrade_reason` on the same span when it evaluates the result. The
+span stays open until that policy decision, so its duration can exceed
+`classify_ms`. Use `classify_ms` for classifier latency.
 The telemetry contains no prompt content. Run the
 [collector test](../architecture/semantic-pipeline.md#verification) to check
 the trace and access log against the pinned model.
