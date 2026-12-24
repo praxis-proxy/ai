@@ -8,6 +8,7 @@ mod complexity_policy;
 #[cfg(feature = "llmd-semantic-classifier")]
 mod embedded_classifier;
 mod operation_classifier;
+mod overload_gauges;
 mod test_utils;
 #[expect(unreachable_pub)]
 pub use test_utils::load_example_config;
