@@ -3,11 +3,28 @@
 This guide is for operators evaluating the experimental native classifier.
 It does not select the project's first backend or qualify a release image.
 
-Install system `protoc` before building (`protobuf-compiler` on Debian/Ubuntu),
-then build with `--no-default-features --features llmd-semantic-classifier`.
-The feature is absent from standard and FIPS profiles. The pinned upstream
-library still compiles server/protobuf dependencies; this runtime opens no
-gRPC connection. Its packaging split remains an upstream prerequisite.
+Install the [native build prerequisites](../developing/getting-started.md#requirements).
+You also need a native C/C++ toolchain, the system OpenSSL development headers,
+and `pkg-config`.
+Build the gateway with the classifier feature enabled.
+
+```console
+cargo build --locked -p praxis-ai-proxy --bin praxis-ai \
+  --no-default-features --features llmd-semantic-classifier
+```
+
+Praxis pins [the upstream 0.3 merge][classifier-pin] from
+[llm-d-sc #61][classifier-release] with `default-features = false`. This
+selects native Candle inference without the classifier's gRPC server,
+protobuf generation, or ONNX Runtime. The build requires no system `protoc`.
+
+For an experimental image using `Containerfile`, pass
+`--build-arg PRAXIS_AI_FEATURES=full,llmd-semantic-classifier` to the container
+build. This recipe trims the workspace and runs Cargo without `--locked`, so it
+can re-resolve dependencies. For image qualification, record the effective
+`Cargo.lock` or dependency inventory and the digests of both the builder and
+runtime base images. Standard and FIPS profiles leave the classifier off by default.
+[Praxis AI #2622][classifier-fips] tracks classifier-enabled FIPS qualification.
 
 The workspace pins temporary `gemm` 0.19.0, `pulp` 0.22.3 and `tokenizers` 0.23.2
 patches replacing archived `paste` macros with maintained `pastey`. Their matrix,
@@ -35,8 +52,8 @@ rejects the candidate; retry after its forwards finish. This prevents a second
 worker/admission pool overlapping old running work. Restart to change actively
 owned worker settings.
 
-Praxis owns the small fallible worker pool; the unchanged classifier library
-still owns model inference, caching and single-flight behavior. If a worker
+Praxis owns the small fallible worker pool. The upstream classifier library
+owns model inference, caching and single-flight behavior. If a worker
 cannot start, construction closes the unpublished queue, joins any workers
 already started, releases the candidate model and returns an error. The last
 healthy pipeline remains usable and enabling classification can be retried.
@@ -113,10 +130,6 @@ The Linux startup regression needs Python 3 and an unprivileged user so that
 first model load, denies new threads, checks rejection and the old response,
 then restores capacity and checks retry plus real classification.
 
-Keep the original 50 ms spike results, higher-load failures, dependency audit,
-server-free library split, target-image/FIPS qualification, and any unmeasured
-gRPC comparison visible. Passing this experiment does not close those gates.
-
 ## Qualified artifact identity
 
 This first implementation accepts only the artifact below. `expected_digest`
@@ -142,3 +155,7 @@ Labels are `artifact_digest`, `model_revision`, `tokenizer_revision`, and
 `taxonomy_revision`; the single qualified tuple bounds the series count. This
 is not a readiness probe: old native work can still be draining after the metric
 becomes 0. Use deployment readiness and correlated request evidence as well.
+
+[classifier-fips]: https://github.com/praxis-proxy/ai/issues/2622
+[classifier-pin]: https://github.com/llm-d-incubation/llm-d-semantic-classifier/commit/27f58f699f99b47875be07165ea2324feec50b60
+[classifier-release]: https://github.com/llm-d-incubation/llm-d-semantic-classifier/pull/61
