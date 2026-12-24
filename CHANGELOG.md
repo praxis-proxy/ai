@@ -54,6 +54,10 @@
 
 ### Changed
 
+- Refresh the shared FIPS checker to recognize the RHEL 9 provider covered by
+  active certificate #5573 and reject the historical #4857 build in strict
+  host/image attestation.
+
 - **Breaking:** Route Files API callouts through operator-configured clusters
   instead of `files_api_url`. Existing configurations that set `files_api_url`
   must migrate to a named `cluster` and optional `path` (#2490).

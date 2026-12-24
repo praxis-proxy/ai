@@ -78,7 +78,7 @@ RUN --mount=type=cache,id=praxis-ai-fips-registry,target=/cargo/registry \
     cargo install cargo-auditable --version "${CARGO_AUDITABLE_VERSION}" --locked
 
 # Keep this pin in sync with FIPS_CHECK_REV in the Makefile.
-ARG CARGO_FIPS_CHECK_REV=a8dae23f90eb77e6890cc86df5ec6cf6da4e2e79
+ARG CARGO_FIPS_CHECK_REV=9605a62524312a5ac8f4e129edc8667f13d908be
 RUN --mount=type=cache,id=praxis-ai-fips-registry,target=/cargo/registry \
     --mount=type=cache,id=praxis-ai-fips-git,target=/cargo/git \
     cargo install --locked --git https://github.com/praxis-proxy/cargo-fips-check \
