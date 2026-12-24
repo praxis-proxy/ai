@@ -1824,6 +1824,45 @@ mod tests {
     }
 
     #[test]
+    fn chat_response_omits_logprobs_for_mixed_message_output() {
+        use super::chat_completions::{ResponseContext, chat_response_to_response_resource};
+
+        let request = json!({"model": "m", "input": "hi", "include": ["message.output_text.logprobs"]});
+        let cases = [
+            json!({"reasoning": "Think."}),
+            json!({"reasoning_content": "Think."}),
+            json!({"refusal": "No."}),
+            json!({"audio": {"id": "audio_1"}}),
+            json!({"tool_calls": [{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}),
+        ];
+        for options in [ReasoningOptions::default(), vllm_options()] {
+            let context = ResponseContext::from_responses_request(&request, "resp_mixed".to_owned(), 0)
+                .with_reasoning_options(options);
+            for extra in &cases {
+                let mut message = json!({"role": "assistant", "content": "Hi"});
+                message
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let response = json!({"choices":[{"finish_reason":"stop","message":message,
+                "logprobs":{"content":[
+                    {"token":"Hi","bytes":[72,105],"logprob":-0.1,"top_logprobs":[]},
+                    {"token":"unattributed","bytes":null,"logprob":-0.2,"top_logprobs":[]}
+                ]}}]});
+                let mapped = chat_response_to_response_resource(&response, &context).unwrap();
+                let item = mapped["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["type"] == "message")
+                    .unwrap();
+                assert_eq!(item["content"][0]["text"], "Hi", "{extra}");
+                assert_eq!(item["content"][0]["logprobs"], json!([]), "{extra}");
+            }
+        }
+    }
+
+    #[test]
     fn chat_response_rejects_unrepresentable_logprob_bytes() {
         let request = json!({"model": "m", "input": "hi", "top_logprobs": 2});
         let context =

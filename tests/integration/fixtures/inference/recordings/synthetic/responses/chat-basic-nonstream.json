@@ -104,16 +104,7 @@
                   "content": [
                     {
                       "annotations": [],
-                      "logprobs": [
-                        {
-                          "bytes": [
-                            52
-                          ],
-                          "logprob": -0.1,
-                          "token": "4",
-                          "top_logprobs": []
-                        }
-                      ],
+                      "logprobs": [],
                       "text": "4",
                       "type": "output_text"
                     }
@@ -151,11 +142,11 @@
                   "cache_write_tokens": 0,
                   "cached_tokens": 0
                 },
-                "output_tokens": 1,
+                "output_tokens": 2,
                 "output_tokens_details": {
-                  "reasoning_tokens": 0
+                  "reasoning_tokens": 1
                 },
-                "total_tokens": 13
+                "total_tokens": 14
               }
             }
           },
@@ -221,6 +212,19 @@
                     "content": [
                       {
                         "bytes": [
+                          84,
+                          104,
+                          105,
+                          110,
+                          107,
+                          46
+                        ],
+                        "logprob": -0.2,
+                        "token": "Think.",
+                        "top_logprobs": []
+                      },
+                      {
+                        "bytes": [
                           52
                         ],
                         "logprob": -0.1,
@@ -231,7 +235,8 @@
                   },
                   "message": {
                     "content": "4",
-                    "role": "assistant"
+                    "role": "assistant",
+                    "reasoning_content": "Think."
                   }
                 }
               ],
@@ -240,8 +245,11 @@
               "model": "synthetic-chat-model",
               "object": "chat.completion",
               "usage": {
-                "completion_tokens": 1,
-                "prompt_tokens": 12
+                "completion_tokens": 2,
+                "prompt_tokens": 12,
+                "completion_tokens_details": {
+                  "reasoning_tokens": 1
+                }
               }
             }
           },

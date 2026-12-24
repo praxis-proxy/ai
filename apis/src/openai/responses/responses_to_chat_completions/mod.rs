@@ -152,7 +152,7 @@ struct ChatStreamOutputHandoff(usize);
 /// status even when search arguments are unfinished. The interrupted search
 /// item has status `failed` and no action, and is never dispatched.
 ///
-/// Token logprobs require integer arrays for `bytes` on both the token and
+/// Output text logprobs require integer arrays for `bytes` on the token and
 /// every top alternative. Chat's nullable byte representation cannot be carried
 /// faithfully into Responses: finite translation fails closed, and streaming
 /// translation emits `response.failed` before emitting the unsupported token.
@@ -162,10 +162,10 @@ struct ChatStreamOutputHandoff(usize);
 /// or use a backend that returns integer byte arrays.
 ///
 /// Requests that include `message.output_text.logprobs` enable Chat Completions
-/// `logprobs` independently of the optional `top_logprobs` count. In streaming
-/// responses, the translator omits choice logprobs from chunks that carry
-/// reasoning, refusals, tool calls, or audio because the probabilities cannot
-/// reliably be attributed to output text.
+/// `logprobs` independently of the optional `top_logprobs` count. The translator
+/// omits choice logprobs from finite messages and stream chunks that carry
+/// reasoning, refusals, tool calls, or audio. After non-text stream output it
+/// also omits detached logprobs until a text-only delta arrives.
 ///
 /// Only `createResponse` has a Chat Completions translation. Any other
 /// Responses HTTP operation that reaches this filter (compact, count input

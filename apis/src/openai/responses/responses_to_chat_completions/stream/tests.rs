@@ -1602,9 +1602,11 @@ fn non_text_logprobs_after_text_are_neither_validated_nor_appended() {
             "tool_calls",
         ),
     ] {
-        let final_chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish,
+        let non_text = json!({"choices":[{"index":0,"delta":delta,
             "logprobs":{"content":[{"token":"unrelated","bytes":null,"logprob":-0.2,"top_logprobs":[]}]}}]});
-        let events = run_stream(&[text, &final_chunk.to_string()], wide_limits());
+        let trailing = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish,
+            "logprobs":{"content":[{"token":"<eos>","bytes":[],"logprob":-0.2,"top_logprobs":[]}]}}]});
+        let events = run_stream(&[text, &non_text.to_string(), &trailing.to_string()], wide_limits());
         let expected = json!([{"token":"Hi","bytes":[72,105],"logprob":-0.1,"top_logprobs":[]}]);
         let (_, done) = events
             .iter()

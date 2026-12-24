@@ -161,6 +161,12 @@
               },
               {
                 "event": null,
+                "data": "{\"choices\":[{\"delta\":{},\"index\":0,\"logprobs\":{\"content\":[{\"bytes\":[60,47,116,104,105,110,107,62],\"logprob\":-0.2,\"token\":\"</think>\",\"top_logprobs\":[]}]}}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-model\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": null,
                 "data": "{\"choices\":[{\"delta\":{\"content\":\"Hello\",\"role\":\"assistant\"},\"index\":0}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-model\",\"object\":\"chat.completion.chunk\"}",
                 "id": null,
                 "retry": null

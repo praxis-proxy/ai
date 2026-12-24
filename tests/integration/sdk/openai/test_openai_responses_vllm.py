@@ -6945,7 +6945,9 @@ class TestResponsesToChatCompletionsVLLM:
             }
 
         chunks = [
+            chunk({}, "<think>"),
             chunk({"reasoning_content": "Think."}, "Think."),
+            chunk({}, "</think>"),
             chunk({"reasoning": "Decide.", "content": "H"}, "Decide."),
             chunk({"content": "i"}, "i", "stop"),
         ]
@@ -6965,6 +6967,28 @@ class TestResponsesToChatCompletionsVLLM:
         assert events[-1].type == "response.completed"
         message = next(item for item in events[-1].response.output if item.type == "message")
         assert [entry.token for entry in message.content[0].logprobs] == ["i"]
+
+    @pytest.mark.parametrize("reasoning_capture_client", ["none", "vllm"], indirect=True)
+    def test_finite_reasoning_logprobs_do_not_reach_output_text(self, reasoning_capture_client):
+        client, forwarded = reasoning_capture_client
+        ChatCaptureHandler.finite_choices = [{
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "reasoning_content": "Think.", "content": "Hi"},
+            "logprobs": {"content": [
+                {"token": token, "bytes": list(token.encode()), "logprob": -0.1, "top_logprobs": []}
+                for token in ["Think.", "</think>", "Hi"]
+            ]},
+        }]
+        response = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL, input="Say Hi.", store=False,
+            include=["message.output_text.logprobs"],
+        )
+        assert forwarded[-1]["logprobs"] is True
+        assert response.status == "completed"
+        message = next(item for item in response.output if item.type == "message")
+        assert message.content[0].text == "Hi"
+        assert message.content[0].logprobs == []
 
     def test_openai_sdk_derives_missing_total_and_preserves_usage_details(
         self, reasoning_capture_client

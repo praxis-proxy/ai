@@ -409,8 +409,9 @@ features:
       - openai_responses_to_chat_completions
     status: synthetic_only
     scenarios:
+      # Omits finite choice logprobs on a message containing reasoning.
       - responses/chat-basic-nonstream
-      # Checks trailing text logprobs and excludes probabilities from reasoning chunks.
+      # Checks trailing text logprobs and omits reasoning and its detached delimiter.
       - responses/chat-basic-stream
     providers:
       synthetic:
