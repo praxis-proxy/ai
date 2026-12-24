@@ -1566,27 +1566,34 @@ fn validate_text_part_metadata(
     };
     for (key, value) in object {
         let represented = matches!(key.as_str(), "type" | "text");
-        let omitted_metadata = kind == "output_text"
-            && match key.as_str() {
-                "annotations" => {
-                    value.is_null()
-                        || value
-                            .as_array()
-                            .is_some_and(|items| items.iter().all(is_compactable_url_citation))
-                },
-                "logprobs" => {
-                    value.is_null()
-                        || value.as_array().is_some_and(|items| {
-                            items.is_empty() || (field == "content" && kind == "output_text")
-                        })
-                },
-                _ => false,
-            };
+        let omitted_metadata = text_part_metadata_is_omitted(field, kind, key, value);
         if !represented && !omitted_metadata {
             return Err(reject_unrepresentable_part_metadata(item_idx, field, part_idx, key));
         }
     }
     Ok(())
+}
+
+/// Metadata with no meaning in summarized text may be omitted from the callout.
+fn text_part_metadata_is_omitted(field: &str, kind: &str, key: &str, value: &Value) -> bool {
+    if kind != "output_text" {
+        return false;
+    }
+    match key {
+        "annotations" => {
+            value.is_null()
+                || value
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(is_compactable_url_citation))
+        }
+        "logprobs" => {
+            value.is_null()
+                || value
+                    .as_array()
+                    .is_some_and(|items| items.is_empty() || field == "content")
+        }
+        _ => false,
+    }
 }
 
 /// Recognize the URL citation shape emitted by Responses translation.
