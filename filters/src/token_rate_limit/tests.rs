@@ -4643,6 +4643,167 @@ async fn hard_enforcement_still_rejects_when_over_quota() {
     );
 }
 
+const PRIORITY_CLASS_HEADER: &str = "x-llm-d-inference-priority-class";
+
+fn priority_class_soft_yaml() -> serde_yaml::Value {
+    let yaml = "\
+        backend:\n\
+        \x20 kind: memory\n\
+        rules:\n\
+        \x20 - name: default\n\
+        \x20   algorithm: sliding_window\n\
+        \x20   window: 1h\n\
+        \x20   capacity: 100\n\
+        \x20   reserved_tokens: 60\n\
+        \x20   enforcement: soft\n\
+        \x20   within_quota:\n\
+        \x20     headers:\n\
+        \x20       x-llm-d-inference-priority-class: critical\n\
+        \x20   over_quota:\n\
+        \x20     headers:\n\
+        \x20       x-llm-d-inference-priority-class: sheddable\n";
+    parse_filter_yaml(yaml).unwrap()
+}
+
+fn header_value<'a>(ctx: &'a praxis_filter::HttpFilterContext<'_>, name: &str) -> Option<&'a str> {
+    ctx.request_headers_to_set
+        .iter()
+        .find(|(header, _)| header.as_str() == name)
+        .and_then(|(_, value)| value.to_str().ok())
+}
+
+#[tokio::test]
+async fn soft_over_quota_sets_llm_d_priority_class_sheddable() {
+    let yaml = priority_class_soft_yaml();
+    let filter = TokenRateLimitFilter::from_config(&yaml).unwrap();
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
+
+    let mut first_ctx = filter_context(&req);
+    assert!(
+        matches!(filter.on_request(&mut first_ctx).await.unwrap(), FilterAction::Continue),
+        "inside quota must continue"
+    );
+    assert_eq!(
+        header_value(&first_ctx, PRIORITY_CLASS_HEADER),
+        Some("critical"),
+        "inside quota must stamp critical"
+    );
+
+    let mut second_ctx = filter_context(&req);
+    assert!(
+        matches!(
+            filter.on_request(&mut second_ctx).await.unwrap(),
+            FilterAction::Continue
+        ),
+        "over quota must continue instead of 429"
+    );
+    assert_eq!(
+        header_value(&second_ctx, PRIORITY_CLASS_HEADER),
+        Some("sheddable"),
+        "over quota must stamp sheddable"
+    );
+    assert!(
+        second_ctx
+            .request_headers_to_set
+            .iter()
+            .all(|(_, value)| value.to_str().ok() != Some("critical")),
+        "over quota must not also stamp critical"
+    );
+}
+
+#[tokio::test]
+async fn quota_outcomes_strip_client_priority_class() {
+    let yaml = priority_class_soft_yaml();
+    let filter = TokenRateLimitFilter::from_config(&yaml).unwrap();
+    let req = make_request_with_header(PRIORITY_CLASS_HEADER, "sheddable");
+
+    let mut first_ctx = filter_context(&req);
+    assert!(
+        matches!(filter.on_request(&mut first_ctx).await.unwrap(), FilterAction::Continue),
+        "inside quota must continue"
+    );
+    assert!(
+        first_ctx
+            .request_headers_to_remove
+            .iter()
+            .any(|name| name.as_str() == PRIORITY_CLASS_HEADER),
+        "a client-supplied priority class must be stripped while inside quota"
+    );
+    assert_eq!(
+        header_value(&first_ctx, PRIORITY_CLASS_HEADER),
+        Some("critical"),
+        "inside quota replaces a client-supplied sheddable with critical"
+    );
+
+    let mut second_ctx = filter_context(&req);
+    assert!(
+        matches!(
+            filter.on_request(&mut second_ctx).await.unwrap(),
+            FilterAction::Continue
+        ),
+        "soft enforcement must forward an over-quota request"
+    );
+    assert!(
+        second_ctx
+            .request_headers_to_remove
+            .iter()
+            .any(|name| name.as_str() == PRIORITY_CLASS_HEADER),
+        "a client-supplied priority class must be stripped while over quota"
+    );
+    assert_eq!(
+        header_value(&second_ctx, PRIORITY_CLASS_HEADER),
+        Some("sheddable"),
+        "over quota replaces a client-supplied priority class with sheddable"
+    );
+}
+
+#[tokio::test]
+async fn matching_rule_strips_within_quota_headers_configured_by_other_rules() {
+    let yaml = parse_filter_yaml(
+        "rules:\n\
+         \x20 - name: alpha\n\
+         \x20   match:\n\
+         \x20     headers:\n\
+         \x20       x-app-id: alpha\n\
+         \x20   algorithm: sliding_window\n\
+         \x20   window: 1h\n\
+         \x20   capacity: 100\n\
+         \x20   reserved_tokens: 10\n\
+         \x20 - name: beta\n\
+         \x20   match:\n\
+         \x20     headers:\n\
+         \x20       x-app-id: beta\n\
+         \x20   algorithm: sliding_window\n\
+         \x20   window: 1h\n\
+         \x20   capacity: 100\n\
+         \x20   reserved_tokens: 10\n\
+         \x20   within_quota:\n\
+         \x20     headers:\n\
+         \x20       x-llm-d-inference-priority-class: critical\n",
+    )
+    .unwrap();
+    let filter = TokenRateLimitFilter::from_config(&yaml).unwrap();
+    let mut req = make_request_with_header("x-app-id", "alpha");
+    req.headers.insert(PRIORITY_CLASS_HEADER, "spoofed".parse().unwrap());
+
+    let mut ctx = filter_context(&req);
+    assert!(
+        matches!(filter.on_request(&mut ctx).await.unwrap(), FilterAction::Continue),
+        "the matching rule must continue"
+    );
+    assert!(
+        ctx.request_headers_to_remove
+            .iter()
+            .any(|name| name.as_str() == PRIORITY_CLASS_HEADER),
+        "all within-quota header names must be stripped regardless of which rule matches"
+    );
+    assert_eq!(
+        header_value(&ctx, PRIORITY_CLASS_HEADER),
+        None,
+        "a rule without a within-quota value must not forward the client value"
+    );
+}
+
 #[tokio::test]
 async fn soft_enforcement_strips_spoofed_over_quota_headers() {
     let yaml = soft_enforcement_yaml("");
@@ -4692,13 +4853,17 @@ async fn soft_enforcement_strips_spoofed_headers_when_estimate_is_unavailable() 
          \x20   enforcement: soft\n\
          \x20   estimation:\n\
          \x20     strategy: max_tokens\n\
+         \x20   within_quota:\n\
+         \x20     headers:\n\
+         \x20       X-Within-Quota: admitted\n\
          \x20   over_quota:\n\
          \x20     headers:\n\
          \x20       X-Over-Quota: \"true\"\n",
     )
     .unwrap();
     let filter = TokenRateLimitFilter::from_config(&yaml).unwrap();
-    let req = make_request_with_header("x-over-quota", "spoofed");
+    let mut req = make_request_with_header("x-over-quota", "spoofed");
+    req.headers.insert("x-within-quota", "spoofed".parse().unwrap());
     let mut ctx = filter_context(&req);
     drop(filter.on_request(&mut ctx).await.unwrap());
 
@@ -4714,6 +4879,12 @@ async fn soft_enforcement_strips_spoofed_headers_when_estimate_is_unavailable() 
             .iter()
             .any(|name| name.as_str() == "x-over-quota"),
         "missing-estimate Continue must still strip spoofable over_quota headers"
+    );
+    assert!(
+        ctx.request_headers_to_remove
+            .iter()
+            .any(|name| name.as_str() == "x-within-quota"),
+        "missing-estimate Continue must still strip spoofable within_quota headers"
     );
 }
 
