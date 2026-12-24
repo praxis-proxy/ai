@@ -106,8 +106,9 @@ For the native classifier, set `EMBEDDED_CLASSIFIER_MODEL_DIR` to the
 cargo test -p praxis-tests-integration --no-default-features --features llmd-semantic-classifier,opentelemetry --test semantic_otel -- --ignored
 ```
 
-For deployment acceptance, build `praxis-ai-proxy` with `opentelemetry` and
-set `telemetry.otlp_endpoint` to the collector. Enable DEBUG for
+For deployment acceptance, build `praxis-ai-proxy` with `otlp-export` and
+set `telemetry.otlp_endpoint` to the collector. See [OpenTelemetry routing
+semantics](opentelemetry.md) for endpoint precedence and export scope. Enable DEBUG for
 `praxis_filter::pipeline::http_utils` and `praxis_ai_filters::inference`
 using `runtime.log_overrides`. Export a sampled request. The default INFO
 level omits the detailed filter spans and routing events.
@@ -116,9 +117,10 @@ Forwarding a W3C `traceparent` works independently of export. The access-log
 Use `filter.name` and `filter.phase` to identify classification, selection,
 admission, screening, routing and EPP within that trace. On the complexity
 policy path, look for the `semantic model stamped` and `semantic pool selected`
-events. They carry the gateway request ID and the effective public model.
-The second event also shows the selected pool. Check the chosen worker
-against the authorized model. Check
-the disabled path has no classifier calls. The real classifier handoff and
+events. They carry the effective public model. Use their shared `trace_id` to
+join them to the gateway access log. The log's configured `request_id` field
+can reflect a caller-supplied `X-Request-ID`. The second event also shows the selected
+pool. Check the chosen worker against the authorized model and verify that the
+disabled path has no classifier calls. The real classifier handoff and
 Authorino policy still need joined verification with #2338 and the serving
 integration.

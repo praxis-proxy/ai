@@ -57,7 +57,6 @@ pub(crate) fn mark_route_binding(ctx: &mut HttpFilterContext<'_>, action: &Filte
         binding.routed_cluster.clone_from(&ctx.cluster);
         if let Some(pool) = ctx.cluster.as_deref() {
             tracing::debug!(
-                request_id = ctx.request_id(),
                 chosen_model = ctx.filter_metadata.get(EFFECTIVE_MODEL),
                 pool,
                 "semantic pool selected"

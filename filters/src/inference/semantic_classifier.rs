@@ -199,10 +199,9 @@ impl SemanticClassifierFilter {
 }
 
 /// Create a child span with only verified identity and bounded result fields.
-pub(super) fn classification_span(request_id: Option<&str>, model: &RuntimeMetadata) -> tracing::Span {
+pub(super) fn classification_span(model: &RuntimeMetadata) -> tracing::Span {
     tracing::info_span!(
         "semantic_classify",
-        request_id,
         classifier_id = model.classifier_id.as_str(),
         model_revision = model.model_revision.as_str(),
         taxonomy_revision = model.taxonomy_revision.as_str(),
@@ -256,7 +255,7 @@ impl HttpFilter for SemanticClassifierFilter {
         }
         let started = Instant::now();
         let deadline = self.deadline(ctx, started);
-        let span = classification_span(ctx.request_id(), self.resident.metadata());
+        let span = classification_span(self.resident.metadata());
         let evidence = async {
             if deadline <= started {
                 result::failure(ClassificationFailure::Timeout, ClassificationCause::LocalDeadline)

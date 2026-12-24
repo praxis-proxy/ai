@@ -215,7 +215,7 @@ fn semantic_routing_events_match_the_trace_in_access_logs() {
 
 /// One independently traceable request and its expected joined result.
 struct Case {
-    /// Known inbound ID found again in events and logs.
+    /// Caller-supplied ID for the gateway access-log assertion.
     request_id: &'static str,
     /// Independent W3C trace for each scenario.
     trace_id: &'static str,
@@ -254,7 +254,7 @@ fn test_cases(native: bool) -> Vec<Case> {
     vec![
         simple,
         Case {
-            request_id: "semantic-otel-reasoning",
+            request_id: REQUEST_ID,
             trace_id: "4bf92f3577b34da6a3ce929d0e0e4737",
             prompt:
                 "Prove by mathematical induction that the sum of the first n odd positive integers equals n squared."
@@ -365,11 +365,7 @@ fn assert_exported_routing(exported: &[ExportTraceServiceRequest], case: &Case, 
     let stamp = find_event("semantic model stamped");
     let route = find_event("semantic pool selected");
     for event in [stamp, route] {
-        assert_eq!(
-            attribute(&event.attributes, "request_id"),
-            Some(case.request_id),
-            "{event:?}"
-        );
+        assert!(value(&event.attributes, "request_id").is_none(), "{event:?}");
         assert_eq!(attribute(&event.attributes, "chosen_model"), case.model, "{event:?}");
     }
     assert_eq!(attribute(&route.attributes, "pool"), case.pool, "{route:?}");
@@ -393,7 +389,7 @@ fn assert_classification<'a>(spans: &[&'a Span], case: &Case) -> &'a Span {
         spans.iter().any(|parent| parent.span_id == span.parent_span_id),
         "classifier span must have a request ancestor"
     );
-    assert_eq!(attribute(fields, "request_id"), Some(case.request_id), "{fields:?}");
+    assert!(value(fields, "request_id").is_none(), "{fields:?}");
     assert_eq!(attribute(fields, "classifier_id"), Some("complexity"), "{fields:?}");
     assert_eq!(attribute(fields, "model_revision"), Some(REVISION), "{fields:?}");
     assert_eq!(attribute(fields, "taxonomy_revision"), Some(TAXONOMY), "{fields:?}");

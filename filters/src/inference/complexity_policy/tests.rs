@@ -184,7 +184,7 @@ fn classifier_trace_keeps_ranking_and_reports_policy_fallback() {
     let mut ctx = make_filter_context(&request);
     let evidence = evidence(&policy, &[("REASONING", 0.625), ("SIMPLE", 0.5)]);
     let output = capture_log_output(|| {
-        let span = classification_span(Some("test-request-id"), &metadata);
+        let span = classification_span(&metadata);
         record_classification(&span, &evidence, Duration::from_millis(4));
         ctx.extensions.insert(evidence);
         ctx.extensions.insert(ClassificationSpan(span));
@@ -197,7 +197,6 @@ fn classifier_trace_keeps_ranking_and_reports_policy_fallback() {
         "semantic_classify margin=0.125",
         "semantic_classify classify_ms=4.0",
         "semantic_classify degrade_reason=\"low_margin\"",
-        "request_id=\"test-request-id\"",
         "model_revision=\"fixture-model-1\"",
         "taxonomy_revision=\"fixture-taxonomy-1\"",
     ] {
@@ -234,7 +233,7 @@ fn classifier_trace_distinguishes_deadline_from_overload_without_a_ranking() {
         let request = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = make_filter_context(&request);
         let output = capture_log_output(|| {
-            let span = classification_span(ctx.request_id(), &model);
+            let span = classification_span(&model);
             let evidence = ComplexityEvidence::Failed { failure, cause };
             record_classification(&span, &evidence, Duration::from_millis(4));
             ctx.extensions.insert(evidence);
@@ -534,7 +533,7 @@ async fn complexity_policy_requires_verified_pool_route_before_forwarding() {
         .insert("x-gateway-model-name", "small-model".parse().unwrap());
     request
         .headers
-        .insert("x-request-id", "semantic-route-test".parse().unwrap());
+        .insert("x-request-id", "private-caller-request-id".parse().unwrap());
     let mut ctx = make_filter_context(&request);
     ctx.extensions
         .insert(evidence(&policy, &[("SIMPLE", 0.9), ("COMPLEX", 0.1)]));
@@ -550,6 +549,7 @@ async fn complexity_policy_requires_verified_pool_route_before_forwarding() {
     assert!(decision < stamp, "{stamp_log}");
     assert!(!stamp_log.contains("semantic pool selected"), "{stamp_log}");
     assert!(!stamp_log.contains("private-semantic-route-test"), "{stamp_log}");
+    assert!(!stamp_log.contains("private-caller-request-id"), "{stamp_log}");
     ctx.cluster = Some(Arc::from("remote"));
     assert!(matches!(
         filter
@@ -578,9 +578,9 @@ async fn complexity_policy_requires_verified_pool_route_before_forwarding() {
         .expect("stamp event");
     for event in [stamp_event, route_event] {
         assert!(event.contains("chosen_model=\"small-model\""), "{event}");
-        assert!(event.contains("request_id=\"semantic-route-test\""), "{event}");
     }
     assert!(!route_log.contains("private-semantic-route-test"), "{route_log}");
+    assert!(!route_log.contains("private-caller-request-id"), "{route_log}");
     assert_eq!(ctx.cluster.as_deref(), Some("small"));
     assert!(matches!(
         filter

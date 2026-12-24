@@ -242,7 +242,6 @@ fn observe(
         "policy_revision" => revision.to_owned(), "outcome" => outcome, "degrade_reason" => reason)
     .increment(1);
     tracing::debug!(
-        request_id = ctx.request_id(),
         chosen_model = model,
         complexity_label = classifier.label,
         policy_revision = revision,

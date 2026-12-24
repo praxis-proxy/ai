@@ -101,7 +101,8 @@ snapshot. Queued depth includes canceled jobs awaiting worker discard;
 `.max_admitted` is the high-water bound across queued and started work.
 
 With OpenTelemetry enabled, the request trace includes `semantic_classify`.
-The span records the verified classifier, model, and taxonomy revisions.
+The span records the verified `classifier_id`, `model_revision`, and
+`taxonomy_revision`.
 Ranked results include the top label and raw margin. `classify_ms` measures the
 classifier attempt, including queue time. The downstream complexity policy
 records `degrade_reason` on the same span when it evaluates the result.

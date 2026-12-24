@@ -331,7 +331,6 @@ impl ModelSelectionFilter {
             .is_some()
         {
             tracing::debug!(
-                request_id = ctx.request_id(),
                 chosen_model = ctx.filter_metadata.get(EFFECTIVE_MODEL),
                 "semantic model stamped"
             );
