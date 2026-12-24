@@ -331,8 +331,55 @@ jobs:
         uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: embedded-classifier-cargo
-      - name: Install protobuf build tool
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+          cache-target: "false"
+      - name: Build native classifier without protoc
+        shell: bash
+        run: |
+          unset PROTOC PROTOC_INCLUDE
+          if command -v protoc || [[ $(dpkg-query -W -f='${Status}' protobuf-compiler 2>/dev/null) == 'install ok installed' ]]; then
+            echo "The native classifier build requires a runner without protoc" >&2
+            exit 1
+          fi
+          target=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/praxis-ai-classifier.XXXXXX")
+          CARGO_BUILD_BUILD_DIR="$target" cargo build --locked -p praxis-ai-proxy --bin praxis-ai --target-dir "$target" \
+            --no-default-features --features llmd-semantic-classifier
+      - name: Verify embedded and feature-off dependency graphs
+        shell: bash
+        run: |
+          cargo tree --locked -p praxis-ai-proxy --no-default-features --features llmd-semantic-classifier \
+            --edges normal,build --no-dedupe --prefix depth --format '{p} [{f}]' --color never |
+            awk '
+              match($1, /^[0-9]+/) {
+                depth = substr($1, 1, RLENGTH) + 0
+                package = substr($1, RLENGTH + 1)
+                if (depth <= classifier_depth) in_classifier = 0
+                if (package == "llm-d-sc") {
+                  found = in_classifier = 1
+                  classifier_depth = depth
+                  print $0
+                  if ($NF != "[]") {
+                    print "Unexpected llm-d-sc features: " $0 > "/dev/stderr"
+                    failed = 1
+                  }
+                }
+                if (in_classifier && package ~ /^(axum|ort|prost|protobuf|protoc|protox|tokio|tonic)(-|$)/) {
+                  print "Unexpected llm-d-sc dependency: " $0 > "/dev/stderr"
+                  failed = 1
+                }
+              }
+              END {
+                if (!found) print "llm-d-sc missing from the enabled gateway graph" > "/dev/stderr"
+                exit (failed || !found)
+              }'
+
+          for features in "" --no-default-features; do
+            graph=$(cargo tree --locked -p praxis-ai-proxy ${features:+"$features"} \
+              --edges normal,build --prefix none --format '{p}' --color never)
+            if grep -q '^llm-d-sc ' <<< "$graph"; then
+              echo "llm-d-sc is enabled in the ${features:-default} gateway graph" >&2
+              exit 1
+            fi
+          done
       - name: Install native lint component
         run: rustup component add clippy
       - name: Native producer and scheduler contracts
