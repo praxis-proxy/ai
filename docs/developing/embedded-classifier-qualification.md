@@ -31,8 +31,22 @@ export FIPS_TARGET_DIR=target/embedded-qualification-$QUALIFICATION_RUN
 ```
 
 These are qualification overrides. The published FIPS profile stays unchanged.
-Adopting a new classifier pin belongs to [#2632](https://github.com/praxis-proxy/ai/issues/2632);
-record the pin actually assessed rather than assuming an upstream merge changed it.
+Use the server-free classifier dependency and lockfile from
+[#2658](https://github.com/praxis-proxy/ai/pull/2658), which implements
+[#2632](https://github.com/praxis-proxy/ai/issues/2632). Record the adopted commit;
+if testing before merge, identify the exact prerequisite PR head as well.
+Do not install `protoc` to bypass a build failure. The intended dependency
+disables upstream defaults and selects Candle without the classifier server,
+protobuf generation or ONNX Runtime. Recheck this on the final lockfile:
+
+```console
+cargo tree --locked -p praxis-ai-proxy --no-default-features \
+  --features "$FIPS_FEATURES" --edges normal,build --format '{p} [{f}]'
+```
+
+Retain the classifier subtree and the dependency-policy/audit results. Other
+gateway components can legitimately use transport crates; assess their paths
+rather than treating a crate's presence anywhere as a classifier server leak.
 
 Reserve these references exclusively for this run through scan, save, target
 verification and handoff. Do not rebuild or retag them while collecting receipts.
@@ -65,6 +79,12 @@ the selected normal/build graph and source guards; it does not build or qualify
 a runtime image. `fips-check` builds on UBI with Red Hat's toolchain, runs the
 provider tests and assesses the resulting binary. `fips-scan` checks the runtime
 image. A native dependency-policy/audit pass is separate from these checks.
+
+An earlier default-image scan or probe does not qualify this classifier-enabled
+image. Keep its source, lockfile, selected features, image identity and check
+results together. If strict module attestation fails, retain the finding and
+record the release/FIPS owner's disposition; do not weaken the check or infer
+the container module's status from the host module's status.
 
 Run the existing [embedded producer checks](../guides/embedded-classifier.md)
 against the same source and compatible pinned artifact. They cover real
@@ -112,7 +132,10 @@ its failure and identify the replacement image explicitly.
 
 Use separate statuses for dependency policy, structural FIPS checks, image
 build/scan, FIPS-host runtime checks and installed real-model checks. Record
-missing stages as pending or blocked. Retain earlier performance receipts with
-their original source and placement; reassess latency if a fix changes executed
-inference, caching or scheduling. Record the release owner's decision about
-whether the ModelCar needs separate qualification.
+missing stages as pending or blocked. The new classifier pin changes the scalar
+cache-miss reservation path. Retain earlier performance receipts with their
+original source and placement; matched producer latency qualification remains
+open under [#2574](https://github.com/praxis-proxy/ai/issues/2574) until its linked
+post-#2658 follow-up passes. FIPS checks do not establish the +10% latency result.
+Record the release owner's decision about whether the ModelCar needs separate
+qualification.
