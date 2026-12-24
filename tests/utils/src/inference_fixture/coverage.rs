@@ -3036,7 +3036,11 @@ mod tests {
         assert_eq!(value["input"], "Say hello in one sentence.");
         assert_eq!(value["store"], false);
         assert_eq!(value["stream"], true);
-        assert_eq!(value["include"], json!(["message.output_text.logprobs"]));
+        assert_eq!(
+            value["include"],
+            json!(["message.output_text.logprobs"]),
+            "the streaming scenario requests output text logprobs"
+        );
         assert_eq!(value.as_object().map(serde_json::Map::len), Some(5));
         assert_eq!(
             turn.expect.client_sse_events,
