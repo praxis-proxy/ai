@@ -39,8 +39,12 @@ use praxis_test_utils::{
 const REQUEST_ID: &str = "semantic-otel-request";
 /// Trace ID supplied by the incoming W3C header.
 const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
-/// Synthetic prompt that must stay out of access logs and traces.
-const PROMPT: &str = "private-semantic-otel-prompt";
+/// Identifies the separate request that uses the default access-log fields.
+const PRIVACY_REQUEST_ID: &str = "semantic-otel-privacy";
+/// Trace ID of the privacy request.
+const PRIVACY_TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4739";
+/// A distinctive prompt excerpt that must stay out of logs and traces.
+const PRIVACY_MARKER: &str = "otel8f42b7";
 /// Model revision bound to the one qualified ModelCar in the producer.
 const REVISION: &str = "c5f55ef419d268ba843c544dc00988d1e9878044";
 /// Taxonomy expected from the pinned ModelCar.
@@ -152,17 +156,18 @@ fn start_collector() -> (tokio::runtime::Runtime, u16, mpsc::Receiver<ExportTrac
 )]
 fn semantic_routing_events_match_the_trace_in_access_logs() {
     let (_runtime, port, receive) = start_collector();
-    let small = StatefulCapturingBackend::new(vec![(200, "small".into())]).start_with_shutdown();
-    let reasoning = StatefulCapturingBackend::new(vec![(200, "reasoning".into())]).start_with_shutdown();
+    let small = StatefulCapturingBackend::new(vec![(200, "small".into()); 2]).start_with_shutdown();
+    let reasoning = StatefulCapturingBackend::new(vec![(200, "reasoning".into()); 2]).start_with_shutdown();
     let dir = tempfile::tempdir().expect("test log directory");
     let log_path = dir.path().join("access.ndjson");
+    let default_log_path = dir.path().join("default-access.ndjson");
     let model = cfg!(feature = "llmd-semantic-classifier")
         .then(|| std::env::var("EMBEDDED_CLASSIFIER_MODEL_DIR").expect("verified pinned ModelCar"));
     let metrics = format!("127.0.0.1:{}", free_port());
     let config = telemetry_config(
         [small.port(), reasoning.port()],
         port,
-        &log_path,
+        [&log_path, &default_log_path],
         model.as_deref(),
         &metrics,
     );
@@ -179,14 +184,7 @@ fn semantic_routing_events_match_the_trace_in_access_logs() {
     let mut proxy = start_proxy_with_registry(&config, &registry);
     let cases = test_cases(model.is_some());
     for case in &cases {
-        let body = serde_json::json!({"messages": [{"role": "user", "content": case.prompt}]}).to_string();
-        let request = format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Request-ID: {}\r\nTraceparent: 00-{}-00f067aa0ba902b7-01\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            case.request_id,
-            case.trace_id,
-            body.len(),
-        );
-        let response = http_send(proxy.addr(), &request);
+        let response = send_prompt(proxy.addr(), case.request_id, case.trace_id, &case.prompt);
         assert_eq!(parse_status(&response), case.status, "{response}");
         if let Some(pool) = case.pool {
             assert_eq!(parse_body(&response), pool, "upstream response");
@@ -195,6 +193,12 @@ fn semantic_routing_events_match_the_trace_in_access_logs() {
     if model.is_some() {
         assert_native_metrics(&metrics);
     }
+    let prompt = format!(
+        "{PRIVACY_MARKER}. What is the capital of France? {}",
+        "Please respond with the city name in plain text. ".repeat(8)
+    );
+    let response = send_prompt(proxy.addr(), PRIVACY_REQUEST_ID, PRIVACY_TRACE_ID, &prompt);
+    assert_eq!(parse_status(&response), 200, "{response}");
     proxy.shutdown().expect("flush access log and close request spans");
     drop(tracing);
 
@@ -206,11 +210,48 @@ fn semantic_routing_events_match_the_trace_in_access_logs() {
         .collect();
     assert_eq!(records.len(), cases.len(), "each request must reach the access log");
     for (case, record) in cases.iter().zip(records) {
-        assert!(!log.contains(&case.prompt), "prompt found in access log");
         assert_eq!(record["trace_id"], case.trace_id, "{record}");
         assert_eq!(record["request_id"], case.request_id, "{record}");
         assert_exported_routing(&exported, case, model.is_some());
     }
+    assert_prompt_privacy(&default_log_path, &exported, model.is_some());
+}
+
+/// Send a traceable chat request through the real listener.
+fn send_prompt(address: &str, request_id: &str, trace_id: &str, prompt: &str) -> String {
+    let body = serde_json::json!({"messages": [{"role": "user", "content": prompt}]}).to_string();
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Request-ID: {request_id}\r\nTraceparent: 00-{trace_id}-00f067aa0ba902b7-01\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    );
+    http_send(address, &request)
+}
+
+/// Check the dedicated request was logged and exported without a prompt excerpt.
+fn assert_prompt_privacy(log_path: &std::path::Path, exported: &[ExportTraceServiceRequest], native: bool) {
+    let log = std::fs::read_to_string(log_path).expect("default access log contents");
+    let record: serde_json::Value = serde_json::from_str(&log).expect("one default access log record");
+    assert_eq!(record["request_id"], PRIVACY_REQUEST_ID);
+    assert_eq!(record["status"], "200");
+    let request_bytes = record["request_body_bytes"]
+        .as_str()
+        .and_then(|bytes| bytes.parse::<u64>().ok());
+    assert!(request_bytes.is_some_and(|bytes| bytes > 300));
+    let spans = trace_spans(exported, PRIVACY_TRACE_ID);
+    assert!(spans.iter().any(|span| span.kind == i32::from(SpanKind::Server)));
+    if native {
+        assert!(spans.iter().any(
+            |span| span.name == "semantic_classify" && attribute(&span.attributes, "outcome") == Some("classified")
+        ));
+    }
+    assert!(
+        !log.contains(PRIVACY_MARKER),
+        "prompt excerpt found in default access log"
+    );
+    assert!(
+        !format!("{exported:?}").contains(PRIVACY_MARKER),
+        "prompt excerpt found in decoded OTLP export"
+    );
 }
 
 /// One independently traceable request and its expected joined result.
@@ -219,7 +260,7 @@ struct Case {
     request_id: &'static str,
     /// Independent W3C trace for each scenario.
     trace_id: &'static str,
-    /// Prompt that must remain private.
+    /// Prompt used to exercise routing.
     prompt: String,
     /// HTTP result after policy.
     status: u16,
@@ -240,7 +281,7 @@ fn test_cases(native: bool) -> Vec<Case> {
         prompt: if native {
             "What is the capital of France?"
         } else {
-            PROMPT
+            "Controlled-evidence routing fixture"
         }
         .into(),
         status: 200,
@@ -282,42 +323,55 @@ fn assert_native_metrics(address: &str) {
     let (status, metrics) = http_get(address, "/metrics", None);
     assert_eq!(status, 200, "classifier metrics endpoint");
     let sample = |name: &str, labels: &[&str], value: &str| {
-        assert!(
-            metrics.lines().any(|line| line.starts_with(name)
-                && labels.iter().all(|label| line.contains(label))
-                && line.ends_with(value)),
-            "missing sample {name} {labels:?} {value}"
-        );
+        assert_eq!(metric_sample(&metrics, name, labels), Some(value), "{name} {labels:?}");
     };
-    sample("praxis_ai_classifier_model_info{", &[REVISION, TAXONOMY], "} 1");
-    sample(
-        "praxis_ai_classifier_outcomes_total{",
-        &["outcome=\"classified\""],
-        "} 2",
-    );
+    sample("praxis_ai_classifier_model_info{", &[REVISION, TAXONOMY], "1");
+    sample("praxis_ai_classifier_outcomes_total{", &["outcome=\"classified\""], "2");
     sample(
         "praxis_ai_classifier_outcomes_total{",
         &["outcome=\"input_limit\""],
-        "} 1",
+        "1",
     );
-    sample(
-        "praxis_ai_classifier_seconds_count{",
-        &["outcome=\"classified\""],
-        "} 2",
-    );
+    sample("praxis_ai_classifier_seconds_count{", &["outcome=\"classified\""], "2");
+    assert_dashboard_metrics(&metrics);
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "validate the same captured trace and both routing events together"
-)]
-/// Find both routing events on the incoming request's exported trace.
-fn assert_exported_routing(exported: &[ExportTraceServiceRequest], case: &Case, native: bool) {
-    assert!(
-        !format!("{exported:?}").contains(case.prompt.trim_end()),
-        "prompt found in exported trace"
-    );
-    let spans: Vec<_> = exported
+/// Verify the real scrape provides the dashboard's summary and policy series.
+fn assert_dashboard_metrics(metrics: &str) {
+    let p95 = metric_sample(
+        metrics,
+        "praxis_ai_classifier_seconds{",
+        &["outcome=\"classified\"", "quantile=\"0.95\""],
+    )
+    .and_then(|sample| sample.parse::<f64>().ok());
+    assert!(p95.is_some_and(|seconds| seconds.is_finite() && seconds >= 0.0));
+    for (label, outcome) in [("SIMPLE", "ok"), ("REASONING", "ok"), ("none", "failed")] {
+        assert_eq!(
+            metric_sample(
+                metrics,
+                "praxis_ai_complexity_policy_decisions_total{",
+                &[
+                    &format!("complexity_label=\"{label}\""),
+                    &format!("outcome=\"{outcome}\"")
+                ],
+            ),
+            Some("1"),
+            "{label} {outcome}"
+        );
+    }
+}
+
+/// Read the value of a Prometheus sample with the required labels.
+fn metric_sample<'a>(metrics: &'a str, name: &str, labels: &[&str]) -> Option<&'a str> {
+    metrics
+        .lines()
+        .find(|line| line.starts_with(name) && labels.iter().all(|label| line.contains(label)))
+        .and_then(|line| line.split_whitespace().nth(1))
+}
+
+/// Locate the spans exported under the caller's trace ID.
+fn trace_spans<'a>(exported: &'a [ExportTraceServiceRequest], trace_id: &str) -> Vec<&'a Span> {
+    exported
         .iter()
         .flat_map(|request| &request.resource_spans)
         .flat_map(|resource| &resource.scope_spans)
@@ -327,9 +381,18 @@ fn assert_exported_routing(exported: &[ExportTraceServiceRequest], case: &Case, 
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
-                == case.trace_id
+                == trace_id
         })
-        .collect();
+        .collect()
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "validate the same captured trace and both routing events together"
+)]
+/// Find both routing events on the incoming request's exported trace.
+fn assert_exported_routing(exported: &[ExportTraceServiceRequest], case: &Case, native: bool) {
+    let spans = trace_spans(exported, case.trace_id);
     assert!(
         spans.iter().any(|span| span.kind == i32::from(SpanKind::Server)),
         "missing gateway span"
@@ -426,7 +489,7 @@ fn assert_classification<'a>(spans: &[&'a Span], case: &Case) -> &'a Span {
 fn telemetry_config(
     [small, reasoning]: [u16; 2],
     collector_port: u16,
-    log_path: &std::path::Path,
+    [log_path, default_log_path]: [&std::path::Path; 2],
     model: Option<&str>,
     metrics: &str,
 ) -> Config {
@@ -456,14 +519,23 @@ fn telemetry_config(
             _ => {},
         }
     }
-    filters.insert(
-        1,
-        serde_yaml::to_value(serde_json::json!({
+    let privacy_request = serde_json::json!({"headers": {"x-request-id": PRIVACY_REQUEST_ID}});
+    let access_logs = [
+        serde_json::json!({
             "filter": "access_log",
+            "conditions": [{"unless": privacy_request}],
             "fields": ["request_id", "trace_id", "status"],
             "sink": {"type": "file", "path": log_path}
-        }))
-        .expect("file sink"),
+        }),
+        serde_json::json!({
+            "filter": "access_log",
+            "conditions": [{"when": privacy_request}],
+            "sink": {"type": "file", "path": default_log_path}
+        }),
+    ];
+    filters.splice(
+        1..1,
+        access_logs.map(|config| serde_yaml::to_value(config).expect("file sink")),
     );
     if model.is_none() {
         let selection = filters

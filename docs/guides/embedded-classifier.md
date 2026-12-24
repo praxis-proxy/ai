@@ -112,6 +112,11 @@ The telemetry contains no prompt content. Run the
 [collector test](../architecture/semantic-pipeline.md#verification) to check
 the trace and access log against the pinned model.
 
+Import the [semantic routing dashboard](../../examples/dashboards/semantic-routing.json)
+into Grafana and select the Prometheus datasource that scrapes the gateway.
+It shows p95 classification latency, the fraction of policy decisions that
+degraded, and the distribution of complexity labels.
+
 Run `make test-embedded-classifier` for the named producer and native scheduler
 suites. For real-model filter checks, set `EMBEDDED_CLASSIFIER_MODEL_DIR` to
 an absolute path to the verified fixture, for example
@@ -154,3 +159,7 @@ Labels are `artifact_digest`, `model_revision`, `tokenizer_revision`, and
 `taxonomy_revision`; the single qualified tuple bounds the series count. This
 is not a readiness probe: old native work can still be draining after the metric
 becomes 0. Use deployment readiness and correlated request evidence as well.
+For deployment upgrade verification, keep a scrape after a qualification
+request before the rollout and another after readiness and a qualification
+request on the new deployment. Record the active `model_revision` and
+`artifact_digest` from each scrape. This check requires two qualified ModelCars.
