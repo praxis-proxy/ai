@@ -4,6 +4,12 @@
 
 ### Breaking Changes
 
+- Replace the llm-d `ext_proc.target` URL with `ext_proc.cluster`. Declare the
+  picker in top-level `clusters` with `http.version: h2`. Configure its CA,
+  server name and optional client certificate on that cluster. See the
+  [picker configuration guide](docs/developing/llmd-integration-testing.md#connecting-to-the-picker)
+  for private addresses, active health checks, and connection sizing.
+
 - `intelligent_route` and `provider_route` refuse a credential reference that
   Kubernetes could not resolve, such as a Secret named `OpenAI_Provider`. A bad
   reference stops the configuration from loading, whether it is inline or in

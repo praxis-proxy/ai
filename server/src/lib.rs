@@ -120,11 +120,14 @@ pub fn build_full_registry(
 /// protocol, not a general-purpose `ext_proc` extension point.
 /// Native Praxis filters are preferred for general extension work.
 #[cfg(feature = "llmd-ext-proc")]
+#[expect(clippy::panic, reason = "duplicate filter registration is a fatal configuration bug")]
 fn register_llmd_ext_proc(registry: &mut praxis_filter::FilterRegistry) {
-    praxis_filter::register_filters!(
-        @register registry,
-        http "ext_proc" => praxis_ai_llmd_ext_proc::ExtProcFilter::from_config
-    );
+    registry
+        .register_chain_binding(
+            "ext_proc",
+            std::sync::Arc::new(praxis_ai_llmd_ext_proc::ExtProcFilter::from_config),
+        )
+        .unwrap_or_else(|_| panic!("duplicate filter name: ext_proc"));
 }
 
 /// No-op when `llmd-ext-proc` is disabled.

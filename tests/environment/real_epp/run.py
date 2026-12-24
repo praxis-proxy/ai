@@ -50,6 +50,14 @@ ENGINE_DEAD_MESSAGE = "The server had an error while processing your request."
 # 5 seconds for failure delivery and scheduling overhead on the test host.
 FAILURE_TIMEOUT = 15
 COMPLETION_TIMEOUT = 120
+PICKER_HOST = "picker.default.svc"
+PICKER_MISSING_CERTIFICATE = "tls: client didn't provide a certificate"
+PRAXIS_TLS_DIR = "/etc/praxis-tls"
+PICKER_CLIENT_IDENTITY = (
+    "      client_cert:\n"
+    f"        cert_path: {PRAXIS_TLS_DIR}/client.crt\n"
+    f"        key_path: {PRAXIS_TLS_DIR}/client.key\n"
+)
 
 
 def require(condition, message):
@@ -1147,7 +1155,142 @@ def check_pd_contract(cluster):
     )
 
 
-def deploy(cluster, image):
+def install_picker_certificates(cluster, directory):
+    ca_cert, ca_key = directory / "ca.crt", directory / "ca.key"
+    run(
+        "openssl",
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-noenc",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=Praxis real EPP test CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE,pathlen:0",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+        "-keyout",
+        str(ca_key),
+        "-out",
+        str(ca_cert),
+    )
+    for name, subject, usage, san in (
+        ("picker", PICKER_HOST, "serverAuth", f"subjectAltName=DNS:{PICKER_HOST}\n"),
+        ("praxis", "praxis", "clientAuth", ""),
+    ):
+        cert, key = directory / f"{name}.crt", directory / f"{name}.key"
+        csr, extensions = directory / f"{name}.csr", directory / f"{name}.ext"
+        extensions.write_text(
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+            f"extendedKeyUsage={usage}\n{san}"
+        )
+        run(
+            "openssl",
+            "req",
+            "-new",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-noenc",
+            "-subj",
+            f"/CN={subject}",
+            "-keyout",
+            str(key),
+            "-out",
+            str(csr),
+        )
+        run(
+            "openssl",
+            "x509",
+            "-req",
+            "-days",
+            "1",
+            "-in",
+            str(csr),
+            "-CA",
+            str(ca_cert),
+            "-CAkey",
+            str(ca_key),
+            "-CAcreateserial",
+            "-extfile",
+            str(extensions),
+            "-out",
+            str(cert),
+        )
+    for secret, source, target in (
+        ("picker-tls", "picker", "tls"),
+        ("praxis-picker-tls", "praxis", "client"),
+    ):
+        run(
+            *cluster.kube,
+            "create",
+            "secret",
+            "generic",
+            secret,
+            f"--from-file=ca.crt={ca_cert}",
+            f"--from-file={target}.crt={directory / (source + '.crt')}",
+            f"--from-file={target}.key={directory / (source + '.key')}",
+        )
+
+
+def check_missing_picker_client_certificate(cluster):
+    pods = cluster.ready_pods("worker")
+    require(
+        len(pods) == 2,
+        "both workers must be ready for the missing client certificate case",
+    )
+    pickers = cluster.ready_pods("picker")
+    require(
+        len(pickers) == 1,
+        "one picker must be ready for the missing client certificate case",
+    )
+    (picker,) = pickers
+
+    def rejected_handshakes(deadline=None):
+        logs = run(
+            *cluster.kube,
+            "logs",
+            f"pod/{picker}",
+            "-c",
+            "picker",
+            capture=True,
+            deadline=deadline,
+        )
+        return logs.count(PICKER_MISSING_CERTIFICATE)
+
+    ingress_before = {pod: cluster.worker_requests(pod) for pod in pods}
+    picks_before = picker_counts(cluster.picker_metrics())
+    rejections_before = rejected_handshakes()
+    with cluster.gateway_port() as port:
+        response = chat(
+            port, "missing EPP client certificate", "Say yes.", timeout=FAILURE_TIMEOUT
+        )
+    require(
+        response.status == 503,
+        f"expected EPP client authentication to fail, got {response}",
+    )
+    wait_for(
+        f"EPP to log a new missing client certificate rejection for {response.request_id}",
+        lambda deadline: rejected_handshakes(deadline) > rejections_before,
+        timeout=FAILURE_TIMEOUT,
+    )
+    require(
+        picker_counts(cluster.picker_metrics()) == picks_before,
+        "EPP picked a worker without a client certificate",
+    )
+    require(
+        all(cluster.worker_requests(pod) == ingress_before[pod] for pod in pods),
+        f"worker received traffic without an EPP client certificate, request {response.request_id}",
+    )
+
+
+def deploy(cluster, image, directory):
     run(
         *cluster.kube,
         "apply",
@@ -1163,13 +1306,25 @@ def deploy(cluster, image):
             "--timeout=60s",
             timeout=75,
         )
+    install_picker_certificates(cluster, directory)
     picker = (FIXTURE / "picker.yaml").read_text()
     cluster.config_map("picker-config", "picker.yaml", picker)
 
     example = (REPO / "examples/configs/llmd-ext-proc-routing.yaml").read_text()
     for src, dst in [
         ("127.0.0.1:8080", "0.0.0.0:8080"),
-        ("127.0.0.1:3001", "picker.default.svc:9002"),
+        (
+            'endpoints: ["127.0.0.1:3001"]',
+            f'endpoints: ["{PICKER_HOST}:9002"]\n'
+            f'    trusted_private_endpoints: ["{PICKER_HOST}"]',
+        ),
+        ("insecure_options:\n  allow_private_endpoints: true\n\n", ""),
+        (
+            "    http: {version: h2}",
+            "    http: {version: h2}\n"
+            f"    tls:\n      sni: {PICKER_HOST}\n"
+            f"      ca: {{ca_path: {PRAXIS_TLS_DIR}/ca.crt}}",
+        ),
     ]:
         require(
             example.count(src) == 1, f"could not adapt {src} from the llm-d example"
@@ -1191,6 +1346,26 @@ def deploy(cluster, image):
     cluster.rollout("worker", timeout=660)
     cluster.rollout("picker")
     cluster.wait_for_workers(2)
+    check_missing_picker_client_certificate(cluster)
+
+    sni_line = f"      sni: {PICKER_HOST}\n"
+    authenticated_config = "praxis-config-mtls"
+    cluster.config_map(
+        authenticated_config,
+        "praxis.yaml",
+        example.replace(sni_line, sni_line + PICKER_CLIENT_IDENTITY),
+    )
+    config_volume = {"name": "config", "configMap": {"name": authenticated_config}}
+    patch = {"spec": {"template": {"spec": {"volumes": [config_volume]}}}}
+    run(
+        *cluster.kube,
+        "patch",
+        "deployment/praxis",
+        "--type=strategic",
+        "--patch",
+        json.dumps(patch),
+    )
+    cluster.rollout("praxis")
     for app in ("praxis", "picker", "worker"):
         for pod in cluster.pods(app):
             cluster.report_pod_images(pod)
@@ -1241,9 +1416,9 @@ def main():
                 timeout=420,
             )
             load_podman_image(cluster_name, image, Path(directory))
-            picker = deploy(cluster, image)
+            picker = deploy(cluster, image, Path(directory))
             with cluster.gateway_port() as port:
-                checked_pick(cluster, port, "healthy pick", "Say yes.")
+                checked_pick(cluster, port, "authenticated EPP pick", "Say yes.")
                 check_affinity(cluster, port)
                 checked_pick(
                     cluster,
@@ -1258,7 +1433,7 @@ def main():
                 check_queue(cluster, port, picker, full=False)
             check_pd_contract(cluster)
     print(
-        f"PASS: all eight real-EPP cases in {time.monotonic() - started:.1f}s",
+        f"PASS: all nine real-EPP cases in {time.monotonic() - started:.1f}s",
         flush=True,
     )
 
