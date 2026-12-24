@@ -12536,7 +12536,7 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
     binary = str(Path(_find_binary()).resolve())
     with log_path.open("w") as log:
         proc = subprocess.Popen(
-            [binary, "-c", str(config_path)],
+            [binary, "-c", config_path],
             cwd=tmp_path, stdout=log, stderr=subprocess.STDOUT,
         )
         try:
