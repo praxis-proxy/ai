@@ -365,6 +365,16 @@ fn extract_citations_bounded(
         if trim_space {
             cleaned.pop();
             cleaned_chars = cleaned_chars.saturating_sub(1);
+            // A later marker can trim text after an earlier citation and shorten its cleaned prefix.
+            for annotation in &mut annotations {
+                let index = annotation
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|index| usize::try_from(index).ok());
+                if index.is_some_and(|index| index > cleaned_chars) {
+                    annotation["index"] = Value::from(cleaned_chars);
+                }
+            }
         }
         if collect_removals {
             record_removed_range(&mut removals, marker_start, marker_chars, trim_space);
@@ -816,6 +826,38 @@ mod tests {
         assert_eq!(
             annotations.first().and_then(|value| value.get("index")),
             Some(&json!(4))
+        );
+    }
+
+    #[test]
+    fn adjacent_markers_keep_generated_citation_indices_in_cleaned_text() {
+        let files = HashMap::from([
+            ("file-x".to_owned(), "x.txt".to_owned()),
+            ("file-y".to_owned(), "y.txt".to_owned()),
+        ]);
+        let mut output = [json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{
+                "type": "output_text",
+                "text": "A  <|file-x|><|file-y|>"
+            }]
+        })];
+
+        assert!(
+            annotate_output_items(&mut output, &files).unwrap(),
+            "known adjacent markers should be rewritten"
+        );
+
+        let part = &output[0]["content"][0];
+        assert_eq!(part["text"], "A", "both adjacent marker spaces should be trimmed");
+        assert_eq!(
+            part["annotations"][0]["index"], 1,
+            "the first citation index must fit the final cleaned text"
+        );
+        assert_eq!(
+            part["annotations"][1]["index"], 1,
+            "the second citation index must fit the final cleaned text"
         );
     }
 
