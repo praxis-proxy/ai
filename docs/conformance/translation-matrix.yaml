@@ -519,14 +519,22 @@ surfaces:
           dialect reports supports_safe_summary.
         evidence: apis/src/openai/translation/reasoning.rs:57-62; apis/src/openai/translation/reasoning.rs:106-123; apis/src/openai/translation/reasoning.rs:186-212; apis/src/openai/responses/responses_to_chat_completions/stream/mod.rs:755-796
       request-reasoning-cache-controls:
-        status: translated
+        status: translated-lossy
         note: >-
           reasoning.effort maps to reasoning_effort regardless of dialect.
           prompt_cache_key, prompt_cache_retention and prompt_cache_options
           are copied verbatim. reasoning.summary `auto` translates as a
           best-effort request; explicit summary values are rejected 400 (see
-          reasoning-content).
-        evidence: apis/src/openai/translation/chat_completions.rs:577-581; apis/src/openai/translation/chat_completions.rs:473-476
+          reasoning-content). reasoning.mode `standard` uses the backend default;
+          other explicit modes are rejected 400 unless allow_lossy_features
+          includes reasoning_mode. The adapter omits mode from responses.
+          reasoning.context `auto` is accepted; `all_turns` requires an enabled
+          dialect, and `current_turn` requires allow_lossy_features:
+          [reasoning_context]. That opt-in also allows ignoring `all_turns`
+          when the dialect is none. For an explicit context, finite and
+          streaming responses report `all_turns` with the vLLM dialect and
+          omit context when replay is disabled. Malformed controls are rejected.
+        evidence: apis/src/openai/translation/chat_completions.rs:577-581; apis/src/openai/translation/reasoning.rs:200-278
       stop-sequences:
         status: n-a
       sampling-params:

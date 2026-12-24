@@ -675,6 +675,16 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: responses.chat.reasoning.controls
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      # Covers default mode, effective all-turn replay, and the rejected mode in the 400.
+      - responses/chat-reasoning-replay
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: responses.chat.structured_output_with_tools
     scopes:
       - openai_responses_to_chat_completions
