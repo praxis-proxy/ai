@@ -1585,13 +1585,13 @@ fn text_part_metadata_is_omitted(field: &str, kind: &str, key: &str, value: &Val
                 || value
                     .as_array()
                     .is_some_and(|items| items.iter().all(is_compactable_url_citation))
-        }
+        },
         "logprobs" => {
             value.is_null()
                 || value
                     .as_array()
                     .is_some_and(|items| items.is_empty() || field == "content")
-        }
+        },
         _ => false,
     }
 }
