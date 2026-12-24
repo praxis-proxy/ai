@@ -313,14 +313,22 @@ surfaces:
           false. stream_options without stream:true is rejected 400.
         evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:1319-1337; apis/src/anthropic/messages_to_chat_completions/request.rs:508-517
       streaming-terminal-events:
-        status: dropped
+        status: translated-lossy
         note: >-
-          Terminal events are emitted only from the [DONE] branch. If the
-          upstream stream ends without the sentinel, no message_delta and no
-          message_stop are sent — a truncated response reported as success.
-          Anthropic's documented `ping` keep-alive is never emitted either.
-        blocker: https://github.com/praxis-proxy/ai/issues/2044
-        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:539-541; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:965-982; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:344-372
+          A stream that ends with the [DONE] sentinel emits the normal
+          content_block_stop / message_delta / message_stop terminal
+          sequence, provided no prior terminal error was emitted and
+          the stream has not already been marked failed. Any open
+          content blocks are closed before the terminal events. A
+          stream that closes without [DONE] emits a terminal Anthropic
+          error event. An armed SSE response with upstream
+          Content-Length: 0 is rejected 502 in on_response before the
+          body phase. Lossy:
+          Anthropic's documented ping keep-alive is not emitted because
+          the filter is a synchronous chunk-by-chunk transform with no
+          independent timer, and the upstream Chat Completions protocol
+          has no ping concept to forward.
+        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:150-162; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:250-255; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1214-1242; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1516-1525
       upstream-error-midstream:
         status: translated
         note: >-
@@ -335,11 +343,13 @@ surfaces:
         status: translated-lossy
         note: >-
           Neither path preserves content_filter as an Anthropic stop reason.
-          Non-streaming rejects the untranslatable upstream success with 500;
-          streaming emits a terminal Anthropic error and suppresses subsequent
-          deltas and message_stop. It does not silently map the outcome to
-          end_turn.
-        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:123-126; apis/src/anthropic/messages_to_chat_completions/mod.rs:408-419; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:624-645; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1375-1417
+          A finite rejection returns HTTP 500 only when it fails before
+          the response headers are committed to the client; after commit,
+          the proxy aborts the body and the client sees a connection error
+          or an incomplete response. Streaming emits a terminal Anthropic
+          error and suppresses subsequent deltas and message_stop. It does
+          not silently map the outcome to end_turn.
+        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:121-134; apis/src/anthropic/messages_to_chat_completions/mod.rs:438-465; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:834-858; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:187-195; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1214-1229
       usage-accounting:
         status: translated-lossy
         note: >-
@@ -393,7 +403,7 @@ surfaces:
           A genuine stop-sequence stop is reported as end_turn with
           stop_sequence null whenever the backend does not surface the matched
           string (vLLM's choice.stop_reason is consulted on both paths).
-        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:247-272; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:609-615
+        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:278-302; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:771-780; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1244-1267
       sampling-params:
         status: translated-lossy
         note: >-
@@ -655,8 +665,10 @@ surfaces:
         status: translated
         note: >-
           Gemini never sends [DONE]; it is synthesized proxy-side on a clean
-          finish only, and a provider-sent [DONE] is swallowed.
-        evidence: apis/src/vertex/gemini/mod.rs:377-386; apis/src/vertex/gemini/mod.rs:428-434
+          finish only, and a provider-sent [DONE] is swallowed. An armed
+          SSE response with upstream Content-Length: 0 is rejected 502 in
+          on_response before the body phase.
+        evidence: apis/src/vertex/gemini/mod.rs:266-278; apis/src/vertex/gemini/mod.rs:419-434; apis/src/vertex/gemini/mod.rs:473-483
       upstream-error-midstream:
         status: translated
         note: >-

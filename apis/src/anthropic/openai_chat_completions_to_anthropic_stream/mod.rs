@@ -20,7 +20,7 @@ use self::config::OpenaiChatCompletionsToAnthropicStreamConfig;
 use super::openai_chat_completions_to_anthropic::{
     BOUND_PREFIX, CLIENT_MODEL, INCLUDE_USAGE, REQUEST_STREAM, map_stop_reason, total_input_tokens,
 };
-use crate::{RecordAiMetadata as _, openai::error_envelope::build_error_body};
+use crate::{RecordAiMetadata as _, is_empty_body_response, openai::error_envelope::build_error_body};
 
 /// Registered filter identifier.
 const FILTER_NAME: &str = "openai_chat_completions_to_anthropic_stream";
@@ -420,6 +420,18 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicStreamFilter {
                 .is_some_and(crate::is_event_stream_content_type)
         {
             return Ok(FilterAction::Continue);
+        }
+        if is_empty_body_response(ctx) {
+            let body = build_error_body(
+                "Anthropic provider stream ended before delivering any content. Ask your platform administrator to verify that the upstream is configured for Anthropic Messages-format streaming.",
+                "server_error",
+                "internal_error",
+            );
+            return Ok(FilterAction::Reject(
+                Rejection::status(502)
+                    .with_header("content-type", "application/json")
+                    .with_body(Bytes::from(body)),
+            ));
         }
         if response.headers.contains_key(http::header::CONTENT_ENCODING) {
             return Ok(FilterAction::Reject(

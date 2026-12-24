@@ -1263,6 +1263,8 @@ mod tests {
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
+                vec!["messages_to_chat_completions"],
+                vec!["messages_to_chat_completions"],
                 vec!["messages_native_passthrough"],
                 vec!["messages_native_passthrough"],
                 vec!["messages_native_passthrough"],
@@ -1394,6 +1396,8 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1539,7 +1543,9 @@ mod tests {
                 "messages/basic-stream",
                 "messages/cache-write-usage",
                 "messages/degrade-features",
+                "messages/empty-stream-response",
                 "messages/empty-string-tool-arguments",
+                "messages/eof-without-done-stream",
                 "messages/first-chunk-usage-stream",
                 "messages/image-input",
                 "messages/image-text-only",
@@ -1718,6 +1724,14 @@ mod tests {
                 (
                     &"messages.streaming.usage".to_owned(),
                     &vec!["messages/basic-stream".to_owned()]
+                ),
+                (
+                    &"messages.streaming.terminal_empty_response".to_owned(),
+                    &vec!["messages/empty-stream-response".to_owned()]
+                ),
+                (
+                    &"messages.streaming.terminal_eof_without_done".to_owned(),
+                    &vec!["messages/eof-without-done-stream".to_owned()]
                 ),
                 (
                     &"messages.streaming.usage_first_chunk".to_owned(),

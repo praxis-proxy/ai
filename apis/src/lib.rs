@@ -12,6 +12,11 @@
 //! Contains provider-specific protocol types (OpenAI, Anthropic),
 //! request classification, shared hop-by-hop header sanitization,
 //! JSON body-mutation helpers, and response storage backends.
+//!
+//! The shared empty-body header guard is temporary transport migration debt:
+//! <https://github.com/praxis-proxy/praxis/issues/1879>. Keep this focused
+//! protocol-completeness fix independent of the broader core lifecycle change;
+//! provider completion rules and error envelopes remain in the AI adapters.
 
 pub mod anthropic;
 pub mod azure;
@@ -97,6 +102,20 @@ pub fn is_event_stream_content_type(content_type: &str) -> bool {
         .unwrap_or_default()
         .trim()
         .eq_ignore_ascii_case("text/event-stream")
+}
+
+/// Whether the upstream response declares an empty body via `Content-Length: 0`.
+///
+/// Core calls the EOF body hook for a header-ended response, but Pingora drops
+/// bytes produced there because the response head already ends the stream.
+/// SSE adapters must reject known-empty responses in `on_response`, before
+/// headers commit, until the core lifecycle supports pre-commit finalization.
+pub(crate) fn is_empty_body_response(ctx: &praxis_filter::HttpFilterContext<'_>) -> bool {
+    ctx.response_header
+        .as_ref()
+        .and_then(|r| r.headers.get(http::header::CONTENT_LENGTH))
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "0")
 }
 
 // -----------------------------------------------------------------------------

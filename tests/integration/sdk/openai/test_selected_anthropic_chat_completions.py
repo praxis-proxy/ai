@@ -491,6 +491,36 @@ def _anthropic_events() -> str:
     )
 
 
+def test_empty_stream_response_rejected_502(client: OpenAI, api_version) -> None:
+    """Reject an empty provider SSE response before starting the OpenAI stream."""
+    STATE.script(200, "text/event-stream", "")
+    with pytest.raises(APIStatusError) as caught:
+        client.chat.completions.create(
+            model=MODEL, messages=[{"role": "user", "content": "hi"}],
+            stream=True, max_tokens=16,
+        )
+
+    expected = {
+        "message": (
+            "Anthropic provider stream ended before delivering any content. "
+            "Ask your platform administrator to verify that the upstream is "
+            "configured for Anthropic Messages-format streaming."
+        ),
+        "type": "server_error",
+        "code": "internal_error",
+        "param": None,
+    }
+    error = caught.value
+    assert error.status_code == 502
+    assert error.response.headers["content-type"].startswith("application/json")
+    assert error.response.json() == {"error": expected}, "wire response must use the OpenAI envelope"
+    assert error.body == expected, "the SDK unwraps the wire envelope's error object"
+    [(path, headers, upstream)] = STATE.requests
+    assert path == "/v1/messages"
+    assert headers["anthropic-version"] == api_version
+    assert upstream["stream"] is True
+
+
 def test_streaming_and_terminal_usage(client: OpenAI) -> None:
     events = _anthropic_events()
     STATE.script(200, "text/event-stream", events)

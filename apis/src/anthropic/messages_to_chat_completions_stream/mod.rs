@@ -6,6 +6,11 @@
 //! Transforms Chat Completions SSE events into Anthropic Messages SSE
 //! events per-chunk while buffering partial events. Any Chat
 //! Completions-compatible backend is a valid source, not only OpenAI.
+//!
+//! Anthropic's documented `ping` keep-alive event is not emitted: this
+//! filter is a synchronous chunk-by-chunk transform with no independent
+//! timer, and the upstream Chat Completions protocol has no ping concept
+//! to forward.
 
 mod config;
 
@@ -25,7 +30,7 @@ use crate::{
         messages_to_chat_completions::client_stop_sequences,
         wire::{CacheTokens, ContentBlock, MessageDeltaUsage, MessageUsage, non_cached_input_tokens},
     },
-    is_event_stream_content_type,
+    is_empty_body_response, is_event_stream_content_type,
 };
 
 // -----------------------------------------------------------------------------
@@ -148,6 +153,14 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsStreamFilter {
             return Ok(FilterAction::Continue);
         }
 
+        if is_empty_body_response(ctx) {
+            return Ok(FilterAction::Reject(crate::anthropic::wire::error_rejection(
+                502,
+                crate::anthropic::wire::ErrorType::Api,
+                "upstream stream ended before delivering any content. Ask your platform administrator to verify that the upstream is configured for Chat Completions-format streaming",
+            )));
+        }
+
         ctx.insert_filter_state(StreamState::default());
 
         if let Some(resp) = &mut ctx.response_header {
@@ -171,7 +184,7 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsStreamFilter {
             return Ok(FilterAction::Continue);
         }
 
-        if ctx.get_filter_state::<StreamState>().is_some_and(is_stream_failed) {
+        if ctx.get_filter_state::<StreamState>().is_some_and(is_stream_terminal) {
             if end_of_stream {
                 ctx.remove_filter_state::<StreamState>();
             }
@@ -221,38 +234,53 @@ fn decode_and_process_chunk(
     max_tool_blocks: usize,
 ) -> Result<Option<Bytes>, FilterError> {
     let combined = combine_pending_utf8(state, bytes);
-    let Some(valid_up_to) = valid_utf8_prefix_len(state, combined.as_slice(), end_of_stream) else {
-        // Never mix raw upstream bytes into an Anthropic event stream.
-        return Err(FilterError::from(
-            "anthropic_messages_to_chat_completions_stream: upstream SSE contains malformed UTF-8",
-        ));
-    };
-    let Some(valid_bytes) = combined.as_slice().get(..valid_up_to) else {
-        return Ok(None);
-    };
-    let Some(chunk_str) = std::str::from_utf8(valid_bytes).ok() else {
-        return Ok(None);
-    };
-
-    let chunk_str = if matches!(state.bom, BomProgress::Waiting) && !chunk_str.is_empty() {
-        state.bom = BomProgress::Resolved;
-        chunk_str.strip_prefix('\u{feff}').unwrap_or(chunk_str)
-    } else {
-        chunk_str
-    };
-
+    let chunk_str = decode_valid_utf8_prefix(state, combined.as_slice(), end_of_stream)?;
+    let chunk_str = strip_leading_bom(state, chunk_str);
     if chunk_str.is_empty() && !end_of_stream {
         return Ok(None);
     }
 
-    process_sse_chunk(
+    let mut output = process_sse_chunk(
         state,
         chunk_str,
         end_of_stream,
         max_partial_event_bytes,
         max_tool_blocks,
-    )
-    .map(Some)
+    )?;
+    if end_of_stream && !is_stream_terminal(state) {
+        let mut buf = output.to_vec();
+        emit_missing_done_error(state, &mut buf);
+        output = Bytes::from(buf);
+    }
+    Ok(Some(output))
+}
+
+/// Validates the UTF-8 prefix, retaining any incomplete trailing bytes for the
+/// next chunk, and returns the valid prefix as a `&str`.
+fn decode_valid_utf8_prefix<'a>(
+    state: &mut StreamState,
+    combined: &'a [u8],
+    end_of_stream: bool,
+) -> Result<&'a str, FilterError> {
+    let Some(valid_up_to) = valid_utf8_prefix_len(state, combined, end_of_stream) else {
+        return Err(FilterError::from(
+            "anthropic_messages_to_chat_completions_stream: upstream SSE contains malformed UTF-8",
+        ));
+    };
+    Ok(combined
+        .get(..valid_up_to)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .unwrap_or_default())
+}
+
+/// Strips a leading UTF-8 BOM from the first non-empty chunk.
+fn strip_leading_bom<'a>(state: &mut StreamState, chunk: &'a str) -> &'a str {
+    if matches!(state.bom, BomProgress::Waiting) && !chunk.is_empty() {
+        state.bom = BomProgress::Resolved;
+        chunk.strip_prefix('\u{feff}').unwrap_or(chunk)
+    } else {
+        chunk
+    }
 }
 
 /// Prefix any incomplete UTF-8 bytes retained from the previous chunk.
@@ -367,6 +395,8 @@ enum StreamProgress {
     Waiting,
     /// A message is in progress.
     Started,
+    /// The `[DONE]` sentinel was received; suppress subsequent chunks.
+    Completed,
     /// A terminal error was emitted; suppress subsequent chunks.
     Failed,
 }
@@ -466,7 +496,7 @@ fn process_sse_chunk(
         process_event_block(state, block, &mut output, max_tool_blocks)?;
         consumed = end + 2;
         buffer.scanned = consumed;
-        if is_stream_failed(state) {
+        if is_stream_terminal(state) {
             return Ok(Bytes::from(output));
         }
     }
@@ -488,7 +518,7 @@ fn process_unbuffered_chunk(
     let mut output = Vec::new();
     while let Some((block, tail)) = remaining.split_once("\n\n") {
         process_event_block(state, block, &mut output, max_tool_blocks)?;
-        if is_stream_failed(state) {
+        if is_stream_terminal(state) {
             return Ok(Bytes::from(output));
         }
         remaining = tail;
@@ -560,6 +590,11 @@ fn is_armed(ctx: &HttpFilterContext<'_>) -> bool {
 /// Whether a terminal error event has already ended the client-visible stream.
 fn is_stream_failed(state: &StreamState) -> bool {
     matches!(state.progress, StreamProgress::Failed)
+}
+
+/// Whether the stream has reached a terminal state (completed or failed).
+fn is_stream_terminal(state: &StreamState) -> bool {
+    matches!(state.progress, StreamProgress::Completed | StreamProgress::Failed)
 }
 
 /// Whether the filter should arm: streaming request, SSE Content-Type, success status.
@@ -814,7 +849,10 @@ fn reject_untranslatable_choice(state: &mut StreamState, choice: &Value, output:
         has_refusal,
         was_content_filtered, "untranslatable upstream streaming outcome"
     );
-    emit_upstream_transform_error(output);
+    emit_api_error_event(
+        output,
+        "upstream response could not be transformed. Ask your platform administrator to check whether the Chat Completions backend returns valid streaming choices and tool calls.",
+    );
     mark_stream_failed(state);
     true
 }
@@ -965,7 +1003,10 @@ fn transform_reasoning_delta(state: &mut StreamState, delta: &Value, output: &mu
             emit_thinking_delta(state, reasoning, output);
         },
         ReasoningDelta::Malformed => {
-            emit_upstream_transform_error(output);
+            emit_api_error_event(
+                output,
+                "upstream response could not be transformed: malformed reasoning content. Ask your platform administrator to check whether the Chat Completions backend returns valid reasoning output.",
+            );
             mark_stream_failed(state);
         },
     }
@@ -1069,7 +1110,10 @@ fn extract_or_fail_tool_call<'a>(
         Ok(fields) => Some(fields),
         Err(error) => {
             debug!(%error, "invalid upstream streaming tool call");
-            emit_upstream_transform_error(output);
+            emit_api_error_event(
+                output,
+                "upstream response could not be transformed. Ask your platform administrator to check whether the Chat Completions backend returns valid streaming choices and tool calls.",
+            );
             mark_stream_failed(state);
             None
         },
@@ -1180,6 +1224,7 @@ fn emit_done(state: &mut StreamState, output: &mut Vec<u8>) {
     emit_final_block_stop(state, output);
     emit_message_delta(state, output);
     emit_event(output, "message_stop", &serde_json::json!({"type": "message_stop"}));
+    state.progress = StreamProgress::Completed;
     debug!("streaming transformation complete");
 }
 
@@ -1457,17 +1502,26 @@ fn emit_event(output: &mut Vec<u8>, event_type: &str, data: &Value) {
     output.extend_from_slice(b"\n\n");
 }
 
-/// Emit a client-safe terminal error for an upstream outcome that cannot be
-/// represented in Anthropic's streaming schema.
-fn emit_upstream_transform_error(output: &mut Vec<u8>) {
-    let body = crate::anthropic::wire::error_body(
-        crate::anthropic::wire::ErrorType::Api,
-        "upstream response could not be transformed. Ask your platform administrator to check whether the Chat Completions backend returns valid streaming choices and tool calls.",
-        None,
-    );
+/// Emit an `event: error` SSE frame with an Anthropic API error body.
+fn emit_api_error_event(output: &mut Vec<u8>, message: &str) {
+    let body = crate::anthropic::wire::error_body(crate::anthropic::wire::ErrorType::Api, message, None);
     output.extend_from_slice(b"event: error\ndata: ");
     output.extend_from_slice(&body);
     output.extend_from_slice(b"\n\n");
+}
+
+/// Emit a terminal error when the upstream stream closes without a `[DONE]`
+/// sentinel. Distinguishes between a stream that delivered content (truncated)
+/// and one that never started.
+fn emit_missing_done_error(state: &mut StreamState, output: &mut Vec<u8>) {
+    let message = if matches!(state.progress, StreamProgress::Started) {
+        "upstream stream ended without a terminal event. Ask your platform administrator to verify that the upstream is configured for Chat Completions-format streaming"
+    } else {
+        "upstream stream ended before delivering any content. Ask your platform administrator to verify that the upstream is configured for Chat Completions-format streaming"
+    };
+    debug!("upstream stream closed without terminal event");
+    emit_api_error_event(output, message);
+    mark_stream_failed(state);
 }
 
 /// Normalize SSE line endings: `\r\n` → `\n`, standalone `\r` → `\n`.
@@ -1486,7 +1540,7 @@ fn normalize_line_endings(s: &str) -> Cow<'_, str> {
 // -----------------------------------------------------------------------------
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "tests")]
+#[expect(clippy::panic, clippy::unwrap_used, reason = "tests")]
 mod tests {
     use std::borrow::Cow;
 
@@ -1588,6 +1642,210 @@ mod tests {
         let mut body = Some(Bytes::from_static(b"data: [DONE]\n\n"));
         drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         assert!(ctx.get_filter_state::<StreamState>().is_none());
+    }
+
+    #[tokio::test]
+    async fn eof_without_done_after_content_emits_error() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let chunk =
+            "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
+        let mut body1 = Some(Bytes::from(chunk));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
+
+        let mut body2 = Some(Bytes::new());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
+
+        let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
+        assert!(
+            out.contains("event: error"),
+            "EOF without [DONE] after content should emit error event: {out}"
+        );
+        assert!(
+            out.contains("upstream stream ended without a terminal event"),
+            "error message should indicate missing terminal event: {out}"
+        );
+        assert!(
+            !out.contains("message_stop"),
+            "no message_stop should follow the error: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_without_done_before_content_emits_error() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let mut body: Option<Bytes> = None;
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
+
+        let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert!(
+            out.contains("event: error"),
+            "EOF without [DONE] before content should emit error event: {out}"
+        );
+        assert!(
+            out.contains("upstream stream ended before delivering any content"),
+            "error message should indicate no content delivered: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_with_done_unchanged() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let chunk = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
+        let mut body1 = Some(Bytes::from(chunk));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
+
+        let done = "data: [DONE]\n\n";
+        let mut body2 = Some(Bytes::from(done));
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
+
+        let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
+        assert!(
+            out.contains("message_stop"),
+            "normal [DONE] at EOF should still emit message_stop: {out}"
+        );
+        assert!(
+            !out.contains("event: error"),
+            "normal [DONE] at EOF should not emit error: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_without_done_releases_state() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let chunk =
+            "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
+        let mut body1 = Some(Bytes::from(chunk));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
+
+        let mut body2 = Some(Bytes::new());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
+
+        assert!(
+            ctx.get_filter_state::<StreamState>().is_none(),
+            "state should be released after EOF without [DONE]"
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_without_done_after_error_does_not_double_emit() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let chunk = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"refusal\":\"blocked\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
+        let mut body1 = Some(Bytes::from(chunk));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
+
+        let out1 = String::from_utf8(body1.unwrap().to_vec()).unwrap();
+        assert!(out1.contains("event: error"), "refusal should emit error: {out1}");
+
+        let mut body2 = Some(Bytes::new());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
+
+        assert_eq!(
+            body2,
+            Some(Bytes::new()),
+            "EOF after a stream error must not emit a second error"
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_without_done_none_body() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let chunk =
+            "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
+        let mut body1 = Some(Bytes::from(chunk));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
+
+        let mut body2: Option<Bytes> = None;
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
+
+        let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
+        assert!(
+            out.contains("event: error"),
+            "EOF with None body should still emit error: {out}"
+        );
+        assert!(
+            out.contains("upstream stream ended without a terminal event"),
+            "error message should indicate missing terminal event: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_done_data_in_same_chunk_suppressed() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let chunk = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+            "data: {\"id\":\"c2\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"extra\"},\"index\":0}]}\n\n",
+        );
+        let mut body = Some(Bytes::from(chunk));
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
+
+        let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert!(
+            out.contains("message_stop"),
+            "normal [DONE] should emit message_stop: {out}"
+        );
+        assert!(
+            !out.contains("extra"),
+            "data after [DONE] must not appear in output: {out}"
+        );
+        assert!(
+            !out.contains("event: error"),
+            "completed stream should not emit error: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_done_data_in_next_chunk_suppressed() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let chunk1 = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut body1 = Some(Bytes::from(chunk1));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
+
+        let chunk2 = "data: {\"id\":\"c2\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"extra\"},\"index\":0}]}\n\n";
+        let mut body2 = Some(Bytes::from(chunk2));
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
+
+        let out1 = String::from_utf8(body1.unwrap().to_vec()).unwrap();
+        assert!(
+            out1.contains("message_stop"),
+            "normal [DONE] should emit message_stop: {out1}"
+        );
+        assert_eq!(
+            body2,
+            Some(Bytes::new()),
+            "data after [DONE] in next chunk must be suppressed"
+        );
+    }
+
+    #[tokio::test]
+    async fn unterminated_done_treated_as_truncation() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let chunk =
+            "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
+        let mut body1 = Some(Bytes::from(chunk));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
+
+        // [DONE] without terminating blank line — discarded per SSE spec.
+        let mut body2 = Some(Bytes::from("data: [DONE]\n"));
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
+
+        let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
+        assert!(
+            out.contains("event: error"),
+            "unterminated [DONE] should be treated as truncation: {out}"
+        );
     }
 
     #[tokio::test]
@@ -2801,6 +3059,39 @@ mod tests {
         assert!(
             is_armed(&ctx),
             "filter should arm via anthropic_messages_request.stream metadata"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_response_rejects_empty_body_response() {
+        let filter = make_filter();
+        let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
+        let mut ctx = crate::test_utils::make_filter_context(Box::leak(Box::new(req)));
+        ctx.current_filter_id = Some(0);
+        let mut resp = crate::test_utils::make_response();
+        resp.headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/event-stream"),
+        );
+        resp.headers
+            .insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("0"));
+        ctx.response_header = Some(&mut resp);
+        ctx.record_ai_metadata("anthropic_messages_request.stream", "true".to_owned());
+
+        let action = filter.on_response(&mut ctx).await.unwrap();
+
+        let FilterAction::Reject(rejection) = action else {
+            panic!("empty body response should be rejected, got: {action:?}");
+        };
+        assert_eq!(rejection.status, 502, "status should be 502");
+        let body = String::from_utf8(rejection.body.unwrap().to_vec()).unwrap();
+        assert!(
+            body.contains("upstream stream ended before delivering any content"),
+            "rejection body should describe the empty response: {body}"
+        );
+        assert!(
+            !is_armed(&ctx),
+            "filter should not be armed after rejecting an empty response"
         );
     }
 
