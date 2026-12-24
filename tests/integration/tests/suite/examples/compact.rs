@@ -951,11 +951,10 @@ async fn compact_explicit_endpoint_inline_input() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compact_explicit_endpoint_unknown_previous_response_id() {
     // Referencing a response that was never stored must fail before any
-    // summarization callout, with a not-found error. In the recommended
+    // summarization callout, with a 404 not-found error. In the recommended
     // pipeline `rehydrate` runs ahead of compact and rejects the unknown
-    // `previous_response_id` with a 400 "not found", so that is what the
-    // client sees end-to-end (compact's own 404 arm is only reachable when
-    // rehydrate is absent from the chain).
+    // `previous_response_id` with 404, so that is what the client sees
+    // end-to-end.
     let backend = Backend::fixed(CHAT_COMPLETIONS_RESPONSE)
         .header("content-type", "application/json")
         .start_with_shutdown();
@@ -975,12 +974,98 @@ async fn compact_explicit_endpoint_unknown_previous_response_id() {
 
     assert_eq!(
         parse_status(&raw),
-        400,
-        "unknown previous_response_id should return 400"
+        404,
+        "unknown previous_response_id should return 404"
     );
     assert!(
-        raw.contains("not found"),
+        raw.contains("No response found"),
         "response should explain the id was not found: {raw}"
+    );
+    drop(proxy);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_explicit_rejects_pending_shell_call_then_accepts_its_result() {
+    // Explicit compaction of a stored response whose `shell_call` is still
+    // in progress would drop the call and orphan the `shell_call_output` a
+    // later continuation submits, so the endpoint fails closed with an
+    // actionable 400 before any summarization callout. The stored history is
+    // unchanged, so submitting the matching output afterwards still succeeds.
+    let pending_shell_response = r#"{"id":"resp_pending_shell","created_at":1000,"model":"gpt-4.1","object":"response","status":"completed","input":"Run a command","output":[{"type":"shell_call","call_id":"call_pending","action":{"commands":["ls"]},"environment":{"type":"local"},"id":"sh_pending","status":"in_progress"}]}"#;
+    let continuation_response = r#"{"id":"resp_after_result","created_at":2000,"model":"gpt-4.1","object":"response","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Listed the files."}]}]}"#;
+    let model = StatefulCapturingBackend::new(vec![
+        (200, pending_shell_response.to_owned()),
+        (200, continuation_response.to_owned()),
+    ])
+    .start_with_shutdown();
+    let proxy_port = free_port();
+    let db = TempSqlite::new("compact_pending_shell");
+    let yaml = std::fs::read_to_string(example_config_path("openai/responses/compact.yaml"))
+        .expect("example config should exist");
+    let config = load_compact_config(&yaml, db.url(), proxy_port, model.port());
+    let proxy = start_proxy(&config);
+
+    let created = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"gpt-4.1","input":"Run a command","store":true}"#,
+        ),
+    );
+    assert_eq!(parse_status(&created), 200, "store the pending tool call: {created}");
+
+    let compacted = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses/compact",
+            r#"{"model":"gpt-4.1","previous_response_id":"resp_pending_shell"}"#,
+        ),
+    );
+    assert_eq!(
+        parse_status(&compacted),
+        400,
+        "explicit compaction over a pending shell_call must fail closed: {compacted}"
+    );
+    assert!(
+        compacted.contains("call_pending"),
+        "the rejection names the pending call: {compacted}"
+    );
+    assert!(
+        compacted.contains("submit its matching output before compacting"),
+        "the rejection tells the client what to do first: {compacted}"
+    );
+    assert_eq!(
+        model.requests().len(),
+        1,
+        "the rejected compaction must not trigger a summarization callout"
+    );
+
+    let result = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"gpt-4.1","input":[{"type":"shell_call_output","call_id":"call_pending","id":"sho_pending","status":"completed","max_output_length":1024,"output":[{"stdout":"file.txt","stderr":"","outcome":{"type":"exit","exit_code":0}}]},{"type":"message","role":"user","content":"Continue with the result"}],"previous_response_id":"resp_pending_shell","store":false}"#,
+        ),
+    );
+    assert_eq!(
+        parse_status(&result),
+        200,
+        "submitting the matching output after the rejected compaction must succeed: {result}"
+    );
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2, "only the create and the continuation round-trip");
+    let outbound: serde_json::Value =
+        serde_json::from_str(&requests[1].body).expect("continuation body should be JSON");
+    let items = outbound["input"].as_array().expect("input should be an array");
+    let call_pos = items
+        .iter()
+        .position(|item| item["type"] == "shell_call" && item["call_id"] == "call_pending");
+    let output_pos = items
+        .iter()
+        .position(|item| item["type"] == "shell_call_output" && item["call_id"] == "call_pending");
+    assert!(
+        call_pos.is_some_and(|call| output_pos.is_some_and(|output| call < output)),
+        "the stored pending call must still pair with the submitted output: {outbound}"
     );
     drop(proxy);
 }
@@ -2009,4 +2094,122 @@ async fn compact_explicit_endpoint_rejects_text_kind_part_with_null_text() {
         "a null text-kind part must not trigger a summarization callout"
     );
     assert_eq!(rows, 0, "a null text-kind part must not persist a compaction");
+}
+
+/// A stored response whose output includes typed tool items alongside a long
+/// message, so the conversation exceeds the compaction threshold and triggers
+/// reactive compaction over the tool history.
+fn typed_tool_response_json() -> String {
+    let padding = "TCP is a connection-oriented protocol that provides reliable ordered delivery. \
+        UDP is connectionless and sends data without establishing a connection first. \
+        TCP guarantees delivery through acknowledgments and retransmissions while UDP does not. \
+        TCP is used for applications requiring reliability like web browsing and email. \
+        UDP is used for real-time applications like video streaming and gaming. "
+        .repeat(20);
+    format!(
+        concat!(
+            r#"{{"id":"resp_tools","created_at":1000,"model":"gpt-4.1","object":"response","status":"completed","input":"Run a command","output":["#,
+            r#"{{"type":"shell_call","call_id":"call_sh","action":{{"commands":["ls"]}},"environment":{{"type":"local"}},"id":"sh_1","status":"completed"}},"#,
+            r#"{{"type":"shell_call_output","call_id":"call_sh","id":"sho_1","status":"completed","max_output_length":1024,"output":[{{"stdout":"file.txt","stderr":"","outcome":{{"type":"exit","exit_code":0}}}}]}},"#,
+            r#"{{"type":"tool_search_call","call_id":"call_ts","arguments":{{"query":"weather"}},"execution":"client","id":"tsc_1","status":"completed"}},"#,
+            r#"{{"type":"tool_search_output","call_id":"call_ts","execution":"client","id":"tso_1","status":"completed","tools":[{{"name":"get_weather","description":"Get weather"}}]}},"#,
+            r#"{{"type":"message","content":[{{"type":"output_text","text":"{padding}"}}]}}]}}"#,
+        ),
+        padding = padding
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_reactive_compaction_over_typed_tool_history() {
+    let response_json = typed_tool_response_json();
+    let backend1 = Backend::fixed(&response_json)
+        .header("content-type", "application/json")
+        .start_with_shutdown();
+    let proxy_port = free_port();
+    let db = TempSqlite::new("compact_typed_tools");
+    let yaml = std::fs::read_to_string(example_config_path("openai/responses/compact.yaml"))
+        .expect("example config should exist");
+
+    let config1 = load_compact_config(&yaml, db.url(), proxy_port, backend1.port());
+    let proxy1 = start_proxy(&config1);
+    let raw1 = http_send(
+        proxy1.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"gpt-4.1","input":"Run a command","store":true}"#,
+        ),
+    );
+    assert_eq!(
+        parse_status(&raw1),
+        200,
+        "first request should store response with typed tool items"
+    );
+    drop(backend1);
+    drop(proxy1);
+
+    let (backend_port, captured_inference_body) =
+        start_sequenced_backend(CHAT_COMPLETIONS_RESPONSE, INFERENCE_RESPONSE);
+
+    let config2 = load_compact_config(&yaml, db.url(), proxy_port, backend_port);
+    let proxy2 = start_proxy(&config2);
+
+    let raw2 = http_send(
+        proxy2.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"gpt-4.1","input":"Continue","previous_response_id":"resp_tools","context_management":[{"type":"compaction","compact_threshold":1000}]}"#,
+        ),
+    );
+    assert_eq!(
+        parse_status(&raw2),
+        200,
+        "reactive compaction over typed tool history must succeed: {raw2}"
+    );
+
+    let inference_body = captured_inference_body
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("inference request body should have been captured");
+    let inference_json: serde_json::Value =
+        serde_json::from_str(&inference_body).expect("inference body should be valid JSON");
+    let input = inference_json["input"]
+        .as_array()
+        .expect("inference input should be an array");
+    assert!(
+        input.len() >= 2,
+        "compacted input should have at least summary + current input: {inference_json}"
+    );
+
+    // The stored typed tool history must actually be replaced by the summary:
+    // the summary reaches the backend exactly once, and no raw typed tool item
+    // survives (on this native Responses chain they would otherwise pass
+    // through and the lenient assertions above would still hold). The proxy
+    // renders a local compaction item as an assistant message carrying the
+    // summary prefix, so accept either representation.
+    let summary_count = input
+        .iter()
+        .filter(|item| {
+            item["type"] == "compaction"
+                || item["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("[Previous conversation summary]"))
+        })
+        .count();
+    assert_eq!(
+        summary_count, 1,
+        "the forwarded input must carry exactly one compaction summary: {inference_json}"
+    );
+    for item_type in [
+        "shell_call",
+        "shell_call_output",
+        "tool_search_call",
+        "tool_search_output",
+    ] {
+        assert!(
+            !input.iter().any(|item| item["type"] == item_type),
+            "reactive compaction must drop the stored {item_type} from the forwarded input: {inference_json}"
+        );
+    }
+    drop(proxy2);
 }

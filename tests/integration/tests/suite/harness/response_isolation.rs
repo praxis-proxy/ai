@@ -110,7 +110,7 @@ impl StoredResponses {
             owner,
             &json!({"model": model, "input": "Continue the response", "previous_response_id": id}),
         );
-        assert_rejected("continue", continue_status, 400, &continue_body, markers);
+        assert_rejected("continue", continue_status, 404, &continue_body, markers);
         let (delete_status, delete_body) = self.request(owner, "DELETE", &format!("{RESPONSES_PATH}/{id}"), None);
         assert_rejected("delete", delete_status, 404, &delete_body, markers);
     }

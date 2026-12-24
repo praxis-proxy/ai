@@ -2101,6 +2101,271 @@ fn stored_custom_tool_history_survives_continuation() {
     );
 }
 
+/// #2048: a stored `shell_call`/`shell_call_output` pair must survive replay and
+/// be lowered to the function shape on the continuation backend request, instead
+/// of being silently dropped before adapter lowering.
+#[test]
+fn stored_shell_tool_history_survives_continuation() {
+    const SENTINEL: &str = "SHELL_RESULT_SENTINEL";
+
+    let model = StatefulCapturingBackend::new(vec![
+        (200, history_backend_response("resp_shell_1", true).to_string()),
+        (200, history_backend_response("resp_shell_2", false).to_string()),
+    ])
+    .start_with_shutdown();
+    let proxy_port = free_port();
+    let db = TempSqlite::new("shell_tool_stored_history");
+    let config = load_client_tool_compat_config(proxy_port, model.port(), db.url());
+    let proxy = start_proxy(&config);
+
+    let first = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": [
+            {"type": "message", "role": "user", "content": "Previous turn"},
+            {
+                "type": "shell_call",
+                "call_id": "call_history",
+                "action": {"commands": ["ls"]},
+                "environment": {"type": "local"},
+                "id": "sh_9",
+                "status": "completed"
+            },
+            {
+                "type": "shell_call_output",
+                "call_id": "call_history",
+                "output": [{"stdout": SENTINEL, "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]
+            }
+        ],
+        "tools": [{"type": "shell"}],
+        "stream": false,
+        "store": true
+    });
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &serde_json::to_string(&first).unwrap()),
+    );
+    assert_eq!(parse_status(&raw), 200, "initial shell history must succeed: {raw}");
+    let first_response: serde_json::Value =
+        serde_json::from_str(&parse_body(&raw)).expect("first response should be JSON");
+    let stored_id = first_response["id"].as_str().expect("first response carries an id");
+
+    let second = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "Continue from the prior result",
+        "tools": [{"type": "shell"}],
+        "previous_response_id": stored_id,
+        "stream": false,
+        "store": false
+    });
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &serde_json::to_string(&second).unwrap()),
+    );
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "stored shell continuation must complete: {raw}"
+    );
+
+    let posts = inference_requests(&model);
+    assert_eq!(posts.len(), 2, "exactly two inference rounds");
+    let second_wire: serde_json::Value =
+        serde_json::from_str(&posts[1].body).expect("second backend body should be JSON");
+    let items = second_wire["input"]
+        .as_array()
+        .expect("second backend input is an array");
+    assert!(
+        items
+            .iter()
+            .all(|item| item["type"] != "shell_call" && item["type"] != "shell_call_output"),
+        "no raw shell item may reach the function-only backend: {second_wire}"
+    );
+    let call_pos = items
+        .iter()
+        .position(|item| item["type"] == "function_call" && item["call_id"] == "call_history");
+    let output_pos = items.iter().position(|item| {
+        item["type"] == "function_call_output"
+            && item["call_id"] == "call_history"
+            && item["output"].as_str().is_some_and(|o| o.contains(SENTINEL))
+    });
+    assert!(
+        call_pos.is_some() && output_pos.is_some() && call_pos < output_pos,
+        "the stored shell call/output pair must replay and lower in order: {second_wire}"
+    );
+}
+
+/// #2048: a stored `tool_search_call`/`tool_search_output` pair must survive
+/// replay and be lowered to the function shape on the continuation backend
+/// request.
+#[test]
+fn stored_tool_search_history_survives_continuation() {
+    const SENTINEL: &str = "DISCOVERED_TOOL_SENTINEL";
+
+    let model = StatefulCapturingBackend::new(vec![
+        (200, history_backend_response("resp_search_1", true).to_string()),
+        (200, history_backend_response("resp_search_2", false).to_string()),
+    ])
+    .start_with_shutdown();
+    let proxy_port = free_port();
+    let db = TempSqlite::new("tool_search_stored_history");
+    let config = load_client_tool_compat_config(proxy_port, model.port(), db.url());
+    let proxy = start_proxy(&config);
+
+    let first = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": [
+            {"type": "message", "role": "user", "content": "Previous turn"},
+            {
+                "type": "tool_search_call",
+                "call_id": "call_history",
+                "execution": "client",
+                "arguments": {"query": "lookup"},
+                "id": "tsc_1"
+            },
+            {
+                "type": "tool_search_output",
+                "call_id": "call_history",
+                "tools": [{"type": "custom", "name": "do_work", "description": SENTINEL}]
+            }
+        ],
+        "tools": [{"type": "tool_search"}],
+        "stream": false,
+        "store": true
+    });
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &serde_json::to_string(&first).unwrap()),
+    );
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "initial tool_search history must succeed: {raw}"
+    );
+    let first_response: serde_json::Value =
+        serde_json::from_str(&parse_body(&raw)).expect("first response should be JSON");
+    let stored_id = first_response["id"].as_str().expect("first response carries an id");
+
+    let second = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "Continue from the prior result",
+        "tools": [{"type": "tool_search"}],
+        "previous_response_id": stored_id,
+        "stream": false,
+        "store": false
+    });
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &serde_json::to_string(&second).unwrap()),
+    );
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "stored tool_search continuation must complete: {raw}"
+    );
+
+    let posts = inference_requests(&model);
+    assert_eq!(posts.len(), 2, "exactly two inference rounds");
+    let second_wire: serde_json::Value =
+        serde_json::from_str(&posts[1].body).expect("second backend body should be JSON");
+    let items = second_wire["input"]
+        .as_array()
+        .expect("second backend input is an array");
+    assert!(
+        items
+            .iter()
+            .all(|item| item["type"] != "tool_search_call" && item["type"] != "tool_search_output"),
+        "no raw tool_search item may reach the function-only backend: {second_wire}"
+    );
+    let call_pos = items
+        .iter()
+        .position(|item| item["type"] == "function_call" && item["call_id"] == "call_history");
+    let output_pos = items.iter().position(|item| {
+        item["type"] == "function_call_output"
+            && item["call_id"] == "call_history"
+            && item["output"].as_str().is_some_and(|o| o.contains(SENTINEL))
+    });
+    assert!(
+        call_pos.is_some() && output_pos.is_some() && call_pos < output_pos,
+        "the stored tool_search call/output pair must replay and lower in order: {second_wire}"
+    );
+}
+
+/// #2048: typed `apply_patch_call` and `computer_call` history items have no
+/// lossless function shape, so a continuation carrying them fails closed with an
+/// actionable 400 naming the item type, before any upstream call, instead of
+/// being forwarded raw to a function-only backend (or failing later in the Chat
+/// translator with a generic unsupported-item error).
+#[test]
+fn typed_apply_patch_and_computer_history_items_fail_closed_before_upstream() {
+    let backend_response = serde_json::json!({
+        "id": "resp_never_reached",
+        "object": "response",
+        "status": "completed",
+        "output": []
+    });
+    let model = StatefulCapturingBackend::new(vec![(200, backend_response.to_string())]).start_with_shutdown();
+    let proxy_port = free_port();
+    let db = TempSqlite::new("client_tool_compat_typed_reject");
+    let config = load_client_tool_compat_config(proxy_port, model.port(), db.url());
+    let proxy = start_proxy(&config);
+
+    let request = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": [
+            {"type": "message", "role": "user", "content": "Previous turn"},
+            {
+                "type": "apply_patch_call",
+                "call_id": "call_patch",
+                "id": "apc_1",
+                "status": "completed",
+                "operation": {"type": "create_file", "path": "hello.txt", "diff": "+hello"}
+            },
+            {
+                "type": "apply_patch_call_output",
+                "call_id": "call_patch",
+                "status": "completed",
+                "output": "Applied successfully"
+            },
+            {
+                "type": "computer_call",
+                "call_id": "call_comp",
+                "id": "cc_1",
+                "status": "completed",
+                "action": {"type": "click", "x": 100, "y": 200},
+                "pending_safety_checks": []
+            },
+            {
+                "type": "computer_call_output",
+                "call_id": "call_comp",
+                "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,abc"}
+            }
+        ]
+    });
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &serde_json::to_string(&request).unwrap()),
+    );
+
+    assert_eq!(
+        parse_status(&raw),
+        400,
+        "an unlowerable typed history item must fail closed: {raw}"
+    );
+    let body = parse_body(&raw);
+    assert!(
+        body.contains("apply_patch_call"),
+        "the rejection names the first unlowerable item type: {body}"
+    );
+    assert!(
+        body.contains("remove them from the conversation history"),
+        "the rejection tells the client what to change: {body}"
+    );
+    assert!(
+        backend_requests(&model).is_empty(),
+        "the backend must never be contacted when the request fails closed"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Round trip: Codex apply_patch grammar lowered with a pattern, restored, validated
 // -----------------------------------------------------------------------------

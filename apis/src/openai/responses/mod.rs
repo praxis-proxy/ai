@@ -695,13 +695,30 @@ fn promote_boolean_results(
 /// persisted history, but `OpenResponses` backends do not accept them in a
 /// subsequent request, so they are excluded.
 ///
-/// Client-owned typed tool items (`custom_tool_call`/`custom_tool_call_output`)
+/// Client-owned typed tool items (`custom_tool_call`/`custom_tool_call_output`,
+/// `shell_call`/`shell_call_output`, `tool_search_call`/`tool_search_output`)
 /// are preserved even though a function-only `OpenResponses` backend does not
 /// accept them raw: when a client-tool-compatibility adapter is configured it
-/// lowers them to `function_call`/`function_call_output` before they reach the
-/// backend, and dropping them during replay would silently lose prior client-tool
-/// execution context on stored continuations (#1764). Only items the configured
-/// adapter can lower are kept.
+/// lowers client-executed variants to `function_call`/`function_call_output`
+/// before they reach the backend, and dropping them during replay would silently
+/// lose prior client-tool execution context on stored continuations (#1764,
+/// #2048). Server-owned variants (container `shell_call`, server-executed
+/// `tool_search_call`) pass through unlowered. This is safe on native Responses
+/// backends that produced them, but will fail on Chat Completions translation
+/// chains and function-only backends without `openai_client_tool_compat`. See
+/// [`state::is_client_executed_tool_call`] for which variants are lowerable.
+///
+/// `apply_patch_call`/`apply_patch_call_output` and
+/// `computer_call`/`computer_call_output` are client-executed tool types that
+/// are replayed rather than silently dropped (#2048): a native Responses
+/// backend accepts them raw, a configured `openai_client_tool_compat` adapter
+/// rejects them with an actionable 400 (their structured payloads have no
+/// lossless function shape), and a Chat Completions translation chain without
+/// the adapter fails with `UnsupportedInputItemType` (400).
+///
+/// `local_shell_call`/`local_shell_call_output` are included so they reach
+/// the adapter's explicit `reject_unsupported_history_items` rejection rather
+/// than being silently dropped during replay.
 ///
 /// This is the single source of truth for both replay paths: the rehydrate
 /// shared fast path ([`rehydrate::replay_messages_from_stored`]) and the owning
@@ -720,6 +737,16 @@ pub(crate) fn is_canonical_openresponses_replay_type(item: &serde_json::Value) -
                 | "function_call_output"
                 | "custom_tool_call"
                 | "custom_tool_call_output"
+                | "shell_call"
+                | "shell_call_output"
+                | "tool_search_call"
+                | "tool_search_output"
+                | "apply_patch_call"
+                | "apply_patch_call_output"
+                | "computer_call"
+                | "computer_call_output"
+                | "local_shell_call"
+                | "local_shell_call_output"
         )
     )
 }

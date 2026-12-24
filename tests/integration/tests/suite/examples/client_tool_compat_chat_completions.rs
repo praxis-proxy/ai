@@ -728,6 +728,72 @@ fn client_tool_named_reserved_hosted_name_fails_closed() {
 }
 
 // -----------------------------------------------------------------------------
+// Fail closed: typed apply_patch/computer history items cannot be lowered
+// -----------------------------------------------------------------------------
+
+/// #2048: a stored continuation carrying typed `apply_patch_call` or
+/// `computer_call` history items reaches this chain through the
+/// `openai_client_tool_compat` adapter, which runs ahead of the Chat translator.
+/// The adapter cannot lower their structured payloads to a function shape, so it
+/// fails closed with an actionable 400 naming the item type — before any upstream
+/// call and before the translator's generic unsupported-item rejection.
+#[test]
+fn typed_apply_patch_history_item_fails_closed_before_chat_translation() {
+    let model = StatefulCapturingBackend::new(vec![(
+        200,
+        chat_tool_call_response("chatcmpl_never", "call_never", "apply_patch", "{}"),
+    )])
+    .start_with_shutdown();
+    let proxy_port = free_port();
+    let db = TempSqlite::new("compat_chat_typed_reject");
+    let config = load_config(proxy_port, model.port(), db.url());
+    let proxy = start_proxy(&config);
+
+    let request = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": [
+            {"type": "message", "role": "user", "content": "Previous turn"},
+            {
+                "type": "apply_patch_call",
+                "call_id": "call_patch",
+                "id": "apc_1",
+                "status": "completed",
+                "operation": {"type": "create_file", "path": "hello.txt", "diff": "+hello"}
+            },
+            {
+                "type": "apply_patch_call_output",
+                "call_id": "call_patch",
+                "status": "completed",
+                "output": "Applied successfully"
+            }
+        ]
+    });
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &serde_json::to_string(&request).unwrap()),
+    );
+
+    assert_eq!(
+        parse_status(&raw),
+        400,
+        "an unlowerable typed history item must fail closed: {raw}"
+    );
+    let body = parse_body(&raw);
+    assert!(
+        body.contains("apply_patch_call") && body.contains("cannot be lowered to a function call"),
+        "the adapter's rejection names the item type and the remedy: {body}"
+    );
+    assert!(
+        !body.contains("unsupported Responses input item type"),
+        "the adapter must reject before the Chat translator's generic error: {body}"
+    );
+    assert!(
+        model.requests().is_empty(),
+        "the backend must never be contacted when the request fails closed"
+    );
+}
+
+// -----------------------------------------------------------------------------
 // Fail closed: streaming rich client tool without the streaming owner
 // -----------------------------------------------------------------------------
 
