@@ -10,7 +10,8 @@ use serde_json::{Map, Number, Value, json};
 use thiserror::Error;
 
 use super::reasoning::{
-    ReasoningOptions, ReplayBuffer, extract_reasoning_item, message_has_reasoning, reasoning_item_id, requested_summary,
+    ReasoningOptions, ReasoningTranslationOptions, ReplayBuffer, effective_reasoning_context, extract_reasoning_item,
+    message_has_reasoning, reasoning_item_id, requested_summary, validate_requested_reasoning,
 };
 use crate::web_search::is_web_search_tool_type;
 
@@ -321,6 +322,23 @@ pub(crate) enum TranslationError {
         "reasoning.summary is not supported by the configured reasoning dialect. Omit `reasoning.summary` or `reasoning.generate_summary`, or set the summary control to `auto`. For explicit summaries, ask your platform administrator for a route that supports them."
     )]
     UnsupportedReasoningSummary,
+    /// An explicit reasoning execution mode cannot be represented by Chat Completions.
+    #[error("{0}")]
+    UnsupportedReasoningMode(String),
+    /// A reasoning replay policy cannot be represented by the configured dialect.
+    #[error("{0}")]
+    UnsupportedReasoningContext(String),
+    /// The reasoning context control contained a value outside the Responses contract.
+    #[error("Responses reasoning context must be `auto`, `current_turn`, `all_turns`, or null")]
+    InvalidReasoningContext,
+    /// A reasoning mode or context control had the wrong JSON type.
+    #[error("Responses reasoning {field} must be a string or null, found {actual}")]
+    MalformedReasoningControl {
+        /// The reasoning control field name.
+        field: &'static str,
+        /// The observed JSON type.
+        actual: String,
+    },
     /// The request specified conflicting reasoning summary controls.
     #[error("reasoning.summary and reasoning.generate_summary conflict. Send only `reasoning.summary`.")]
     ConflictingReasoningSummary,
@@ -390,7 +408,11 @@ pub(crate) fn responses_request_to_chat_request(
     request: &Value,
     reasoning: &ReasoningOptions,
 ) -> Result<Value, TranslationError> {
-    translate_responses_request(request, RequestOverrides::default(), reasoning)
+    translate_responses_request(
+        request,
+        RequestOverrides::default(),
+        ReasoningTranslationOptions::strict(reasoning),
+    )
 }
 
 /// Map only Responses instructions and input to canonical conversation messages.
@@ -417,6 +439,23 @@ pub(crate) fn responses_state_to_chat_request<'a>(
     tool_choice: &Value,
     reasoning: &ReasoningOptions,
 ) -> Result<Value, TranslationError> {
+    responses_state_to_chat_request_with_options(
+        request,
+        messages,
+        tools,
+        tool_choice,
+        ReasoningTranslationOptions::strict(reasoning),
+    )
+}
+
+/// Convert canonical Responses state using the filter's reasoning options.
+pub(crate) fn responses_state_to_chat_request_with_options<'a>(
+    request: &Value,
+    messages: impl IntoIterator<Item = &'a Value> + 'a,
+    tools: &[Value],
+    tool_choice: &Value,
+    reasoning: ReasoningTranslationOptions<'_>,
+) -> Result<Value, TranslationError> {
     let messages: Vec<&Value> = messages.into_iter().collect();
     translate_responses_request(
         request,
@@ -433,18 +472,19 @@ pub(crate) fn responses_state_to_chat_request<'a>(
 fn translate_responses_request(
     request: &Value,
     overrides: RequestOverrides<'_>,
-    reasoning: &ReasoningOptions,
+    reasoning: ReasoningTranslationOptions<'_>,
 ) -> Result<Value, TranslationError> {
     let obj = request
         .as_object()
         .ok_or(TranslationError::ExpectedObject("Responses request"))?;
     validate_input_container(obj.get("input"))?;
     validate_representable_parameters(obj)?;
+    validate_requested_reasoning(obj, reasoning)?;
 
     let mut chat = Map::new();
     map_request_parameters(obj, &mut chat);
 
-    let messages = build_chat_messages(obj, overrides.messages, reasoning)?;
+    let messages = build_chat_messages(obj, overrides.messages, reasoning.reasoning)?;
     chat.insert("messages".to_owned(), Value::Array(messages));
 
     let tools = overrides
@@ -2172,10 +2212,16 @@ fn reasoning_value(context: &ResponseContext<'_>) -> Result<Value, TranslationEr
         return Ok(Value::Null);
     };
     let summary = requested_summary(reasoning)?.map_or(Value::Null, |summary| Value::String(summary.to_owned()));
-    Ok(json!({
-        "effort": reasoning.get("effort").cloned().unwrap_or(Value::Null),
-        "summary": summary,
-    }))
+    let mut result = Map::new();
+    result.insert(
+        "effort".to_owned(),
+        reasoning.get("effort").cloned().unwrap_or(Value::Null),
+    );
+    result.insert("summary".to_owned(), summary);
+    if let Some(context) = effective_reasoning_context(reasoning, context.reasoning_options.dialect) {
+        result.insert("context".to_owned(), Value::from(context));
+    }
+    Ok(Value::Object(result))
 }
 
 /// Build the `tool_choice` response field.

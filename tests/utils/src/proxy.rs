@@ -693,8 +693,8 @@ pub struct ReloadableProxyGuard {
     /// Path to the config file (for mutation by tests).
     config_path: PathBuf,
 
-    /// Keeps the temp file alive for the server's lifetime.
-    _temp_file: tempfile::NamedTempFile,
+    /// Gives the config watcher a directory isolated from other test files.
+    _config_dir: tempfile::TempDir,
 }
 
 impl ReloadableProxyGuard {
@@ -757,9 +757,9 @@ pub fn start_reloadable_proxy(yaml: &str) -> ReloadableProxyGuard {
         .address
         .clone();
 
-    let mut temp_file = tempfile::NamedTempFile::new().expect("failed to create temp config file");
-    std::io::Write::write_all(&mut temp_file, yaml.as_bytes()).expect("failed to write temp config");
-    let config_path = temp_file.path().to_path_buf();
+    let config_dir = tempfile::tempdir().expect("failed to create temp config directory");
+    let config_path = config_dir.path().join("praxis.yaml");
+    std::fs::write(&config_path, yaml.as_bytes()).expect("failed to write temp config");
 
     let path_for_server = config_path.clone();
     std::thread::spawn(move || {
@@ -771,7 +771,7 @@ pub fn start_reloadable_proxy(yaml: &str) -> ReloadableProxyGuard {
     ReloadableProxyGuard {
         addr,
         config_path,
-        _temp_file: temp_file,
+        _config_dir: config_dir,
     }
 }
 

@@ -1310,6 +1310,7 @@ mod tests {
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
+                vec!["openai_responses_to_chat_completions"],
                 vec!["responses_client_tool_compat"],
                 vec!["responses_client_tool_compat"],
                 vec!["responses_client_tool_compat"],
@@ -1447,6 +1448,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -2044,6 +2046,10 @@ mod tests {
                         "responses/chat-reasoning-replay".to_owned(),
                         "responses/chat-reasoning-disabled".to_owned(),
                     ]
+                ),
+                (
+                    &"responses.chat.reasoning.controls".to_owned(),
+                    &vec!["responses/chat-reasoning-replay".to_owned()]
                 ),
                 (
                     &"responses.chat.structured_output_with_tools".to_owned(),

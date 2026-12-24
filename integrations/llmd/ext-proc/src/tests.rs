@@ -47,10 +47,16 @@ const _: () = assert!(
 fn capture_log_output<T>(run: impl FnOnce() -> T) -> (T, String) {
     use std::{
         fmt::Write as _,
-        sync::{Arc, Mutex},
+        sync::{Arc, Mutex, OnceLock},
     };
 
-    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::{filter::LevelFilter, layer::SubscriberExt as _};
+
+    // Keep a disabled dispatcher registered so tracing computes callsite interest
+    // across dispatchers. With only one scoped dispatcher, a parallel test thread
+    // can register a shared callsite as disabled for the whole process.
+    static DISABLED_DISPATCH: OnceLock<tracing::Dispatch> = OnceLock::new();
+    DISABLED_DISPATCH.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry().with(LevelFilter::OFF)));
 
     struct Capture(Arc<Mutex<String>>);
 
@@ -86,29 +92,29 @@ fn capture_log_output<T>(run: impl FnOnce() -> T) -> (T, String) {
 #[tokio::test]
 async fn parse_valid_config() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 message_timeout_ms: 500
-"#,
+",
     )
     .unwrap();
 
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter(&yaml).unwrap();
     assert_eq!(filter.name(), "ext_proc");
 }
 
 #[tokio::test]
 async fn parse_minimal_config() {
-    let yaml: serde_yaml::Value = serde_yaml::from_str(r#"target: "http://127.0.0.1:50051""#).unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let yaml: serde_yaml::Value = serde_yaml::from_str("cluster: picker").unwrap();
+    let filter = test_filter(&yaml).unwrap();
     assert_eq!(filter.name(), "ext_proc");
 }
 
 #[tokio::test]
 async fn parse_full_config_with_processing_mode() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 message_timeout_ms: 500
 max_message_timeout_ms: 5000
 processing_mode:
@@ -118,19 +124,19 @@ processing_mode:
   response_body_mode: none
   request_trailer_mode: skip
   response_trailer_mode: skip
-"#,
+",
     )
     .unwrap();
 
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter(&yaml).unwrap();
     assert_eq!(filter.name(), "ext_proc");
 }
 
 #[tokio::test]
 async fn parse_full_duplex_request_with_response_headers_send() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 message_timeout_ms: 500
 lifecycle_timeout_ms: 5000
 processing_mode:
@@ -140,43 +146,43 @@ processing_mode:
   response_body_mode: none
   request_trailer_mode: skip
   response_trailer_mode: skip
-"#,
+",
     )
     .unwrap();
 
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter(&yaml).unwrap();
     assert_eq!(filter.name(), "ext_proc");
 }
 
 #[tokio::test]
 async fn accepts_full_duplex_response_for_endpoint_picker() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 endpoint_picker_protocol: true
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: send
   response_body_mode: full_duplex_streamed
-"#,
+",
     )
     .unwrap();
 
-    let filter = ExtProcFilter::from_config(&yaml).expect("full-duplex endpoint-picker mode should be accepted");
+    let filter = test_filter(&yaml).expect("full-duplex endpoint-picker mode should be accepted");
     assert_eq!(filter.name(), "ext_proc");
 }
 
 #[tokio::test]
 async fn endpoint_picker_requires_complete_lifecycle_profile() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 endpoint_picker_protocol: true
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml)
+    let err = test_filter(&yaml)
         .err()
         .expect("endpoint picker without response lifecycle should be rejected");
     assert!(
@@ -261,17 +267,17 @@ fn defaults_feature_flags() {
 }
 
 #[tokio::test]
-async fn missing_target_errors() {
+async fn missing_cluster_errors() {
     let yaml: serde_yaml::Value = serde_yaml::from_str("message_timeout_ms: 500").unwrap();
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
-        err.to_string().contains("target"),
-        "error should mention missing target field: {err}"
+        err.to_string().contains("cluster"),
+        "error should mention missing cluster field: {err}"
     );
 }
 
 #[tokio::test]
-async fn invalid_target_uri_errors() {
+async fn legacy_target_requires_migration() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
 target: "not a valid uri"
@@ -279,24 +285,24 @@ target: "not a valid uri"
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
-        err.to_string().contains("invalid target URI"),
-        "error should mention invalid target URI: {err}"
+        err.to_string().contains("ext_proc.target was removed"),
+        "error should mention ext_proc.target was removed: {err}"
     );
 }
 
 #[tokio::test]
 async fn unknown_field_errors() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 bogus_field: true
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("unknown field"),
         "error should mention unknown field: {err}"
@@ -310,15 +316,15 @@ bogus_field: true
 #[tokio::test]
 async fn rejects_request_header_mode_skip() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 processing_mode:
   request_header_mode: skip
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("request_header_mode"),
         "error should mention request_header_mode: {err}"
@@ -328,30 +334,30 @@ processing_mode:
 #[tokio::test]
 async fn accepts_response_header_mode_skip() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 processing_mode:
   response_header_mode: skip
-"#,
+",
     )
     .unwrap();
 
-    let filter = ExtProcFilter::from_config(&yaml).expect("response_header_mode skip should be supported");
+    let filter = test_filter(&yaml).expect("response_header_mode skip should be supported");
     assert_eq!(filter.name(), "ext_proc");
 }
 
 #[tokio::test]
 async fn rejects_request_trailer_mode_send() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 processing_mode:
   request_trailer_mode: send
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("request_trailer_mode"),
         "error should mention request_trailer_mode: {err}"
@@ -361,15 +367,15 @@ processing_mode:
 #[tokio::test]
 async fn rejects_response_trailer_mode_send() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 processing_mode:
   response_trailer_mode: send
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("response_trailer_mode"),
         "error should mention response_trailer_mode: {err}"
@@ -379,14 +385,14 @@ processing_mode:
 #[tokio::test]
 async fn rejects_allow_mode_override() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 allow_mode_override: true
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("allow_mode_override"),
         "error should mention allow_mode_override: {err}"
@@ -396,14 +402,14 @@ allow_mode_override: true
 #[tokio::test]
 async fn rejects_observability_mode() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 observability_mode: true
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("observability_mode"),
         "error should mention observability_mode: {err}"
@@ -413,14 +419,14 @@ observability_mode: true
 #[tokio::test]
 async fn rejects_disable_immediate_response() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 disable_immediate_response: true
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("disable_immediate_response"),
         "error should mention disable_immediate_response: {err}"
@@ -431,14 +437,14 @@ disable_immediate_response: true
 async fn rejects_mutation_rules() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-target: "http://127.0.0.1:50051"
+cluster: picker
 mutation_rules:
   allow: ["x-custom"]
 "#,
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("mutation_rules"),
         "error should mention mutation_rules: {err}"
@@ -449,14 +455,14 @@ mutation_rules:
 async fn rejects_forward_rules() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-target: "http://127.0.0.1:50051"
+cluster: picker
 forward_rules:
   allowed_headers: ["content-type"]
 "#,
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("forward_rules"),
         "error should mention forward_rules: {err}"
@@ -466,14 +472,14 @@ forward_rules:
 #[tokio::test]
 async fn rejects_allow_content_length_header() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 allow_content_length_header: true
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("allow_content_length_header"),
         "error should mention allow_content_length_header: {err}"
@@ -483,14 +489,14 @@ allow_content_length_header: true
 #[tokio::test]
 async fn rejects_send_body_without_waiting() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 send_body_without_waiting_for_header_response: true
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string()
             .contains("send_body_without_waiting_for_header_response"),
@@ -503,8 +509,8 @@ fn accepts_custom_status_on_error() {
     let cfg: ExtProcConfig = parse_filter_config(
         "ext_proc",
         &serde_yaml::from_str(
-            r#"target: "http://127.0.0.1:50051"
-status_on_error: 503"#,
+            "cluster: picker
+status_on_error: 503",
         )
         .unwrap(),
     )
@@ -517,8 +523,8 @@ fn accepts_custom_deferred_close_timeout() {
     let cfg: ExtProcConfig = parse_filter_config(
         "ext_proc",
         &serde_yaml::from_str(
-            r#"target: "http://127.0.0.1:50051"
-deferred_close_timeout_ms: 10000"#,
+            "cluster: picker
+deferred_close_timeout_ms: 10000",
         )
         .unwrap(),
     )
@@ -533,15 +539,15 @@ deferred_close_timeout_ms: 10000"#,
 async fn rejects_non_full_duplex_request_body_send_mode_variants() {
     for mode in ["streamed", "buffered", "buffered_partial"] {
         let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-            r#"
-target: "http://127.0.0.1:50051"
+            "
+cluster: picker
 processing_mode:
   request_body_mode: {mode}
-"#,
+",
         ))
         .unwrap();
 
-        let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+        let err = test_filter(&yaml).err().expect("should error");
         assert!(
             err.to_string().contains("request_body_mode"),
             "{mode} error should mention request_body_mode: {err}"
@@ -557,15 +563,15 @@ processing_mode:
 async fn rejects_all_response_body_send_mode_variants() {
     for mode in ["streamed", "buffered", "buffered_partial"] {
         let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-            r#"
-target: "http://127.0.0.1:50051"
+            "
+cluster: picker
 processing_mode:
   response_body_mode: {mode}
-"#,
+",
         ))
         .unwrap();
 
-        let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+        let err = test_filter(&yaml).err().expect("should error");
         assert!(
             err.to_string().contains("response_body_mode"),
             "{mode} error should mention response_body_mode: {err}"
@@ -780,8 +786,7 @@ fn error_logging_filter() -> ExtProcFilter {
     ExtProcFilter {
         defer_request_processing: false,
         required_pool: None,
-        endpoint: Endpoint::from_static("http://127.0.0.1:50051"),
-        lazy_channel: std::sync::OnceLock::new(),
+        rpc: picker_cluster("127.0.0.1:50051"),
         message_timeout: Duration::from_millis(DEFAULT_MESSAGE_TIMEOUT_MS),
         max_message_timeout: None,
         deferred_close_timeout: Duration::from_millis(DEFAULT_DEFERRED_CLOSE_TIMEOUT_MS),
@@ -791,8 +796,28 @@ fn error_logging_filter() -> ExtProcFilter {
         response_body_mode: BodySendMode::None,
         response_header_mode: HeaderSendMode::Send,
         status_on_error: DEFAULT_STATUS_ON_ERROR,
-        target: "http://127.0.0.1:50051".to_owned(),
+        cluster: "picker".to_owned(),
     }
+}
+
+#[test]
+fn scoped_capture_survives_callsite_registration_on_another_thread() {
+    fn log_warning() {
+        tracing::warn!("scoped capture test warning");
+    }
+
+    let ((), logs) = capture_log_output(|| {
+        std::thread::spawn(log_warning)
+            .join()
+            .expect("logging thread should finish");
+        log_warning();
+    });
+
+    assert_eq!(
+        logs.matches("scoped capture test warning").count(),
+        1,
+        "the capture must contain the warning from its own thread only: {logs}"
+    );
 }
 
 #[test]
@@ -836,8 +861,9 @@ fn grpc_status_logs_its_code_without_the_processor_message() {
     else {
         panic!("a non-OK gRPC status must produce a response-body error");
     };
+    let filter = error_logging_filter();
 
-    let (_action, logs) = capture_log_output(|| error_logging_filter().call_or_reject(Err(error.into())));
+    let (_action, logs) = capture_log_output(|| filter.call_or_reject(Err(error.into())));
 
     assert!(
         logs.contains("Internal"),
@@ -852,14 +878,14 @@ fn grpc_status_logs_its_code_without_the_processor_message() {
 #[tokio::test]
 async fn rejects_status_on_error_zero() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 status_on_error: 0
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("status_on_error"),
         "error should mention status_on_error: {err}"
@@ -869,14 +895,14 @@ status_on_error: 0
 #[tokio::test]
 async fn rejects_status_on_error_out_of_range() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 status_on_error: 600
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("status_on_error"),
         "error should mention status_on_error: {err}"
@@ -886,14 +912,14 @@ status_on_error: 600
 #[tokio::test]
 async fn rejects_message_timeout_ms_zero() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 message_timeout_ms: 0
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("message_timeout_ms"),
         "error should reject message_timeout_ms set to 0: {err}"
@@ -903,14 +929,14 @@ message_timeout_ms: 0
 #[tokio::test]
 async fn rejects_max_message_timeout_ms_zero() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 max_message_timeout_ms: 0
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("max_message_timeout_ms"),
         "error should reject max_message_timeout_ms set to 0: {err}"
@@ -920,15 +946,15 @@ max_message_timeout_ms: 0
 #[tokio::test]
 async fn rejects_max_message_timeout_ms_less_than_message_timeout_ms() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 message_timeout_ms: 500
 max_message_timeout_ms: 100
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("max_message_timeout_ms"),
         "error should reject max_message_timeout_ms less than message_timeout_ms: {err}"
@@ -938,45 +964,45 @@ max_message_timeout_ms: 100
 #[tokio::test]
 async fn accepts_deferred_close_timeout_shorter_than_message_timeout() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 message_timeout_ms: 500
 deferred_close_timeout_ms: 100
-"#,
+",
     )
     .unwrap();
 
-    let filter = ExtProcFilter::from_config(&yaml).expect("shorter deferred close should be accepted");
+    let filter = test_filter(&yaml).expect("shorter deferred close should be accepted");
     assert_eq!(filter.name(), "ext_proc");
 }
 
 #[tokio::test]
 async fn accepts_zero_deferred_close_timeout() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 deferred_close_timeout_ms: 0
-"#,
+",
     )
     .unwrap();
 
-    let filter = ExtProcFilter::from_config(&yaml).expect("zero deferred close should be accepted");
+    let filter = test_filter(&yaml).expect("zero deferred close should be accepted");
     assert_eq!(filter.name(), "ext_proc");
 }
 
 #[tokio::test]
 async fn rejects_allowed_override_modes_with_entries() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 allowed_override_modes:
   - request_header_mode: send
     response_header_mode: send
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("allowed_override_modes"),
         "error should mention allowed_override_modes: {err}"
@@ -990,14 +1016,14 @@ allowed_override_modes:
 #[tokio::test]
 async fn failure_mode_in_yaml_is_stripped_by_parse() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 failure_mode: open
-"#,
+",
     )
     .unwrap();
 
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter(&yaml).unwrap();
     assert_eq!(
         filter.name(),
         "ext_proc",
@@ -1008,11 +1034,11 @@ failure_mode: open
 #[tokio::test]
 async fn filter_entry_captures_failure_mode_open() {
     let entry: praxis_filter::FilterEntry = serde_yaml::from_str(
-        r#"
+        "
 filter: ext_proc
 failure_mode: open
-target: "http://127.0.0.1:50051"
-"#,
+cluster: picker
+",
     )
     .unwrap();
 
@@ -1022,7 +1048,7 @@ target: "http://127.0.0.1:50051"
         "FilterEntry should capture failure_mode: open"
     );
 
-    let filter = ExtProcFilter::from_config(&entry.config).unwrap();
+    let filter = test_filter(&entry.config).unwrap();
     assert_eq!(
         filter.name(),
         "ext_proc",
@@ -1033,12 +1059,12 @@ target: "http://127.0.0.1:50051"
 #[tokio::test]
 async fn filter_entry_captures_failure_mode_closed() {
     let entry: praxis_filter::FilterEntry = serde_yaml::from_str(
-        r#"
+        "
 filter: ext_proc
 failure_mode: closed
-target: "http://127.0.0.1:50051"
+cluster: picker
 message_timeout_ms: 300
-"#,
+",
     )
     .unwrap();
 
@@ -1048,7 +1074,7 @@ message_timeout_ms: 300
         "FilterEntry should capture failure_mode: closed"
     );
 
-    let filter = ExtProcFilter::from_config(&entry.config).unwrap();
+    let filter = test_filter(&entry.config).unwrap();
     assert_eq!(
         filter.name(),
         "ext_proc",
@@ -1059,10 +1085,10 @@ message_timeout_ms: 300
 #[tokio::test]
 async fn filter_entry_defaults_failure_mode_to_closed() {
     let entry: praxis_filter::FilterEntry = serde_yaml::from_str(
-        r#"
+        "
 filter: ext_proc
-target: "http://127.0.0.1:50051"
-"#,
+cluster: picker
+",
     )
     .unwrap();
 
@@ -1072,7 +1098,7 @@ target: "http://127.0.0.1:50051"
         "FilterEntry should default failure_mode to Closed"
     );
 
-    let filter = ExtProcFilter::from_config(&entry.config).unwrap();
+    let filter = test_filter(&entry.config).unwrap();
     assert_eq!(
         filter.name(),
         "ext_proc",
@@ -1084,36 +1110,92 @@ target: "http://127.0.0.1:50051"
 async fn pipeline_builds_with_ext_proc_and_failure_mode() {
     let mut registry = praxis_filter::FilterRegistry::with_builtins();
     registry
-        .register("ext_proc", praxis_filter::http_builtin(ExtProcFilter::from_config))
+        .register_chain_binding("ext_proc", std::sync::Arc::new(ExtProcFilter::from_config))
         .unwrap();
 
     let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(
-        r#"
+        "
 - filter: ext_proc
   failure_mode: open
-  target: "http://127.0.0.1:50051"
+  cluster: picker
 - filter: ext_proc
   failure_mode: closed
-  target: "http://127.0.0.1:50052"
-"#,
+  cluster: picker
+",
     )
     .unwrap();
 
-    let pipeline = praxis_filter::FilterPipeline::build(&mut entries, &registry).unwrap();
+    let pipeline = praxis_filter::FilterPipeline::build_with_chains(
+        &mut entries,
+        &registry,
+        &HashMap::new(),
+        &praxis_core::config::InsecureOptions::default(),
+        &[picker_config("picker.example:50051")],
+    )
+    .unwrap();
     assert_eq!(pipeline.len(), 2, "pipeline should contain both ext_proc filters");
+}
+
+#[tokio::test]
+async fn pipeline_rejects_invalid_picker_configuration_at_binding() {
+    let mut registry = praxis_filter::FilterRegistry::with_builtins();
+    registry
+        .register_chain_binding("ext_proc", std::sync::Arc::new(ExtProcFilter::from_config))
+        .unwrap();
+    for (settings, transport, message) in [
+        ("cluster: missing", "http: {version: h2}", "unknown cluster 'missing'"),
+        ("cluster: ''", "http: {version: h2}", "unknown cluster ''"),
+        (
+            "cluster: picker\ntarget: http://picker",
+            "http: {version: h2}",
+            "ext_proc.target was removed",
+        ),
+        (
+            "cluster: picker\noutbound_chain: custom",
+            "http: {version: h2}",
+            "outbound_chain",
+        ),
+        ("cluster: picker", "", "requires http.version: h2"),
+        (
+            "cluster: picker",
+            "http: {version: h2}\ntls: {verify: false}",
+            "certificate verification",
+        ),
+        (
+            "cluster: picker",
+            "http: {version: h2}\ntls: {ca: {ca_path: /nonexistent/picker-ca.pem}}",
+            "refusing to fall back to plaintext",
+        ),
+    ] {
+        let entry = serde_yaml::from_str(&format!("filter: ext_proc\n{settings}")).unwrap();
+        let cluster = serde_yaml::from_str(&format!(
+            "name: picker\nendpoints: ['picker.example:50051']\n{transport}"
+        ))
+        .unwrap();
+        let err = praxis_filter::FilterPipeline::build_with_chains(
+            &mut [entry],
+            &registry,
+            &HashMap::new(),
+            &praxis_core::config::InsecureOptions::default(),
+            &[cluster],
+        )
+        .err()
+        .expect("invalid picker configuration must fail at load time");
+        assert!(err.to_string().contains(message), "{settings}: {err}");
+    }
 }
 
 #[tokio::test]
 async fn rejects_negative_max_message_timeout_ms() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 max_message_timeout_ms: -1
-"#,
+",
     )
     .unwrap();
 
-    let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+    let err = test_filter(&yaml).err().expect("should error");
     assert!(
         err.to_string().contains("max_message_timeout_ms") || err.to_string().contains("integer"),
         "error should reject negative max_message_timeout_ms: {err}"
@@ -2239,7 +2321,7 @@ async fn grpc_request_headers_round_trip_applies_mutation() {
     })
     .await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
 
     let req = make_request(Method::GET, "/test");
     let mut ctx = make_ctx(&req);
@@ -2270,7 +2352,7 @@ async fn grpc_response_headers_round_trip_applies_mutation() {
     })
     .await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
 
     let req = make_request(Method::GET, "/");
     let mut resp = make_response();
@@ -2381,19 +2463,18 @@ async fn filter_sends_response_headers_on_existing_exchange() {
         shutdown: Some(shutdown_tx),
     };
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 5000
 processing_mode:
   request_header_mode: send
   response_header_mode: send
   request_body_mode: none
   response_body_mode: none
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::GET, "/same-stream");
     let mut ctx = make_ctx(&req);
@@ -2462,19 +2543,18 @@ async fn response_header_mode_skip_does_not_process_response_headers() {
     })
     .await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 5000
 processing_mode:
   request_header_mode: send
   response_header_mode: skip
   request_body_mode: none
   response_body_mode: none
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::GET, "/skip-response-headers");
     let mut ctx = make_ctx(&req);
@@ -2518,7 +2598,7 @@ async fn grpc_immediate_response_returns_rejection() {
     })
     .await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
 
     let req = make_request(Method::GET, "/secret");
     let mut ctx = make_ctx(&req);
@@ -2544,7 +2624,7 @@ async fn grpc_immediate_response_returns_rejection() {
 async fn grpc_noop_response_returns_continue() {
     let (addr, _guard) = start_mock_processor(MockBehavior::Noop).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
 
     let req = make_request(Method::GET, "/");
     let mut ctx = make_ctx(&req);
@@ -2568,7 +2648,7 @@ async fn grpc_noop_response_returns_continue() {
 async fn grpc_unexpected_response_type_returns_error() {
     let (addr, _guard) = start_mock_processor(MockBehavior::UnexpectedBodyResponse).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
 
     let req = make_request(Method::GET, "/");
     let mut ctx = make_ctx(&req);
@@ -2589,7 +2669,7 @@ async fn grpc_unexpected_response_type_returns_error() {
 async fn grpc_phase_mismatched_response_returns_error() {
     let (addr, _guard) = start_mock_processor(MockBehavior::AlwaysResponseHeaders).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
 
     let req = make_request(Method::GET, "/");
     let mut ctx = make_ctx(&req);
@@ -2609,7 +2689,7 @@ async fn grpc_phase_mismatched_response_returns_error() {
 async fn grpc_timeout_returns_error() {
     let (addr, _guard) = start_mock_processor(MockBehavior::Hang).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
 
     let req = make_request(Method::GET, "/");
     let mut ctx = make_ctx(&req);
@@ -2626,16 +2706,15 @@ async fn grpc_timeout_returns_error() {
 async fn grpc_timeout_with_filter_returns_status_on_error() {
     let (addr, _guard) = start_mock_processor(MockBehavior::Hang).await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 50
 status_on_error: 503
-"#,
-    ))
+",
+    )
     .unwrap();
 
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::GET, "/");
     let mut ctx = make_ctx(&req);
@@ -2656,16 +2735,15 @@ status_on_error: 503
 async fn grpc_timeout_with_filter_returns_status_on_error_on_response() {
     let (addr, _guard) = start_mock_processor(MockBehavior::Hang).await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 50
 status_on_error: 502
-"#,
-    ))
+",
+    )
     .unwrap();
 
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::GET, "/");
     let mut resp = make_response();
@@ -2694,7 +2772,7 @@ async fn grpc_override_timeout_extends_deadline() {
     })
     .await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
 
     let req = make_request(Method::GET, "/");
     let mut ctx = make_ctx(&req);
@@ -2728,7 +2806,7 @@ async fn grpc_override_ignored_without_max_timeout() {
     })
     .await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
 
     let req = make_request(Method::GET, "/");
     let mut ctx = make_ctx(&req);
@@ -2758,7 +2836,7 @@ async fn grpc_override_clamped_to_max_timeout() {
     })
     .await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
 
     let req = make_request(Method::GET, "/");
     let mut ctx = make_ctx(&req);
@@ -2843,6 +2921,7 @@ fn make_ctx(req: &praxis_filter::Request) -> HttpFilterContext<'_> {
         response_body_bytes: 0,
         response_body_mode: BodyMode::Stream,
         response_header: None,
+        upstream_head_ended_stream: false,
         response_headers_modified: false,
         subrequest_client: None,
         subrequest_response_mode: praxis_filter::SubRequestResponseMode::Buffered,
@@ -2891,18 +2970,41 @@ fn make_hvo_with_append(key: &str, value: &str, append_action: i32, append: Opti
     }
 }
 
-/// Connect a tonic [`Channel`] to the given address.
-async fn connect_channel(addr: SocketAddr) -> Channel {
-    Endpoint::from_shared(format!("http://{addr}"))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap()
+fn picker_config(endpoint: &str) -> praxis_core::config::Cluster {
+    serde_yaml::from_str(&format!(
+        "name: picker\nhttp: {{version: h2}}\nendpoints: ['{endpoint}']"
+    ))
+    .unwrap()
+}
+
+fn picker_cluster(endpoint: &str) -> GrpcCluster {
+    GrpcCluster::new(ClusterRef::resolve(&picker_config(endpoint)).unwrap()).unwrap()
+}
+
+fn test_filter_at(yaml: &serde_yaml::Value, addr: SocketAddr) -> Result<Box<dyn HttpFilter>, FilterError> {
+    ExtProcFilter::build(yaml, |name| {
+        if name != "picker" {
+            return Err(format!("unknown cluster '{name}'").into());
+        }
+        ClusterRef::resolve(&picker_config(&addr.to_string()))
+    })
+}
+
+fn test_filter(yaml: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
+    test_filter_at(yaml, "127.0.0.1:50051".parse().unwrap())
+}
+
+fn prepare_call(cluster: &GrpcCluster) -> praxis_filter::cluster_grpc::GrpcCall {
+    cluster.prepare(&make_ctx(&make_request(Method::GET, "/"))).unwrap()
+}
+
+fn picker_call(addr: SocketAddr) -> praxis_filter::cluster_grpc::GrpcCall {
+    prepare_call(&picker_cluster(&addr.to_string()))
 }
 
 /// Parse a minimal valid config for default-checking tests.
 fn minimal_config() -> ExtProcConfig {
-    let yaml: serde_yaml::Value = serde_yaml::from_str(r#"target: "http://127.0.0.1:50051""#).unwrap();
+    let yaml: serde_yaml::Value = serde_yaml::from_str("cluster: picker").unwrap();
     parse_filter_config("ext_proc", &yaml).unwrap()
 }
 
@@ -3625,7 +3727,7 @@ async fn duplex_first_message_includes_protocol_config() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         request_body_mode: BodySendMode::FullDuplexStreamed,
         response_body_mode: BodySendMode::FullDuplexStreamed,
@@ -3700,7 +3802,7 @@ async fn duplex_second_message_omits_protocol_config() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &streamed_body_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _r1 = exchange.receive().await.unwrap();
@@ -3723,7 +3825,7 @@ async fn duplex_request_headers_round_trip() {
         value: "from-duplex".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let resp = exchange.receive().await.unwrap();
@@ -3736,7 +3838,7 @@ async fn duplex_request_headers_round_trip() {
 #[tokio::test]
 async fn duplex_request_body_round_trip() {
     let (addr, _guard) = start_duplex_processor(DuplexBehavior::HeadersAndBody).await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &streamed_body_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _hdr_resp = exchange.receive().await.unwrap();
@@ -3755,7 +3857,7 @@ async fn duplex_delayed_routing_no_deadlock() {
         header_value: "10.0.0.1:8080".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
 
     exchange.send(make_request_headers()).await.unwrap();
@@ -3781,7 +3883,7 @@ async fn duplex_multiple_sends_before_any_receive() {
         header_value: "ep1".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
 
     exchange.send(make_request_headers()).await.unwrap();
@@ -3808,7 +3910,7 @@ async fn duplex_response_headers_on_same_stream() {
         resp_header_value: "val".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
 
     exchange.send(make_request_headers()).await.unwrap();
@@ -3828,7 +3930,7 @@ async fn duplex_streamed_body_chunks() {
         chunks: vec![b"chunk1".to_vec(), b"chunk2".to_vec(), b"chunk3".to_vec()],
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
 
     exchange.send(make_request_headers()).await.unwrap();
@@ -3855,7 +3957,7 @@ async fn duplex_immediate_response_on_headers() {
         body: "blocked".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
 
     exchange.send(make_request_headers()).await.unwrap();
@@ -3873,7 +3975,7 @@ async fn duplex_immediate_response_on_body() {
         body: "too large".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &streamed_body_exchange_config());
 
     exchange.send(make_request_headers()).await.unwrap();
@@ -3889,7 +3991,7 @@ async fn duplex_immediate_response_on_body() {
 #[tokio::test]
 async fn duplex_unexpected_response_type_rejected() {
     let (addr, _guard) = start_duplex_processor(DuplexBehavior::UnexpectedResponseType).await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
 
     exchange.send(make_request_headers()).await.unwrap();
@@ -3903,7 +4005,7 @@ async fn duplex_unexpected_response_type_rejected() {
 #[tokio::test]
 async fn duplex_empty_stream_error() {
     let (addr, _guard) = start_duplex_processor(DuplexBehavior::CloseEarly).await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
 
     exchange.send(make_request_headers()).await.unwrap();
@@ -3917,7 +4019,7 @@ async fn duplex_empty_stream_error() {
 #[tokio::test]
 async fn duplex_timeout_before_response() {
     let (addr, _guard) = start_duplex_processor(DuplexBehavior::Hang).await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         message_timeout: Duration::from_millis(50),
         ..default_exchange_config()
@@ -3940,7 +4042,7 @@ async fn duplex_timeout_override_accepted() {
         value: "override".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         message_timeout: Duration::from_millis(100),
         max_message_timeout: Some(Duration::from_secs(5)),
@@ -3964,7 +4066,7 @@ async fn duplex_timeout_override_clamped() {
         value: "val".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         message_timeout: Duration::from_millis(100),
         max_message_timeout: Some(Duration::from_millis(200)),
@@ -3988,7 +4090,7 @@ async fn duplex_timeout_override_ignored_without_max() {
         value: "val".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
 
     exchange.send(make_request_headers()).await.unwrap();
@@ -4015,7 +4117,7 @@ async fn duplex_transport_error() {
     let addr = listener.local_addr().unwrap();
     drop(listener);
 
-    let channel = Endpoint::from_shared(format!("http://{addr}")).unwrap().connect_lazy();
+    let channel = picker_call(addr);
 
     let config = ExchangeConfig {
         message_timeout: Duration::from_millis(500),
@@ -4079,7 +4181,7 @@ async fn duplex_finish_sending_causes_server_eof() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _resp = exchange.receive().await.unwrap();
@@ -4102,7 +4204,7 @@ async fn duplex_receive_after_finish_sending() {
         header_value: "ep1".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
 
     exchange.send(make_request_headers()).await.unwrap();
@@ -4128,7 +4230,7 @@ async fn duplex_send_after_finish_sending_fails() {
         value: "ok".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
 
     exchange.finish_sending();
@@ -4142,7 +4244,7 @@ async fn duplex_send_after_finish_sending_fails() {
 #[tokio::test]
 async fn duplex_drop_exchange_cleans_up() {
     let (addr, _guard) = start_duplex_processor(DuplexBehavior::Hang).await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let exchange = ExtProcExchange::open(channel, &default_exchange_config());
     drop(exchange);
 }
@@ -4196,11 +4298,11 @@ async fn duplex_concurrent_exchanges_no_crosstalk() {
     });
     wait_for_server(addr).await;
 
-    let shared_channel = connect_channel(addr).await;
+    let cluster = picker_cluster(&addr.to_string());
 
     let mut handles = Vec::new();
     for i in 0_u64..100 {
-        let channel = shared_channel.clone();
+        let channel = prepare_call(&cluster);
         handles.push(tokio::spawn(async move {
             let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
             let unique_id = format!("exchange-{i}");
@@ -4262,7 +4364,7 @@ async fn duplex_existing_fd00_tests_unaffected() {
         value: "works".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let req = make_request(Method::GET, "/test");
     let mut ctx = make_ctx(&req);
     let action = callout::process_request_headers(channel, &addr.to_string(), Duration::from_secs(5), None, &mut ctx)
@@ -4277,7 +4379,7 @@ async fn duplex_existing_fd00_tests_unaffected() {
 #[tokio::test]
 async fn duplex_terminal_state_after_timeout() {
     let (addr, _guard) = start_duplex_processor(DuplexBehavior::Hang).await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         message_timeout: Duration::from_millis(50),
         ..default_exchange_config()
@@ -4360,7 +4462,7 @@ async fn duplex_response_body_round_trip() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &streamed_body_exchange_config());
 
     exchange.send(make_request_headers()).await.unwrap();
@@ -4440,7 +4542,7 @@ async fn duplex_server_observes_client_cancellation() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _resp = exchange.receive().await.unwrap();
@@ -4463,10 +4565,10 @@ async fn duplex_repeated_clean_close() {
     })
     .await;
 
-    let shared_channel = connect_channel(addr).await;
+    let cluster = picker_cluster(&addr.to_string());
 
     for i in 0..20 {
-        let mut exchange = ExtProcExchange::open(shared_channel.clone(), &default_exchange_config());
+        let mut exchange = ExtProcExchange::open(prepare_call(&cluster), &default_exchange_config());
         exchange.send(make_request_headers()).await.unwrap();
         let resp = exchange.receive().await.unwrap();
         assert!(
@@ -4488,7 +4590,7 @@ async fn duplex_request_body_before_headers_rejected() {
         value: "v".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &streamed_body_exchange_config());
     let result = exchange.send(make_request_body(b"data", false)).await;
     assert!(
@@ -4504,7 +4606,7 @@ async fn duplex_duplicate_request_headers_rejected() {
         value: "v".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let result = exchange.send(make_request_headers()).await;
@@ -4517,7 +4619,7 @@ async fn duplex_duplicate_request_headers_rejected() {
 #[tokio::test]
 async fn duplex_body_after_eos_rejected() {
     let (addr, _guard) = start_duplex_processor(DuplexBehavior::HeadersAndBody).await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     exchange.send(make_request_body(b"data", true)).await.unwrap();
@@ -4537,7 +4639,7 @@ async fn duplex_legal_response_while_request_open() {
         resp_header_value: "v".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _req_resp = exchange.receive().await.unwrap();
@@ -4604,7 +4706,7 @@ async fn duplex_request_trailers_send_and_classify() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _hdr = exchange.receive().await.unwrap();
@@ -4676,7 +4778,7 @@ async fn duplex_dynamic_metadata_preserved() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let event = exchange.receive().await.unwrap();
@@ -4701,7 +4803,7 @@ async fn duplex_full_duplex_no_per_message_timeout() {
         header_value: "ep1".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         message_timeout: Duration::from_millis(50),
         request_body_mode: BodySendMode::FullDuplexStreamed,
@@ -4724,7 +4826,7 @@ async fn duplex_immediate_response_sets_terminal() {
         body: "blocked".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let event = exchange.receive().await.unwrap();
@@ -4793,7 +4895,7 @@ async fn duplex_override_envelope_ignores_response_data() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         max_message_timeout: Some(Duration::from_secs(5)),
         ..default_exchange_config()
@@ -4825,7 +4927,7 @@ async fn duplex_body_mode_none_rejects_body_send() {
         value: "v".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _hdr = exchange.receive().await.unwrap();
@@ -4839,7 +4941,7 @@ async fn duplex_body_mode_none_rejects_body_send() {
 #[tokio::test]
 async fn duplex_non_full_duplex_body_creates_active_state() {
     let (addr, _guard) = start_duplex_processor(DuplexBehavior::HeadersAndBody).await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &streamed_body_exchange_config());
 
     exchange.send(make_request_headers()).await.unwrap();
@@ -4860,7 +4962,7 @@ async fn duplex_non_full_duplex_body_creates_active_state() {
 #[tokio::test]
 async fn duplex_second_non_fd_send_while_active_rejected() {
     let (addr, _guard) = start_duplex_processor(DuplexBehavior::HeadersAndBody).await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &streamed_body_exchange_config());
 
     exchange.send(make_request_headers()).await.unwrap();
@@ -4932,7 +5034,7 @@ async fn duplex_response_trailers_send_and_classify() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
 
     exchange.send(make_request_headers()).await.unwrap();
@@ -5019,7 +5121,7 @@ async fn duplex_metadata_on_body_event() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &streamed_body_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _hdr = exchange.receive().await.unwrap();
@@ -5097,7 +5199,7 @@ async fn duplex_metadata_on_immediate_event() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let event = exchange.receive().await.unwrap();
@@ -5182,7 +5284,7 @@ async fn duplex_override_ignored_in_full_duplex() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         max_message_timeout: Some(Duration::from_secs(10)),
         ..full_duplex_exchange_config()
@@ -5250,7 +5352,7 @@ async fn duplex_repeated_override_ignored() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         max_message_timeout: Some(Duration::from_secs(10)),
         ..default_exchange_config()
@@ -5316,7 +5418,7 @@ async fn duplex_zero_duration_override_ignored() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         max_message_timeout: Some(Duration::from_secs(10)),
         ..default_exchange_config()
@@ -5386,7 +5488,7 @@ async fn duplex_backpressure_deterministic() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
 
@@ -5421,7 +5523,7 @@ async fn duplex_backpressure_deterministic() {
 #[tokio::test]
 async fn duplex_deadline_starts_at_send_commit() {
     let (addr, _guard) = start_duplex_processor(DuplexBehavior::Hang).await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         message_timeout: Duration::from_millis(50),
         ..default_exchange_config()
@@ -5494,7 +5596,7 @@ async fn duplex_unsolicited_response_rejected() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let result = exchange.receive().await;
@@ -5520,7 +5622,7 @@ async fn duplex_full_duplex_headers_no_timeout() {
         value: "ok".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         message_timeout: Duration::from_millis(50),
         request_body_mode: BodySendMode::FullDuplexStreamed,
@@ -5619,7 +5721,7 @@ async fn duplex_full_duplex_trailers_while_deferred() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
 
     exchange.send(make_request_headers()).await.unwrap();
@@ -5721,7 +5823,7 @@ async fn duplex_streamed_body_response_in_non_fd_rejected() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &streamed_body_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _hdr = exchange.receive().await.unwrap();
@@ -5800,7 +5902,7 @@ async fn duplex_non_streamed_body_response_in_fd_rejected() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _hdr = exchange.receive().await.unwrap();
@@ -5883,7 +5985,7 @@ async fn duplex_request_body_response_without_body_send_rejected() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _hdr = exchange.receive().await.unwrap();
@@ -5969,7 +6071,7 @@ async fn duplex_request_trailer_response_without_trailer_send_rejected() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     exchange.send(make_request_body(b"data", true)).await.unwrap();
@@ -6057,7 +6159,7 @@ async fn duplex_response_body_response_without_body_send_rejected() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _req_hdr = exchange.receive().await.unwrap();
@@ -6134,7 +6236,7 @@ async fn duplex_response_trailer_response_without_trailer_send_rejected() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _req_hdr = exchange.receive().await.unwrap();
@@ -6211,7 +6313,7 @@ async fn duplex_duplicate_non_fd_body_response_rejected() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &streamed_body_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _hdr = exchange.receive().await.unwrap();
@@ -6271,7 +6373,7 @@ async fn duplex_cross_direction_non_fd_response_without_active_match_rejected() 
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let result = exchange.receive().await;
@@ -6330,7 +6432,7 @@ async fn duplex_unsolicited_immediate_before_first_send_rejected() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
     let result = exchange.receive().await;
     assert!(
@@ -6398,7 +6500,7 @@ async fn duplex_rejected_response_does_not_advance_output_phase() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         request_body_mode: BodySendMode::Streamed,
         ..default_exchange_config()
@@ -6473,7 +6575,7 @@ async fn duplex_negative_override_ignored() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         max_message_timeout: Some(Duration::from_secs(10)),
         ..default_exchange_config()
@@ -6534,7 +6636,7 @@ async fn duplex_negative_nanos_override_ignored() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         max_message_timeout: Some(Duration::from_secs(10)),
         ..default_exchange_config()
@@ -6598,7 +6700,7 @@ async fn duplex_out_of_range_nanos_override_ignored() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         max_message_timeout: Some(Duration::from_secs(10)),
         ..default_exchange_config()
@@ -6662,7 +6764,7 @@ async fn duplex_sub_millisecond_override_ignored() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         max_message_timeout: Some(Duration::from_secs(10)),
         ..default_exchange_config()
@@ -6685,7 +6787,7 @@ async fn duplex_deadline_overflow_returns_error_not_panic() {
         value: "test".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = ExchangeConfig {
         message_timeout: Duration::MAX,
         ..default_exchange_config()
@@ -6712,7 +6814,7 @@ fn response_body_deadline_overflow_returns_error_not_panic() {
 async fn open_with_request_headers_rejects_non_headers() {
     use crate::proto::envoy::service::ext_proc::v3::HttpBody;
 
-    let channel = Channel::from_static("http://[::1]:1").connect_lazy();
+    let channel = picker_call("[::1]:1".parse().unwrap());
     let config = full_duplex_exchange_config();
     let body_req = processing_request::Request::RequestBody(HttpBody {
         body: Bytes::new(),
@@ -6734,7 +6836,7 @@ async fn open_with_request_headers_commits_state_and_receives() {
         value: "ok".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange =
         ExtProcExchange::open_with_request_headers(channel, &full_duplex_exchange_config(), make_request_headers())
             .unwrap();
@@ -6810,7 +6912,7 @@ async fn duplex_trailer_metadata_preserved() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _hdr = exchange.receive().await.unwrap();
@@ -6932,10 +7034,10 @@ async fn duplex_repeated_close_with_eof_count() {
     });
     wait_for_server(addr).await;
 
-    let shared_channel = connect_channel(addr).await;
+    let cluster = picker_cluster(&addr.to_string());
 
     for i in 0..100 {
-        let mut exchange = ExtProcExchange::open(shared_channel.clone(), &default_exchange_config());
+        let mut exchange = ExtProcExchange::open(prepare_call(&cluster), &default_exchange_config());
         exchange.send(make_request_headers()).await.unwrap();
         let resp = exchange.receive().await.unwrap();
         assert!(
@@ -6951,7 +7053,7 @@ async fn duplex_repeated_close_with_eof_count() {
     let observed = eof_count.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(observed, 100, "server should observe exactly 100 EOFs, got {observed}");
 
-    let mut final_exchange = ExtProcExchange::open(shared_channel.clone(), &default_exchange_config());
+    let mut final_exchange = ExtProcExchange::open(prepare_call(&cluster), &default_exchange_config());
     final_exchange.send(make_request_headers()).await.unwrap();
     let resp = final_exchange.receive().await.unwrap();
     assert!(
@@ -7015,7 +7117,7 @@ async fn duplex_cross_direction_started_non_fd_duplicate_body_rejected() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = streamed_body_exchange_config();
     let mut exchange = ExtProcExchange::open(channel, &config);
     exchange.send(make_request_headers()).await.unwrap();
@@ -7093,7 +7195,7 @@ async fn driver_delayed_response_headers_current_thread() {
         header_value: "ep1".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = full_duplex_exchange_config();
     let mut exchange = ExtProcExchange::open(channel, &config);
 
@@ -7165,7 +7267,7 @@ async fn driver_one_process_invocation() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &default_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     let _resp = exchange.receive().await.unwrap();
@@ -7189,7 +7291,7 @@ async fn driver_outbound_half_close_preserves_drain() {
         body: "blocked".to_owned(),
     })
     .await;
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = full_duplex_exchange_config();
     let mut exchange = ExtProcExchange::open(channel, &config);
 
@@ -7214,23 +7316,23 @@ async fn driver_outbound_half_close_preserves_drain() {
 #[tokio::test]
 async fn config_accepts_full_duplex_streamed() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
+",
     )
     .unwrap();
 
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter(&yaml).unwrap();
     assert_eq!(filter.name(), "ext_proc", "full_duplex_streamed should be accepted");
 }
 
 #[test]
 fn deferred_request_processing_requires_full_duplex() {
-    let yaml = serde_yaml::from_str("target: http://127.0.0.1:50051\ndefer_request_processing: true").unwrap();
-    let error = ExtProcFilter::from_config(&yaml).err().unwrap();
+    let yaml = serde_yaml::from_str("cluster: picker\ndefer_request_processing: true").unwrap();
+    let error = test_filter(&yaml).err().unwrap();
     assert!(
         error
             .to_string()
@@ -7242,15 +7344,15 @@ fn deferred_request_processing_requires_full_duplex() {
 async fn config_rejects_streamed_buffered_partial() {
     for mode in ["streamed", "buffered", "buffered_partial"] {
         let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-            r#"
-target: "http://127.0.0.1:50051"
+            "
+cluster: picker
 processing_mode:
   request_body_mode: {mode}
-"#,
+",
         ))
         .unwrap();
 
-        let err = ExtProcFilter::from_config(&yaml).err().expect("should error");
+        let err = test_filter(&yaml).err().expect("should error");
         let msg = err.to_string();
         assert!(
             msg.contains("request_body_mode"),
@@ -7266,18 +7368,18 @@ processing_mode:
 #[tokio::test]
 async fn endpoint_picker_response_reporting_is_read_only() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 endpoint_picker_protocol: true
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_body_mode: full_duplex_streamed
   response_header_mode: send
-"#,
+",
     )
     .unwrap();
 
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter(&yaml).unwrap();
     assert_eq!(
         filter.request_body_access(),
         BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional),
@@ -7293,16 +7395,16 @@ processing_mode:
 #[tokio::test]
 async fn full_duplex_filter_body_mode_stream_buffer() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
+",
     )
     .unwrap();
 
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter(&yaml).unwrap();
     assert_eq!(
         filter.request_body_mode(),
         BodyMode::StreamBuffer { max_bytes: None },
@@ -7318,17 +7420,16 @@ async fn header_only_mode_unchanged() {
     })
     .await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 5000
 processing_mode:
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
 
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     assert_eq!(
         filter.request_body_access(),
@@ -7444,17 +7545,16 @@ async fn full_duplex_headers_sent_before_body() {
     });
     wait_for_server(addr).await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 5000
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::POST, "/data");
     let mut ctx = make_ctx(&req);
@@ -7561,17 +7661,16 @@ async fn full_duplex_body_chunks_sent_incrementally() {
     });
     wait_for_server(addr).await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 5000
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::POST, "/stream");
     let mut ctx = make_ctx(&req);
@@ -7688,17 +7787,16 @@ async fn full_duplex_eos_does_not_resend_body() {
     });
     wait_for_server(addr).await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 5000
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::POST, "/eos-test");
     let mut ctx = make_ctx(&req);
@@ -7732,17 +7830,16 @@ async fn full_duplex_deferred_routing_response() {
     })
     .await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 5000
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::POST, "/route");
     let mut ctx = make_ctx(&req);
@@ -7791,17 +7888,16 @@ async fn full_duplex_immediate_response_rejects() {
     })
     .await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 5000
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::POST, "/blocked");
     let mut ctx = make_ctx(&req);
@@ -7826,18 +7922,17 @@ processing_mode:
 async fn full_duplex_exchange_timeout() {
     let (addr, _guard) = start_duplex_processor(DuplexBehavior::Hang).await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 50
 status_on_error: 504
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::POST, "/timeout");
     let mut ctx = make_ctx(&req);
@@ -7865,19 +7960,18 @@ processing_mode:
 async fn full_duplex_configured_lifecycle_timeout() {
     let (addr, _guard) = start_duplex_processor(DuplexBehavior::Hang).await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 50
 lifecycle_timeout_ms: 100
 status_on_error: 503
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::POST, "/configured-timeout");
     let mut ctx = make_ctx(&req);
@@ -7905,15 +7999,15 @@ processing_mode:
 #[test]
 fn config_rejects_lifecycle_timeout_exceeding_max() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://localhost:9999"
+        "
+cluster: picker
 lifecycle_timeout_ms: 400000
 processing_mode:
   response_header_mode: skip
-"#,
+",
     )
     .unwrap();
-    match ExtProcFilter::from_config(&yaml) {
+    match test_filter(&yaml) {
         Err(e) => {
             let msg = e.to_string();
             assert!(
@@ -7928,16 +8022,16 @@ processing_mode:
 #[test]
 fn config_rejects_lifecycle_timeout_below_message_timeout() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://localhost:9999"
+        "
+cluster: picker
 message_timeout_ms: 5000
 lifecycle_timeout_ms: 1000
 processing_mode:
   response_header_mode: skip
-"#,
+",
     )
     .unwrap();
-    match ExtProcFilter::from_config(&yaml) {
+    match test_filter(&yaml) {
         Err(e) => {
             let msg = e.to_string();
             assert!(
@@ -8042,17 +8136,16 @@ async fn bodyless_get_through_on_request_creates_exchange_state() {
     })
     .await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 5000
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::GET, "/health");
     let mut ctx = make_ctx(&req);
@@ -8080,17 +8173,16 @@ processing_mode:
 async fn on_response_passthrough_in_full_duplex_mode() {
     let (addr, _guard) = start_duplex_processor(DuplexBehavior::Hang).await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 5000
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::POST, "/api");
     let mut ctx = make_ctx(&req);
@@ -8111,19 +8203,18 @@ async fn full_duplex_header_only_body_response_preserves_body() {
     })
     .await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 2000
 lifecycle_timeout_ms: 5000
 status_on_error: 503
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::POST, "/body-preserve");
     let mut ctx = make_ctx(&req);
@@ -8159,19 +8250,18 @@ async fn full_duplex_coalesced_body_response_respects_request_body_limit() {
     })
     .await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 2000
 lifecycle_timeout_ms: 5000
 status_on_error: 503
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::POST, "/body-limit");
     let mut ctx = make_ctx(&req);
@@ -8196,19 +8286,18 @@ async fn deferred_request_preserves_early_picker_rejection() {
         body: "picker is saturated".to_owned(),
     })
     .await;
-    let yaml = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml = serde_yaml::from_str(
+        "cluster: picker
 defer_request_processing: true
 status_on_error: 503
 lifecycle_timeout_ms: 2000
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
     let req = make_request(Method::POST, "/v1/chat/completions");
     let mut ctx = make_ctx(&req);
     ctx.current_filter_id = Some(42);
@@ -8228,17 +8317,16 @@ async fn deferred_request_delivers_processor_body_replacement_to_selected_upstre
         chunks: vec![b"rewritten".to_vec()],
     })
     .await;
-    let yaml = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml = serde_yaml::from_str(
+        "cluster: picker
 defer_request_processing: true
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
     let req = make_request(Method::POST, "/body-rewrite");
     let mut ctx = make_ctx(&req);
     ctx.current_filter_id = Some(42);
@@ -8343,19 +8431,18 @@ async fn full_duplex_body_mutation_removes_content_length() {
     })
     .await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 2000
 lifecycle_timeout_ms: 5000
 status_on_error: 503
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let mut req = make_request(Method::POST, "/body-rewrite");
     req.headers.insert(CONTENT_LENGTH, "8".parse().unwrap());
@@ -8482,7 +8569,7 @@ async fn response_body_terminal_outcome_remains_readable_after_send_closure() {
         shutdown: Some(shutdown_tx),
     };
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     assert!(matches!(
@@ -8629,7 +8716,7 @@ async fn response_body_send_receives_rejection_while_outbound_channel_is_full() 
         shutdown: Some(shutdown_tx),
     };
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     assert!(matches!(
@@ -8797,7 +8884,9 @@ async fn response_body_session_closes_exchange_when_eos_waiter_times_out() {
                 // Keep the response stream open but send no terminal EPP
                 // response. The test passes only if the session observes its
                 // dropped EOS waiter and closes the request stream itself.
-                if matches!(stream.message().await, Ok(None)) {
+                // Dropping the outstanding response can cancel the HTTP/2 RPC
+                // before its upload half receives a graceful end-of-stream.
+                if matches!(stream.message().await, Ok(None) | Err(_)) {
                     let _ = request_stream_closed.send(());
                 }
             });
@@ -8831,7 +8920,7 @@ async fn response_body_session_closes_exchange_when_eos_waiter_times_out() {
         shutdown: Some(shutdown_tx),
     };
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     assert!(matches!(
@@ -9116,7 +9205,7 @@ async fn response_body_session_releases_when_epp_closes_cleanly_during_response_
         shutdown: Some(shutdown_tx),
     };
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
     exchange.send(make_request_headers()).await.unwrap();
     assert!(matches!(
@@ -9327,9 +9416,8 @@ async fn full_duplex_endpoint_picker_reuses_exchange_when_epp_replies_after_resp
         shutdown: Some(shutdown_tx),
     };
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 endpoint_picker_protocol: true
 message_timeout_ms: 5000
 lifecycle_timeout_ms: 5000
@@ -9337,10 +9425,10 @@ processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: send
   response_body_mode: full_duplex_streamed
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::POST, "/fd-response-headers");
     let mut ctx = make_ctx(&req);
@@ -9542,19 +9630,18 @@ async fn endpoint_picker_allows_clean_close_after_request_processing() {
         shutdown: Some(shutdown_tx),
     };
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 endpoint_picker_protocol: true
 message_timeout_ms: 500
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: send
   response_body_mode: full_duplex_streamed
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::POST, "/v1/messages/count_tokens");
     let mut ctx = make_ctx(&req);
@@ -9616,18 +9703,18 @@ processing_mode:
 #[tokio::test(flavor = "current_thread")]
 async fn response_body_without_exchange_rejects_with_status_on_error() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-target: "http://127.0.0.1:50051"
+        "
+cluster: picker
 endpoint_picker_protocol: true
 status_on_error: 503
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: send
   response_body_mode: full_duplex_streamed
-"#,
+",
     )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter(&yaml).unwrap();
     let request = make_request(Method::POST, "/response-body-current-thread");
     let mut ctx = make_ctx(&request);
     let mut body = Some(Bytes::from_static(b"response"));
@@ -9738,9 +9825,8 @@ async fn endpoint_picker_response_header_timeout_rejects_with_status_on_error() 
         shutdown: Some(shutdown_tx),
     };
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 endpoint_picker_protocol: true
 message_timeout_ms: 100
 status_on_error: 504
@@ -9748,10 +9834,10 @@ processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: send
   response_body_mode: full_duplex_streamed
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::POST, "/timeout-response");
     let mut ctx = make_ctx(&req);
@@ -9858,16 +9944,15 @@ async fn response_header_immediate_response_on_existing_exchange() {
         shutdown: Some(shutdown_tx),
     };
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 5000
 processing_mode:
   response_header_mode: send
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::GET, "/immediate-response-phase");
     let mut ctx = make_ctx(&req);
@@ -9958,16 +10043,15 @@ async fn response_header_dynamic_metadata_persisted() {
         shutdown: Some(shutdown_tx),
     };
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 5000
 processing_mode:
   response_header_mode: send
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::GET, "/metadata-response");
     let mut ctx = make_ctx(&req);
@@ -10045,17 +10129,16 @@ async fn header_only_request_trailing_drain_does_not_hang() {
         shutdown: Some(shutdown_tx),
     };
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 100
 deferred_close_timeout_ms: 100
 processing_mode:
   response_header_mode: skip
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::GET, "/trailing-drain");
     let mut ctx = make_ctx(&req);
@@ -10139,17 +10222,16 @@ async fn response_header_continue_trailing_drain_does_not_hang() {
         shutdown: Some(shutdown_tx),
     };
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 200
 deferred_close_timeout_ms: 200
 processing_mode:
   response_header_mode: send
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::GET, "/resp-trailing-drain");
     let mut ctx = make_ctx(&req);
@@ -10233,17 +10315,16 @@ async fn response_header_immediate_does_not_hang_on_trailing_drain() {
         shutdown: Some(shutdown_tx),
     };
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 200
 deferred_close_timeout_ms: 200
 processing_mode:
   response_header_mode: send
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::GET, "/imm-trailing-drain");
     let mut ctx = make_ctx(&req);
@@ -10277,17 +10358,16 @@ async fn response_header_mode_send_without_state_rejects() {
     })
     .await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 200
 status_on_error: 502
 processing_mode:
   response_header_mode: send
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::GET, "/missing-state");
     let mut ctx = make_ctx(&req);
@@ -10376,18 +10456,17 @@ async fn response_header_override_timeout_respected() {
         shutdown: Some(shutdown_tx),
     };
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-        r#"
-target: "http://{addr}"
+    let yaml: serde_yaml::Value = serde_yaml::from_str(
+        "cluster: picker
 message_timeout_ms: 200
 max_message_timeout_ms: 5000
 deferred_close_timeout_ms: 200
 processing_mode:
   response_header_mode: send
-"#,
-    ))
+",
+    )
     .unwrap();
-    let filter = ExtProcFilter::from_config(&yaml).unwrap();
+    let filter = test_filter_at(&yaml, addr).unwrap();
 
     let req = make_request(Method::GET, "/override-timeout");
     let mut ctx = make_ctx(&req);
@@ -10418,7 +10497,7 @@ processing_mode:
 
 #[tokio::test]
 async fn open_with_request_headers_rejects_non_full_duplex() {
-    let channel = Channel::from_static("http://[::1]:1").connect_lazy();
+    let channel = picker_call("[::1]:1".parse().unwrap());
     let config = default_exchange_config();
     match ExtProcExchange::open_with_request_headers(channel, &config, make_request_headers()) {
         Err(ExchangeError::OrderingViolation(msg)) => {
@@ -10479,7 +10558,7 @@ async fn open_with_request_headers_envelope_contains_protocol_config() {
     });
     wait_for_server(addr).await;
 
-    let channel = connect_channel(addr).await;
+    let channel = picker_call(addr);
     let config = full_duplex_exchange_config();
     let mut exchange = ExtProcExchange::open_with_request_headers(channel, &config, make_request_headers()).unwrap();
 

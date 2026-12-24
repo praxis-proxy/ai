@@ -2459,9 +2459,9 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
 dependencies = [
  "bytes",
  "itoa",
@@ -2529,9 +2529,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.13.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2579,9 +2579,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.21"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
+checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2596,6 +2596,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2",
+ "sync_wrapper",
  "tokio",
  "tower-service",
  "tracing",
@@ -3483,7 +3484,7 @@ dependencies = [
  "metrics",
  "ordered-float",
  "quanta",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_xoshiro",
  "rapidhash",
  "sketches-ddsketch",
@@ -3832,7 +3833,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "percent-encoding",
  "quick-xml",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -4276,7 +4277,7 @@ dependencies = [
  "praxis-proxy-core",
  "praxis-proxy-filter",
  "praxis-proxy-tls",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rayon",
  "rcgen",
  "redis",
@@ -4415,8 +4416,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy"
-version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/policy?branch=main#f66eb93f9630440235ba1c2d0ec9ac537935b21a"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c395aa68e4c08d20f5c17f83c925d3d347d2688bd1c9daa7792f78536dd55a9"
 dependencies = [
  "praxis-policy-apl-cmf",
  "praxis-policy-apl-core",
@@ -4427,8 +4429,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-apl-cmf"
-version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/policy?branch=main#f66eb93f9630440235ba1c2d0ec9ac537935b21a"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c2b39d4d69c868d80c07dc6c318bbc2026ec58aa1dfe5a58a8f2e131a7395fe"
 dependencies = [
  "chrono",
  "praxis-policy-apl-core",
@@ -4438,8 +4441,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-apl-core"
-version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/policy?branch=main#f66eb93f9630440235ba1c2d0ec9ac537935b21a"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd34d73e185bf6079ac62d1b271d8896264002d84fa1dc475a3bd026823f0716"
 dependencies = [
  "async-trait",
  "futures",
@@ -4454,8 +4458,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-apl-runtime"
-version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/policy?branch=main#f66eb93f9630440235ba1c2d0ec9ac537935b21a"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88dcaea8f0c5ad8e23e0f10e24033b1b157eb368cfc0356f08844a9bfaa47b61"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4471,8 +4476,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-builtins"
-version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/policy?branch=main#f66eb93f9630440235ba1c2d0ec9ac537935b21a"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f56971d755d6fd39fe91b82a15b3f407f458d9b34d64176971ea3c166511a28"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4508,8 +4514,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-core"
-version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/policy?branch=main#f66eb93f9630440235ba1c2d0ec9ac537935b21a"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c19deb5c4b9624d60bd4b90be82c57e3f14f8c3a90fda85e1f30050c4593aa5"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4521,7 +4528,9 @@ dependencies = [
  "hashbrown 0.17.1",
  "hmac",
  "http",
+ "praxis-policy-apl-core",
  "praxis-policy-orchestration",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -4537,8 +4546,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-orchestration"
-version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/policy?branch=main#f66eb93f9630440235ba1c2d0ec9ac537935b21a"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82a2206d0f93330be6406800946a5e9fe6611b87fad332e40a88f9f667923ca4"
 dependencies = [
  "futures",
  "tokio",
@@ -4547,7 +4557,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy"
 version = "0.9.0-beta"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#f117067c69559d31c7d107d70d16d4398bb24c78"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#d39fb2432442101b287df5b7ab09b00fb7d21842"
 dependencies = [
  "cargo_metadata",
  "clap",
@@ -4568,7 +4578,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-core"
 version = "0.9.0-beta"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#f117067c69559d31c7d107d70d16d4398bb24c78"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#d39fb2432442101b287df5b7ab09b00fb7d21842"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4576,16 +4586,22 @@ dependencies = [
  "dashmap",
  "h2",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "metrics",
  "percent-encoding",
  "praxis-proxy-tls",
  "quixotic-plecostomus-core",
  "quixotic-plecostomus-http",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
+ "rustls-native-certs 0.8.5",
  "serde",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "tokio-util",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -4595,7 +4611,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-filter"
 version = "0.9.0-beta"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#f117067c69559d31c7d107d70d16d4398bb24c78"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#d39fb2432442101b287df5b7ab09b00fb7d21842"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4604,6 +4620,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "http",
+ "http-body",
  "metrics",
  "notify",
  "openssl",
@@ -4612,7 +4629,7 @@ dependencies = [
  "praxis-policy",
  "praxis-proxy-core",
  "praxis-proxy-tls",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "secrecy",
  "serde",
@@ -4621,6 +4638,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tower-service",
  "tracing",
  "unicase",
  "yaml_serde",
@@ -4630,7 +4648,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-protocol"
 version = "0.9.0-beta"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#f117067c69559d31c7d107d70d16d4398bb24c78"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#d39fb2432442101b287df5b7ab09b00fb7d21842"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4661,7 +4679,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-tls"
 version = "0.9.0-beta"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#f117067c69559d31c7d107d70d16d4398bb24c78"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#d39fb2432442101b287df5b7ab09b00fb7d21842"
 dependencies = [
  "arc-swap",
  "notify",
@@ -4703,7 +4721,7 @@ dependencies = [
  "praxis-proxy-tls",
  "prost-wkt-types",
  "quixotic-plecostomus-core",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rcgen",
  "reqwest",
  "rustls",
@@ -4750,7 +4768,7 @@ dependencies = [
  "praxis-proxy-filter",
  "praxis-proxy-tls",
  "praxis-test-utils",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -5112,7 +5130,7 @@ dependencies = [
  "quixotic-plecostomus-http",
  "quixotic-plecostomus-lru",
  "quixotic-plecostomus-timeout",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "rmp",
  "rmp-serde",
@@ -5157,7 +5175,7 @@ dependencies = [
  "quixotic-plecostomus-runtime",
  "quixotic-plecostomus-rustls",
  "quixotic-plecostomus-timeout",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "serde",
  "sfv",
@@ -5221,7 +5239,7 @@ dependencies = [
  "hashbrown 0.12.3",
  "log",
  "parking_lot 0.13.0",
- "rand 0.10.4",
+ "rand 0.10.5",
  "tokio",
 ]
 
@@ -5259,7 +5277,7 @@ dependencies = [
  "quixotic-plecostomus-core",
  "quixotic-plecostomus-error",
  "quixotic-plecostomus-http",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "tokio",
 ]
@@ -5272,7 +5290,7 @@ checksum = "6b741fc2c0885703483f49ba522fde516515a3ebf6c434558d2533df0905a7e4"
 dependencies = [
  "log",
  "once_cell",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "thread_local",
  "tokio",
@@ -5354,9 +5372,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.3",
@@ -5495,9 +5513,9 @@ dependencies = [
  "log",
  "percent-encoding",
  "pin-project-lite",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rustls",
- "rustls-native-certs 0.8.4",
+ "rustls-native-certs 0.8.5",
  "ryu",
  "sha1_smol",
  "socket2",
@@ -5694,7 +5712,7 @@ dependencies = [
  "pastey",
  "percent-encoding",
  "pin-project-lite",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rmcp-macros",
  "schemars 1.2.3",
  "serde",
@@ -5834,9 +5852,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-native-certs"
-version = "0.8.4"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dab5152771c58876a2146916e53e35057e1a4dfa2b9df0f0305b07f611fdea4d"
+checksum = "4a073f5dc7469f984c52ad2752b63b0807745133b6de880b7b64c1ac4c48aec4"
 dependencies = [
  "openssl-probe 0.2.1",
  "rustls-pki-types",
@@ -5874,7 +5892,7 @@ dependencies = [
  "log",
  "once_cell",
  "rustls",
- "rustls-native-certs 0.8.4",
+ "rustls-native-certs 0.8.5",
  "rustls-platform-verifier-android",
  "rustls-webpki",
  "security-framework 3.7.0",
@@ -6068,9 +6086,9 @@ checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -6078,18 +6096,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6555,7 +6573,7 @@ dependencies = [
  "log",
  "md-5",
  "memchr",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -7187,6 +7205,7 @@ dependencies = [
  "socket2",
  "sync_wrapper",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tower",
@@ -7388,7 +7407,7 @@ dependencies = [
  "http",
  "httparse",
  "log",
- "rand 0.10.4",
+ "rand 0.10.5",
  "sha1",
  "thiserror 2.0.21",
 ]
@@ -7602,7 +7621,7 @@ checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde_core",
  "wasm-bindgen",
 ]

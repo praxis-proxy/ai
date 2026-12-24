@@ -24,6 +24,14 @@ const EPP_ENCODER: &str = "10.42.0.25:8000";
 fn start_sim_proxy(proxy_port: u16, processor_port: u16) -> praxis_test_utils::ProxyGuard {
     let config_yaml = format!(
         r#"
+insecure_options:
+  allow_private_endpoints: true
+
+clusters:
+  - name: picker
+    endpoints: ["127.0.0.1:{processor_port}"]
+    http: {{version: h2}}
+
 listeners:
   - name: sim-env
     address: "127.0.0.1:{proxy_port}"
@@ -33,7 +41,7 @@ filter_chains:
   - name: sim-chain
     filters:
       - filter: ext_proc
-        target: "http://127.0.0.1:{processor_port}"
+        cluster: picker
         message_timeout_ms: 5000
         lifecycle_timeout_ms: 10000
         status_on_error: 503

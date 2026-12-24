@@ -9,7 +9,10 @@ use serde::Deserialize;
 use super::stream::StreamLimits;
 use crate::{
     json_body::MAX_JSON_BODY_BYTES,
-    openai::{responses::body_limits::validate_size_limit, translation::reasoning::ReasoningOptions},
+    openai::{
+        responses::body_limits::validate_size_limit,
+        translation::reasoning::{ReasoningLossyFeature, ReasoningOptions},
+    },
 };
 
 /// Default SSE reassembly buffer ceiling in bytes.
@@ -141,6 +144,13 @@ pub(super) struct ResponsesToChatCompletionsConfig {
     /// Backend-specific dialect behavior.
     #[serde(default)]
     pub reasoning: ReasoningOptions,
+    /// Explicit exceptions for Responses reasoning controls this adapter cannot honor.
+    ///
+    /// Empty by default. `reasoning_mode` permits discarding a mode other than
+    /// `standard`. `reasoning_context` permits replay behavior that differs from
+    /// the requested context, including `all_turns` with dialect `none`.
+    #[serde(default)]
+    pub allow_lossy_features: Vec<ReasoningLossyFeature>,
 }
 
 impl Default for ResponsesToChatCompletionsConfig {
@@ -155,6 +165,7 @@ impl Default for ResponsesToChatCompletionsConfig {
             max_stream_frames: DEFAULT_MAX_STREAM_FRAMES,
             max_emitted_sse_frame_bytes: DEFAULT_MAX_EMITTED_SSE_FRAME_BYTES,
             reasoning: ReasoningOptions::default(),
+            allow_lossy_features: Vec::new(),
         }
     }
 }
@@ -290,7 +301,33 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::openai::sse::SseParserConfig;
+    use crate::openai::{sse::SseParserConfig, translation::reasoning::ReasoningLossyFeature};
+
+    #[test]
+    fn reasoning_lossy_features_are_typed_and_empty_by_default() {
+        assert!(
+            ResponsesToChatCompletionsConfig::default()
+                .allow_lossy_features
+                .is_empty()
+        );
+
+        let config = serde_yaml::from_str::<ResponsesToChatCompletionsConfig>(
+            "allow_lossy_features: [reasoning_mode, reasoning_context]",
+        )
+        .expect("recognized lossy features should deserialize");
+        assert_eq!(
+            config.allow_lossy_features,
+            [
+                ReasoningLossyFeature::ReasoningMode,
+                ReasoningLossyFeature::ReasoningContext
+            ]
+        );
+
+        assert!(
+            serde_yaml::from_str::<ResponsesToChatCompletionsConfig>("allow_lossy_features: [reasoning_mdoe]").is_err(),
+            "an unknown feature name must not widen the allowlist"
+        );
+    }
 
     #[test]
     fn defaults_are_compatible_with_stream_events_accumulator() {
