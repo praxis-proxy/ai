@@ -15,6 +15,8 @@ Compaction applies in two scenarios:
 
 - **Explicit compact** - `POST /v1/responses/compact` with a required `model` and an optional inline `input` conversation and/or `previous_response_id`. Loads any stored history, appends the inline input, summarizes the combined conversation, and returns a `response.compaction` object (with `output` and `usage`) per the OpenAI contract. A schema-valid empty conversation is not rejected: no callout is made and a no-op compaction is persisted (issue #1139).
 
+Explicit and reactive compaction summarize cited output text. URL citation metadata is omitted from the summarization request and the replacement summary.
+
 Direct input requests (full conversation in `input` with no stored history) skip reactive compaction because `state.input == state.messages` - there is no separable "current turn" to preserve after summarization. Requests without rehydrated history are released without compaction.
 
 Explicit compact owns its body parse, including the budgeted handoff where `openai_responses_request` releases before its duplicate-model check. A compact body that repeats its top-level `model` is refused with HTTP 400 before any stored history is loaded or summarization call is made.

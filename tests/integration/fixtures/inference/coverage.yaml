@@ -441,6 +441,26 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: responses.chat.response.annotations
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-url-citations
+      - responses/chat-url-citations-stream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.chat.response.annotations.streaming
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      # Covers ordered citation events for a batch with exclusive end offsets at the text boundary.
+      - responses/chat-url-citations-stream
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: responses.chat.usage.missing_total
     scopes:
       - openai_responses_to_chat_completions

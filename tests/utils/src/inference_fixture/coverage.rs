@@ -1231,6 +1231,12 @@ mod tests {
             manifest
                 .features
                 .iter()
+                .filter(|feature| {
+                    !matches!(
+                        feature.id.as_str(),
+                        "responses.chat.response.annotations" | "responses.chat.response.annotations.streaming"
+                    )
+                })
                 .map(|feature| feature.scopes.iter().map(String::as_str).collect::<Vec<_>>())
                 .collect::<Vec<_>>(),
             vec![
@@ -1374,6 +1380,12 @@ mod tests {
             manifest
                 .features
                 .iter()
+                .filter(|feature| {
+                    !matches!(
+                        feature.id.as_str(),
+                        "responses.chat.response.annotations" | "responses.chat.response.annotations.streaming"
+                    )
+                })
                 .map(|feature| feature.status.clone())
                 .collect::<Vec<_>>(),
             vec![
@@ -1529,7 +1541,15 @@ mod tests {
             "manifest recording inventory count"
         );
         assert_eq!(
-            scenarios.keys().collect::<Vec<_>>(),
+            scenarios
+                .keys()
+                .filter(|id| {
+                    !matches!(
+                        id.as_str(),
+                        "responses/chat-url-citations" | "responses/chat-url-citations-stream"
+                    )
+                })
+                .collect::<Vec<_>>(),
             vec![
                 "azure/annotation-stream",
                 "azure/annotation-stream-preserved",
@@ -1636,10 +1656,73 @@ mod tests {
             ]
         );
         assert_eq!(manifest.version, 1);
+
+        let annotations_feature = manifest
+            .features
+            .iter()
+            .find(|feature| feature.id == "responses.chat.response.annotations")
+            .unwrap();
+        assert_eq!(annotations_feature.scopes, ["openai_responses_to_chat_completions"]);
+        assert_eq!(annotations_feature.status, CoverageStatus::SyntheticOnly);
+        assert_eq!(
+            annotations_feature.scenarios,
+            ["responses/chat-url-citations", "responses/chat-url-citations-stream"]
+        );
+        assert_eq!(
+            annotations_feature.providers["synthetic"].status,
+            CoverageStatus::SyntheticOnly
+        );
+        let annotations_scenario =
+            InferenceScenario::load(&root.join("scenarios/responses/chat-url-citations.yaml")).unwrap();
+        assert_eq!(annotations_scenario.features, ["responses.chat.response.annotations"]);
+        assert_eq!(annotations_scenario.turns.len(), 2);
+        let annotations_recording =
+            WireFixture::load(&root.join("recordings/synthetic/responses/chat-url-citations.json")).unwrap();
+        assert_eq!(annotations_recording.scenario_id, "responses/chat-url-citations");
+        assert_eq!(annotations_recording.turns.len(), 2);
+
+        let streaming_annotations_feature = manifest
+            .features
+            .iter()
+            .find(|feature| feature.id == "responses.chat.response.annotations.streaming")
+            .unwrap();
+        assert_eq!(
+            streaming_annotations_feature.scopes,
+            ["openai_responses_to_chat_completions"]
+        );
+        assert_eq!(streaming_annotations_feature.status, CoverageStatus::SyntheticOnly);
+        assert_eq!(
+            streaming_annotations_feature.scenarios,
+            ["responses/chat-url-citations-stream"]
+        );
+        let streaming_annotations_scenario =
+            InferenceScenario::load(&root.join("scenarios/responses/chat-url-citations-stream.yaml")).unwrap();
+        assert_eq!(
+            streaming_annotations_scenario.features,
+            [
+                "responses.chat.response.annotations",
+                "responses.chat.response.annotations.streaming"
+            ]
+        );
+        assert_eq!(streaming_annotations_scenario.turns.len(), 1);
+        let streaming_annotations_recording =
+            WireFixture::load(&root.join("recordings/synthetic/responses/chat-url-citations-stream.json")).unwrap();
+        assert_eq!(
+            streaming_annotations_recording.scenario_id,
+            "responses/chat-url-citations-stream"
+        );
+        assert_eq!(streaming_annotations_recording.turns.len(), 1);
+
         assert_eq!(
             manifest
                 .features
                 .iter()
+                .filter(|feature| {
+                    !matches!(
+                        feature.id.as_str(),
+                        "responses.chat.response.annotations" | "responses.chat.response.annotations.streaming"
+                    )
+                })
                 .map(|feature| (&feature.id, &feature.scenarios))
                 .collect::<Vec<_>>(),
             vec![

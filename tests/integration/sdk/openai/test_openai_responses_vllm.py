@@ -1675,6 +1675,11 @@ class SimulatorBackendHandler(BaseHTTPRequestHandler):
         request_body = json.loads(body)
         type(self).recorded_requests.append((self.path, request_body))
 
+        annotation_fixture = self._scripted_annotation_response(request_body)
+        if annotation_fixture is not None:
+            self._send_json_response(annotation_fixture)
+            return
+
         scripted_tool = self._scripted_tool_name(request_body)
         if scripted_tool is not None:
             self._send_scripted_chat_response(request_body, scripted_tool)
@@ -1707,6 +1712,71 @@ class SimulatorBackendHandler(BaseHTTPRequestHandler):
                     if chunk:
                         self.wfile.write(chunk)
                         self.wfile.flush()
+
+    def _scripted_annotation_response(
+        self, request_body: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        if not self.path.rstrip("/").endswith("/v1/chat/completions"):
+            return None
+        messages = request_body.get("messages", [])
+        marker_message = next(
+            (
+                message
+                for message in messages
+                if isinstance(message, dict)
+                and message.get("role") == "user"
+                and message.get("content")
+                in ("SDK-CITATION-FIXTURE", "SDK-NULL-ANNOTATIONS-FIXTURE")
+            ),
+            None,
+        )
+        if marker_message is None:
+            return None
+
+        citation_case = marker_message["content"] == "SDK-CITATION-FIXTURE"
+        message: dict[str, Any] = {"role": "assistant", "content": "Source"}
+        if citation_case:
+            message["annotations"] = [
+                {
+                    "type": "url_citation",
+                    "url_citation": {
+                        "start_index": 0.0,
+                        "end_index": 6.0,
+                        "url": "https://example.com/source",
+                        "title": "Example source",
+                        "provider_metadata": {"source_id": "search-1"},
+                    },
+                }
+            ]
+        else:
+            message["annotations"] = None
+
+        return {
+            "id": f"chatcmpl_annotations_{time.time_ns()}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": request_body.get("model", VLLM_MODEL),
+            "choices": [
+                {
+                    "index": 0,
+                    "message": message,
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+                "total_tokens": 2,
+            },
+        }
+
+    def _send_json_response(self, response_body: dict[str, Any]) -> None:
+        payload = json.dumps(response_body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
     def _scripted_tool_name(self, request_body: dict[str, Any]) -> str | None:
         if not self.path.rstrip("/").endswith("/v1/chat/completions"):
@@ -6444,6 +6514,37 @@ class TestResponsesCompactionVLLM:
             "rejected opaque compaction state must never reach the summarizer"
         )
 
+    def test_explicit_compact_summarizes_cited_text(self, compact_client):
+        text = "TCP provides reliable delivery."
+        url = "https://example.test/tcp"
+        before = len(CompactionHandler.requests)
+        result = compact_client.responses.compact(
+            model=VLLM_MODEL,
+            extra_body={
+                "input": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": text,
+                        "annotations": [{
+                            "type": "url_citation",
+                            "start_index": 0,
+                            "end_index": len(text),
+                            "url": url,
+                            "title": "TCP reference",
+                        }],
+                    }],
+                }],
+            },
+        )
+
+        assert result.object == "response.compaction"
+        assert len(CompactionHandler.requests) == before + 1
+        conversation = CompactionHandler.requests[-1]["messages"][1]["content"]
+        assert conversation.count(text) == 1
+        assert url not in conversation
+
     def test_explicit_compact_preserves_reasoning_summary_without_raw_content(
         self, compact_client
     ):
@@ -6666,12 +6767,93 @@ def backend_error_client(tmp_path_factory, request):
 
 
 class TestResponsesToChatCompletionsVLLM:
-    """Live SDK coverage for Chat Completions SSE translation."""
+    """SDK coverage for Responses-to-Chat Completions translation."""
 
     # The external OpenResponses conformance runner is intentionally parked.
     # When it is added, its target must be this Responses-to-Chat-Completions
     # pipeline, not native Responses passthrough, so it measures the contract
     # owned by the translation filter.
+
+    @requires_simulator
+    def test_openai_sdk_receives_chat_url_citations(self, chat_streaming_client):
+        response = chat_streaming_client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="SDK-CITATION-FIXTURE",
+            store=False,
+        )
+
+        annotations = response.model_dump()["output"][0]["content"][0]["annotations"]
+        assert annotations == [
+            {
+                "type": "url_citation",
+                "url": "https://example.com/source",
+                "start_index": 0,
+                "end_index": 6,
+                "title": "Example source",
+                "provider_metadata": {"source_id": "search-1"},
+            }
+        ]
+
+    @requires_simulator
+    def test_openai_sdk_accepts_null_chat_annotations(self, chat_streaming_client):
+        response = chat_streaming_client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="SDK-NULL-ANNOTATIONS-FIXTURE",
+            store=False,
+        )
+
+        annotations = response.model_dump()["output"][0]["content"][0]["annotations"]
+        assert annotations == []
+
+    def test_openai_sdk_receives_streamed_chat_citation_batch(self, reasoning_capture_client):
+        client, _ = reasoning_capture_client
+        ChatCaptureHandler.stream_deltas = [
+            {"content": "Two sources"},
+            {"annotations": [
+                {
+                    "type": "url_citation",
+                    "url_citation": {
+                        "start_index": 0, "end_index": 11, "title": source, "url": url,
+                    },
+                }
+                for source, url in [
+                    ("First", "https://example.com/first"),
+                    ("Second", "https://example.com/second"),
+                ]
+            ]},
+        ]
+        events = _collect_stream(client.responses.create(
+            model=CHAT_TRANSLATION_MODEL, input="Find two sources", stream=True, store=False,
+        ))
+        assert events[-1].type == "response.completed"
+        annotations = [
+            event for event in events if event.type == "response.output_text.annotation.added"
+        ]
+        assert [event.annotation_index for event in annotations] == [0, 1]
+        terminal = events[-1].response.model_dump()["output"][0]["content"][0]["annotations"]
+        assert [event.model_dump()["annotation"] for event in annotations] == terminal
+        assert [annotation["title"] for annotation in terminal] == ["First", "Second"]
+
+    def test_openai_sdk_omits_chat_citations_on_multipart_content(self, reasoning_capture_client):
+        client, _ = reasoning_capture_client
+        ChatCaptureHandler.finite_choices = [{
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "First"}, {"type": "text", "text": "Second"}],
+                "annotations": [{
+                    "type": "url_citation",
+                    "url_citation": {
+                        "start_index": 0, "end_index": 4,
+                        "title": "Source", "url": "https://example.com/source",
+                    },
+                }],
+            },
+        }]
+        response = client.responses.create(model=CHAT_TRANSLATION_MODEL, input="Find sources", store=False)
+        parts = response.model_dump()["output"][0]["content"]
+        assert [(part["text"], part["annotations"]) for part in parts] == [("First", []), ("Second", [])]
 
     def test_openai_sdk_derives_missing_total_and_preserves_usage_details(
         self, reasoning_capture_client

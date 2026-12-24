@@ -51,6 +51,8 @@ fn push(conv: &mut StreamConverter, body: &Value, chunk: &[u8], raw: &mut Vec<u8
         request_body: body,
         tools: tools_of(body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv.push(chunk, &inputs).unwrap() {
@@ -64,6 +66,8 @@ fn finish(conv: &mut StreamConverter, body: &Value, raw: &mut Vec<u8>) {
         request_body: body,
         tools: tools_of(body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv.finish(&inputs).unwrap() {
@@ -184,6 +188,357 @@ fn text_path_emits_canonical_sequence() {
         "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
     });
     assert_eq!(events[9].1["response"], finite_resource(&full));
+}
+
+#[test]
+fn streaming_chat_citations_appear_in_annotation_events_and_terminal_item() {
+    let events = run_stream(
+        &[
+            r#"{"id":"chatcmpl_citation","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#,
+            r#"{"id":"chatcmpl_citation","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"Source"}}]}"#,
+            r#"{"id":"chatcmpl_citation","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"annotations":[{"type":"url_citation","url_citation":{"start_index":0,"end_index":5,"url":"https://example.com","title":"Example"}}]},"finish_reason":"stop"}]}"#,
+        ],
+        wide_limits(),
+    );
+
+    let annotation_events: Vec<_> = events
+        .iter()
+        .filter(|(name, _)| name == "response.output_text.annotation.added")
+        .collect();
+    assert_eq!(annotation_events.len(), 1);
+    assert_eq!(annotation_events[0].1["annotation_index"], 0);
+    assert_eq!(annotation_events[0].1["annotation"]["url"], "https://example.com");
+
+    let expected = json!([{
+        "type": "url_citation",
+        "url": "https://example.com",
+        "start_index": 0,
+        "end_index": 5,
+        "title": "Example"
+    }]);
+    let content_part_done = events
+        .iter()
+        .find(|(name, _)| name == "response.content_part.done")
+        .expect("stream should complete the text content part");
+    assert_eq!(content_part_done.1["part"]["annotations"], expected);
+
+    let terminal = events
+        .iter()
+        .find(|(name, _)| name == "response.completed")
+        .expect("stream should complete");
+    assert_eq!(
+        terminal.1["response"]["output"][0]["content"][0]["annotations"],
+        expected
+    );
+}
+
+#[test]
+fn streaming_chat_citations_survive_split_annotation_frames_and_closeout() {
+    let body = request_body();
+    let mut conv = converter(wide_limits());
+    let mut raw = Vec::new();
+    let content_frame = format!(
+        "data: {}\n\n",
+        r#"{"id":"chatcmpl_citation_split","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"Source"}}]}"#
+    );
+    push(&mut conv, &body, content_frame.as_bytes(), &mut raw);
+    let before_annotation = parse_events(&raw);
+    assert!(
+        before_annotation
+            .iter()
+            .any(|(name, _)| name == "response.output_text.delta"),
+        "text must be delivered before the provider stream ends"
+    );
+    assert!(
+        before_annotation
+            .iter()
+            .all(|(name, _)| name != "response.output_text.annotation.added")
+    );
+
+    let annotation_frame = format!(
+        "data: {}\n\n",
+        r#"{"id":"chatcmpl_citation_split","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"annotations":[{"type":"url_citation","url_citation":{"start_index":0,"end_index":6,"url":"https://example.com","title":"Example"}}]},"finish_reason":"stop"}]}"#
+    );
+    let split_at = annotation_frame.find("end_index").unwrap();
+    push(&mut conv, &body, &annotation_frame.as_bytes()[..split_at], &mut raw);
+    let after_partial_frame = parse_events(&raw);
+    assert!(
+        after_partial_frame
+            .iter()
+            .all(|(name, _)| name != "response.output_text.annotation.added"),
+        "an incomplete provider frame must not emit a citation"
+    );
+    push(&mut conv, &body, &annotation_frame.as_bytes()[split_at..], &mut raw);
+    let after_complete_frame = parse_events(&raw);
+    assert!(
+        after_complete_frame
+            .iter()
+            .all(|(name, _)| name != "response.output_text.annotation.added"),
+        "closeout annotations stay deferred until clean provider termination"
+    );
+
+    push(&mut conv, &body, b"data: [DONE]\n\n", &mut raw);
+    let events = parse_events(&raw);
+    let closeout = &events[after_complete_frame.len()..];
+    assert_eq!(
+        types(closeout),
+        [
+            "response.output_text.annotation.added",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.completed"
+        ]
+    );
+    assert_eq!(closeout[0].1["annotation"]["end_index"], 6);
+    assert_eq!(
+        closeout[0].1["annotation"],
+        closeout[4].1["response"]["output"][0]["content"][0]["annotations"][0]
+    );
+    finish(&mut conv, &body, &mut raw);
+    assert_eq!(parse_events(&raw).len(), events.len());
+}
+
+#[test]
+fn streamed_url_citation_matches_cleaned_file_search_closeout() {
+    let body = request_body();
+    let files = std::collections::HashMap::from([("file-q4".to_owned(), "q4.txt".to_owned())]);
+    let wire = provider_stream(&[
+        r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"<|file-"}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"content":"q4|>Source","annotations":[{"type":"url_citation","url_citation":{"start_index":11,"end_index":17,"url":"https://example.com","title":"Source"}}]},"finish_reason":"stop"}]}"#,
+    ]);
+    for (limit, expected_terminal) in [
+        (None, "response.completed"),
+        (Some(0), "response.failed"),
+        (Some(65_536), "response.completed"),
+    ] {
+        let mut conv = converter(wide_limits());
+        let inputs = SnapshotInputs {
+            request_body: &body,
+            tools: &[],
+            original_tool_choice: None,
+            citation_files: Some(&files),
+            citation_staging_limit: limit,
+            now: NOW,
+        };
+        let raw = conv.push(&wire, &inputs).unwrap().unwrap();
+        let events = parse_events(&raw);
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal.0, expected_terminal);
+        if expected_terminal == "response.failed" {
+            assert!(conv.take_file_citation_rewrite_id().is_none());
+            assert!(!types(&events).contains(&"response.output_text.annotation.added"));
+            continue;
+        }
+        let part = &terminal.1["response"]["output"][0]["content"][0];
+        assert_eq!(part["text"], "Source");
+        assert_eq!(part["annotations"][0]["start_index"], 0);
+        assert_eq!(part["annotations"][0]["end_index"], 6);
+        assert_eq!(part["annotations"][1]["type"], "file_citation");
+        for (index, (_, event)) in events
+            .iter()
+            .filter(|(name, _)| name == "response.output_text.annotation.added")
+            .enumerate()
+        {
+            assert_eq!(event["annotation_index"], index);
+            assert_eq!(event["annotation"], part["annotations"][index]);
+        }
+        let matching = |kind: &str| events.iter().find(|(name, _)| name == kind).unwrap();
+        assert_eq!(matching("response.output_text.done").1["text"], part["text"]);
+        assert_eq!(matching("response.content_part.done").1["part"], *part);
+        assert_eq!(
+            matching("response.output_item.done").1["item"],
+            terminal.1["response"]["output"][0]
+        );
+        assert_eq!(
+            conv.take_file_citation_rewrite_id().as_deref(),
+            Some("msg_resp_test_c1")
+        );
+    }
+}
+
+#[test]
+fn discarded_annotations_do_not_open_empty_message_text() {
+    let refusal = run_stream(
+        &[
+            r#"{"id":"chatcmpl_refusal_annotation","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"refusal":"No","annotations":[null]},"finish_reason":"stop"}]}"#,
+        ],
+        wide_limits(),
+    );
+    assert!(
+        refusal
+            .iter()
+            .all(|(name, _)| name != "response.output_text.annotation.added")
+    );
+    let refusal_terminal = &refusal.last().unwrap().1["response"]["output"];
+    assert_eq!(refusal_terminal.as_array().unwrap().len(), 1);
+    assert_eq!(refusal_terminal[0]["content"].as_array().unwrap().len(), 1);
+    assert_eq!(refusal_terminal[0]["content"][0]["type"], "refusal");
+    let refusal_done = refusal
+        .iter()
+        .find(|(name, _)| name == "response.output_item.done")
+        .unwrap();
+    assert_eq!(refusal_done.1["item"], refusal_terminal[0]);
+
+    let tool_only = run_stream(
+        &[
+            r#"{"id":"chatcmpl_tool_annotation","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"annotations":[null],"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ],
+        wide_limits(),
+    );
+    assert!(
+        tool_only
+            .iter()
+            .all(|(name, _)| name != "response.output_text.annotation.added")
+    );
+    let tool_terminal = &tool_only.last().unwrap().1["response"]["output"];
+    assert_eq!(tool_terminal.as_array().unwrap().len(), 1);
+    assert_eq!(tool_terminal[0]["type"], "function_call");
+    assert!(
+        tool_only
+            .iter()
+            .all(|(name, event)| name != "response.output_item.added" || event["item"]["type"] != "message")
+    );
+    let tool_done = tool_only
+        .iter()
+        .find(|(name, _)| name == "response.output_item.done")
+        .unwrap();
+    assert_eq!(tool_done.1["item"], tool_terminal[0]);
+}
+
+#[test]
+fn annotations_before_text_are_retained_until_output_text_arrives() {
+    let citation = json!({
+        "type": "url_citation",
+        "url_citation": {
+            "start_index": 0,
+            "end_index": 0,
+            "url": "https://example.com",
+            "title": "Example"
+        }
+    });
+    let citation_chunk = json!({
+        "id": "chatcmpl_annotation_before_text",
+        "object": "chat.completion.chunk",
+        "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "delta": {"annotations": [citation]}}]
+    })
+    .to_string();
+    let before_text = run_stream(
+        &[
+            citation_chunk.as_str(),
+            r#"{"id":"chatcmpl_annotation_before_text","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"x"}}]}"#,
+            r#"{"id":"chatcmpl_annotation_before_text","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        ],
+        wide_limits(),
+    );
+    assert_eq!(
+        before_text.last().unwrap().1["response"]["output"][0]["content"][0]["annotations"][0]["url"],
+        "https://example.com"
+    );
+}
+
+#[test]
+fn citation_events_are_budgeted_before_stream_closeout() {
+    let body = request_body();
+    let citation = json!({
+        "type": "url_citation",
+        "url_citation": {
+            "start_index": 0, "end_index": 2, "title": "Source", "url": "https://example.com"
+        }
+    });
+    let text = json!({
+        "id": format!("chatcmpl_{}", "é".repeat(512)),
+        "object": "chat.completion.chunk",
+        "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "delta": {"content": "Hi"}}]
+    });
+    let citations = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"annotations": vec![citation; 8]},
+            "finish_reason": "stop"
+        }]
+    });
+    let text = format!("data: {text}\n\n");
+    let citations = format!("data: {citations}\n\n");
+
+    for split_closeout in [false, true] {
+        for (remaining, expected_terminal, expected_citations) in
+            [(8_192, "response.failed", 0), (65_536, "response.completed", 8)]
+        {
+            let mut conv = converter(wide_limits());
+            let mut raw = Vec::new();
+            push(&mut conv, &body, text.as_bytes(), &mut raw);
+            let inputs = SnapshotInputs {
+                request_body: &body,
+                tools: tools_of(&body),
+                original_tool_choice: None,
+                citation_files: None,
+                citation_staging_limit: Some(remaining),
+                now: NOW,
+            };
+            let mut final_chunk = String::new();
+            if split_closeout {
+                assert!(conv.push(citations.as_bytes(), &inputs).unwrap().is_none());
+                assert!(conv.budget_closeout_growth_charge().unwrap() > 24 * "Hi".len());
+            } else {
+                final_chunk.push_str(&citations);
+            }
+            final_chunk.push_str("data: [DONE]\n\n");
+            let closeout = conv.push(final_chunk.as_bytes(), &inputs).unwrap().unwrap();
+            let events = parse_events(&closeout);
+            assert_eq!(events.last().unwrap().0, expected_terminal);
+            assert_eq!(
+                types(&events)
+                    .iter()
+                    .filter(|&&event| event == "response.output_text.annotation.added")
+                    .count(),
+                expected_citations
+            );
+            if expected_citations == 0 {
+                assert_eq!(types(&events), ["response.failed"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_annotations_are_discarded_before_retained_body_budget() {
+    let body = request_body();
+    let mut conv = converter(StreamLimits {
+        max_body_bytes: 4096,
+        ..wide_limits()
+    });
+    let mut raw = Vec::new();
+    let large_invalid = json!({
+        "id": "chatcmpl_invalid_annotations",
+        "object": "chat.completion.chunk",
+        "model": "gpt-4.1-mini",
+        "choices": [{
+            "index": 0,
+            "delta": {"annotations": [{"type": "unsupported", "metadata": "x".repeat(16_384)}]}
+        }]
+    })
+    .to_string();
+    push(
+        &mut conv,
+        &body,
+        format!("data: {large_invalid}\n\n").as_bytes(),
+        &mut raw,
+    );
+    assert!(raw.is_empty());
+
+    assert_eq!(conv.accumulated_bytes, 0);
+    assert!(conv.annotations.is_empty());
+    assert!(conv.message.is_none());
+    push(
+        &mut conv,
+        &body,
+        &provider_stream(&[r#"{"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#]),
+        &mut raw,
+    );
+    assert_eq!(parse_events(&raw).last().unwrap().0, "response.completed");
 }
 
 #[test]
@@ -649,6 +1004,8 @@ fn streaming_file_search_echo_uses_hosted_tools_after_backend_lowering() {
         request_body: &lowered_request_body,
         tools: &hosted_tools,
         original_tool_choice: Some(&hosted_tool_choice),
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
 
@@ -1025,6 +1382,8 @@ fn partial_frame_after_terminal_fails_at_eof() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     // A partial trailing frame (no blank line) buffers but yields no complete
@@ -1599,6 +1958,8 @@ fn trailing_frame_after_terminal_in_later_callback_fails() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     let result = conv.push(
@@ -1621,6 +1982,8 @@ fn trailing_frame_after_terminal_in_same_callback_fails() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     let mut chunk = provider_stream(&[
@@ -1655,6 +2018,8 @@ fn empty_callback_after_terminal_is_tolerated() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     let result = conv
@@ -1748,6 +2113,8 @@ fn empty_stream_with_tiny_event_budget_still_emits_failed() {
             request_body: &body,
             tools: tools_of(&body),
             original_tool_choice: None,
+            citation_files: None,
+            citation_staging_limit: None,
             now: NOW,
         };
         let raw = conv
@@ -1856,6 +2223,8 @@ fn timeout_emits_failed() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: 100,
     };
     if let Some(bytes) = conv
@@ -1872,6 +2241,8 @@ fn timeout_emits_failed() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: 200,
     };
     if let Some(bytes) = conv
@@ -1993,6 +2364,8 @@ fn failed_terminal_does_not_echo_unbounded_request_fields() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     // Tiny output passes the incremental charge, but echoing the large request
@@ -2075,6 +2448,8 @@ fn failed_terminal_fallback_is_schema_complete() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -2146,6 +2521,8 @@ fn failed_terminal_fallback_is_bounded_by_request_fields() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -2203,6 +2580,8 @@ fn bounded_failure_has_null_completed_at() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -2251,6 +2630,8 @@ fn finish_after_timeout_emits_failed() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: 100,
     };
     if let Some(bytes) = conv
@@ -2267,6 +2648,8 @@ fn finish_after_timeout_emits_failed() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: 200,
     };
     if let Some(bytes) = conv.finish(&elapsed).unwrap() {
@@ -2470,6 +2853,8 @@ fn large_lifecycle_frame_needs_accumulator_headroom() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -2577,6 +2962,8 @@ fn lifecycle_frame_overflow_rolls_back_the_pair() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     let first_frame = b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"service_tier\":\"scale\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
@@ -2726,6 +3113,8 @@ fn terminal_over_byte_limit_fails_without_committed_items() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -2787,6 +3176,8 @@ fn oversized_lifecycle_frame_fails_closed_with_minimal_snapshot() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -2876,6 +3267,8 @@ fn minimal_failed_frame_persists_under_default_accumulator() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -3050,6 +3443,8 @@ fn minimal_terminal_fits_at_floor_ceiling() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv

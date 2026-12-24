@@ -501,6 +501,27 @@ fn streamed_citation_staging_obeys_exact_retained_budget_boundary() {
     }
 }
 
+#[test]
+fn finalizer_only_rewrites_messages_without_canonical_citation_closeout() {
+    let item = |id: &str| {
+        json!({
+            "id": id, "type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "source <|file-known|>", "annotations": []}]
+        })
+    };
+    let mut state = ResponsesState {
+        response_object: json!({"id": "resp_1", "output": [item("msg_cleaned"), item("msg_raw")]}),
+        citation_files: [("file-known".to_owned(), "known.txt".to_owned())].into(),
+        streamed_file_citation_rewrites: ["msg_cleaned".to_owned()].into(),
+        ..ResponsesState::default()
+    };
+    canonicalize_logical_response(&mut state, false).unwrap();
+    assert_eq!(state.response_object["output"][0], item("msg_cleaned"));
+    let raw = &state.response_object["output"][1]["content"][0];
+    assert_eq!(raw["text"], "source");
+    assert_eq!(raw["annotations"][0]["file_id"], "file-known");
+}
+
 #[tokio::test]
 async fn done_after_terminal_at_max_events_is_allowed() {
     let (filter, mut ctx) = make_armed_context_with_filter(make_filter_from("max_events: 1"));
