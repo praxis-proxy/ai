@@ -51,7 +51,7 @@ use crate::openai::{
             LOGPROB_BYTES_ERROR, ResponseContext, chat_logprobs_content, chat_response_to_response_resource,
             chat_stream_to_response_resource, function_call_output_item_from_parts,
             in_progress_response_resource_with_service_tier, message_item_id, message_output_item, output_text_item,
-            is_well_formed_chat_url_citation, refusal_item, tools_have_web_search, validate_logprob_bytes,
+            is_well_formed_chat_url_citation, tools_have_web_search, validate_logprob_bytes,
             web_search_call_output_item_from_parts,
         },
         reasoning::{ReasoningOptions, reasoning_item_id},
