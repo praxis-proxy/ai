@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: reference-artifact-staging
+  labels:
+    app.kubernetes.io/part-of: embedded-classifier-reference
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  containers:
+  - name: staging
+    image: docker.io/library/rust@sha256:0571742fdbe2bffe2064dbbcad9475471b77777589ea7d45f06a54670c96faa0
+    command:
+    - sleep
+    - infinity
+    securityContext:
+      runAsNonRoot: true
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+        - ALL
+      seccompProfile:
+        type: RuntimeDefault
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: '1'
+        memory: 512Mi
+    volumeMounts:
+    - name: artifacts
+      mountPath: /artifacts
+  volumes:
+  - name: artifacts
+    persistentVolumeClaim:
+      claimName: reference-artifacts

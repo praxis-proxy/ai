@@ -1,0 +1,84 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: embedded-gateway
+  labels:
+    app.kubernetes.io/part-of: embedded-classifier-reference
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: embedded-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: embedded-classifier-reference
+        app: embedded-gateway
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - command:
+        - /bin/sh
+        - -ec
+        args:
+        - exec /artifacts/praxis-ai -c "/config/$GATEWAY_CONFIG"
+        env:
+        - name: RAYON_NUM_THREADS
+          value: '1'
+        - name: GATEWAY_CONFIG
+          value: gateway-embedded.yaml
+        ports:
+        - name: ordinary
+          containerPort: 8080
+        - name: eligible
+          containerPort: 8081
+        resources:
+          requests:
+            cpu: '8'
+            memory: 8Gi
+          limits:
+            cpu: '8'
+            memory: 8Gi
+        startupProbe:
+          tcpSocket:
+            port: eligible
+          periodSeconds: 5
+          failureThreshold: 60
+        readinessProbe:
+          tcpSocket:
+            port: eligible
+          periodSeconds: 5
+        livenessProbe:
+          tcpSocket:
+            port: ordinary
+          periodSeconds: 10
+        volumeMounts:
+        - name: artifacts
+          mountPath: /artifacts
+          readOnly: true
+        - name: config
+          mountPath: /config
+          readOnly: true
+        - name: receipts
+          mountPath: /receipts
+        name: embedded-gateway
+        image: docker.io/library/rust@sha256:0571742fdbe2bffe2064dbbcad9475471b77777589ea7d45f06a54670c96faa0
+        securityContext:
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          seccompProfile:
+            type: RuntimeDefault
+      volumes:
+      - name: artifacts
+        persistentVolumeClaim:
+          claimName: reference-artifacts
+      - name: config
+        configMap:
+          name: gateway-config
+      - name: receipts
+        emptyDir: {}

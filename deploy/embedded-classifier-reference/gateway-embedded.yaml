@@ -1,0 +1,50 @@
+listeners:
+  - name: ordinary
+    address: "0.0.0.0:8080"
+    filter_chains: [ordinary]
+  - name: classification
+    address: "0.0.0.0:8081"
+    filter_chains: [classification]
+filter_chains:
+  - name: ordinary
+    filters:
+      - filter: router
+        routes: [{path_prefix: "/", cluster: reference-upstream}]
+      - filter: load_balancer
+        clusters:
+          - name: reference-upstream
+            endpoints: ["reference-upstream:9000"]
+  - name: classification
+    filters:
+      - filter: access_log
+        request_headers: [x-request-id]
+        fields:
+          - request_header.x-request-id
+          - metadata.semantic_classifier.outcome
+          - metadata.semantic_classifier.usable
+          - metadata.semantic_classifier.label
+          - metadata.semantic_classifier.elapsed_us
+          - metadata.semantic_classifier.cache_hits
+          - metadata.semantic_classifier.cache_misses
+          - metadata.semantic_classifier.max_admitted
+          - metadata.semantic_classifier.queued_cancelled
+          - metadata.semantic_classifier.queued_expired
+          - metadata.semantic_classifier.queue_p99_us
+        sink: {type: file, path: /receipts/access.jsonl}
+      - filter: semantic_classifier
+        conditions:
+          - when: {methods: [POST], path: /v1/chat/completions}
+        model_dir: /artifacts/model
+        expected_digest: "blake3:d6a7f9582d3af81a88673f53c9512427c6d13c35f9fc93ec574840d4841cf995"
+        workers: 4
+        queue_bound: 4
+        timeout_ms: 100
+      - filter: router
+        routes: [{path_prefix: "/", cluster: reference-upstream}]
+      - filter: load_balancer
+        clusters:
+          - name: reference-upstream
+            endpoints: ["reference-upstream:9000"]
+insecure_options:
+  allow_private_endpoints: true
+  allow_private_upstreams: true
