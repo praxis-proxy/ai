@@ -6855,6 +6855,141 @@ class TestResponsesToChatCompletionsVLLM:
         parts = response.model_dump()["output"][0]["content"]
         assert [(part["text"], part["annotations"]) for part in parts] == [("First", []), ("Second", [])]
 
+    @pytest.mark.parametrize("streaming", [False, True], ids=["finite", "streaming"])
+    def test_include_logprobs_enables_chat_logprobs_without_top_logprobs(
+        self, reasoning_capture_client, streaming
+    ):
+        """The Responses include flag requests chosen-token probabilities from Chat."""
+        first = {"token": "H", "logprob": -0.1, "bytes": [72], "top_logprobs": []}
+        trailing = {"token": "i", "logprob": -0.2, "bytes": [105], "top_logprobs": []}
+        logprobs = [first, trailing]
+        ChatCaptureHandler.finite_choices = [
+            {
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Hi"},
+                "logprobs": {"content": logprobs},
+            }
+        ]
+        if streaming:
+            chunks = [
+                {
+                    "id": "chatcmpl_include_logprobs",
+                    "object": "chat.completion.chunk",
+                    "model": VLLM_MODEL,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {},
+                            "logprobs": {"content": [first]},
+                        }
+                    ],
+                },
+                {
+                    "id": "chatcmpl_include_logprobs",
+                    "object": "chat.completion.chunk",
+                    "model": VLLM_MODEL,
+                    "choices": [{"index": 0, "delta": {"content": "Hi"}}],
+                },
+                {
+                    "id": "chatcmpl_include_logprobs",
+                    "object": "chat.completion.chunk",
+                    "model": VLLM_MODEL,
+                    "choices": [{
+                        "index": 0, "delta": {}, "finish_reason": "stop",
+                        "logprobs": {"content": [trailing]},
+                    }],
+                },
+            ]
+            ChatCaptureHandler.raw_stream = b"".join(
+                f"data: {json.dumps(chunk)}\n\n".encode() for chunk in chunks
+            ) + b"data: [DONE]\n\n"
+
+        client, captured = reasoning_capture_client
+        result = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="Say Hi.",
+            include=["message.output_text.logprobs"],
+            stream=streaming,
+            store=False,
+        )
+        if streaming:
+            events = _collect_stream(result)
+            completed = next(event for event in events if event.type == "response.completed")
+            response_message = next(item for item in completed.response.output if item.type == "message")
+            text_done = next(event for event in events if event.type == "response.output_text.done")
+            assert [entry.token for entry in text_done.logprobs] == ["H", "i"]
+        else:
+            response_message = next(item for item in result.output if item.type == "message")
+
+        assert [entry.token for entry in response_message.content[0].logprobs] == ["H", "i"]
+        assert captured[-1]["logprobs"] is True, "include must enable Chat chosen-token probabilities"
+        assert "top_logprobs" not in captured[-1], "include must not invent an alternatives count"
+
+    @pytest.mark.parametrize("reasoning_capture_client", ["none", "vllm"], indirect=True)
+    def test_streamed_reasoning_logprobs_do_not_reach_output_text(self, reasoning_capture_client):
+        def chunk(delta, token, finish_reason=None):
+            return {
+                "id": "chatcmpl_reasoning_logprobs",
+                "object": "chat.completion.chunk",
+                "model": VLLM_MODEL,
+                "choices": [{
+                    "index": 0,
+                    "delta": delta,
+                    "logprobs": {"content": [{
+                        "token": token, "bytes": list(token.encode()), "logprob": -0.1,
+                        "top_logprobs": [],
+                    }]},
+                    "finish_reason": finish_reason,
+                }],
+            }
+
+        chunks = [
+            chunk({}, "<think>"),
+            chunk({"reasoning_content": "Think."}, "Think."),
+            chunk({}, "</think>"),
+            chunk({"reasoning": "Decide.", "content": "H"}, "Decide."),
+            chunk({"content": "i"}, "i", "stop"),
+        ]
+        ChatCaptureHandler.raw_stream = b"".join(
+            f"data: {json.dumps(frame)}\n\n".encode() for frame in chunks
+        ) + b"data: [DONE]\n\n"
+        client, _ = reasoning_capture_client
+        events = _collect_stream(client.responses.create(
+            model=CHAT_TRANSLATION_MODEL, input="Say Hi.", stream=True, store=False,
+            include=["message.output_text.logprobs"],
+        ))
+        deltas = [event for event in events if event.type == "response.output_text.delta"]
+        assert "".join(event.delta for event in deltas) == "Hi"
+        assert [entry.token for event in deltas for entry in event.logprobs] == ["i"]
+        done = next(event for event in events if event.type == "response.output_text.done")
+        assert [entry.token for entry in done.logprobs] == ["i"]
+        assert events[-1].type == "response.completed"
+        message = next(item for item in events[-1].response.output if item.type == "message")
+        assert [entry.token for entry in message.content[0].logprobs] == ["i"]
+
+    @pytest.mark.parametrize("reasoning_capture_client", ["none", "vllm"], indirect=True)
+    def test_finite_reasoning_logprobs_do_not_reach_output_text(self, reasoning_capture_client):
+        client, forwarded = reasoning_capture_client
+        ChatCaptureHandler.finite_choices = [{
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "reasoning_content": "Think.", "content": "Hi"},
+            "logprobs": {"content": [
+                {"token": token, "bytes": list(token.encode()), "logprob": -0.1, "top_logprobs": []}
+                for token in ["Think.", "</think>", "Hi"]
+            ]},
+        }]
+        response = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL, input="Say Hi.", store=False,
+            include=["message.output_text.logprobs"],
+        )
+        assert forwarded[-1]["logprobs"] is True
+        assert response.status == "completed"
+        message = next(item for item in response.output if item.type == "message")
+        assert message.content[0].text == "Hi"
+        assert message.content[0].logprobs == []
+
     def test_openai_sdk_derives_missing_total_and_preserves_usage_details(
         self, reasoning_capture_client
     ):
