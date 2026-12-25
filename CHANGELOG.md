@@ -105,6 +105,12 @@
 - Expose NeMo guardrail callout Prometheus metrics (#2378).
 - Derive missing `total_tokens` on translated Responses usage by summing
   reported prompt and completion counts (#2518).
+- Reload only when the config file changes, not on every write to another file
+  in its directory.
+- Redact `value` fields, `redis_password`, `sentinel_password` and URL
+  userinfo in `--dump` output.
+- Cache `gcp_adc` and `azure_ad` tokens for at most 24 hours, so a very large
+  `expires_in` no longer aborts the process.
 
 ## [0.15.1] — 2026-12-14
 
