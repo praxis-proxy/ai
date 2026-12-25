@@ -967,13 +967,13 @@ pub(crate) struct VectorStoreSearchRequest {
     ranking_options: Option<SearchRankingOptions>,
 }
 
-/// A search query: one string or several.
+/// A search query: one string or an array of strings.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(untagged)]
 pub(crate) enum SearchQuery {
     /// A single query.
     One(String),
-    /// Several queries.
+    /// A possibly empty list of queries.
     Many(Vec<String>),
 }
 
@@ -1193,6 +1193,10 @@ pub(crate) struct VectorStoreObject {
     created_at: i64,
     /// The name of the vector store.
     name: String,
+    /// Description supplied when the store was created.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    description: Option<String>,
     /// The total number of bytes used by the files in the vector store.
     #[schema(schema_with = integer_schema)]
     usage_bytes: u64,
@@ -1234,6 +1238,7 @@ impl VectorStoreObject {
             object: "vector_store",
             created_at,
             name: name.into(),
+            description: None,
             usage_bytes,
             file_counts,
             status,
@@ -1242,6 +1247,13 @@ impl VectorStoreObject {
             last_active_at: None,
             metadata: Metadata::null(),
         }
+    }
+
+    /// Include the description supplied at creation.
+    #[must_use]
+    pub(crate) fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
     }
 
     /// Set the expiration policy.
@@ -1942,11 +1954,13 @@ mod tests {
     fn store_full_golden() {
         let metadata = Metadata::new(BTreeMap::from([("k".to_owned(), "v".to_owned())]));
         let full = store("vs_1")
+            .with_description("Support articles")
             .with_expires_after(VectorStoreExpirationAfter::new(7))
             .with_expires_at(1_700_600_000)
             .with_last_active_at(1_700_000_100)
             .with_metadata(metadata);
         let value = serde_json::to_value(full).unwrap();
+        assert_eq!(value["description"], "Support articles");
         assert_eq!(value["expires_after"], json!({"anchor": "last_active_at", "days": 7}));
         assert_eq!(value["expires_at"], 1_700_600_000);
         assert_eq!(value["last_active_at"], 1_700_000_100);
@@ -2074,6 +2088,20 @@ mod tests {
     }
 
     #[test]
+    fn search_pages_without_matches_preserve_the_queries_used() {
+        for queries in [vec!["control".to_owned()], Vec::new()] {
+            let page = VectorStoreSearchResultsPage::new(queries.clone(), Vec::new(), None);
+            assert_eq!(
+                serde_json::to_value(page).unwrap(),
+                json!({
+                    "object": "vector_store.search_results.page", "search_query": queries,
+                    "data": [], "has_more": false, "next_page": null
+                })
+            );
+        }
+    }
+
+    #[test]
     fn compound_filter_deserializes_recursively() {
         let filter: CompoundFilter = serde_json::from_value(json!({
             "type": "and",
@@ -2146,6 +2174,8 @@ mod tests {
     fn search_query_accepts_string_and_array() {
         let one: VectorStoreSearchRequest = serde_json::from_value(json!({"query": "hello"})).unwrap();
         assert_eq!(one.query, SearchQuery::One("hello".to_owned()));
+        let empty: VectorStoreSearchRequest = serde_json::from_value(json!({"query": []})).unwrap();
+        assert_eq!(empty.query, SearchQuery::Many(Vec::new()));
         let many: VectorStoreSearchRequest = serde_json::from_value(json!({
             "query": ["a", "b"], "rewrite_query": true, "max_num_results": 5,
             "ranking_options": {"ranker": "default-2024-11-15", "score_threshold": 0.2},

@@ -45,6 +45,8 @@ apply to all of them.
 - [Outbound callout security](architecture/outbound-callouts.md).
 - [Response store](architecture/response-store.md) and
   [retained-payload budget](architecture/responses-retained-payload.md).
+- [OpenAI Vector Stores](architecture/vector-stores.md): proposed service design,
+  interfaces, and endpoint flows.
 - [OpenTelemetry](architecture/opentelemetry.md).
 - [Cryptographic inventory](architecture/cryptographic-inventory.md) and
   [PostgreSQL cryptographic boundary](architecture/postgres-cryptographic-boundary.md).

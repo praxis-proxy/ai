@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Conformance checks for the Vector Stores contract.
+//! Conformance and domain checks for the Vector Stores contract.
 //!
 //! Each `conformance_vector_stores_*` test ends with the sentinel line that
 //! `cargo xtask openai-conformance` requires in its output.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, error::Error as _};
 
+use http::StatusCode;
 use serde_json::{Value, json};
 
 use super::{
+    Change, ChunkSizes, CreateStore, DownloadError, FileLookupError, IntegerIn, Operation, Ranker, RequestedChunking,
+    Score, SearchPage, SearchRequest, ServiceError, SourceFile, UpdateStore, ValidationProblem,
     contracts::{
         AttributeValue, DeleteVectorStoreFileResponse, DeleteVectorStoreResponse, ListVectorStoreFilesResponse,
         ListVectorStoresResponse, VectorStoreFileAttributes, VectorStoreFileContentItem,
@@ -32,6 +35,9 @@ use crate::{
     operation::Transport,
     operation_classifier::classify,
 };
+
+/// Upstream reference shared by the response schema checks.
+const PINNED_SPEC: &str = include_str!("../../../../docs/conformance/specs/openai-openapi.yaml");
 
 /// Generated Vector Stores document as JSON.
 fn generated_openapi_spec() -> Value {
@@ -85,6 +91,7 @@ fn success_payloads() -> BTreeMap<OperationKey, Vec<Value>> {
         VectorStoreFileCounts::new(1, 2, 3, 4),
         VectorStoreStatus::InProgress,
     )
+    .with_description("Support articles")
     .with_expires_at(1_700_003_600)
     .with_last_active_at(1_700_000_100);
     let minimal_file =
@@ -218,9 +225,29 @@ fn conformance_vector_stores_routes_match_runtime_registry() {
     println!("PRAXIS_CONFORMANCE_OK vector_stores route_dispatch");
 }
 
+/// The conformance report groups added properties under one drift detail.
+/// Only the optional description is covered by the store response exceptions.
+fn assert_store_description_schema(spec: &Value) {
+    let pinned: serde_yaml::Value = serde_yaml::from_str(PINNED_SPEC).unwrap();
+    let upstream = pinned["components"]["schemas"]["VectorStoreObject"]["properties"]
+        .as_mapping()
+        .unwrap();
+    let store = &spec["components"]["schemas"]["VectorStoreObject"];
+    let properties = store["properties"].as_object().unwrap();
+    let added: Vec<_> = properties
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !upstream.contains_key(*name))
+        .collect();
+    assert_eq!(added, ["description"]);
+    assert_eq!(properties["description"]["type"], "string");
+    assert!(!store["required"].as_array().unwrap().contains(&json!("description")));
+}
+
 #[test]
 fn conformance_vector_stores_success_payloads_match_generated_response_schemas() {
     let spec = generated_openapi_spec();
+    assert_store_description_schema(&spec);
     let schemas = generated_response_schemas(&spec, "application/json");
     let payloads = success_payloads();
 
@@ -267,8 +294,7 @@ struct PinnedReference {
 
 #[test]
 fn conformance_vector_stores_error_responses_match_pinned_contract() {
-    let pinned: PinnedReference =
-        serde_yaml::from_str(include_str!("../../../../docs/conformance/specs/openai-openapi.yaml")).unwrap();
+    let pinned: PinnedReference = serde_yaml::from_str(PINNED_SPEC).unwrap();
     let spec = generated_openapi_spec();
     let samples = error_samples();
 
@@ -361,4 +387,156 @@ fn response_matcher_enforces_score_bounds() {
         payload["data"][0]["score"] = json!(score);
         assert_eq!(schema_matches_value(&spec, schema, &payload), accepted, "score {score}");
     }
+}
+
+#[test]
+fn store_requests_preserve_omission_and_explicit_clear() {
+    let create = CreateStore::default();
+    assert_eq!(create.chunking, RequestedChunking::Auto);
+    assert!(create.file_ids.is_empty());
+
+    let update = UpdateStore {
+        name: Change::Clear,
+        metadata: Change::Set(BTreeMap::new()),
+        ..UpdateStore::default()
+    };
+    assert_eq!(update.name, Change::Clear);
+    assert_eq!(update.metadata, Change::Set(BTreeMap::new()));
+    assert_eq!(update.expiration, Change::Unchanged);
+}
+
+#[test]
+fn search_contract_represents_empty_queries_and_an_empty_page() {
+    let request = SearchRequest {
+        queries: Vec::new(),
+        filter: None,
+        rewrite_query: false,
+        ranker: Ranker::Auto,
+        score_threshold: Score::default(),
+        max_results: IntegerIn::new(10).unwrap(),
+    };
+    let page = SearchPage::default();
+    assert_eq!(page.queries_used, request.queries);
+    assert!(page.matches.is_empty());
+}
+
+#[test]
+fn backend_errors_retain_their_source_without_displaying_it() {
+    let error = ServiceError::Backend {
+        operation: Operation::ListVectorStores,
+        cause: "private detail".into(),
+    };
+    assert_eq!(error.source().unwrap().to_string(), "private detail");
+    assert!(!error.to_string().contains("private detail"));
+}
+
+#[test]
+fn admission_saves_verified_metadata_and_resolves_chunking() {
+    let source = || SourceFile {
+        id: "file_1".to_owned(),
+        filename: "manual.txt".to_owned(),
+    };
+    let initial = source().into_attachment(None, RequestedChunking::Auto);
+    assert_eq!(initial.file_id, "file_1");
+    assert_eq!(initial.filename, "manual.txt");
+    assert_eq!(initial.attributes, None);
+    assert_eq!(initial.chunking, ChunkSizes::AUTO);
+
+    let sizes = ChunkSizes::new(256, 64).unwrap();
+    let attached = source().into_attachment(Some(BTreeMap::new()), RequestedChunking::Static(sizes));
+    assert_eq!(attached.attributes, Some(BTreeMap::new()));
+    assert_eq!(attached.chunking, sizes);
+}
+
+#[tokio::test]
+async fn parser_receives_the_admitted_filename_for_identical_downloads() {
+    use bytes::Bytes;
+    use futures::{StreamExt as _, stream};
+    use praxis_ai_store::{
+        StateOwner,
+        vector_stores::{IngestionClaim, IngestionInput, LeaseToken},
+    };
+
+    use super::{
+        AttachmentKey, EmbeddingProfile, FileParser, GenerationKey, ModelId, ParseError, ParseResult, ProfileId,
+        SourceStream, Stream, TextPart, TokenizerId, VectorStoreId,
+    };
+
+    struct ExpectFilename(&'static str);
+
+    #[async_trait::async_trait]
+    impl FileParser for ExpectFilename {
+        async fn parse(&self, filename: &str, mut source: SourceStream) -> ParseResult<Stream<TextPart, ParseError>> {
+            assert_eq!(filename, self.0);
+            assert_eq!(source.next().await.unwrap().unwrap(), "<p>hello</p>");
+            assert!(source.next().await.is_none());
+            Ok(stream::empty().boxed())
+        }
+    }
+
+    for filename in ["manual.txt", "manual.html"] {
+        let file = SourceFile {
+            id: "file_1".to_owned(),
+            filename: filename.to_owned(),
+        }
+        .into_attachment(None, RequestedChunking::Auto);
+        let claim = IngestionClaim {
+            generation: GenerationKey::new("generation"),
+            lease: LeaseToken::new("lease"),
+            input: IngestionInput {
+                owner: StateOwner::from_trusted_parts("tenant", "issuer", "subject").unwrap(),
+                key: AttachmentKey {
+                    store_id: VectorStoreId::new("vs_1"),
+                    file_id: file.file_id,
+                },
+                filename: file.filename,
+                chunking: file.chunking,
+                profile: EmbeddingProfile {
+                    id: ProfileId("profile".to_owned()),
+                    model: ModelId("model".to_owned()),
+                    dimensions: 1,
+                    tokenizer: TokenizerId("tokenizer".to_owned()),
+                },
+            },
+        };
+        let source = stream::iter([Ok(Bytes::from_static(b"<p>hello</p>"))]).boxed();
+        let parser: &dyn FileParser = &ExpectFilename(filename);
+        let mut parts = parser.parse(&claim.input.filename, source).await.unwrap();
+        assert!(parts.next().await.is_none());
+    }
+}
+
+#[test]
+fn lookup_not_found_identifies_the_original_parameter_by_operation() {
+    assert!(matches!(
+        FileLookupError::NotFound.into_create_error(3),
+        ServiceError::SourceFileNotFound { field } if field == "file_ids[3]"
+    ));
+    assert!(matches!(
+        FileLookupError::NotFound.into_attach_error(),
+        ServiceError::InvalidField { field, problem: ValidationProblem::InvalidValue } if field == "file_id"
+    ));
+}
+
+#[test]
+fn lookup_backend_failures_keep_the_operation_and_private_cause() {
+    let failure = || FileLookupError::Backend("private detail".into());
+    for (error, expected) in [
+        (failure().into_create_error(3), Operation::CreateVectorStore),
+        (failure().into_attach_error(), Operation::CreateVectorStoreFile),
+    ] {
+        assert!(matches!(&error, ServiceError::Backend { operation, .. } if *operation == expected));
+        assert_eq!(error.source().unwrap().to_string(), "private detail");
+        assert!(!error.to_string().contains("private detail"));
+    }
+}
+
+#[test]
+fn missing_download_is_terminal_but_transient_failures_can_retry() {
+    assert!(!DownloadError::Status(StatusCode::NOT_FOUND).is_retryable());
+    assert!(!DownloadError::Status(StatusCode::TEMPORARY_REDIRECT).is_retryable());
+    assert!(DownloadError::Status(StatusCode::TOO_MANY_REQUESTS).is_retryable());
+    assert!(DownloadError::Status(StatusCode::SERVICE_UNAVAILABLE).is_retryable());
+    assert!(DownloadError::Timeout.is_retryable());
+    assert!(DownloadError::Interrupted("early EOF".into()).is_retryable());
 }

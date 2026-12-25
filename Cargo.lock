@@ -4371,9 +4371,11 @@ version = "0.15.1"
 dependencies = [
  "async-trait",
  "dashmap",
+ "futures-core",
  "humantime-serde",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "tokio",
  "yaml_serde",
  "zstd",
