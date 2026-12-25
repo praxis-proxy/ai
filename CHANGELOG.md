@@ -93,6 +93,8 @@
 
 - Keep the OpenAI schema in the FIPS test build context, forward Files features
   through schema test utilities, and restore the qualified source on FIPS hosts.
+- Restrict container example fixtures to tracked files, with an exported-context
+  check that excludes unrelated local configurations in every fixture directory.
 - Preserve the selected FIPS feature profile in host suites and runtime probes,
   with locked probe dependencies, classifier/files test passthroughs and the
   example fixtures required by opt-in image test builds (#2622).
