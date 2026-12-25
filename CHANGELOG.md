@@ -97,6 +97,8 @@
   check that excludes unrelated local configurations in every fixture directory.
 - Preserve an explicitly empty FIPS feature profile in shared build arguments
   and all host-suite recipes without generating invalid Cargo options.
+- Classify the embedded producer as a read-only observer in the body-contract
+  inventory and run that inventory in the native classifier test target.
 - Preserve the selected FIPS feature profile in host suites and runtime probes,
   with locked probe dependencies, classifier/files test passthroughs and the
   example fixtures required by opt-in image test builds (#2622).

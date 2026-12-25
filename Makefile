@@ -1165,3 +1165,4 @@ help:
 test-embedded-classifier:
 	cargo test --locked -p praxis-ai-filters --no-default-features --features llmd-semantic-classifier --lib semantic_classifier
 	cargo test --locked -p praxis-ai-proxy --no-default-features --features llmd-semantic-classifier --lib
+	cargo test --locked -p praxis-tests-integration --no-default-features --features llmd-semantic-classifier --test suite body_contracts::inventory
