@@ -140,7 +140,8 @@ struct ChatStreamOutputHandoff(usize);
 /// citations are preserved. Citation offsets are resolved against string
 /// content. For multipart Chat messages, the filter translates the content
 /// parts and omits message-level citations.
-///
+/// Requests that include `message.output_text.logprobs` enable Chat Completions
+/// `logprobs` independently of the optional `top_logprobs` count.
 /// Supported hosted web-search tools are exposed to the Chat backend as a
 /// private, bounded `web_search` function. Returned calls are restored to
 /// canonical `web_search_call` output before downstream agentic filters run.
@@ -151,11 +152,20 @@ struct ChatStreamOutputHandoff(usize);
 /// status even when search arguments are unfinished. The interrupted search
 /// item has status `failed` and no action, and is never dispatched.
 ///
-/// Token logprobs require integer arrays for `bytes` on both the token and
+/// Output text logprobs require integer arrays for `bytes` on the token and
 /// every top alternative. Chat's nullable byte representation cannot be carried
 /// faithfully into Responses: finite translation fails closed, and streaming
 /// translation emits `response.failed` before emitting the unsupported token.
-/// Retry without requesting logprobs when the backend cannot provide byte arrays.
+/// Include-only requests can therefore fail when a backend returns `bytes: null`
+/// or other non-integer byte arrays; previously those requests did not ask Chat
+/// for probabilities. Retry without requesting `message.output_text.logprobs`
+/// or use a backend that returns integer byte arrays.
+///
+/// Requests that include `message.output_text.logprobs` enable Chat Completions
+/// `logprobs` independently of the optional `top_logprobs` count. The translator
+/// omits choice logprobs from finite messages and stream chunks that carry
+/// reasoning, refusals, tool calls, or audio. After non-text stream output it
+/// also omits detached logprobs until a text-only delta arrives.
 ///
 /// Only `createResponse` has a Chat Completions translation. Any other
 /// Responses HTTP operation that reaches this filter (compact, count input

@@ -1027,6 +1027,25 @@ fn compaction_source_accepts_text_only_messages_and_function_outputs() {
 }
 
 #[test]
+fn compaction_source_omits_assistant_token_logprobs_from_summary_context() {
+    let messages = [json!({
+        "type": "message",
+        "role": "assistant",
+        "content": [{
+            "type": "output_text",
+            "text": "visible answer",
+            "logprobs": [{"token": "PRIVATE_LOGPROB_MARKER", "logprob": -0.1}]
+        }]
+    })];
+
+    validate_compaction_source(messages.iter()).expect("token logprobs must not block compaction");
+    let rendered = build_conversation_text(messages.iter());
+    assert!(rendered.contains("visible answer"), "{rendered}");
+    assert!(!rendered.contains("PRIVATE_LOGPROB_MARKER"), "{rendered}");
+    assert!(!rendered.contains("-0.1"), "{rendered}");
+}
+
+#[test]
 fn compaction_source_keeps_safe_reasoning_summary_and_omits_raw_reasoning() {
     let messages = [
         json!({
@@ -1179,7 +1198,7 @@ fn compaction_source_rejects_text_part_semantic_metadata() {
             "annotations",
             json!([{"type": "file_citation", "file_id": "file-example", "index": 0}]),
         ),
-        ("logprobs", json!([{"token": "hello", "logprob": -0.1}])),
+        ("logprobs", json!({"token": "hello", "logprob": -0.1})),
         ("prompt_cache_breakpoint", json!({"mode": "explicit"})),
     ] {
         let mut part = json!({"type": "output_text", "text": "hello"});

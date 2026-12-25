@@ -404,6 +404,18 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: responses.chat.request.include_logprobs
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      # Omits finite choice logprobs on a message containing reasoning.
+      - responses/chat-basic-nonstream
+      # Checks trailing text logprobs and omits reasoning and its detached delimiter.
+      - responses/chat-basic-stream
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: responses.chat.tools.nullable_fields
     scopes:
       - openai_responses_to_chat_completions

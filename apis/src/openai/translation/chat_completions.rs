@@ -541,7 +541,7 @@ fn map_request_parameters(obj: &Map<String, Value>, chat: &mut Map<String, Value
     copy_field(obj, chat, "user");
     copy_field(obj, chat, "service_tier");
     copy_field(obj, chat, "extra_body");
-    map_top_logprobs(obj, chat);
+    map_logprobs(obj, chat);
     map_reasoning_effort(obj, chat);
     map_text_format(obj, chat);
     map_text_verbosity(obj, chat);
@@ -648,10 +648,17 @@ fn copy_field(source: &Map<String, Value>, target: &mut Map<String, Value>, key:
     }
 }
 
-/// Map `top_logprobs` and required Chat Completions `logprobs` toggle together.
-fn map_top_logprobs(source: &Map<String, Value>, target: &mut Map<String, Value>) {
+/// Responses `include` can request chosen-token probabilities without asking for
+/// alternatives; Chat requires its separate `logprobs` toggle for that output.
+fn map_logprobs(source: &Map<String, Value>, target: &mut Map<String, Value>) {
     if let Some(top_logprobs) = source.get("top_logprobs") {
         target.insert("top_logprobs".to_owned(), top_logprobs.clone());
+        target.insert("logprobs".to_owned(), Value::Bool(true));
+    } else if source.get("include").and_then(Value::as_array).is_some_and(|include| {
+        include
+            .iter()
+            .any(|item| item.as_str() == Some("message.output_text.logprobs"))
+    }) {
         target.insert("logprobs".to_owned(), Value::Bool(true));
     }
 }
@@ -1808,14 +1815,33 @@ pub(crate) fn chat_response_to_response_resource(
     response: &Value,
     context: &ResponseContext<'_>,
 ) -> Result<Value, TranslationError> {
+    translate_chat_response(response, context, None)
+}
+
+/// Build the streamed terminal using text logprobs attributed by the converter.
+pub(crate) fn chat_stream_to_response_resource(
+    response: &Value,
+    context: &ResponseContext<'_>,
+    text_logprobs: &[Value],
+) -> Result<Value, TranslationError> {
+    translate_chat_response(response, context, Some(text_logprobs))
+}
+
+/// Build a Responses resource using only logprobs attributable to text.
+fn translate_chat_response(
+    response: &Value,
+    context: &ResponseContext<'_>,
+    streamed_text_logprobs: Option<&[Value]>,
+) -> Result<Value, TranslationError> {
     let obj = response
         .as_object()
         .ok_or(TranslationError::ExpectedObject("Chat Completions response"))?;
 
-    let finish_reason = validate_chat_response(obj, &context.reasoning_options)?;
+    let text_logprobs = streamed_text_logprobs.unwrap_or_else(|| first_choice(obj).map_or(&[], finite_text_logprobs));
+    let finish_reason = validate_chat_response(obj, &context.reasoning_options, text_logprobs)?;
     let status = response_status(finish_reason);
     let incomplete_details = incomplete_details(finish_reason);
-    let output = build_output_items(obj, context, status)?;
+    let output = build_output_items(obj, context, status, text_logprobs)?;
     let usage = build_usage(obj);
     let service_tier = service_tier_value_with_context(obj.get("service_tier"), context);
     let parts = ResponseResourceParts {
@@ -1838,6 +1864,7 @@ pub(crate) fn chat_response_to_response_resource(
 fn validate_chat_response<'a>(
     obj: &'a Map<String, Value>,
     reasoning_options: &ReasoningOptions,
+    text_logprobs: &[Value],
 ) -> Result<&'a str, TranslationError> {
     let choices = obj
         .get("choices")
@@ -1865,7 +1892,7 @@ fn validate_chat_response<'a>(
         ));
     }
 
-    validate_chat_message(choice, finish_reason, reasoning_options)?;
+    validate_chat_message(choice, finish_reason, reasoning_options, text_logprobs)?;
     Ok(finish_reason)
 }
 
@@ -1874,6 +1901,7 @@ fn validate_chat_message(
     choice: &Map<String, Value>,
     finish_reason: &str,
     reasoning_options: &ReasoningOptions,
+    text_logprobs: &[Value],
 ) -> Result<(), TranslationError> {
     let message = choice
         .get("message")
@@ -1889,7 +1917,7 @@ fn validate_chat_message(
 
     let has_content = validate_chat_content(message)?;
     if has_content {
-        validate_logprob_bytes(chat_logprobs_content(choice.get("logprobs")))?;
+        validate_logprob_bytes(text_logprobs)?;
     }
     let has_refusal = validate_chat_refusal(message)?;
     let has_tool_calls = validate_chat_tool_calls(message, finish_reason)?;
@@ -2122,6 +2150,37 @@ pub(crate) fn chat_logprobs_content(logprobs: Option<&Value>) -> &[Value] {
         .map_or(&[], Vec::as_slice)
 }
 
+/// Choice-level probabilities can include other output in the same message.
+/// Check provider reasoning fields even when the configured dialect ignores them.
+fn finite_text_logprobs(choice: &Value) -> &[Value] {
+    let logprobs = chat_logprobs_content(choice.get("logprobs"));
+    let Some(message) = choice.get("message").filter(|_| !logprobs.is_empty()) else {
+        return &[];
+    };
+    let has_payload = |field| {
+        message.get(field).is_some_and(|value| match value {
+            Value::Null => false,
+            Value::String(text) => !text.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            _ => true,
+        })
+    };
+    if [
+        "reasoning",
+        "reasoning_content",
+        "refusal",
+        "tool_calls",
+        "function_call",
+        "audio",
+    ]
+    .into_iter()
+    .any(has_payload)
+    {
+        return &[];
+    }
+    logprobs
+}
+
 /// Reject token byte representations that Responses cannot carry faithfully.
 pub(crate) fn validate_logprob_bytes(logprobs: &[Value]) -> Result<(), TranslationError> {
     for logprob in logprobs {
@@ -2309,6 +2368,7 @@ fn build_output_items(
     obj: &Map<String, Value>,
     context: &ResponseContext<'_>,
     status: &str,
+    text_logprobs: &[Value],
 ) -> Result<Vec<Value>, TranslationError> {
     let mut output = Vec::new();
     let Some(choice) = first_choice(obj) else {
@@ -2325,8 +2385,7 @@ fn build_output_items(
     )? {
         output.push(reasoning_item);
     }
-    let logprobs = chat_logprobs_content(choice.get("logprobs"));
-    let content_items = message_content_items(message, logprobs);
+    let content_items = message_content_items(message, text_logprobs);
     if !content_items.is_empty() {
         output.push(message_output_item(context, status, content_items, chat_completion_id));
     }

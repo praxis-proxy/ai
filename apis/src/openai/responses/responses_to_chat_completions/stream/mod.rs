@@ -49,9 +49,10 @@ use crate::openai::{
     translation::{
         chat_completions::{
             LOGPROB_BYTES_ERROR, ResponseContext, chat_logprobs_content, chat_response_to_response_resource,
-            function_call_output_item_from_parts, in_progress_response_resource_with_service_tier,
-            is_well_formed_chat_url_citation, message_item_id, message_output_item, output_text_item,
-            tools_have_web_search, validate_logprob_bytes, web_search_call_output_item_from_parts,
+            chat_stream_to_response_resource, function_call_output_item_from_parts,
+            in_progress_response_resource_with_service_tier, is_well_formed_chat_url_citation, message_item_id,
+            message_output_item, output_text_item, tools_have_web_search, validate_logprob_bytes,
+            web_search_call_output_item_from_parts,
         },
         reasoning::{ReasoningOptions, reasoning_item_id},
     },
@@ -113,6 +114,15 @@ enum Phase {
     /// Translation failed; a `response.failed` was emitted and no further
     /// provider input is processed.
     Failed,
+}
+
+/// The last output segment determines how to handle detached logprobs.
+#[derive(Debug)]
+enum LogprobSegment {
+    /// Text output or the start of a stream, where logprobs may precede text.
+    Text,
+    /// Non-text output that could still be followed by its token probabilities.
+    NonText,
 }
 
 /// Monotonic event sequencing state.
@@ -397,6 +407,10 @@ pub(super) struct StreamConverter {
     annotations: Vec<Value>,
     /// Whether this round already rewrote its message's file markers at closeout.
     file_citation_rewrite_id: Option<String>,
+    /// Logprobs received before their corresponding text delta.
+    pending_text_logprobs: Vec<Value>,
+    /// Output segment that can own a later chunk without output fields.
+    logprob_segment: LogprobSegment,
     /// Tool-call states in first-appearance order.
     tool_calls: Vec<ToolCallState>,
     /// Total accumulated semantic bytes, including retained citation JSON.
@@ -457,6 +471,8 @@ impl StreamConverter {
             message: None,
             annotations: Vec::new(),
             file_citation_rewrite_id: None,
+            pending_text_logprobs: Vec::new(),
+            logprob_segment: LogprobSegment::Text,
             tool_calls: Vec::new(),
             accumulated_bytes: 0,
             budget_retained_charge: 0,
@@ -800,33 +816,65 @@ impl StreamConverter {
         inputs: &SnapshotInputs<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), ConvertError> {
-        if let Some(delta) = &choice.delta {
-            if delta.role.as_deref().is_some_and(|role| role != "assistant") {
-                return Err(ConvertError::UnexpectedRole);
-            }
-            if delta.function_call.is_some() {
-                // Legacy singular function calling is not translated; failing
-                // closed avoids silently completing the stream with empty output.
-                return Err(ConvertError::LegacyFunctionCall);
-            }
-            self.process_reasoning(delta, out)?;
-            if let Some(content) = delta.content.as_deref()
-                && !content.is_empty()
-            {
-                self.process_text_delta(content, choice.logprobs.as_ref(), inputs, out)?;
-            }
-            if let Some(refusal) = delta.refusal.as_deref()
-                && !refusal.is_empty()
-            {
-                self.process_refusal_delta(refusal, inputs, out)?;
-            }
-            for fragment in &delta.tool_calls {
-                self.process_tool_call_fragment(fragment, inputs, out)?;
-            }
+        let delta = choice.delta.as_ref();
+        let has_non_text = delta.is_some_and(chat::ChatDelta::has_non_text_output);
+        let has_text = delta
+            .and_then(|delta| delta.content.as_deref())
+            .is_some_and(|content| !content.is_empty());
+        // A detached chunk following non-text output can still contain that
+        // output's tokens. A text-only delta establishes attribution again.
+        if has_non_text {
+            self.logprob_segment = LogprobSegment::NonText;
+            self.pending_text_logprobs.clear();
+        } else if has_text {
+            self.logprob_segment = LogprobSegment::Text;
+        }
+        let logprobs = choice
+            .logprobs
+            .as_ref()
+            .filter(|_| matches!(self.logprob_segment, LogprobSegment::Text));
+        if let Some(delta) = delta {
+            self.process_choice_delta(delta, logprobs, inputs, out)?;
             self.process_annotations(delta.annotations.as_ref())?;
+        }
+        if !has_text {
+            self.process_text_logprobs(logprobs)?;
         }
         if let Some(finish) = choice.finish_reason.as_deref() {
             self.process_finish_reason(finish)?;
+        }
+        Ok(())
+    }
+
+    /// Translate the fields carried inside a Chat choice delta.
+    fn process_choice_delta(
+        &mut self,
+        delta: &chat::ChatDelta<'_>,
+        logprobs: Option<&Value>,
+        inputs: &SnapshotInputs<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ConvertError> {
+        if delta.role.as_deref().is_some_and(|role| role != "assistant") {
+            return Err(ConvertError::UnexpectedRole);
+        }
+        if delta.function_call.is_some() {
+            // Legacy singular function calling is not translated; failing
+            // closed avoids silently completing the stream with empty output.
+            return Err(ConvertError::LegacyFunctionCall);
+        }
+        self.process_reasoning(delta, out)?;
+        if let Some(content) = delta.content.as_deref()
+            && !content.is_empty()
+        {
+            self.process_text_delta(content, logprobs, inputs, out)?;
+        }
+        if let Some(refusal) = delta.refusal.as_deref()
+            && !refusal.is_empty()
+        {
+            self.process_refusal_delta(refusal, inputs, out)?;
+        }
+        for fragment in &delta.tool_calls {
+            self.process_tool_call_fragment(fragment, inputs, out)?;
         }
         Ok(())
     }
@@ -961,20 +1009,22 @@ impl StreamConverter {
         inputs: &SnapshotInputs<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), ConvertError> {
-        validate_logprob_bytes(chat_logprobs_content(logprobs))
+        validate_logprob_bytes(&self.pending_text_logprobs)
+            .and_then(|()| validate_logprob_bytes(chat_logprobs_content(logprobs)))
             .map_err(|_error| ConvertError::UnsupportedLogprobBytes)?;
         self.charge_bytes(delta.len())?;
-        self.ensure_message_item(inputs, out)?;
-        self.ensure_text_part(out)?;
-        let delta_logprobs = chat::logprobs_content(logprobs);
+        let current_logprobs = chat::logprobs_content(logprobs);
         // Retained logprobs are cloned into message state and re-serialized in
         // the terminal snapshot, so their bytes must count against the aggregate
         // ceiling; otherwise a stream of tiny text deltas carrying large
         // logprobs could accumulate unbounded retained data past max_body_bytes.
-        let logprob_cost = logprobs_byte_cost(&delta_logprobs);
+        let logprob_cost = logprobs_byte_cost(&current_logprobs);
         if logprob_cost > 0 {
             self.charge_bytes(logprob_cost)?;
         }
+        self.ensure_message_item(inputs, out)?;
+        self.ensure_text_part(out)?;
+        let delta_logprobs = self.merge_pending_text_logprobs(current_logprobs);
         if let (Some(message), Value::Array(items)) = (self.message.as_mut(), &delta_logprobs) {
             message.text.push_str(delta);
             message.logprobs.extend(items.iter().cloned());
@@ -1019,6 +1069,40 @@ impl StreamConverter {
                 .filter(|item| is_well_formed_chat_url_citation(item))
                 .cloned(),
         );
+        Ok(())
+    }
+
+    /// Attach earlier probabilities to the first subsequent text delta.
+    fn merge_pending_text_logprobs(&mut self, current: Value) -> Value {
+        let mut merged = std::mem::take(&mut self.pending_text_logprobs);
+        if let Value::Array(current) = current {
+            merged.extend(current);
+        }
+        Value::Array(merged)
+    }
+
+    /// Retain text token probabilities from a chunk that carries no text.
+    ///
+    /// Once text exists, retain detached entries in its completed logprob list.
+    /// Before text arrives, retain them without validating bytes. A tool-only
+    /// or refusal-only response never exposes them, matching finite translation.
+    fn process_text_logprobs(&mut self, logprobs: Option<&Value>) -> Result<(), ConvertError> {
+        let Some(content @ Value::Array(items)) = logprobs.and_then(|logprobs| logprobs.get("content")) else {
+            return Ok(());
+        };
+        if items.is_empty() {
+            return Ok(());
+        }
+        let has_text = self.message.as_ref().is_some_and(|message| message.text_part_open);
+        if has_text {
+            validate_logprob_bytes(items).map_err(|_error| ConvertError::UnsupportedLogprobBytes)?;
+        }
+        self.charge_bytes(logprobs_byte_cost(content))?;
+        if let Some(message) = self.message.as_mut().filter(|message| message.text_part_open) {
+            message.logprobs.extend_from_slice(items);
+        } else {
+            self.pending_text_logprobs.extend_from_slice(items);
+        }
         Ok(())
     }
 
@@ -1559,15 +1643,7 @@ impl StreamConverter {
     /// Emit the terminal `response.completed` or `response.incomplete` event.
     fn emit_terminal(&mut self, inputs: &SnapshotInputs<'_>, out: &mut Vec<u8>) -> Result<(), ConvertError> {
         let finish = self.finish_reason.clone().unwrap_or_default();
-        let mut synthetic = self.synthetic_completion(&finish);
-        // Finish mutating `self` (reasoning move) before taking the context's `&self`
-        // borrow, which the echoed input now ties to `self` (#1618).
-        self.move_reasoning_to_completion(&mut synthetic)?;
-        let context = self.response_context(inputs, Some(inputs.now));
-        let mut resource = chat_response_to_response_resource(&synthetic, &context).map_err(|error| {
-            tracing::trace!(%error, "accumulated stream state could not form a valid terminal response");
-            ConvertError::InvalidTerminalResource
-        })?;
+        let mut resource = self.build_terminal_resource(&finish, inputs)?;
         let rewrote_citations = self.prepare_closeout_resource(&mut resource, inputs)?;
         // The finite path rejects a serialized response exceeding `max_body_bytes`
         // before sending it; bound the streamed terminal resource the same way so
@@ -1638,6 +1714,21 @@ impl StreamConverter {
         if rewritten && let Some(message) = self.message.as_mut() {
             self.file_citation_rewrite_id = Some(std::mem::take(&mut message.item_id));
         }
+    }
+
+    /// Build the terminal using probabilities already attributed to text deltas.
+    fn build_terminal_resource(&mut self, finish: &str, inputs: &SnapshotInputs<'_>) -> Result<Value, ConvertError> {
+        let mut synthetic = self.synthetic_completion(finish);
+        self.move_reasoning_to_completion(&mut synthetic)?;
+        let context = self.response_context(inputs, Some(inputs.now));
+        let text_logprobs = self
+            .message
+            .as_ref()
+            .map_or(&[][..], |message| message.logprobs.as_slice());
+        chat_stream_to_response_resource(&synthetic, &context, text_logprobs).map_err(|error| {
+            tracing::trace!(%error, "accumulated stream state could not form a valid terminal response");
+            ConvertError::InvalidTerminalResource
+        })
     }
 
     /// Transfer the completed reasoning buffer to the finite translation boundary.
@@ -1815,11 +1906,6 @@ impl StreamConverter {
         choice.insert("index".to_owned(), json!(0));
         choice.insert("message".to_owned(), Value::Object(message));
         choice.insert("finish_reason".to_owned(), Value::String(finish_reason.to_owned()));
-        if let Some(state) = &self.message
-            && !state.logprobs.is_empty()
-        {
-            choice.insert("logprobs".to_owned(), json!({"content": state.logprobs.clone()}));
-        }
         let mut completion = Map::new();
         if let Some(id) = &self.chat_id {
             completion.insert("id".to_owned(), Value::String(id.clone()));
