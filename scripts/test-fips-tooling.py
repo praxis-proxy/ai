@@ -107,17 +107,23 @@ class QualificationTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             # Never print the modified file, which might contain credentials.
             marker = "private-fixture-marker"
-            fixture.write_text(f"credential: {marker}\n")
-            for staged in [False, True]:
-                with self.subTest(staged=staged):
-                    if staged:
-                        self.assertEqual(run(["git", "add", str(fixture)], cwd=work).returncode, 0)
-                    result = run(command, cwd=work, CONTAINER_ENGINE=engine)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("Commit fixture edits", result.stderr)
-                    self.assertNotIn(marker, result.stdout + result.stderr)
-            run(["git", "reset", "-q", "HEAD", "--", str(fixture)], cwd=work)
-            fixture.write_text("credential: placeholder\n")
+            for path in [fixture, schema]:
+                original = path.read_text()
+                for state in ["unstaged", "staged", "staged with HEAD restored in worktree"]:
+                    with self.subTest(path=path.relative_to(work), state=state):
+                        path.write_text(f"# {marker}\n{original}")
+                        if state != "unstaged":
+                            result = run(["git", "add", str(path)], cwd=work)
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                        if state == "staged with HEAD restored in worktree":
+                            path.write_text(original)
+                        result = run(command, cwd=work, CONTAINER_ENGINE=engine)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("Commit fixture edits", result.stderr)
+                        self.assertNotIn(marker, result.stdout + result.stderr)
+                        result = run(["git", "restore", "--source=HEAD", "--staged",
+                                      "--worktree", "--", str(path)], cwd=work)
+                        self.assertEqual(result.returncode, 0, result.stderr)
             real_git = shutil.which("git")
             for failing_tool in ["find", "git"]:
                 with self.subTest(discovery=failing_tool):

@@ -58,8 +58,7 @@ of `HEAD` alone does not identify uncommitted changes.
 These are qualification overrides. The published FIPS profile stays unchanged.
 Use the server-free classifier dependency and lockfile from
 [#2658](https://github.com/praxis-proxy/ai/pull/2658), which implements
-[#2632](https://github.com/praxis-proxy/ai/issues/2632). Record the adopted commit;
-if testing before merge, identify the exact prerequisite PR head as well.
+[#2632](https://github.com/praxis-proxy/ai/issues/2632). Record the adopted commit.
 Do not install `protoc` to bypass a build failure. The intended dependency
 disables upstream defaults and selects Candle without the classifier server,
 protobuf generation or ONNX Runtime. Recheck this on the final lockfile:
@@ -199,10 +198,7 @@ its failure and identify the replacement image explicitly.
 
 Use separate statuses for dependency policy, structural FIPS checks, image
 build/scan, FIPS-host runtime checks and installed real-model checks. Record
-missing stages as pending or blocked. The new classifier pin changes the scalar
-cache-miss reservation path. Retain earlier performance receipts with their
-original source and placement; matched producer latency qualification remains
-open under [#2574](https://github.com/praxis-proxy/ai/issues/2574) until its linked
-post-#2658 follow-up passes. FIPS checks do not establish the +10% latency result.
+missing stages as pending or blocked. Matched producer latency qualification remains
+open under [#2574](https://github.com/praxis-proxy/ai/issues/2574).
 Record the release owner's decision about whether the ModelCar needs separate
 qualification.

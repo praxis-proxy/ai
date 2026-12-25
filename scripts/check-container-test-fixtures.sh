@@ -9,11 +9,13 @@ engine=${CONTAINER_ENGINE:-docker}
 work=$(mktemp -d)
 local_configs=()
 trap 'rm -rf -- "$work"; rm -f -- "${local_configs[@]}"' EXIT
-python3 "$root/scripts/sync-container-test-fixtures.py"
-if ! git -C "$root" diff --quiet HEAD -- examples/configs docs/conformance/specs/openai-openapi.yaml; then
+fixture_paths=(examples/configs docs/conformance/specs/openai-openapi.yaml)
+if ! git -C "$root" diff --cached --quiet HEAD -- "${fixture_paths[@]}" ||
+   ! git -C "$root" diff --quiet -- "${fixture_paths[@]}"; then
   echo 'Commit fixture edits before qualification; keep real credentials outside tracked examples.' >&2
   exit 1
 fi
+python3 "$root/scripts/sync-container-test-fixtures.py"
 # Compare the exported context with committed fixtures and prove unrelated local
 # YAML files are excluded in every directory. Check discovery before consuming it.
 git -C "$root" ls-files -z -- examples/configs > "$work/fixtures.zlist"
