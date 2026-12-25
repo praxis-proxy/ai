@@ -284,7 +284,12 @@ fn rejects_invalid_timeouts_at_construction() {
         backend.service(Duration::ZERO, RECONCILIATION_TIMEOUT),
         Err(FileServiceConfigError::ZeroUploadTimeout)
     ));
-    for (upload_timeout, reconciliation_timeout) in [(Duration::MAX, Duration::ZERO), (UPLOAD_TIMEOUT, Duration::MAX)] {
+    assert!(backend.service(Duration::from_mins(59), Duration::from_mins(1)).is_ok());
+    for (upload_timeout, reconciliation_timeout) in [
+        (Duration::from_mins(60), Duration::from_nanos(1)),
+        (Duration::MAX, Duration::ZERO),
+        (UPLOAD_TIMEOUT, Duration::MAX),
+    ] {
         assert!(matches!(
             backend.service(upload_timeout, reconciliation_timeout),
             Err(FileServiceConfigError::UploadDeadlineOutOfRange)
