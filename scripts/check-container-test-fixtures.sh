@@ -11,9 +11,12 @@ trap 'rm -rf -- "$work"' EXIT
 cat > "$work/Containerfile" <<'EOF'
 FROM scratch
 COPY examples/configs /examples/configs
+COPY docs/conformance/specs/openai-openapi.yaml /docs/conformance/specs/openai-openapi.yaml
 EOF
 "$engine" build --quiet --file "$work/Containerfile" \
   --output "type=local,dest=$work/context" "$root"
 diff --recursive --brief --exclude='*.md' \
   "$root/examples/configs" "$work/context/examples/configs"
-echo 'All example configuration fixtures survive the container build context'
+cmp "$root/docs/conformance/specs/openai-openapi.yaml" \
+  "$work/context/docs/conformance/specs/openai-openapi.yaml"
+echo 'All example configurations and the OpenAI test schema survive the container build context'

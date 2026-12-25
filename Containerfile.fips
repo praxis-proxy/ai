@@ -103,6 +103,7 @@ COPY apis apis
 COPY filters filters
 COPY server server
 COPY examples/configs examples/configs
+COPY docs/conformance/specs/openai-openapi.yaml docs/conformance/specs/openai-openapi.yaml
 COPY integrations integrations
 COPY tests tests
 COPY xtask xtask

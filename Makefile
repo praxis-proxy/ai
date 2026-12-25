@@ -474,6 +474,7 @@ setup-lint-toolchains:
 # The first `cargo xtask` builds the full product tree once; grouping these
 # isolates that build from the clippy passes so the two halves run in parallel.
 lint-xtask: lint-license-headers
+	cargo test --locked -p xtask --no-default-features fips::
 	cargo xtask lint-deps
 	cargo xtask check-pins
 	$(MAKE) fips-deps

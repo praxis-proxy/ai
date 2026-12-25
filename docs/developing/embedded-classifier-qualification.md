@@ -22,13 +22,27 @@ Keep the same feature selection, image reference and receipt directory for
 every command. For the embedded-producer profile:
 
 ```console
-export QUALIFICATION_RUN=$(date -u +%Y%m%dT%H%M%SZ)-$$
+export QUALIFICATION_RUN=$(date -u +%Y%m%d%H%M%S)-$$
 export FIPS_FEATURES=aws-sigv4-filter,llmd-semantic-classifier
 export IMAGE=localhost/praxis-ai-embedded-qualification-$QUALIFICATION_RUN
 export FIPS_CHECK_IMAGE=localhost/praxis-ai-embedded-qualification-report-$QUALIFICATION_RUN
 export FIPS_TOOLCHAIN_IMAGE=localhost/praxis-ai-embedded-toolchain-$QUALIFICATION_RUN
 export FIPS_TARGET_DIR=target/embedded-qualification-$QUALIFICATION_RUN
 ```
+
+Retain a snapshot of the exact source used to build the image, together with its
+checksum and the lockfile checksum. For a clean, committed candidate:
+
+```console
+mkdir -p "$FIPS_TARGET_DIR"
+git archive --format=tar --output="$FIPS_TARGET_DIR/source.tar" HEAD
+(cd "$FIPS_TARGET_DIR" && sha256sum source.tar > source.tar.sha256)
+sha256sum Cargo.lock > "$FIPS_TARGET_DIR/Cargo.lock.sha256"
+```
+
+For a modified checkout, snapshot the actual modified tree, including recorded
+patches and untracked build inputs, before computing these checksums. An archive
+of `HEAD` alone does not identify uncommitted changes.
 
 These are qualification overrides. The published FIPS profile stays unchanged.
 Use the server-free classifier dependency and lockfile from
@@ -106,8 +120,27 @@ this ignored test.
 ## Verify on a FIPS-enabled target
 
 A non-FIPS workstation can collect structural and build evidence, but cannot
-complete this step. On the intended FIPS-enabled RHEL target, use the same
-exported settings and load the image archive with its saved identity file:
+complete this step. Copy the saved run directory, including the source snapshot,
+checksums, image archive and identity file, to the FIPS-enabled RHEL target.
+Restore the recorded exported settings; do not generate a new run identifier.
+
+Restore the source snapshot recorded for the build into a fresh directory and
+verify its archive and lockfile checksums before running any target commands:
+
+```console
+export FIPS_TARGET_DIR=$(cd "$FIPS_TARGET_DIR" && pwd)
+(cd "$FIPS_TARGET_DIR" && sha256sum --check source.tar.sha256)
+mkdir "$FIPS_TARGET_DIR/source"
+tar --extract --file "$FIPS_TARGET_DIR/source.tar" --directory "$FIPS_TARGET_DIR/source"
+cd "$FIPS_TARGET_DIR/source"
+sha256sum --check "$FIPS_TARGET_DIR/Cargo.lock.sha256"
+```
+
+The snapshot must include any recorded local patches. Stop on a checksum
+mismatch. Run the following commands from that restored source root:
+`test-fips-host` mounts this checkout, so the target's pre-existing checkout
+cannot substitute for the image's build source. Keep the restored files unchanged
+while collecting evidence.
 
 ```console
 make fips-image-load

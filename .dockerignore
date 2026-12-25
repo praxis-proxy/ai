@@ -12,6 +12,15 @@ LICENSE*
 !NOTICE
 !integrations/llmd/ext-proc/NOTICE
 
+# Keep the schema embedded by the OpenAI API tests.
+!docs/
+docs/*
+!docs/conformance/
+docs/conformance/*
+!docs/conformance/specs/
+docs/conformance/specs/*
+!docs/conformance/specs/openai-openapi.yaml
+
 # Ignore fmt, lint and deny configs
 rustfmt.toml
 deny.toml

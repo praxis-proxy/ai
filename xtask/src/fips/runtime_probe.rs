@@ -523,6 +523,35 @@ mod tests {
     ];
 
     #[test]
+    fn qualification_runbook_generates_lowercase_image_references() {
+        let runbook =
+            std::fs::read_to_string(workspace_root().join("docs/developing/embedded-classifier-qualification.md"))
+                .expect("qualification runbook");
+        let exports = runbook
+            .lines()
+            .skip_while(|line| *line != "```console")
+            .skip(1)
+            .take_while(|line| *line != "```")
+            .collect::<Vec<_>>()
+            .join("\n");
+        let script = format!("{exports}\nprintf '%s\\n' \"$IMAGE\" \"$FIPS_CHECK_IMAGE\" \"$FIPS_TOOLCHAIN_IMAGE\"");
+        let output = Command::new("bash")
+            .args(["-eu", "-c", &script])
+            .output()
+            .expect("run qualification exports");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let references = String::from_utf8(output.stdout).expect("image references");
+        assert_eq!(references.lines().count(), 3);
+        for reference in references.lines() {
+            assert!(!reference.is_empty());
+            assert!(
+                !reference.bytes().any(|byte| byte.is_ascii_uppercase()),
+                "repository must be lowercase: {reference}"
+            );
+        }
+    }
+
+    #[test]
     fn both_probe_paths_use_the_selected_locked_feature_profile() {
         for &features in PROFILES {
             for host in [true, false] {
@@ -636,6 +665,7 @@ mod tests {
                 &["praxis-ai-proxy", "praxis-test-utils"][..],
             ),
             ("praxis-tests-schema", &["praxis-test-utils"][..]),
+            ("praxis-test-utils", &["praxis-ai-proxy"][..]),
         ] {
             let package = packages
                 .iter()
