@@ -361,18 +361,23 @@ fn extract_citations_bounded(
         cleaned.push_str(prefix);
         cleaned_chars = cleaned_chars.saturating_add(prefix_chars);
         let marker_start = original_chars.saturating_add(prefix_chars);
-        let removal_start = if cleaned.ends_with(' ') {
+        let trim_space = cleaned.ends_with(' ');
+        if trim_space {
             cleaned.pop();
             cleaned_chars = cleaned_chars.saturating_sub(1);
-            marker_start.saturating_sub(1)
-        } else {
-            marker_start
-        };
+            // A later marker can trim text after an earlier citation and shorten its cleaned prefix.
+            for annotation in &mut annotations {
+                let index = annotation
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|index| usize::try_from(index).ok());
+                if index.is_some_and(|index| index > cleaned_chars) {
+                    annotation["index"] = Value::from(cleaned_chars);
+                }
+            }
+        }
         if collect_removals {
-            removals.push(RemovedRange {
-                start: removal_start,
-                end: marker_start.saturating_add(marker_chars),
-            });
+            record_removed_range(&mut removals, marker_start, marker_chars, trim_space);
         }
         record_valid_marker(file_id, citation_files, cleaned_chars, &mut annotations, budget)?;
         original_chars = original_chars.saturating_add(prefix_chars).saturating_add(marker_chars);
@@ -385,6 +390,28 @@ fn extract_citations_bounded(
         cleaned,
         removals,
     })
+}
+
+/// Record a marker and any space that cleanup removed from the preceding text.
+/// Coalesce adjacent ranges so each range represents uninterrupted removal.
+fn record_removed_range(removals: &mut Vec<RemovedRange>, mut start: usize, len: usize, trim_space: bool) {
+    let end = start.saturating_add(len);
+    if let Some(previous) = removals.last()
+        && previous.end == start
+    {
+        // With no original text between markers, the trimmed space precedes
+        // the entire previous removal.
+        start = previous.start;
+        removals.pop();
+    }
+    let start = start.saturating_sub(usize::from(trim_space));
+    if let Some(previous) = removals.last_mut()
+        && previous.end == start
+    {
+        previous.end = end;
+    } else {
+        removals.push(RemovedRange { start, end });
+    }
 }
 
 /// Retain enough of an invalid candidate to resume scanning after its prefix.
@@ -504,24 +531,27 @@ fn annotate_text_part(
     if extraction.cleaned == text {
         return Ok(false);
     }
+    let original_chars = if collect_removals { text.chars().count() } else { 0 };
     let Some(object) = part.as_object_mut() else {
         return Ok(false);
     };
-    object.insert("text".to_owned(), Value::String(extraction.cleaned));
-    merge_annotations(object, extraction.annotations, &extraction.removals, budget)?;
-    if object.contains_key("logprobs") {
-        object.insert("logprobs".to_owned(), Value::Array(Vec::new()));
-    }
+    apply_citation_extraction(object, extraction, original_chars, budget)?;
     Ok(true)
 }
 
-/// Merge generated annotations after remapping any existing offsets.
-fn merge_annotations(
+/// Apply the cleaned text and remapped annotations to the output part.
+fn apply_citation_extraction(
     object: &mut serde_json::Map<String, Value>,
-    annotations: Vec<Value>,
-    removals: &[RemovedRange],
+    extraction: CitationExtraction,
+    original_chars: usize,
     budget: &mut CitationBudget,
 ) -> Result<(), CitationRewriteError> {
+    let CitationExtraction {
+        cleaned,
+        annotations,
+        removals,
+    } = extraction;
+    object.insert("text".to_owned(), Value::String(cleaned));
     let existing = object
         .entry("annotations".to_owned())
         .or_insert_with(|| Value::Array(Vec::new()));
@@ -532,20 +562,24 @@ fn merge_annotations(
         for _annotation in existing.iter() {
             budget.consume_annotation()?;
         }
-        remap_annotation_offsets(existing, removals);
+        remap_annotation_offsets(existing, &removals, original_chars);
         existing.extend(annotations);
+    }
+    if object.contains_key("logprobs") {
+        object.insert("logprobs".to_owned(), Value::Array(Vec::new()));
     }
     Ok(())
 }
 
-/// Shift existing annotation offsets after marker removal.
-fn remap_annotation_offsets(annotations: &mut [Value], removals: &[RemovedRange]) {
-    for annotation in annotations {
+/// Shift existing offsets and discard URL citations that have lost their text.
+fn remap_annotation_offsets(annotations: &mut Vec<Value>, removals: &[RemovedRange], original_chars: usize) {
+    annotations.retain_mut(|annotation| {
         let Some(object) = annotation.as_object_mut() else {
-            continue;
+            return true;
         };
         let fields: &[&str] = match object.get("type").and_then(Value::as_str) {
             Some("file_citation") => &["index"],
+            Some("url_citation") if url_citation_span_removed(object, removals, original_chars) => return false,
             Some("url_citation" | "container_file_citation") => &["start_index", "end_index"],
             _ => &[],
         };
@@ -556,7 +590,34 @@ fn remap_annotation_offsets(annotations: &mut [Value], removals: &[RemovedRange]
             let index = usize::try_from(index).unwrap_or(usize::MAX);
             object.insert((*field).to_owned(), Value::from(remap_offset(index, removals)));
         }
+        true
+    });
+}
+
+/// Test the largest possible cited span. Interior ends can be inclusive, while
+/// an end at the original text length can only be exclusive.
+fn url_citation_span_removed(
+    citation: &serde_json::Map<String, Value>,
+    removals: &[RemovedRange],
+    original_chars: usize,
+) -> bool {
+    let offset = |field| {
+        citation
+            .get(field)
+            .and_then(Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok())
+    };
+    let (Some(start), Some(end)) = (offset("start_index"), offset("end_index")) else {
+        return false;
+    };
+    if start > end || start >= original_chars || end > original_chars {
+        return false;
     }
+    let last_char = end.min(original_chars - 1);
+    let range_index = removals.partition_point(|range| range.end <= start);
+    removals
+        .get(range_index)
+        .is_some_and(|range| range.start <= start && last_char < range.end)
 }
 
 /// Map an original character offset into the cleaned text.
@@ -769,6 +830,38 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_markers_keep_generated_citation_indices_in_cleaned_text() {
+        let files = HashMap::from([
+            ("file-x".to_owned(), "x.txt".to_owned()),
+            ("file-y".to_owned(), "y.txt".to_owned()),
+        ]);
+        let mut output = [json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{
+                "type": "output_text",
+                "text": "A  <|file-x|><|file-y|>"
+            }]
+        })];
+
+        assert!(
+            annotate_output_items(&mut output, &files).unwrap(),
+            "known adjacent markers should be rewritten"
+        );
+
+        let part = &output[0]["content"][0];
+        assert_eq!(part["text"], "A", "both adjacent marker spaces should be trimmed");
+        assert_eq!(
+            part["annotations"][0]["index"], 1,
+            "the first citation index must fit the final cleaned text"
+        );
+        assert_eq!(
+            part["annotations"][1]["index"], 1,
+            "the second citation index must fit the final cleaned text"
+        );
+    }
+
+    #[test]
     fn unknown_valid_marker_is_removed_without_annotation() {
         let (cleaned, annotations) = extract_citations("Answer <|file-missing|>.", &HashMap::new());
         assert_eq!(cleaned, "Answer.");
@@ -864,6 +957,54 @@ mod tests {
     }
 
     #[test]
+    fn url_citations_survive_only_when_their_original_span_has_text() {
+        let marker = "<|file-q4|>";
+        let marker_len = marker.chars().count();
+        for (text, start, end, cleaned, expected) in [
+            (marker.to_owned(), 0, marker_len - 1, "", None),
+            (marker.to_owned(), 0, marker_len, "", None),
+            (format!("{marker}éB"), 0, marker_len - 1, "éB", None),
+            (format!("{marker}éB"), 0, marker_len, "éB", Some((0, 0))),
+            (format!("{marker}éB"), marker_len, marker_len, "éB", Some((0, 0))),
+            (format!("{marker}éB"), marker_len, marker_len + 2, "éB", Some((0, 2))),
+            // Removing the last marker trims the second space and joins two
+            // previously separate removal ranges in original coordinates.
+            (format!("é{marker}  {marker}{marker}B"), 1, 1 + marker_len, "éB", None),
+        ] {
+            assert_url_citation_cleanup(&text, start, end, cleaned, expected);
+        }
+    }
+
+    fn assert_url_citation_cleanup(text: &str, start: usize, end: usize, cleaned: &str, expected: Option<(u64, u64)>) {
+        let files = HashMap::from([("file-q4".to_owned(), "q4.txt".to_owned())]);
+        let mut output = [json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{
+                "type": "output_text",
+                "text": text,
+                "annotations": [{
+                    "type": "url_citation", "start_index": start, "end_index": end,
+                    "url": "https://example.test/q4", "title": "Source"
+                }]
+            }]
+        })];
+        assert!(annotate_output_items(&mut output, &files).unwrap());
+        let part = &output[0]["content"][0];
+        assert_eq!(part["text"], cleaned, "{text:?}");
+        let annotations = part["annotations"].as_array().unwrap();
+        let url = annotations.iter().find(|value| value["type"] == "url_citation");
+        let remapped = url.map(|value| {
+            (
+                value["start_index"].as_u64().unwrap(),
+                value["end_index"].as_u64().unwrap(),
+            )
+        });
+        assert_eq!(remapped, expected, "{text:?} at {start}..{end}");
+        assert!(annotations.iter().any(|value| value["type"] == "file_citation"));
+    }
+
+    #[test]
     fn empty_citation_map_leaves_literal_markers_unchanged() {
         let mut output = vec![json!({
             "type": "message",
@@ -903,7 +1044,7 @@ mod tests {
         ];
         let removals = [RemovedRange { start: 2, end: 12 }];
 
-        remap_annotation_offsets(&mut annotations, &removals);
+        remap_annotation_offsets(&mut annotations, &removals, 18);
 
         assert_eq!(annotations[0]["index"], 7, "file_path.index is a file-list index");
         assert_eq!(annotations[1]["index"], 5, "file citation text index must shift");
