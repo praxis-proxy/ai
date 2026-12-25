@@ -96,8 +96,18 @@ pub(crate) enum StoreConfig {
     expect(dead_code, reason = "read when the store is built")
 )]
 pub(crate) struct S3StoreConfig {
-    /// Name of the top-level cluster that carries the store endpoint.
+    /// Name of the top-level cluster that carries the store endpoint. Set a
+    /// fixed `http.authority` for `SigV4` using a lowercase host and any
+    /// non-default port. Leave `http.base_path` unset. The cluster's
+    /// `retry_policy.request_timeout_ms` covers each S3 request, including
+    /// transport retries and the full response body. If unset, the store allows
+    /// up to one hour per request.
     pub cluster: String,
+
+    /// Allow plaintext HTTP when the cluster omits `tls`. Defaults to `false`.
+    /// `SigV4` does not encrypt requests or file contents.
+    #[serde(default)]
+    pub allow_http: bool,
 
     /// Bucket name. Part of the store identity.
     pub bucket: String,
@@ -529,6 +539,14 @@ mod tests {
     #[test]
     fn unknown_store_backend_is_rejected() {
         assert!(parse(&store_with("  s3:", "  filesystem:")).is_err());
+    }
+
+    #[test]
+    fn s3_http_is_disabled_by_default() {
+        let cfg = parse(&minimal()).expect("parse");
+        assert!(!s3(&cfg).allow_http);
+        let cfg = parse(&store_with("cluster: s3", "cluster: s3\n    allow_http: true")).expect("parse");
+        assert!(s3(&cfg).allow_http);
     }
 
     #[test]

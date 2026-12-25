@@ -82,8 +82,6 @@ if args[:1] == ["run"] and args[2:4] == ["cargo", "tree"]:
             opt_in[0],
             ["-p", "praxis-ai-apis", "--all-targets", "--no-default-features",
              "--features", "openai-files-s3"],
-            ["-p", "praxis-ai-apis", "--test", "s3_file_store", "--no-default-features",
-             "--features", "openai-files-s3,object_store/aws"],
             ["-p", "praxis-ai-apis", "-p", "praxis-ai-filters", "-p", "praxis-ai-proxy",
              "--all-targets", "--no-default-features", "--features", "praxis-ai-proxy/standard"],
         ])

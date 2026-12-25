@@ -51,10 +51,10 @@ pub use service::{
     DefaultFileService, FileDownload, FileService, FileServiceConfigError, FileServiceError, FileServiceLimits,
     FileUploadSession,
 };
-#[cfg(feature = "openai-files-s3")]
-pub use store::S3FileStore;
 #[cfg(feature = "openai-files")]
 pub use store::{FileStore, FileStoreError, FileStoreWriter};
+#[cfg(feature = "openai-files-s3")]
+pub use store::{S3FileStore, SubRequestHttpConnector};
 
 #[cfg(test)]
 #[cfg(feature = "openai-files")]

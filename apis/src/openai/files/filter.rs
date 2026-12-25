@@ -8,15 +8,18 @@ use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
 use praxis_ai_store::FileCatalog;
+#[cfg(feature = "openai-files-s3")]
 use praxis_core::config::ChainRef;
+#[cfg(feature = "openai-files-s3")]
+use praxis_filter::FilterPipeline;
 use praxis_filter::{
-    ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter, HttpFilterContext, TerminalResponse,
+    ChainBindingContext, FilterAction, FilterError, HttpFilter, HttpFilterContext, TerminalResponse,
     parse_filter_config,
 };
 use tracing::{debug, warn};
 
 #[cfg(feature = "openai-files-s3")]
-use super::store::{connector::SubrequestConnector, s3::build::build_s3_file_store};
+use super::store::{SubRequestHttpConnector, s3::build::build_s3_file_store};
 use super::{
     DefaultFileService, FILE_CATALOG_NAME, FileList, FileService, FileServiceError, FileStore,
     config::{FILES_FILTER_NAME, FilesConfig, validate_config},
@@ -44,7 +47,7 @@ use crate::{
 /// after a catalog lookup, with `X-Content-Type-Options: nosniff` and
 /// `Content-Disposition: attachment` using a sanitized catalog filename.
 /// Uploads continue down the pipeline, as do downloads when the filter is
-/// built from YAML with the placeholder S3 transport.
+/// built from YAML.
 ///
 /// To support transfers up to the Files maximum, set the top-level
 /// `body_limits.max_response_bytes` to at least the maximum file size. Set
@@ -63,11 +66,17 @@ use crate::{
 /// return 400. Catalog and byte-store failures before streaming return a
 /// generic 500. A failure during streaming terminates the response.
 ///
-/// Production use requires working S3 transport and filter registration (#504).
+/// Registration of the filter is tracked in #504.
+///
 /// The `store` identity is `s3:{bucket}/{prefix}`. The catalog binds to it on
 /// first start, and a start or reload with a different bucket or prefix against
-/// the same `files_table` fails. The bucket must be unversioned and have a
-/// lifecycle rule that aborts incomplete multipart uploads.
+/// the same `files_table` fails. The S3 cluster requires a fixed
+/// `http.authority` for signing and a root HTTP path. Configure `tls` on the
+/// cluster unless you explicitly set `store.s3.allow_http: true`. The cluster
+/// controls private endpoint policy and transport retries. If S3 returns HTTP
+/// 200 with a transient XML error, the store retries multipart completion once.
+/// The bucket must be unversioned and have a lifecycle rule that aborts
+/// incomplete multipart uploads.
 ///
 /// # YAML
 ///
@@ -95,6 +104,9 @@ use crate::{
 ///         secret_access_key: { file: /run/secrets/s3/secret_access_key }
 ///         session_token: { env_var: S3_SESSION_TOKEN } # optional
 /// ```
+///
+/// `max_file_bytes` (default 512 MiB), `upload_timeout` (default `5m`) and
+/// `reconciliation_timeout` (default `10s`) are optional filter-level settings.
 pub struct OpenaiFilesFilter {
     /// Source of the Files service used to handle requests locally.
     service: ServiceSource,
@@ -105,17 +117,22 @@ enum ServiceSource {
     /// Supplied Files service that enables local downloads.
     Injected(Arc<dyn FileService>),
     /// Configured byte store paired with the catalog from each request's listener.
-    Configured {
-        /// Byte store built from the filter configuration.
-        store: Arc<dyn FileStore>,
-        /// Outbound pipeline for store callouts. The chain is empty because `object_store` signs its own requests.
-        outbound: Arc<FilterPipeline>,
-        /// File size and timeout limits for the Files service.
-        limits: FileServiceLimits,
-    },
+    Configured(ConfiguredService),
+}
+
+/// Byte store and limits used with the listener's catalog.
+struct ConfiguredService {
+    /// Byte store, shared by every request's service.
+    store: Arc<dyn FileStore>,
+    /// The S3 transport owns the outbound pipeline that Core configures.
+    #[cfg(feature = "openai-files-s3")]
+    transport: Option<Box<SubRequestHttpConnector>>,
+    /// Service limits, validated once at build.
+    limits: FileServiceLimits,
 }
 
 /// Name of the empty inline chain the store callout runs through.
+#[cfg(feature = "openai-files-s3")]
 const STORE_CHAIN_NAME: &str = "openai_files_store";
 
 impl OpenaiFilesFilter {
@@ -124,7 +141,7 @@ impl OpenaiFilesFilter {
     ///
     /// An unknown cluster, an unresolvable credential source and invalid
     /// service limits all fail here, so config load and hot reload reject them
-    /// rather than a request. `client` carries the store's requests.
+    /// rather than a request.
     ///
     /// # Errors
     ///
@@ -140,12 +157,10 @@ impl OpenaiFilesFilter {
         validate_config(&cfg)?;
         let limits = FileServiceLimits::new(cfg.upload_timeout, cfg.reconciliation_timeout, cfg.max_file_bytes)
             .map_err(|error| FilterError::from(format!("{FILES_FILTER_NAME}: {error}")))?;
-        let store = build_store(&cfg, ctx, client)?;
-        let outbound = ctx.bind_chain(&ChainRef::Inline {
-            name: STORE_CHAIN_NAME.to_owned(),
-            filters: Vec::new(),
-        })?;
-        Ok(Box::new(Self::new(store, Arc::new(outbound), limits)))
+        let configured = build_configured_service(&cfg, ctx, client, limits)?;
+        Ok(Box::new(Self {
+            service: ServiceSource::Configured(configured),
+        }))
     }
 
     /// Create a filter with the supplied Files service.
@@ -155,41 +170,39 @@ impl OpenaiFilesFilter {
             service: ServiceSource::Injected(service),
         }
     }
-
-    /// Assemble a filter from built parts.
-    const fn new(store: Arc<dyn FileStore>, outbound: Arc<FilterPipeline>, limits: FileServiceLimits) -> Self {
-        Self {
-            service: ServiceSource::Configured {
-                store,
-                outbound,
-                limits,
-            },
-        }
-    }
 }
 
-/// Build the byte store: resolve the cluster and credentials, and connect the
-/// S3 client to the cluster through the placeholder transport.
+/// Build the file service over an S3 store bound to the configured cluster.
 #[cfg(feature = "openai-files-s3")]
-fn build_store(
+fn build_configured_service(
     cfg: &FilesConfig,
     ctx: &ChainBindingContext<'_>,
     client: SubRequestClient,
-) -> Result<Arc<dyn FileStore>, FilterError> {
+    limits: FileServiceLimits,
+) -> Result<ConfiguredService, FilterError> {
     let super::config::StoreConfig::S3(store) = &cfg.store;
-    let cluster = ctx.cluster(&store.cluster)?;
-    // `None`: the default AWS endpoint, never dialed while the transport is a
-    // placeholder. The working connector passes the cluster's authority.
-    build_s3_file_store(store, None, SubrequestConnector::new(client, cluster))
+    // The SDK signs before dispatch, so the internal chain leaves the request intact.
+    let chain = ChainRef::Inline {
+        name: STORE_CHAIN_NAME.to_owned(),
+        filters: Vec::new(),
+    };
+    let transport = SubRequestHttpConnector::bind(ctx, client, &store.cluster, &chain)?;
+    let store = build_s3_file_store(store, transport.signing_endpoint().to_string(), transport.clone())?;
+    Ok(ConfiguredService {
+        store,
+        transport: Some(Box::new(transport)),
+        limits,
+    })
 }
 
 /// Without `openai-files-s3` there is no store to build.
 #[cfg(not(feature = "openai-files-s3"))]
-fn build_store(
+fn build_configured_service(
     _cfg: &FilesConfig,
     _ctx: &ChainBindingContext<'_>,
     _client: SubRequestClient,
-) -> Result<Arc<dyn FileStore>, FilterError> {
+    _limits: FileServiceLimits,
+) -> Result<ConfiguredService, FilterError> {
     Err(format!("{FILES_FILTER_NAME}: the byte store requires a build with the 'openai-files-s3' feature").into())
 }
 
@@ -205,9 +218,9 @@ impl HttpFilter for OpenaiFilesFilter {
             return Ok(FilterAction::Continue);
         };
         let operation = route.spec.operation;
-        // Uploads are pending (#500). Downloads need a working byte store (#504).
+        // Uploads are pending (#500). Only injected services handle downloads (#504).
         if operation == FilesOperation::CreateFile
-            || (operation == FilesOperation::DownloadFile && matches!(self.service, ServiceSource::Configured { .. }))
+            || (operation == FilesOperation::DownloadFile && matches!(self.service, ServiceSource::Configured(_)))
         {
             return Ok(FilterAction::Continue);
         }
@@ -216,29 +229,26 @@ impl HttpFilter for OpenaiFilesFilter {
             Err(action) => return Ok(action),
         };
         let query = ctx.request.uri.query();
-        let (store, limits) = match &self.service {
+        let configured = match &self.service {
             ServiceSource::Injected(service) => return serve(service.as_ref(), owner, &route, query).await,
-            ServiceSource::Configured { store, limits, .. } => (store, limits),
+            ServiceSource::Configured(configured) => configured,
         };
         let Some(catalog) = provisioned_catalog(ctx) else {
             warn!(operation = ?operation, status = 503_u16, "files service unavailable");
             return terminal(handlers::unavailable_response());
         };
         // The catalog is provisioned after the filter is built and changes on reload.
-        let service = DefaultFileService::new(catalog, Arc::clone(store), *limits);
+        let service = DefaultFileService::new(catalog, Arc::clone(&configured.store), configured.limits);
         serve(&service, owner, &route, query).await
     }
 
-    /// Give the store callout's empty outbound pipeline the selection context
-    /// (cluster health, `allow_private_upstreams`) a bound chain receives.
+    /// Give the store outbound pipeline Core's runtime selection context.
+    #[cfg(feature = "openai-files-s3")]
     fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
-        let ServiceSource::Configured { outbound, .. } = &mut self.service else {
-            return;
-        };
-        if let Some(pipeline) = Arc::get_mut(outbound) {
-            visitor(pipeline);
-        } else {
-            debug_assert!(false, "outbound pipeline must be uniquely owned during configuration");
+        if let ServiceSource::Configured(configured) = &self.service
+            && let Some(transport) = &configured.transport
+        {
+            transport.visit_outbound_pipeline(visitor);
         }
     }
 }
@@ -419,6 +429,7 @@ mod tests {
     use praxis_ai_store::{
         BackendHandle, CatalogError, FileRecord, StoreRegistry, StoredFile, StubCatalog, memory::InMemoryStore,
     };
+    #[cfg(all(feature = "_store-postgres", feature = "openai-files-s3"))]
     use praxis_filter::FilterRegistry;
     use serde_json::{Value, json};
 
@@ -430,9 +441,15 @@ mod tests {
 
     /// A filter that uses the listener's catalog and a stub byte store.
     fn configured_filter() -> OpenaiFilesFilter {
-        let outbound = FilterPipeline::build(&mut [], &FilterRegistry::with_builtins()).unwrap();
         let limits = FileServiceLimits::new(Duration::from_mins(1), Duration::ZERO, 1024).unwrap();
-        OpenaiFilesFilter::new(Arc::new(DownloadStore(Outcome::Found)), Arc::new(outbound), limits)
+        OpenaiFilesFilter {
+            service: ServiceSource::Configured(ConfiguredService {
+                store: Arc::new(DownloadStore(Outcome::Found)),
+                #[cfg(feature = "openai-files-s3")]
+                transport: None,
+                limits,
+            }),
+        }
     }
 
     /// Outcomes of catalog lookups and byte-store reads.
@@ -817,9 +834,14 @@ mod tests {
     }
 
     /// Build a pipeline with `openai_files` registered the way the server will,
-    /// over a top-level cluster named `s3`.
+    /// with TLS and plaintext S3 clusters.
     #[cfg(all(feature = "_store-postgres", feature = "openai-files-s3"))]
     fn build_pipeline(yaml: &str) -> Result<FilterPipeline, FilterError> {
+        let clusters = [
+            "name: s3\nendpoints: ['s3.example.com:443']\nhttp: { authority: s3.example.com }\ntls: {}",
+            "name: s3-http\nendpoints: ['s3.example.com:80']\nhttp: { authority: s3.example.com }",
+        ]
+        .map(|cluster| serde_yaml::from_str(cluster).unwrap());
         let mut registry = FilterRegistry::with_builtins();
         registry
             .register_chain_binding(
@@ -835,7 +857,7 @@ mod tests {
             &registry,
             &std::collections::HashMap::new(),
             &praxis_core::config::InsecureOptions::default(),
-            &[crate::openai::files::store::connector::tests::test_cluster()],
+            &clusters,
         )
     }
 
@@ -843,6 +865,15 @@ mod tests {
     #[test]
     fn builds_with_a_known_cluster_and_resolvable_credentials() {
         build_pipeline(&filter_yaml("s3", "{ value: AKIA }")).unwrap();
+    }
+
+    #[cfg(all(feature = "_store-postgres", feature = "openai-files-s3"))]
+    #[test]
+    fn plaintext_s3_cluster_requires_http_opt_in() {
+        let yaml = filter_yaml("s3-http", "{ value: AKIA }");
+        let error = build_pipeline(&yaml).err().expect("reject plaintext S3").to_string();
+        assert!(error.contains("store.s3.allow_http"), "{error}");
+        build_pipeline(&format!("{yaml}    allow_http: true\n")).unwrap();
     }
 
     #[cfg(all(feature = "_store-postgres", feature = "openai-files-s3"))]

@@ -5,6 +5,7 @@
 
 pub(crate) mod build;
 mod crypto;
+mod http_connector;
 
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use async_trait::async_trait;
 use object_store::{aws::AmazonS3Builder, prefix::PrefixStore};
 
 use self::crypto::OpensslCryptoProvider;
+pub use self::http_connector::SubRequestHttpConnector;
 use super::{FileStore, FileStoreError, FileStoreWriter, object_store_adapter::ObjectStoreFileStore};
 use crate::openai::files::FileStream;
 
@@ -36,6 +38,23 @@ pub struct S3FileStore {
 impl S3FileStore {
     /// Build the S3 client with OpenSSL signing, replacing any crypto provider
     /// supplied on `builder`.
+    ///
+    /// ```
+    /// use object_store::aws::AmazonS3Builder;
+    /// use praxis_ai_apis::openai::files::{S3FileStore, SubRequestHttpConnector};
+    ///
+    /// fn build_store(
+    ///     builder: AmazonS3Builder,
+    ///     connector: SubRequestHttpConnector,
+    /// ) -> object_store::Result<S3FileStore> {
+    ///     let endpoint = connector.signing_endpoint().to_string();
+    ///     S3FileStore::new(
+    ///         builder
+    ///             .with_endpoint(endpoint)
+    ///             .with_http_connector(connector),
+    ///     )
+    /// }
+    /// ```
     ///
     /// # Errors
     /// Returns an error if the S3 client could not be built.

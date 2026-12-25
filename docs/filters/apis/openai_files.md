@@ -7,7 +7,7 @@ Serves Files metadata, downloads, and deletion for the caller's tenant.
 
 ## Configuration Notes
 
-`GET /v1/files`, `GET /v1/files/{file_id}` and `DELETE /v1/files/{file_id}` use the file catalog. With an injected Files service, `GET /v1/files/{file_id}/content` streams the file as `application/octet-stream` after a catalog lookup, with `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment` using a sanitized catalog filename. Uploads continue down the pipeline, as do downloads when the filter is built from YAML with the placeholder S3 transport.
+`GET /v1/files`, `GET /v1/files/{file_id}` and `DELETE /v1/files/{file_id}` use the file catalog. With an injected Files service, `GET /v1/files/{file_id}/content` streams the file as `application/octet-stream` after a catalog lookup, with `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment` using a sanitized catalog filename. Uploads continue down the pipeline, as do downloads when the filter is built from YAML.
 
 To support transfers up to the Files maximum, set the top-level `body_limits.max_response_bytes` to at least the maximum file size. Set `body_limits.max_request_bytes` high enough for the full multipart upload, including the file, form fields, and multipart overhead. Both limits default to 10 MiB. If a stored file exceeds the response limit, its download can be cut off after it starts. See [Praxis body limits](https://praxis.fast/praxis/v0.8.0/operating/configuration/#payload-size-limits).
 
@@ -15,7 +15,9 @@ A delete hides the file at once and marks it for physical deletion. The backgrou
 
 Place `state_owner` earlier in the chain to establish a trusted owner. Local requests without one return 401. Missing, expired, pending, failed, deleted and other tenants' files return 404. Invalid request parameters return 400. Catalog and byte-store failures before streaming return a generic 500. A failure during streaming terminates the response.
 
-Production use requires working S3 transport and filter registration (#504). The `store` identity is `s3:{bucket}/{prefix}`. The catalog binds to it on first start, and a start or reload with a different bucket or prefix against the same `files_table` fails. The bucket must be unversioned and have a lifecycle rule that aborts incomplete multipart uploads.
+Registration of the filter is tracked in #504.
+
+The `store` identity is `s3:{bucket}/{prefix}`. The catalog binds to it on first start, and a start or reload with a different bucket or prefix against the same `files_table` fails. The S3 cluster requires a fixed `http.authority` for signing and a root HTTP path. Configure `tls` on the cluster unless you explicitly set `store.s3.allow_http: true`. The cluster controls private endpoint policy and transport retries. If S3 returns HTTP 200 with a transient XML error, the store retries multipart completion once. The bucket must be unversioned and have a lifecycle rule that aborts incomplete multipart uploads.
 
 Unknown fields are rejected so a misspelled setting fails at pipeline construction.
 
@@ -37,7 +39,8 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
 | `catalog.postgres.allow_private_database_url` | bool | no | Allow `PostgreSQL` URLs that target local-sensitive addresses (local development and tests only). |
 | `store` | object | yes | Byte store settings: exactly one backend key. |
 | `store.s3` | object | yes | An S3-compatible object store reached through a top-level `clusters:` entry. |
-| `store.s3.cluster` | string | yes | Name of the top-level cluster that carries the store endpoint. |
+| `store.s3.cluster` | string | yes | Name of the top-level cluster that carries the store endpoint. Set a fixed `http.authority` for `SigV4` using a lowercase host and any non-default port. Leave `http.base_path` unset. The cluster's `retry_policy.request_timeout_ms` covers each S3 request, including transport retries and the full response body. If unset, the store allows up to one hour per request. |
+| `store.s3.allow_http` | bool | no | Allow plaintext HTTP when the cluster omits `tls`. Defaults to `false`. `SigV4` does not encrypt requests or file contents. |
 | `store.s3.bucket` | string | yes | Bucket name. Part of the store identity. |
 | `store.s3.prefix` | string | no | Optional key prefix inside the bucket. Part of the store identity. Normalized on parse: one trailing `/` is removed. |
 | `store.s3.region` | string | yes | Region used for request signing. |

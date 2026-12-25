@@ -29,6 +29,7 @@ store-sqlite = ["store", "_store-backend", "praxis-ai-proxy/store-sqlite", "prax
 store-all = ["store-postgres", "store-sqlite"]
 openai-conversations = ["store", "praxis-ai-proxy/openai-conversations"]
 openai-files = ["praxis-ai-apis/openai-files"]
+openai-files-s3 = ["openai-files", "praxis-ai-apis/openai-files-s3", "dep:object_store", "dep:praxis-ai-store"]
 openai-compact = ["store", "praxis-ai-proxy/openai-compact"]
 openai-mcp-tools = ["store", "praxis-ai-proxy/openai-mcp-tools"]
 openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-files", "openai-compact", "openai-mcp-tools"]
@@ -52,9 +53,11 @@ workspace = true
 [dependencies]
 arc-swap = { workspace = true }
 base64 = { workspace = true }
+object_store = { workspace = true, optional = true }
 praxis = { workspace = true }
 praxis-ai-apis = { workspace = true }
 praxis-ai-proxy = { workspace = true }
+praxis-ai-store = { workspace = true, features = ["test-support"], optional = true }
 praxis-ai-llmd-ext-proc = { workspace = true, optional = true }
 praxis-core = { workspace = true }
 praxis-filter = { workspace = true }

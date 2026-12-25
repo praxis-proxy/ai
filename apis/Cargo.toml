@@ -51,11 +51,15 @@ openai-conversations = ["store", "dep:jsonschema", "dep:utoipa"]
 openai-files = ["store", "experimental", "dep:utoipa"]
 # Vector Stores API contract: wire DTOs, generated OpenAPI and conformance checks.
 openai-vector-stores = ["experimental", "dep:utoipa"]
-# Streaming S3 byte storage for Files with OpenSSL signing and caller-supplied
-# HTTP transport.
+# Streaming S3 byte storage for Files with OpenSSL signing and Praxis transport.
 openai-files-s3 = [
     "openai-files",
+    "dep:http-body",
+    "dep:http-body-util",
+    "dep:humantime",
     "dep:object_store",
+    "dep:quick-xml",
+    "dep:sync_wrapper",
     "object_store/aws-core",
     # object_store 0.14.3 gates STRICT_PATH_ENCODE_SET on aws-base or gcp-base.
     "object_store/gcp-base",
@@ -98,6 +102,9 @@ bytes = { workspace = true }
 crc32fast = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
+http-body = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+humantime = { workspace = true, optional = true }
 humantime-serde = { workspace = true }
 jsonschema = { workspace = true, optional = true }
 metrics = { workspace = true }
@@ -121,6 +128,7 @@ praxis-core = { workspace = true }
 # off-by-default experimental features in praxis 0.7.0.
 praxis-filter = { workspace = true, features = ["iterative-request-router", "bound-upstream-request-body", "chain-binding"] }
 praxis-tls = { workspace = true }
+quick-xml = { workspace = true, optional = true }
 regex = { workspace = true }
 rmcp = { workspace = true, optional = true }
 secrecy = { workspace = true }
@@ -128,6 +136,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sse-stream = { workspace = true, optional = true }
+sync_wrapper = { workspace = true, features = ["futures"], optional = true }
 thiserror = { workspace = true }
 tiktoken-rs = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "time", "net"] }

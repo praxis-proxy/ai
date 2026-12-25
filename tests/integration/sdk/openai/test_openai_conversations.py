@@ -20,7 +20,7 @@ Usage:
     cargo build -p praxis-test-utils --example conversations_tenant_proxy \
         --features full,openai-all,store-sqlite
     cargo build -p praxis-test-utils --example files_download_proxy \
-        --features openai-files
+        --features openai-files-s3
     PRAXIS_AI_BIN=target/debug/praxis-ai \
         uv run tests/integration/sdk/openai/test_openai_conversations.py -v
 
@@ -28,6 +28,7 @@ The Conversations builds opt into the experimental filters and `store-sqlite`.
 """
 
 import base64
+from contextlib import contextmanager
 import http.server
 import json
 import os
@@ -676,21 +677,21 @@ def _wait_for_proxy(
     )
 
 
-@pytest.fixture
-def files_download_client(tmp_path):
-    """Start the Files example proxy with response policies and a controllable read failure."""
+@contextmanager
+def _files_download_client(tmp_path, *, s3_port: int | None = None):
+    """Start the Files example proxy with a seeded file or a local S3 backend."""
     binary = os.environ.get(
         "PRAXIS_FILES_TEST_BIN", "target/debug/examples/files_download_proxy"
     )
     if not os.path.isfile(binary):
         if "PRAXIS_FILES_TEST_BIN" in os.environ:
             pytest.fail(f"PRAXIS_FILES_TEST_BIN={binary!r} not found")
-        pytest.skip("build the files_download_proxy example with --features openai-files")
+        pytest.skip("build the files_download_proxy example with --features openai-files-s3")
 
     port = _free_port()
     example = Path("examples/configs/openai/files/download.yaml").read_text()
     access_log = tmp_path / "files-access.jsonl"
-    policies = f"""\
+    filters = f"""\
       - filter: access_log
         fields: [method, path, status, response_body_bytes]
         sink:
@@ -708,11 +709,25 @@ def files_download_client(tmp_path):
           - when:
               headers:
                 x-test-mask-download: "true"
+      - filter: openai_files
+"""
+    if s3_port is not None:
+        filters += "        s3_cluster: files-s3\n"
+        example += f"""
+clusters:
+  - name: files-s3
+    endpoints: ["127.0.0.1:{s3_port}"]
+    http:
+      authority: s3.test
+
+insecure_options:
+  allow_private_endpoints: true
+  allow_private_upstreams: true
 """
     config_path = tmp_path / "download.yaml"
     config_path.write_text(
         example.replace("127.0.0.1:8080", f"127.0.0.1:{port}").replace(
-            "      - filter: openai_files\n", policies + "      - filter: openai_files\n"
+            "      - filter: openai_files\n", filters
         )
     )
     fail_read_signal = tmp_path / "fail-read"
@@ -734,6 +749,66 @@ def files_download_client(tmp_path):
                 yield client, fail_read_signal, access_log
         finally:
             proc.kill()
+
+
+@pytest.fixture
+def files_download_client(tmp_path):
+    with _files_download_client(tmp_path) as fixture:
+        yield fixture
+
+
+@contextmanager
+def _s3_download(first: bytes, tail: bytes):
+    """Hold back the end of the object until the SDK has received its prefix."""
+    release_tail = threading.Event()
+
+    class S3Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/sdk-files/objects/download":
+                self.send_error(404)
+                return
+            if not self.headers.get("Authorization", "").startswith(
+                "AWS4-HMAC-SHA256 Credential=test-access-key/"
+            ):
+                self.send_error(403)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(first) + len(tail)))
+            self.send_header("ETag", '"sdk-object"')
+            self.send_header("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+            self.end_headers()
+            self.wfile.write(first)
+            self.wfile.flush()
+            if release_tail.wait(timeout=10):
+                self.wfile.write(tail)
+
+        def log_message(self, _format, *_args):
+            return
+
+    with http.server.HTTPServer(("127.0.0.1", 0), S3Handler) as s3:
+        thread = threading.Thread(target=s3.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield s3.server_port, release_tail
+        finally:
+            release_tail.set()
+            s3.shutdown()
+            thread.join()
+
+
+def test_files_download_streams_s3_bytes_before_eof(tmp_path):
+    first, tail = b"\x00s", b"3\xff"
+    with (
+        _s3_download(first, tail) as (port, release_tail),
+        _files_download_client(tmp_path, s3_port=port) as (client, _, _),
+        client.files.with_streaming_response.content(
+            "file-s3", extra_headers={"Authorization": openai.Omit()}
+        ) as response,
+    ):
+        chunks = response.iter_bytes(chunk_size=len(first))
+        assert next(chunks) == first
+        release_tail.set()
+        assert b"".join(chunks) == tail
 
 
 def test_files_download_streams_binary_for_the_authorized_tenant(files_download_client):

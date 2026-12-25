@@ -21,6 +21,10 @@ const DEFAULT_MULTIPART_PART_BYTES: usize = 8 * 1024 * 1024;
 /// Minimum size for an input to keep its own zero-copy payload segment.
 const MIN_ZERO_COPY_CHUNK_BYTES: usize = 8 * 1024;
 
+/// Marks a GET whose successful response is consumed as a file stream.
+#[derive(Clone, Copy)]
+pub(super) struct StreamFileDownload;
+
 /// Common Files byte operations over a configured object store.
 pub(crate) struct ObjectStoreFileStore {
     /// The configured store behind a provider-independent interface.
@@ -142,11 +146,9 @@ impl FileStore for ObjectStoreFileStore {
 
     async fn read(&self, key: &str) -> Result<FileStream<FileStoreError>, FileStoreError> {
         let location = Self::location(key)?;
-        let result = self
-            .store
-            .get_opts(&location, GetOptions::default())
-            .await
-            .map_err(backend)?;
+        let mut options = GetOptions::default();
+        options.extensions.insert(StreamFileDownload);
+        let result = self.store.get_opts(&location, options).await.map_err(backend)?;
         Ok(Box::pin(result.into_stream().map(|chunk| chunk.map_err(backend))))
     }
 
