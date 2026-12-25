@@ -622,7 +622,8 @@ _FIPS_SPACE             := $(subst ,, )
 # command-line overrides. Every builder and test runner receives one list.
 override FIPS_FEATURES  := $(subst $(_FIPS_SPACE),$(_COMMA),$(strip $(subst $(_COMMA),$(_FIPS_SPACE),$(FIPS_FEATURES))))
 # The same list qualified for a multi-package cargo invocation.
-FIPS_FEATURES_QUALIFIED := $(subst $(_COMMA),$(_COMMA)praxis-ai-proxy/,praxis-ai-proxy/$(FIPS_FEATURES))
+FIPS_FEATURES_QUALIFIED := $(if $(FIPS_FEATURES),$(subst $(_COMMA),$(_COMMA)praxis-ai-proxy/,praxis-ai-proxy/$(FIPS_FEATURES)))
+FIPS_FEATURE_ARGS       := $(if $(FIPS_FEATURES),--features $(FIPS_FEATURES))
 # Overridable so the FIPS host run can point the whole recursion at a
 # container volume (see test-fips-host).
 FIPS_TARGET_DIR         ?= target/fips
@@ -631,7 +632,7 @@ FIPS_BIN                ?= $(FIPS_TARGET_DIR)/release/praxis-ai
 # --ignore-rust-version because Red Hat's rust-toolset may trail the
 # workspace's rust-version.
 FIPS_CARGO_EXTRA        ?=
-FIPS_CARGO_ARGS         := -p praxis-ai-proxy --no-default-features --features $(FIPS_FEATURES) --target-dir $(FIPS_TARGET_DIR)
+FIPS_CARGO_ARGS         := -p praxis-ai-proxy --no-default-features $(FIPS_FEATURE_ARGS) --target-dir $(FIPS_TARGET_DIR)
 FIPS_CHECK_REPO         := https://github.com/praxis-proxy/cargo-fips-check
 FIPS_CHECK_REV          := 9605a62524312a5ac8f4e129edc8667f13d908be
 FIPS_TOOLS_DIR          := $(FIPS_TARGET_DIR)/tools/$(FIPS_CHECK_REV)
@@ -757,7 +758,7 @@ lint-fips:
 test-fips:
 	cargo test --target-dir $(FIPS_TARGET_DIR) --no-default-features \
 		-p praxis-ai-proxy -p praxis-ai-filters -p praxis-ai-apis \
-		--features $(FIPS_FEATURES_QUALIFIED) $(FIPS_CARGO_EXTRA) $(_NOCAPTURE)
+		$(if $(FIPS_FEATURES_QUALIFIED),--features $(FIPS_FEATURES_QUALIFIED)) $(FIPS_CARGO_EXTRA) $(_NOCAPTURE)
 
 # The integration and schema suites resolved exactly as the FIPS build: no
 # default features anywhere, only FIPS_FEATURES on the test crates (which
@@ -774,11 +775,11 @@ test-fips:
 test-integration-fips: build-fips
 	PRAXIS_AI_BIN=$(abspath $(FIPS_TARGET_DIR))/debug/praxis-ai \
 	cargo test --target-dir $(FIPS_TARGET_DIR) -p praxis-tests-integration \
-		--no-default-features --features $(FIPS_FEATURES) $(FIPS_CARGO_EXTRA) $(_NOCAPTURE)
+		--no-default-features $(FIPS_FEATURE_ARGS) $(FIPS_CARGO_EXTRA) $(_NOCAPTURE)
 
 test-schema-fips:
 	cargo test --target-dir $(FIPS_TARGET_DIR) -p praxis-tests-schema \
-		--no-default-features --features $(FIPS_FEATURES) $(FIPS_CARGO_EXTRA) $(_NOCAPTURE)
+		--no-default-features $(FIPS_FEATURE_ARGS) $(FIPS_CARGO_EXTRA) $(_NOCAPTURE)
 
 # The certificate-authenticated PostgreSQL boundary on the actual FIPS host.
 # This runs outside the toolchain container because the test starts a sibling

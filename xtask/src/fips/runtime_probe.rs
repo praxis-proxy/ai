@@ -639,11 +639,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn make_preserves_explicit_empty_feature_selection() {
+        for features in ["", " , "] {
+            for environment in [true, false] {
+                for target in ["build-fips", "test-fips", "test-integration-fips", "test-schema-fips"] {
+                    let output = make_dry_run(target, features, environment);
+                    let commands: Vec<_> = output.lines().filter(|line| line.contains("cargo ")).collect();
+                    assert!(!commands.is_empty(), "{target}: {output}");
+                    for command in commands {
+                        assert!(command.contains("--no-default-features"), "{target}: {command}");
+                        assert!(!command.contains("--features"), "{target}: {command}");
+                        assert!(command.contains("--ignore-rust-version"), "{target}: {command}");
+                        assert!(!command.contains(super::super::FIPS_FEATURES), "{target}: {command}");
+                    }
+                }
+                let output = make_dry_run("test-fips-host", features, environment);
+                let invocation = output
+                    .lines()
+                    .find(|line| line.starts_with("podman run "))
+                    .expect("host container");
+                assert!(invocation.contains("FIPS_FEATURES=''"), "{invocation}");
+            }
+        }
+    }
+
     fn make_dry_run(target: &str, features: &str, environment: bool) -> String {
         let mut command = Command::new("make");
         command
             .current_dir(workspace_root())
-            .args(["--dry-run", "--no-print-directory", target]);
+            .args(["--dry-run", "--no-print-directory", target])
+            .arg("FIPS_CARGO_EXTRA=--ignore-rust-version");
         if environment {
             command.env("FIPS_FEATURES", features);
         } else {

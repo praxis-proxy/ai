@@ -19,6 +19,9 @@ stage use the same pinned revision. `fips-check.toml` defines the Praxis AI
 package, feature profile, source guards, and test graph.
 `cargo xtask fips runtime-probe` drives the Praxis AI listener checks.
 
+An explicit `FIPS_FEATURES=` selects no optional features in builds and host
+suites; it does not restore the default profile. Defaults remain disabled.
+
 [cargo-fips-check]: https://github.com/praxis-proxy/cargo-fips-check
 
 | Command | Makefile | Purpose |
