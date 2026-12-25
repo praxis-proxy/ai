@@ -7,7 +7,9 @@ readiness belong to [#2567](https://github.com/praxis-proxy/ai/issues/2567).
 
 ## Select and record the inputs
 
-Start from a named source revision and committed lockfile. For local changes,
+Use a clean checkout of a named source revision and committed lockfile. Keep real
+credentials outside tracked example files: the builder receives those fixtures,
+even though the runtime image does not copy them. For local changes,
 retain the source archive and patch as well; a base revision alone cannot
 identify modified source. Record:
 
@@ -29,6 +31,15 @@ export FIPS_CHECK_IMAGE=localhost/praxis-ai-embedded-qualification-report-$QUALI
 export FIPS_TOOLCHAIN_IMAGE=localhost/praxis-ai-embedded-toolchain-$QUALIFICATION_RUN
 export FIPS_TARGET_DIR=target/embedded-qualification-$QUALIFICATION_RUN
 ```
+
+Before recording inputs, run:
+
+```console
+CONTAINER_ENGINE=podman bash scripts/check-container-test-fixtures.sh
+```
+
+This rejects staged or unstaged fixture edits without printing their contents,
+checks the tracked allowlist and verifies the exported context.
 
 Retain a snapshot of the exact source used to build the image, together with its
 checksum and the lockfile checksum. For a clean, committed candidate:
@@ -82,11 +93,18 @@ make fips-signature-store
 make fips-verify-image
 make fips-check
 make container-fips
+make fips-image-compare
 make fips-smoke
 make fips-scanner fips-oc
 make fips-scan
 make fips-image-save
 ```
+
+`fips-image-compare` resolves the report and runtime references to image IDs,
+compares their executable SHA-256 values and retains the result in
+`$FIPS_TARGET_DIR/image-binary-comparison.txt`. The report also prints its binary
+digest. A mismatch blocks handoff: rebuild and reassess the intended runtime,
+then repeat the comparison. Repeat it if either reference changes.
 
 Do not proceed past a failed gate without recording it. `fips-deps` assesses
 the selected normal/build graph and source guards; it does not build or qualify
@@ -174,8 +192,8 @@ Retain host attestation, provider/kernel facts, probe logs and failed reproducer
 ## Hand off the evidence
 
 Give the deployment owner the saved image and identity file, or its immutable
-published OCI digest, together with the build inputs, compatibility pins,
-commands, reports and outstanding findings. A local image ID is not a registry
+published OCI digest, together with the binary comparison, build inputs,
+compatibility pins, commands, reports and outstanding findings. A local image ID is not a registry
 manifest digest; label it accordingly. Test a fix on the setup that reproduced
 its failure and identify the replacement image explicitly.
 

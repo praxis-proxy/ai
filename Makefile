@@ -474,6 +474,7 @@ setup-lint-toolchains:
 # The first `cargo xtask` builds the full product tree once; grouping these
 # isolates that build from the clippy passes so the two halves run in parallel.
 lint-xtask: lint-license-headers
+	python3 scripts/test-fips-tooling.py
 	cargo test --locked -p xtask --no-default-features fips::
 	cargo xtask lint-deps
 	cargo xtask check-pins
@@ -983,8 +984,18 @@ fips-check-ubi: fips-verify-image
 		-t $(FIPS_CHECK_IMAGE) .
 	podman run --rm $(FIPS_CHECK_IMAGE)
 
+# Bind the compliance report to the exact executable shipped in the runtime.
+# Keep a failed comparison too; never treat a different binary as qualified.
+.PHONY: fips-image-compare
+fips-image-compare: | require-podman
+	@mkdir -p $(FIPS_TARGET_DIR)
+	@bash scripts/check-fips-image-binary.sh '$(FIPS_CHECK_IMAGE)' '$(FIPS_IMAGE_REF)' \
+		> $(FIPS_TARGET_DIR)/image-binary-comparison.txt 2>&1 \
+		|| { cat $(FIPS_TARGET_DIR)/image-binary-comparison.txt; exit 1; }
+	@cat $(FIPS_TARGET_DIR)/image-binary-comparison.txt
+
 fips-report: $(_FIPS_CHECK_DEP)
-	$(FIPS_CHECK) report --features $(FIPS_FEATURES) $(FIPS_BIN)
+	$(FIPS_CHECK) report --features '$(FIPS_FEATURES)' $(FIPS_BIN)
 
 fips-check-pins:
 	@grep -qx 'ARG CARGO_FEATURES="$(FIPS_DEFAULT_FEATURES)"' Containerfile.fips && \
@@ -1000,7 +1011,7 @@ fips-check-pins:
 # features workspace-wide, and the test crates enable the policy engine and
 # the stores on the binary, so it cannot see the FIPS build's real graph.
 fips-deps: fips-check-pins $(_FIPS_CHECK_DEP)
-	$(FIPS_CHECK) report --deps-only --features $(FIPS_FEATURES)
+	$(FIPS_CHECK) report --deps-only --features '$(FIPS_FEATURES)'
 
 # --fail-on-warnings makes an inconclusive verdict (for example a binary
 # without a crate manifest) fail, as Red Hat's gated scans do. Needs a Linux

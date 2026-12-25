@@ -1291,10 +1291,36 @@ def check_missing_picker_client_certificate(cluster):
 
 
 def deploy(cluster, image, directory):
+    # Retry transient download failures before passing local manifests to kubectl.
+    manifests = []
+    for crd, url in CRDS.items():
+        manifest = directory / f"{crd}.yaml"
+        run(
+            "curl",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto-redir",
+            "=https",
+            "--retry",
+            "3",
+            "--retry-max-time",
+            "45",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "15",
+            "--output",
+            str(manifest),
+            url,
+            timeout=65,
+        )
+        manifests.extend(("-f", str(manifest)))
     run(
         *cluster.kube,
         "apply",
-        *[item for url in CRDS.values() for item in ("-f", url)],
+        *manifests,
         timeout=90,
     )
     for crd in CRDS:

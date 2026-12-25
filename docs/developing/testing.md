@@ -18,14 +18,14 @@ its `paths:` filter or its `changes` job.
 | Unit | Each crate's tests under its feature permutations | `make test-unit` (CI: `test-unit-apis`, `test-unit-filters`, `test-unit-proxy`) | `tests.yaml` | PR, push, merge queue |
 | Embedded classifier | Tracked-only container configuration/schema fixtures, clean native build without `protoc`, classifier and feature-off dependency graphs, opt-in producer, executor, policy integration, native body-contract inventory, reload, pinned real-model and fresh-process Rayon startup rejection/retry regressions | `bash scripts/check-container-test-fixtures.sh`, `make test-embedded-classifier` plus the build, graph, and real-model checks in CI | `tests.yaml` | PR, push, merge queue |
 | Store feature graph | Store backend dependency graphs, per-group Clippy, and store API tests | `make test-store-features` | `tests.yaml` | PR, push, merge queue |
-| Lint | Clippy, rustfmt, dependency budget, and the xtask FIPS-tooling regressions, docs and registry sync checks | `make lint` (CI: `lint-clippy`, `lint-xtask`) | `tests.yaml` | PR, push, merge queue |
+| Lint | Clippy, rustfmt, dependency budget, Python and xtask FIPS-tooling regressions (feature reports, fixture failures and image-binary comparison), docs and registry sync checks | `make lint` (CI: `lint-clippy`, `lint-xtask`) | `tests.yaml` | PR, push, merge queue |
 | Microbenchmarks | Routing lookup latency | `make bench-model-to-provider`, `make bench-model-to-header` | `tests.yaml` | PR, push, merge queue |
 | Coverage | 95% workspace line-coverage floor | `make coverage-check` | `coverage.yaml` | PR, push, merge queue |
 | MSRV | The workspace compiles on the `rust-version` in `Cargo.toml` | none (`cargo check --workspace`) | `msrv.yaml` | PR, push, merge queue |
 | Unicode safety | No hidden or bidirectional Unicode in the diff | none | `unicode-safety.yaml` | PR, merge queue |
 | Rustdoc | Docs build with `-D warnings` | `make doc` | `documentation.yaml` | PR, push, merge queue |
 | Supply chain | `cargo audit` and `cargo deny` | `make audit` | `supply-chain.yaml` | PR, push, merge queue |
-| FIPS image | The FIPS image builds and passes its compliance report and scan | `make fips-check`, `make container-fips`, `make fips-scan` | `fips.yaml` | PR, push, merge queue, weekly |
+| FIPS image | The FIPS image builds and passes its compliance report and scan; manual qualification also binds the report/runtime binary digests | `make fips-check`, `make container-fips`, `make fips-scan`; manual `make fips-image-compare` | `fips.yaml` | PR, push, merge queue, weekly |
 | FIPS host | The unit, integration and schema suites preserve the selected `FIPS_FEATURES` inside the RHEL 9 FIPS host container; runtime probes use the same feature selection and locked dependencies | `make test-fips-host`, `make fips-runtime-probe` | `fips.yaml` | PR when the `run-fips-host` label is added, release tags, weekly, manual |
 
 ## Scoped pull request lanes

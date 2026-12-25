@@ -19,14 +19,15 @@ stage use the same pinned revision. `fips-check.toml` defines the Praxis AI
 package, feature profile, source guards, and test graph.
 `cargo xtask fips runtime-probe` drives the Praxis AI listener checks.
 
-An explicit `FIPS_FEATURES=` selects no optional features in builds and host
-suites; it does not restore the default profile. Defaults remain disabled.
+An explicit `FIPS_FEATURES=` selects no optional features in builds, host
+suites and reports; it does not restore the default profile. Defaults remain disabled.
 
 [cargo-fips-check]: https://github.com/praxis-proxy/cargo-fips-check
 
 | Command | Makefile | Purpose |
 |---|---|---|
 | `cargo fips-check report [--deps-only] [--features LIST] [--offline] [--out FILE] [BINARY]` | `fips-deps`, `fips-report`, `fips-check` | The compliance report: environment, dependency graph, binary structure, source guards, with a reason and a pointer for every finding. Exit status 1 while findings remain. |
+| `bash scripts/check-fips-image-binary.sh REPORT_IMAGE RUNTIME_IMAGE` | `fips-image-compare` | Resolves both images to immutable local IDs and rejects unequal executable SHA-256 values. Make retains the comparison, including failures, beside the qualification receipts. |
 | `cargo fips-check verify-image REFERENCE` | `fips-verify-image` (run by `container-fips` and `fips-check` first) | Refuses any base image that is not digest-pinned, from `registry.access.redhat.com`, and signed by Red Hat's release key. |
 | `cargo fips-check signature-store [--install]` | `fips-signature-store` | Whether podman's `registries.d` names Red Hat's signature store, without which every Red Hat image looks unsigned; `--install` adds the bundled entry for the current user on hosts whose podman packaging ships none (Debian, Ubuntu, GitHub's runners). CI runs it before `fips-verify-image`. |
 | `check-payload scan image ...` | `fips-scanner`, `fips-oc`, `fips-scan` | Red Hat's own scanner at a pinned revision, run against the FIPS image with warnings fatal: the actual gate. |

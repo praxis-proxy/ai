@@ -10,15 +10,21 @@ work=$(mktemp -d)
 local_configs=()
 trap 'rm -rf -- "$work"; rm -f -- "${local_configs[@]}"' EXIT
 python3 "$root/scripts/sync-container-test-fixtures.py"
-# Compare the exported context with tracked fixtures, including working-tree
-# edits, and prove unrelated local YAML files are excluded in every directory.
+if ! git -C "$root" diff --quiet HEAD -- examples/configs docs/conformance/specs/openai-openapi.yaml; then
+  echo 'Commit fixture edits before qualification; keep real credentials outside tracked examples.' >&2
+  exit 1
+fi
+# Compare the exported context with committed fixtures and prove unrelated local
+# YAML files are excluded in every directory. Check discovery before consuming it.
+git -C "$root" ls-files -z -- examples/configs > "$work/fixtures.zlist"
 while IFS= read -r -d '' fixture; do
   mkdir -p "$work/expected/$(dirname -- "$fixture")"
   cp -- "$root/$fixture" "$work/expected/$fixture"
-done < <(git -C "$root" ls-files -z -- examples/configs)
+done < "$work/fixtures.zlist"
+find "$work/expected/examples/configs" -type d -print0 > "$work/directories.zlist"
 while IFS= read -r -d '' directory; do
   local_configs+=("$(mktemp "$root/${directory#"$work/expected/"}/local-config-XXXXXXXX.yaml")")
-done < <(find "$work/expected/examples/configs" -type d -print0)
+done < "$work/directories.zlist"
 cat > "$work/Containerfile" <<'EOF'
 FROM scratch
 COPY examples/configs /examples/configs

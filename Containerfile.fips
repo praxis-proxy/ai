@@ -161,7 +161,10 @@ ARG CARGO_ARGS
 # The rest of the unit tests run in the standard CI (`make test-fips`).
 RUN --mount=type=cache,id=praxis-ai-fips-registry,target=/cargo/registry \
     --mount=type=cache,id=praxis-ai-fips-target,target=/src/target \
-    { features="praxis-ai-proxy/$(printf '%s' "${CARGO_FEATURES}" | sed 's#,#,praxis-ai-proxy/#g')"; \
+    { features=""; \
+      if [ -n "${CARGO_FEATURES}" ]; then \
+        features="praxis-ai-proxy/$(printf '%s' "${CARGO_FEATURES}" | sed 's#,#,praxis-ai-proxy/#g')"; \
+      fi; \
       PRAXIS_TEST_FIPS_PROVIDER=1 cargo test --release --locked --lib \
         -p praxis-ai-proxy -p praxis-ai-filters -p praxis-ai-apis \
         --no-default-features --features "${features}" ${CARGO_ARGS} \
@@ -171,12 +174,13 @@ RUN --mount=type=cache,id=praxis-ai-fips-registry,target=/cargo/registry \
     ; true
 
 RUN --mount=type=cache,id=praxis-ai-fips-registry,target=/cargo/registry \
+    sha256sum /fips/praxis-ai > /fips/binary.sha256 && \
     cargo fips-check report /fips/praxis-ai --features "${CARGO_FEATURES}" --offline --out /fips/report.txt; \
     status=$?; \
     [ -s /fips/report.txt ] || exit 1; \
     echo "$status" > /fips/status
 
-CMD ["sh", "-c", "cat /fips/tests.txt /fips/report.txt; test \"$(cat /fips/tests-status)\" -eq 0 && exit $(cat /fips/status); echo 'crypto unit tests on the FIPS provider failed (see above)'; exit 1"]
+CMD ["sh", "-c", "cat /fips/binary.sha256 /fips/tests.txt /fips/report.txt; test \"$(cat /fips/tests-status)\" -eq 0 && exit $(cat /fips/status); echo 'crypto unit tests on the FIPS provider failed (see above)'; exit 1"]
 
 # ------------------------------------------------------------------------------
 # Stage 4: runtime

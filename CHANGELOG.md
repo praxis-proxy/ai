@@ -91,6 +91,8 @@
 
 ### Fixed
 
+- Preserve empty FIPS report profiles, reject edited qualification fixtures and
+  fixture-discovery failures, and compare report/runtime executable digests.
 - Keep the OpenAI schema in the FIPS test build context, forward Files features
   through schema test utilities, and restore the qualified source on FIPS hosts.
 - Restrict container example fixtures to tracked files, with an exported-context
