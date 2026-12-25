@@ -101,37 +101,17 @@ jobs:
   # ----------------------------------------------------------------------------
   # Integration test suites (tests/ crates)
   #
-  # Split by suite (schema / inference-fixtures / integration) so the three
-  # store-all permutations run in parallel. Run serially in one job they were the
+  # Split by suite (inference-fixtures / integration) so the store-all
+  # permutations run in parallel. Run serially in one job they were the
   # workflow's ~34m critical path — the single longest PR check, which bounds
   # ci-status. Each job re-pays the store-all base compile, but they run
   # concurrently so wall-clock collapses to the heaviest suite (integration)
-  # instead of their sum. Each job takes its own cache-suffix; the integration
-  # job keeps the existing test-integration-cargo cache. The llmd-ext-proc
-  # permutation stays in the sibling `environment` job.
+  # instead of their sum. The schema suite has no job here: the required
+  # `coverage` job runs it on every PR with the same features. Each job takes
+  # its own cache-suffix; the integration job keeps the existing
+  # test-integration-cargo cache. The llmd-ext-proc permutation stays in the
+  # sibling `environment` job.
   # ----------------------------------------------------------------------------
-
-  test-schema:
-    needs: [changes]
-    if: |
-      always() &&
-      (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
-        with:
-          cache-suffix: test-schema-cargo
-
-      - name: Schema tests
-        run: make test-schema
 
   test-inference:
     needs: [changes]
