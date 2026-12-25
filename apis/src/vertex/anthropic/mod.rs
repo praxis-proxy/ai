@@ -43,7 +43,7 @@ mod sse;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue};
+use http::HeaderName;
 use praxis_filter::{
     BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection,
     SelectedUpstreamBodyOutcome, parse_filter_config,
@@ -59,8 +59,6 @@ use crate::{
     anthropic::{ErrorType, error_rejection, invalid_request_rejection},
 };
 
-/// `anthropic-beta` header name, for the beta-flag allowlist.
-const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
 /// Anthropic API key header. Vertex authenticates with a Google bearer
 /// token set by the credential filters, so the client's Anthropic key must
 /// never reach Google.
@@ -127,6 +125,9 @@ impl ResponseTranslation {
 /// incomplete frames emit an Anthropic error event after complete events and
 /// suppress the remaining stream.
 ///
+/// The `anthropic-beta` request header is forwarded verbatim; the deprecated
+/// `beta_allowlist` key is ignored.
+///
 /// Experimental: requires the `vertex-anthropic-filter` cargo feature,
 /// which is off by default and activates the `experimental` marker. This
 /// filter is a work in progress and its configuration surface may change
@@ -145,7 +146,6 @@ impl ResponseTranslation {
 /// filter: anthropic_messages_to_vertexai_anthropic
 /// project: my-gcp-project
 /// location: global
-/// beta_allowlist: [context-1m-2025-08-07, interleaved-thinking-2025-05-14]
 /// max_body_bytes: 33554432
 /// ```
 pub struct AnthropicMessagesToVertexaiAnthropicFilter {
@@ -176,38 +176,9 @@ impl AnthropicMessagesToVertexaiAnthropicFilter {
         }))
     }
 
-    /// Apply the `anthropic-beta` allowlist. An empty allowlist (the
-    /// default) forwards the header untouched; otherwise unknown flags
-    /// are stripped and the header removed entirely when nothing
-    /// remains, since Vertex rejects beta flags it does not support, and
-    /// clients like Claude Code send several on every request.
-    fn filter_beta_flags(&self, ctx: &mut HttpFilterContext<'_>) {
-        if self.config.beta_allowlist.is_empty() || !has_beta_header(ctx) {
-            return;
-        }
-        let kept: Vec<&str> = effective_beta_values(ctx)
-            .into_iter()
-            .flat_map(|value| value.split(','))
-            .map(str::trim)
-            .filter(|flag| !flag.is_empty() && self.config.beta_allowlist.iter().any(|allowed| allowed == flag))
-            .collect();
-
-        if kept.is_empty() {
-            queue_header_removal(ctx, ANTHROPIC_BETA);
-        } else if let Ok(joined) = kept.join(", ").parse() {
-            queue_header_set(ctx, ANTHROPIC_BETA, joined);
-        }
-    }
-
     /// Install a translated request: header hygiene, the
     /// state the response side keys on, and the rewritten body.
-    fn apply_transformed(
-        &self,
-        ctx: &mut HttpFilterContext<'_>,
-        body: &mut Option<Bytes>,
-        transformed: TransformedRequest,
-    ) {
-        self.filter_beta_flags(ctx);
+    fn apply_transformed(ctx: &mut HttpFilterContext<'_>, body: &mut Option<Bytes>, transformed: TransformedRequest) {
         // Responses are patched in place, so Vertex must answer uncompressed.
         queue_header_removal(ctx, http::header::ACCEPT_ENCODING);
         queue_header_removal(ctx, X_API_KEY);
@@ -284,7 +255,7 @@ impl HttpFilter for AnthropicMessagesToVertexaiAnthropicFilter {
         };
         match transform_request(bytes, operation, &self.config) {
             Ok(transformed) => {
-                self.apply_transformed(ctx, body, transformed);
+                Self::apply_transformed(ctx, body, transformed);
                 Ok(SelectedUpstreamBodyOutcome::Continue)
             },
             Err(error) => Ok(SelectedUpstreamBodyOutcome::Reject(invalid_request_rejection(
@@ -350,64 +321,12 @@ impl HttpFilter for AnthropicMessagesToVertexaiAnthropicFilter {
 // Request Header Helpers
 // -----------------------------------------------------------------------------
 
-/// Whether any original or pending request value supplies beta flags.
-fn has_beta_header(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.request.headers.contains_key(&ANTHROPIC_BETA)
-        || ctx
-            .request_headers_to_set
-            .iter()
-            .any(|(name, _)| *name == ANTHROPIC_BETA)
-        || ctx
-            .extra_request_headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case(ANTHROPIC_BETA.as_str()))
-}
-
-/// Read beta values after the request phase's pending remove/set/add mutations.
-/// Only this header's borrowed values are collected; the full header map stays borrowed.
-fn effective_beta_values<'a>(ctx: &'a HttpFilterContext<'_>) -> Vec<&'a str> {
-    let mut values: Vec<_> = ctx
-        .request
-        .headers
-        .get_all(&ANTHROPIC_BETA)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .collect();
-    if ctx.request_headers_to_remove.contains(&ANTHROPIC_BETA) {
-        values.clear();
-    }
-    if let Some((_, value)) = ctx
-        .request_headers_to_set
-        .iter()
-        .rev()
-        .find(|(name, _)| *name == ANTHROPIC_BETA)
-    {
-        values.clear();
-        values.extend(value.to_str().ok());
-    }
-    for (name, value) in &ctx.extra_request_headers {
-        if name.eq_ignore_ascii_case(ANTHROPIC_BETA.as_str()) && HeaderValue::from_str(value).is_ok() {
-            values.clear();
-            values.push(value);
-        }
-    }
-    values
-}
-
 /// Remove a selected-upstream request header, including earlier pending writes.
 fn queue_header_removal(ctx: &mut HttpFilterContext<'_>, name: HeaderName) {
     ctx.request_headers_to_set.retain(|(pending, _)| *pending != name);
     ctx.extra_request_headers
         .retain(|(pending, _)| !pending.eq_ignore_ascii_case(name.as_str()));
     ctx.request_headers_to_remove.push(name);
-}
-
-/// Replace a selected-upstream request header after earlier pending mutations.
-fn queue_header_set(ctx: &mut HttpFilterContext<'_>, name: HeaderName, value: HeaderValue) {
-    ctx.request_headers_to_set.retain(|(pending, _)| *pending != name);
-    ctx.extra_request_headers
-        .retain(|(pending, _)| !pending.eq_ignore_ascii_case(name.as_str()));
-    ctx.request_headers_to_set.push((name, value));
 }
 
 // -----------------------------------------------------------------------------
@@ -520,6 +439,9 @@ fn restore_response_model(user_model: &str, body: &mut Option<Bytes>) {
 mod tests {
     use http::{HeaderValue, Method, StatusCode, header};
     use praxis_filter::Request;
+
+    /// `anthropic-beta` header name, to assert the filter never mutates it.
+    const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
 
     use super::*;
     use crate::{
@@ -709,28 +631,18 @@ mod tests {
 
     #[tokio::test]
     async fn selected_header_hygiene_replaces_pending_writes() {
-        let filter = filter("project: demo\nbeta_allowlist: [allowed]");
-        let mut request = make_request(Method::POST, "/v1/messages");
-        request
-            .headers
-            .insert(ANTHROPIC_BETA, HeaderValue::from_static("original"));
+        let filter = filter("project: demo");
+        let request = make_request(Method::POST, "/v1/messages");
         let mut ctx = filter_context(&request);
         ctx.request_headers_to_set
             .push((X_API_KEY, HeaderValue::from_static("earlier-key")));
         ctx.extra_request_headers
             .push(("accept-encoding".into(), "gzip".to_owned()));
-        ctx.extra_request_headers
-            .push(("anthropic-beta".into(), "allowed, unknown".to_owned()));
         run_request_body(filter.as_ref(), &mut ctx, messages_body(r#""max_tokens":8"#))
             .await
             .unwrap();
         assert!(ctx.request_headers_to_set.iter().all(|(name, _)| *name != X_API_KEY));
         assert!(ctx.extra_request_headers.is_empty());
-        assert!(
-            ctx.request_headers_to_set
-                .iter()
-                .any(|(name, value)| *name == ANTHROPIC_BETA && value == "allowed")
-        );
         assert!(ctx.request_headers_to_remove.contains(&X_API_KEY));
         assert!(ctx.request_headers_to_remove.contains(&header::ACCEPT_ENCODING));
     }
@@ -817,123 +729,18 @@ mod tests {
         assert_eq!(body["error"]["type"], "invalid_request_error");
     }
 
+    /// `anthropic-beta` is forwarded verbatim: repeated header instances and
+    /// unknown flag values reach Vertex untouched, because Vertex's own
+    /// validation (a 400 naming the value, matching api.anthropic.com) is the
+    /// recovery path clients are built for, and stripping a flag while its
+    /// paired body field is forwarded breaks the request instead.
     #[tokio::test]
-    async fn beta_allowlist_keeps_only_allowed_flags() {
-        let filter = filter("project: demo\nbeta_allowlist: [context-1m-2025-08-07]");
-        let mut request = make_request(Method::POST, "/v1/messages");
-        request.headers.insert(
-            HeaderName::from_static("anthropic-beta"),
-            "context-1m-2025-08-07, interleaved-thinking-2025-05-14"
-                .parse()
-                .unwrap(),
-        );
-        let mut ctx = filter_context(&request);
-
-        run_request_body(filter.as_ref(), &mut ctx, messages_body(r#""max_tokens":8"#))
-            .await
-            .unwrap();
-        assert!(
-            !ctx.request_headers_to_remove.contains(&ANTHROPIC_BETA),
-            "an allowed flag keeps the header"
-        );
-        let beta_header = ctx
-            .request_headers_to_set
-            .iter()
-            .find(|(name, _)| name == ANTHROPIC_BETA)
-            .unwrap();
-        assert_eq!(beta_header.1.to_str().unwrap(), "context-1m-2025-08-07");
-    }
-
-    #[tokio::test]
-    async fn beta_allowlist_drops_header_when_nothing_remains() {
-        let filter = filter("project: demo\nbeta_allowlist: [context-1m-2025-08-07]");
-        let mut request = make_request(Method::POST, "/v1/messages");
-        request.headers.insert(
-            HeaderName::from_static("anthropic-beta"),
-            "tool-search-2025-04-14".parse().unwrap(),
-        );
-        let mut ctx = filter_context(&request);
-
-        run_request_body(filter.as_ref(), &mut ctx, messages_body(r#""max_tokens":8"#))
-            .await
-            .unwrap();
-        assert!(
-            ctx.request_headers_to_remove.contains(&ANTHROPIC_BETA),
-            "a header with no allowed flag left must be removed"
-        );
-        assert!(
-            ctx.request_headers_to_set
-                .iter()
-                .all(|(name, _)| name != ANTHROPIC_BETA)
-        );
-    }
-
-    /// Combine repeated field values per [RFC 9110 Section 5.3].
-    ///
-    /// [RFC 9110 Section 5.3]: https://datatracker.ietf.org/doc/html/rfc9110#section-5.3
-    #[tokio::test]
-    async fn beta_allowlist_combines_valid_instances_and_ignores_obs_text() {
-        let filter = filter("project: demo\nbeta_allowlist: [context-1m-2025-08-07, interleaved-thinking-2025-05-14]");
-        let mut request = make_request(Method::POST, "/v1/messages");
-        for value in [
-            HeaderValue::from_static("context-1m-2025-08-07, unknown"),
-            HeaderValue::from_bytes(b"interleaved-thinking-2025-05-14, \xff").unwrap(),
-            HeaderValue::from_static("interleaved-thinking-2025-05-14"),
-        ] {
-            request.headers.append(ANTHROPIC_BETA, value);
-        }
-        let mut ctx = filter_context(&request);
-        run_request_body(filter.as_ref(), &mut ctx, messages_body(r#""max_tokens":8"#))
-            .await
-            .unwrap();
-        let values: Vec<_> = ctx
-            .request_headers_to_set
-            .iter()
-            .filter(|(name, _)| name == ANTHROPIC_BETA)
-            .collect();
-        assert_eq!(
-            values.len(),
-            1,
-            "all header instances must be replaced by one filtered value"
-        );
-        assert_eq!(
-            values[0].1.to_str().unwrap(),
-            "context-1m-2025-08-07, interleaved-thinking-2025-05-14",
-            "later allowed flags must survive and invalid values must contribute no flags"
-        );
-    }
-
-    #[tokio::test]
-    async fn beta_allowlist_removes_obs_text_only_header() {
-        let filter = filter("project: demo\nbeta_allowlist: [context-1m-2025-08-07]");
-        let mut request = make_request(Method::POST, "/v1/messages");
-        request.headers.insert(
-            ANTHROPIC_BETA,
-            HeaderValue::from_bytes(b"context-1m-2025-08-07, \xff").unwrap(),
-        );
-        let mut ctx = filter_context(&request);
-        run_request_body(filter.as_ref(), &mut ctx, messages_body(r#""max_tokens":8"#))
-            .await
-            .unwrap();
-        assert!(
-            ctx.request_headers_to_remove.contains(&ANTHROPIC_BETA),
-            "invalid field values must not bypass the allowlist"
-        );
-        assert!(
-            !ctx.request_headers_to_set
-                .iter()
-                .any(|(name, _)| name == ANTHROPIC_BETA),
-            "an invalid value must never be forwarded as an allowed flag"
-        );
-    }
-
-    #[tokio::test]
-    async fn beta_header_untouched_when_allowlist_empty() {
+    async fn beta_header_forwarded_verbatim() {
         let filter = filter("project: demo");
         let mut request = make_request(Method::POST, "/v1/messages");
         request.headers.insert(
             HeaderName::from_static("anthropic-beta"),
-            "anything-goes".parse().unwrap(),
+            "dangerous-tool-use-2026-09-03".parse().unwrap(),
         );
         request
             .headers
@@ -949,26 +756,30 @@ mod tests {
                 .all(|(name, _)| name != ANTHROPIC_BETA)
         );
         assert!(ctx.request_headers_to_remove.iter().all(|name| name != ANTHROPIC_BETA));
+        assert!(ctx.extra_request_headers.is_empty());
     }
 
+    /// A config that still sets the deprecated `beta_allowlist` loads and
+    /// gets the same verbatim forwarding: the key is ignored with a warning.
     #[tokio::test]
-    async fn beta_allowlist_keeps_an_absent_header_absent() {
+    async fn beta_header_forwarded_verbatim_with_deprecated_allowlist_set() {
         let filter = filter("project: demo\nbeta_allowlist: [context-1m-2025-08-07]");
-        let request = make_request(Method::POST, "/v1/messages");
+        let mut request = make_request(Method::POST, "/v1/messages");
+        request.headers.insert(
+            HeaderName::from_static("anthropic-beta"),
+            "dangerous-tool-use-2026-09-03".parse().unwrap(),
+        );
         let mut ctx = filter_context(&request);
+
         run_request_body(filter.as_ref(), &mut ctx, messages_body(r#""max_tokens":8"#))
             .await
             .unwrap();
         assert!(
-            !ctx.request_headers_to_remove.contains(&ANTHROPIC_BETA),
-            "an absent beta header needs no mutation"
-        );
-        assert!(
-            !ctx.request_headers_to_set
+            ctx.request_headers_to_set
                 .iter()
-                .any(|(name, _)| name == ANTHROPIC_BETA),
-            "the allowlist must never inject a beta header"
+                .all(|(name, _)| name != ANTHROPIC_BETA)
         );
+        assert!(ctx.request_headers_to_remove.iter().all(|name| name != ANTHROPIC_BETA));
     }
 
     #[tokio::test]

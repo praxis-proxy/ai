@@ -28,10 +28,10 @@ pub(crate) struct VertexAnthropicConfig {
     #[serde(default = "default_location")]
     pub location: String,
 
-    /// Allowed `anthropic-beta` flag values. An empty list (the
-    /// default) forwards the header untouched; a non-empty list keeps
-    /// only the listed comma-separated flags and drops the header if
-    /// nothing remains.
+    /// Deprecated, ignored. The `anthropic-beta` header is forwarded
+    /// verbatim. Kept so existing configs load; a non-empty value logs a
+    /// deprecation warning at config load. Will be rejected in a future
+    /// release.
     #[serde(default)]
     pub beta_allowlist: Vec<String>,
 
@@ -74,6 +74,11 @@ fn validate_path_component(filter: &str, field: &str, value: &str) -> Result<(),
 /// Validate the parsed configuration: every field that lands verbatim
 /// in the upstream URL is checked at config time, so a misconfiguration
 /// fails at pipeline build rather than per request.
+///
+/// A set-but-deprecated `beta_allowlist` logs a warning instead of
+/// failing: `deny_unknown_fields` would otherwise take down pipelines
+/// that still carry the key, and the header is forwarded verbatim
+/// regardless, so the value needs no validation on its way out.
 pub(crate) fn build_config(cfg: VertexAnthropicConfig) -> Result<VertexAnthropicConfig, FilterError> {
     praxis_filter::builtins::http::payload_processing::config_validation::validate_max_body_bytes(
         FILTER_NAME,
@@ -81,17 +86,12 @@ pub(crate) fn build_config(cfg: VertexAnthropicConfig) -> Result<VertexAnthropic
     )?;
     validate_path_component(FILTER_NAME, "project", &cfg.project)?;
     validate_path_component(FILTER_NAME, "location", &cfg.location)?;
-    for entry in &cfg.beta_allowlist {
-        if entry.trim().is_empty() {
-            return Err(FilterError::from(format!(
-                "{FILTER_NAME}: beta_allowlist entries must not be empty"
-            )));
-        }
-        if entry.contains(['\r', '\n', ',']) {
-            return Err(FilterError::from(format!(
-                "{FILTER_NAME}: beta_allowlist entries must be bare flag values (no commas or newlines)"
-            )));
-        }
+    if !cfg.beta_allowlist.is_empty() {
+        tracing::warn!(
+            filter = FILTER_NAME,
+            "beta_allowlist is deprecated and ignored: anthropic-beta is forwarded verbatim. \
+             Remove the key; a future release will reject it"
+        );
     }
     Ok(cfg)
 }
@@ -111,7 +111,6 @@ mod tests {
     fn defaults_applied() {
         let cfg = config("project: my-project").unwrap();
         assert_eq!(cfg.location, "global");
-        assert!(cfg.beta_allowlist.is_empty());
         assert_eq!(cfg.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
     }
 
@@ -129,17 +128,44 @@ mod tests {
 
     #[test]
     fn accepts_valid_components() {
-        let cfg = config(
-            "project: gcp-jboyer-san-gemini\nlocation: us-east5\nbeta_allowlist: [context-1m-2025-08-07, interleaved-thinking-2025-05-14]",
-        )
-        .unwrap();
-        assert_eq!(cfg.beta_allowlist.len(), 2);
+        let cfg = config("project: gcp-jboyer-san-gemini\nlocation: us-east5").unwrap();
+        assert_eq!(cfg.location, "us-east5");
     }
 
     #[test]
-    fn rejects_removed_model_mapping_fields_and_blank_beta_entry() {
+    fn beta_allowlist_parses_but_is_ignored() {
+        // The deprecated key must keep loading during the deprecation
+        // window so existing pipelines start; the filter forwards the
+        // header verbatim either way.
+        let cfg = config("project: p\nbeta_allowlist: [context-1m-2025-08-07]").unwrap();
+        assert_eq!(cfg.beta_allowlist, ["context-1m-2025-08-07".to_owned()]);
+    }
+
+    #[test]
+    fn beta_allowlist_set_logs_deprecation_warning() {
+        let logs = crate::test_utils::capture_log_output(|| {
+            config("project: p\nbeta_allowlist: [context-1m-2025-08-07]").unwrap();
+        });
+        assert!(
+            logs.contains("beta_allowlist is deprecated"),
+            "expected a deprecation warning for a non-empty beta_allowlist, got: {logs}"
+        );
+    }
+
+    #[test]
+    fn beta_allowlist_unset_logs_no_deprecation_warning() {
+        let logs = crate::test_utils::capture_log_output(|| {
+            config("project: p").unwrap();
+        });
+        assert!(
+            !logs.contains("beta_allowlist"),
+            "no deprecation warning expected for an unset beta_allowlist, got: {logs}"
+        );
+    }
+
+    #[test]
+    fn rejects_removed_model_mapping_fields() {
         assert!(config("project: p\nmodel_prefix: vertex/").is_err());
         assert!(config("project: p\nmodel_pins: {}").is_err());
-        assert!(config("project: p\nbeta_allowlist: [ok, ' ']").is_err());
     }
 }
