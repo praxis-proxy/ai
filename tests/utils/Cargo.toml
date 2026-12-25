@@ -44,6 +44,7 @@ llmd-ext-proc = [
 ]
 vertex-anthropic-filter = ["praxis-ai-proxy/vertex-anthropic-filter"]
 anthropic-mcp-connector-filter = ["praxis-ai-proxy/anthropic-mcp-connector-filter"]
+anthropic-classifier-review-filter = ["praxis-ai-proxy/anthropic-classifier-review-filter"]
 praxis-main = ["praxis-ai-proxy/praxis-main"]
 
 [lints]

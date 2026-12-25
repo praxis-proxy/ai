@@ -71,6 +71,8 @@ gcp-adc-filter = ["praxis-ai-filters/gcp-adc-filter", "experimental"]
 vertex-anthropic-filter = ["praxis-ai-filters/vertex-anthropic-filter", "experimental"]
 # Experimental: the anthropic_mcp_connector filter (see praxis-ai-filters).
 anthropic-mcp-connector-filter = ["praxis-ai-filters/anthropic-mcp-connector-filter", "experimental"]
+# Experimental: the anthropic_classifier_review filter (see praxis-ai-filters).
+anthropic-classifier-review-filter = ["praxis-ai-filters/anthropic-classifier-review-filter", "experimental"]
 # Experimental: the released Praxis Basic Auth filter, which publishes
 # AuthenticatedIdentity for downstream filters.
 basic-auth-filter = ["praxis-filter/basic-auth-filter", "experimental"]

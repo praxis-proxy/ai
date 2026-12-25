@@ -212,10 +212,16 @@ const REQUEST_MUTATORS: &[&str] = &[
 ];
 
 /// Request mutators registered only by an opt-in experimental feature.
-const FEATURE_REQUEST_MUTATORS: &[(&str, bool)] = &[(
-    "anthropic_mcp_connector",
-    cfg!(feature = "anthropic-mcp-connector-filter"),
-)];
+const FEATURE_REQUEST_MUTATORS: &[(&str, bool)] = &[
+    (
+        "anthropic_mcp_connector",
+        cfg!(feature = "anthropic-mcp-connector-filter"),
+    ),
+    (
+        "anthropic_classifier_review",
+        cfg!(feature = "anthropic-classifier-review-filter"),
+    ),
+];
 
 fn covered_filters() -> BTreeSet<String> {
     REQUEST_MUTATORS
@@ -275,6 +281,11 @@ fn active_witnesses() -> BTreeSet<String> {
     {
         let _ = super::anthropic_mcp_connector_rewrites_only_tools_servers_and_messages;
         names.insert("anthropic_mcp_connector".to_owned());
+    }
+    #[cfg(feature = "anthropic-classifier-review-filter")]
+    {
+        let _ = super::anthropic_classifier_review_removes_only_safeguards;
+        names.insert("anthropic_classifier_review".to_owned());
     }
     names.extend(super::active::mutation_witnesses().into_iter().map(str::to_owned));
     let _ = super::super::inference_fixtures::all_inference_fixtures_preserve_retained_json_order;

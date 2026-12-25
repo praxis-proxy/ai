@@ -247,6 +247,32 @@ async fn rejects_safeguards_beta_without_the_field() {
 }
 
 #[tokio::test]
+async fn forwards_a_served_review_to_a_non_anthropic_provider() {
+    let yaml = r#"
+- filter: anthropic_messages_request
+- filter: router
+  routes:
+    - path: /v1/messages
+      cluster: backend
+- filter: load_balancer
+  clusters:
+    - name: backend
+      http:
+        application_provider: vllm
+      endpoints:
+        - "127.0.0.1:8000"
+- filter: anthropic_messages_protocol
+"#;
+    assert!(
+        matches!(
+            execute_with_review(yaml, SAFEGUARDS_BODY, Some(SAFEGUARDS_BETA), true).await,
+            FilterAction::Continue
+        ),
+        "anthropic_classifier_review returns the verdicts, so the backend's limits no longer apply"
+    );
+}
+
+#[tokio::test]
 async fn forwards_safeguards_to_an_anthropic_provider() {
     assert!(
         matches!(
@@ -332,6 +358,11 @@ async fn execute(yaml: &str, body: &'static [u8]) -> FilterAction {
 
 /// [`execute`] with an optional `anthropic-beta` request header.
 async fn execute_with_beta(yaml: &str, body: &'static [u8], beta: Option<&'static str>) -> FilterAction {
+    execute_with_review(yaml, body, beta, false).await
+}
+
+/// A registry with the builtins and the Messages request and protocol filters.
+fn messages_registry() -> praxis_filter::FilterRegistry {
     let mut registry = praxis_filter::FilterRegistry::with_builtins();
     praxis_filter::register_filters!(
         @register registry,
@@ -341,6 +372,18 @@ async fn execute_with_beta(yaml: &str, body: &'static [u8], beta: Option<&'stati
         @register registry,
         http "anthropic_messages_protocol" => AnthropicMessagesProtocolFilter::from_config
     );
+    registry
+}
+
+/// [`execute_with_beta`], optionally with the review marked as served by
+/// `anthropic_classifier_review`.
+async fn execute_with_review(
+    yaml: &str,
+    body: &'static [u8],
+    beta: Option<&'static str>,
+    served: bool,
+) -> FilterAction {
+    let registry = messages_registry();
     let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(yaml).unwrap();
     let pipeline = praxis_filter::FilterPipeline::build(&mut entries, &registry).unwrap();
 
@@ -351,6 +394,9 @@ async fn execute_with_beta(yaml: &str, body: &'static [u8], beta: Option<&'stati
     }
     let req: &'static praxis_filter::Request = Box::leak(Box::new(req));
     let mut ctx = crate::test_utils::make_filter_context(req);
+    if served {
+        ctx.extensions.insert(safeguards::ReviewServed);
+    }
     let mut bytes = Some(bytes::Bytes::from_static(body));
     let body_action = pipeline
         .execute_http_request_body(&mut ctx, &mut bytes, true)

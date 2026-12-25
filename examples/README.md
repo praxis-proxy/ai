@@ -102,6 +102,7 @@ for how these are authored and regenerated.
 
 | File | Description |
 | ------ | ------------- |
+| [classifier-review.yaml](configs/anthropic/classifier-review.yaml) | Serves Claude Code's auto-mode tool-call review in Praxis with NeMo Guardrails, so auto mode works behind vLLM |
 | [full-flow-agentic.yaml](configs/anthropic/full-flow-agentic.yaml) | A single Anthropic Messages gateway that runs the server-owned web-search loop through Praxis core's iterative_request_router (IRR), serves BOTH streaming and buffered clients from one pipeline, and adapts to BOTH backend wire formats from one config |
 | [mcp-broker-chain.yaml](configs/anthropic/mcp-broker-chain.yaml) | Runs an Anthropic Messages `mcp_servers` entry through the `mcp` broker |
 | [mcp-connector.yaml](configs/anthropic/mcp-connector.yaml) | Anthropic's MCP connector (`mcp_servers` plus `mcp_toolset` tools, beta `mcp-client-2025-11-20`) is normally run by Anthropic's servers, so a vLLM or Chat Completions backend cannot honor it. `anthropic_mcp_connector` runs it inside Praxis instead, for both backend wire formats from one config |
