@@ -54,11 +54,12 @@ Supports two protocol profiles: `current` (session-based, default) and `stateles
 | `default_version` | string | no | Fallback MCP protocol version. When omitted, derived from the profile. |
 | `discovery` | object | no | Runtime tool discovery settings for servers with `discover: true`. |
 | `discovery.max_age_ms` | integer | no | Age after which a caller's tools for a server are rediscovered, in milliseconds. A failed rediscovery keeps the older listing for at most 30 seconds more. |
-| `discovery.max_entries` | integer | no | Maximum cached `(caller, server)` tool listings. |
+| `discovery.max_entries` | integer | no | Maximum number of cached `(caller, server)` entries per filter instance, including entries for failures with no listing. |
+| `discovery.max_cache_bytes` | integer | no | Total serialized size of cached tool listings per filter instance, in bytes. The cache evicts the least recently read listings to stay under this cap. Defaults to 64 MiB. Minimum 4 MiB. |
 | `discovery.max_response_bytes` | integer | no | Response body ceiling for each `tools/list` page, in bytes. Stateless profile only. |
 | `discovery.max_tools` | integer | no | Maximum tools one server may list. |
 | `discovery.outbound_filters` | FilterEntry[] | no | Filters run on each discovery subrequest to the server's cluster. Must not contain `load_balancer`. Stateless profile only. |
-| `discovery.timeout_ms` | integer | no | Deadline for one request's discovery of every server it needs, in milliseconds. Servers are discovered at once. |
+| `discovery.timeout_ms` | integer | no | Time limit in milliseconds for each background discovery and for a request waiting for all the servers it needs. |
 | `invalid_tool_policy` | `reject_server` \| `filter_out` | no | Behavior when a tool has an invalid schema. |
 | `path` | string | no | Public MCP path handled by Praxis. |
 | `protocol_profile` | `current` \| `stateless` | no | Protocol profile governing session semantics and header requirements for this broker instance. |

@@ -24,6 +24,10 @@
   it also has a `router`, has both filters, or runs one of them in a branch.
 - A request that reaches `provider_route` after a route decision was published
   now fails. That includes a branch that re-enters at the same `provider_route`.
+- The `mcp` broker limits its discovery cache to 64 MiB of serialized listings
+  by default (`discovery.max_cache_bytes`, minimum 4 MiB), so existing
+  configurations may cache fewer listings. A listing larger than the limit is
+  served but not cached (#2262).
 
 ### Added
 
@@ -47,6 +51,9 @@
 - Experimental in-process `semantic_classifier` producer with verified ModelCar
   loading, bounded native inference, typed policy evidence, and reload reuse
   behind the off-by-default `llmd-semantic-classifier` feature (#2405, #2437).
+- Concurrent `mcp` broker requests from one caller share one tool discovery per
+  server. The broker runs at most 128 discoveries at once, and a request that
+  needs another gets reason `discovery_capacity` (#2262).
 
 ### Changed
 
@@ -101,6 +108,8 @@
 - Expose NeMo guardrail callout Prometheus metrics (#2378).
 - Derive missing `total_tokens` on translated Responses usage by summing
   reported prompt and completion counts (#2518).
+- An older `mcp` broker discovery no longer overwrites a newer tool listing or
+  a `401`/`403` refusal (#2262).
 
 ## [0.15.1] — 2026-12-14
 

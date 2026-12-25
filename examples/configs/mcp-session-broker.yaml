@@ -60,6 +60,7 @@ filter_chains:
           forward_headers: [authorization]
         discovery:
           max_entries: 1024
+          max_cache_bytes: 67108864
           max_age_ms: 300000
           max_tools: 128
           timeout_ms: 5000

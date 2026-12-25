@@ -155,12 +155,37 @@ stateless profile a catalog that includes an aged listing is returned with
 `ttlMs: 0`. The other servers are unaffected. Each failure is logged and
 counted in `praxis_ai_mcp_broker_discovery_failures_total{server, reason}`.
 
-The cache holds at most `discovery.max_entries` listings, evicting the least
-recently read. Each new credential is a new caller, so a client that rotates
-tokens can fill the cache: size `max_entries` with the 4 MiB per-listing bound
-in mind. The cache is per filter instance, so a reload starts empty. Refresh on
-`notifications/tools/list_changed` and dropping tools of unhealthy servers are
-tracked in #2191.
+Each filter instance caps the number of cache entries, including failures
+without a listing, with `discovery.max_entries`. `discovery.max_cache_bytes`
+caps the total serialized size of the cached listings. The cache evicts the
+least recently read entries to stay within both limits. When a listing exceeds
+the byte limit, the broker serves it to the waiting requests and removes any
+previous entry for that caller and server. Reloading starts with an empty
+cache.
+
+Concurrent requests from the same caller share one background discovery per
+server. The broker admits at most 128 discovery jobs at a time, or one per
+discovering server if the configuration has more than 128. Each running
+discovery of one server for one caller holds one slot. Cache hits and requests
+that join a running discovery use no slot, so they still work at capacity. The
+slots fill when many callers miss the cache at once, for example right after a
+reload. A request that needs a new discovery then gets reason
+`discovery_capacity` for that server and can retry on the next request. The
+broker logs and counts each rejected admission. Watch
+`praxis_ai_mcp_broker_discovery_failures_total{reason="discovery_capacity"}` to
+see when the cap is reached.
+If capacity prevents a `tools/call` from resolving a name, the broker returns
+JSON-RPC `-32603` with `error.data.reason: discovery_capacity`. The current
+profile uses HTTP `200` and the stateless profile uses HTTP `503`.
+
+Each request stops waiting at its own deadline. Discovery can run for
+`discovery.timeout_ms` even after its waiters leave. When a discovery handshake
+fails, the broker reports the failure while it terminates the abandoned backend
+session in the background. The job keeps its discovery slot until termination
+finishes. If all cleanup slots are busy, it waits for one before starting the
+termination timeout.
+Reacting to `notifications/tools/list_changed` and dropping tools of unhealthy
+servers are tracked in #2191.
 
 ### Current-profile backend sessions
 
