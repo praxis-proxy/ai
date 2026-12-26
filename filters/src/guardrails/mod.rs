@@ -3,11 +3,15 @@
 
 //! AI guardrails filter: calls external content safety providers
 //! (e.g. `NeMo` Guardrails) to evaluate request and response bodies.
+//!
+//! **Planned:** catalog-driven per-request selection via [`GuardrailSelection`].
 
 pub(crate) mod config;
 mod filter;
 mod metrics;
+pub(crate) mod peer_auth;
 pub(crate) mod providers;
+mod selection;
 
 pub use metrics::seed_guardrail_callout_metrics;
 
@@ -23,3 +27,4 @@ pub use metrics::seed_guardrail_callout_metrics;
 mod tests;
 
 pub use filter::AiGuardrailsFilter;
+pub use selection::GuardrailSelection;
