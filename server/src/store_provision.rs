@@ -172,6 +172,73 @@ fn same_filter_identity(
     Ok(factory.effective_key(&active_config)? == factory.effective_key(&candidate_config)?)
 }
 
+/// Rebuild standalone private-pool configs this promoted combined ref may have
+/// replaced, so the cache can be checked without committed plans.
+///
+/// Combined config is the Responses object plus Conversations' `items_table`.
+/// Responses-only prior strips that items table. Conversations-only prior keeps
+/// items/conversations and restores the generated unused responses table name
+/// (`{conversations_table}_unused_responses`) the Conversations filter inserts
+/// when it stands alone — stripping `responses_table` entirely is not a valid
+/// SQLite factory config.
+#[cfg(feature = "openai-conversations")]
+fn pre_promotion_private_sources(store_ref: &StoreRef) -> Vec<StoreRef> {
+    let mut priors = Vec::with_capacity(2);
+    if let Some(prior) = responses_only_private_source(store_ref) {
+        priors.push(prior);
+    }
+    if let Some(prior) = conversations_only_private_source(store_ref) {
+        priors.push(prior);
+    }
+    priors
+}
+
+/// Responses-only shape: combined config without Conversations' `items_table`.
+#[cfg(feature = "openai-conversations")]
+fn responses_only_private_source(store_ref: &StoreRef) -> Option<StoreRef> {
+    let mut prior = StoreRef {
+        name: Arc::clone(&store_ref.name),
+        backend_id: Arc::clone(&store_ref.backend_id),
+        config: store_ref.config.clone(),
+    };
+    let object = prior.config.as_object_mut()?;
+    object.remove("items_table")?;
+    Some(prior)
+}
+
+/// Conversations-only shape: same conversations/items tables with the generated
+/// unused responses table the standalone Conversations filter would have used.
+#[cfg(feature = "openai-conversations")]
+fn conversations_only_private_source(store_ref: &StoreRef) -> Option<StoreRef> {
+    let mut prior = StoreRef {
+        name: Arc::clone(&store_ref.name),
+        backend_id: Arc::clone(&store_ref.backend_id),
+        config: store_ref.config.clone(),
+    };
+    let object = prior.config.as_object_mut()?;
+    object.get("items_table")?;
+    let conversations_table = object.get("conversations_table")?.as_str()?.to_owned();
+    let placeholder = format!("{conversations_table}_unused_responses");
+    let current = object.get("responses_table")?.as_str()?;
+    if current == placeholder {
+        return None;
+    }
+    object.insert("responses_table".to_owned(), serde_json::Value::String(placeholder));
+    Some(prior)
+}
+
+/// Restart error when promotion would replace a live private SQLite pool.
+#[cfg(feature = "openai-conversations")]
+fn in_memory_promotion_requires_restart(store_ref: &StoreRef) -> ProvisionError {
+    ProvisionError::Backend {
+        name: Arc::clone(&store_ref.name),
+        source: BackendError::Config(
+            "combining Responses and Conversations on an active in-memory SQLite store requires a restart because replacing its pool would lose persisted state"
+                .to_owned(),
+        ),
+    }
+}
+
 /// Whether a store reference targets a process-local SQLite database.
 #[cfg(feature = "openai-conversations")]
 fn is_in_memory_sqlite(store_ref: &StoreRef) -> bool {
@@ -225,6 +292,22 @@ fn preserve_active_store_configs(
                                 name: Arc::clone(&store_ref.name),
                                 source,
                             })?;
+                    // Promotion changes the private-pool key. A lease may still
+                    // hold the standalone Responses-only or Conversations-only
+                    // key after the listener was omitted from committed plans.
+                    // Reject before opening a replacement private database.
+                    for prior_ref in pre_promotion_private_sources(store_ref) {
+                        let prior_key =
+                            factory
+                                .effective_key(&prior_ref.config)
+                                .map_err(|source| ProvisionError::Backend {
+                                    name: Arc::clone(&store_ref.name),
+                                    source,
+                                })?;
+                        if prior_key != candidate_key && cache.contains(&prior_ref)? {
+                            return Err(in_memory_promotion_requires_restart(store_ref));
+                        }
+                    }
                     for active_ref in active_plans.iter().flat_map(|active| &active.refs) {
                         if active_ref.backend_id == store_ref.backend_id {
                             let active_key = factory.effective_key(&active_ref.config).map_err(|source| {
@@ -244,13 +327,7 @@ fn preserve_active_store_configs(
                             }
                         })?;
                         if is_source && cache.contains(active_ref)? {
-                            return Err(ProvisionError::Backend {
-                                name: Arc::clone(&store_ref.name),
-                                source: BackendError::Config(
-                                    "adding a compatible Conversations store to an active in-memory SQLite Responses store requires a restart because replacing its pool would lose persisted state"
-                                        .to_owned(),
-                                ),
-                            });
+                            return Err(in_memory_promotion_requires_restart(store_ref));
                         }
                     }
                 }
@@ -2376,6 +2453,187 @@ filter_chains:
             2,
             "the combined pool retires once after its generation"
         );
+    }
+
+    /// Mirror `reload_pipelines` omit semantics: Commit observes a Weak from the
+    /// live slot, but that slot is never swapped away, so the Strong Arc keeps
+    /// the lease forever and restore-with-Conversations must keep rejecting.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_omit_then_restore_rejects_while_live_slot_holds_pipeline() {
+        let builds = Arc::new(AtomicUsize::new(0));
+        let retires = Arc::new(AtomicUsize::new(0));
+        let factory: Arc<dyn StoreBackendFactory> = Arc::new(TableAwareFactory {
+            backend_id: "sqlite",
+            builds: Arc::clone(&builds),
+            retires: Arc::clone(&retires),
+        });
+        let factories = vec![Arc::clone(&factory)];
+        let mut initial = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        initial.listeners.truncate(1);
+        initial.listeners.first_mut().expect("left").name = "left".to_owned();
+        initial.listeners.first_mut().expect("left").filter_chains = vec!["responses".to_owned()];
+        let mut plans = build_listener_store_plans(&initial).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("initial plans");
+        let (readiness, mut readiness_rx) = watch::channel(StoreReadiness::Pending);
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let handle = StoreReloadHandle { commands };
+        let service = Arc::new(StoreProvisionService {
+            cache: Arc::new(BackendCache::new(factories.clone())),
+            factories,
+            plans,
+            readiness,
+            commands: AsyncMutex::new(Some(command_rx)),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.start(shutdown_rx).await }
+        });
+        readiness_rx
+            .wait_for(|state| *state == StoreReadiness::Ready)
+            .await
+            .expect("initial generation should become ready");
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        let mut omitted = initial.clone();
+        omitted.listeners.clear();
+        let omit_prepared = tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.prepare(&omitted)
+        })
+        .await
+        .expect("omit prepare task")
+        .expect("omitting the store listener should provision");
+        let registry = FilterRegistry::with_builtins();
+        let mut entries = [];
+        // Stand-in for the live ListenerPipelines slot: omit never swaps it.
+        let live_slot = Arc::new(FilterPipeline::build(&mut entries, &registry).expect("old pipeline"));
+        let old_pipeline_observer = Arc::downgrade(&live_slot);
+        tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.commit(omit_prepared, vec![old_pipeline_observer])
+        })
+        .await
+        .expect("omit commit task")
+        .expect("omit generation should commit");
+
+        let mut restored = initial.clone();
+        restored.listeners.first_mut().expect("left").filter_chains =
+            vec!["responses".to_owned(), "conversations".to_owned()];
+        for _ in 0..2 {
+            let restore_error = tokio::task::spawn_blocking({
+                let handle = handle.clone();
+                let restored = restored.clone();
+                move || handle.prepare(&restored)
+            })
+            .await
+            .expect("restore prepare task")
+            .err()
+            .expect("restore must reject while the live slot keeps the omitted pipeline");
+            assert!(restore_error.contains("requires a restart"), "{restore_error}");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(
+            retires.load(Ordering::SeqCst),
+            0,
+            "omitted live slot must keep the private pool leased"
+        );
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "rejected restore must leave the active pool unchanged"
+        );
+        drop(live_slot);
+
+        shutdown_tx.send(true).expect("service should still receive shutdown");
+        running.await.expect("provisioner task should stop");
+    }
+
+    /// Listener stays in config, store filters removed: Commit can drain the
+    /// swapped-out pipeline, then restore with Conversations may open a new pool.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_remove_store_then_restore_allows_after_pipeline_drain() {
+        let builds = Arc::new(AtomicUsize::new(0));
+        let retires = Arc::new(AtomicUsize::new(0));
+        let factory: Arc<dyn StoreBackendFactory> = Arc::new(TableAwareFactory {
+            backend_id: "sqlite",
+            builds: Arc::clone(&builds),
+            retires: Arc::clone(&retires),
+        });
+        let factories = vec![Arc::clone(&factory)];
+        let mut initial = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        initial.listeners.truncate(1);
+        initial.listeners.first_mut().expect("left").name = "left".to_owned();
+        initial.listeners.first_mut().expect("left").filter_chains = vec!["responses".to_owned()];
+        let mut plans = build_listener_store_plans(&initial).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("initial plans");
+        let (readiness, mut readiness_rx) = watch::channel(StoreReadiness::Pending);
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let handle = StoreReloadHandle { commands };
+        let service = Arc::new(StoreProvisionService {
+            cache: Arc::new(BackendCache::new(factories.clone())),
+            factories,
+            plans,
+            readiness,
+            commands: AsyncMutex::new(Some(command_rx)),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.start(shutdown_rx).await }
+        });
+        readiness_rx
+            .wait_for(|state| *state == StoreReadiness::Ready)
+            .await
+            .expect("initial generation should become ready");
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        let mut storeless = initial.clone();
+        storeless.listeners.first_mut().expect("left").filter_chains = Vec::new();
+        let storeless_prepared = tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.prepare(&storeless)
+        })
+        .await
+        .expect("storeless prepare task")
+        .expect("removing store filters should provision");
+        let registry = FilterRegistry::with_builtins();
+        let mut entries = [];
+        let old_pipeline = Arc::new(FilterPipeline::build(&mut entries, &registry).expect("old pipeline"));
+        let old_pipeline_observer = Arc::downgrade(&old_pipeline);
+        // Listener stays: reload swaps in a new pipeline and drops the old Strong.
+        drop(old_pipeline);
+        tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.commit(storeless_prepared, vec![old_pipeline_observer])
+        })
+        .await
+        .expect("storeless commit task")
+        .expect("storeless generation should commit");
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while retires.load(Ordering::SeqCst) != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("swapped-out pipeline should release the private pool");
+
+        let mut restored = initial.clone();
+        restored.listeners.first_mut().expect("left").filter_chains =
+            vec!["responses".to_owned(), "conversations".to_owned()];
+        tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.prepare(&restored)
+        })
+        .await
+        .expect("restore prepare after drain")
+        .expect("restore after the private pool retires is allowed");
+
+        shutdown_tx.send(true).expect("service should still receive shutdown");
+        running.await.expect("provisioner task should stop");
     }
 
     #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]

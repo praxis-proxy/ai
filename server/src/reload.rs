@@ -663,6 +663,407 @@ filter_chains:
         assert_eq!(old_ptr, current_ptr, "pipeline should be untouched after failure");
     }
 
+    #[cfg(all(feature = "store-sqlite", feature = "openai-conversations"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn omit_listener_then_restore_combined_requires_restart() {
+        use pingora_core::services::background::BackgroundService as _;
+        use tokio::sync::watch;
+
+        use crate::store_provision::StoreReadiness;
+
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let health_registry: HealthRegistry = Arc::new(HashMap::new());
+        let kv_stores = empty_kv_stores();
+        let inflight_registry = empty_inflight_registry();
+        let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
+        let health_slot = crate::SharedHealthRegistry::default();
+
+        let initial = Config::from_yaml(
+            r#"
+listeners:
+  - name: left
+    address: "127.0.0.1:18081"
+    filter_chains: [responses]
+filter_chains:
+  - name: responses
+    filters:
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        responses_table: responses
+        conversations_table: conversations
+"#,
+        )
+        .expect("initial responses-only config");
+        let (store_registries, provisioner, store_reload, mut readiness) =
+            crate::store_provision::build_store_wiring(&initial).expect("store wiring");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn(async move { provisioner.start(shutdown_rx).await });
+        readiness.wait_ready().await;
+        assert_eq!(
+            readiness.current(),
+            StoreReadiness::Ready,
+            "initial store generation should become ready"
+        );
+
+        let live = resolve_pipelines_with_stores(
+            &initial,
+            &registry,
+            &health_registry,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_registries,
+        )
+        .expect("initial live pipelines");
+        let left_before = live.get("left").expect("left listener").load_full();
+
+        let omitted = Config::from_yaml(
+            r#"
+listeners:
+  - name: other
+    address: "127.0.0.1:18082"
+    filter_chains: [passthrough]
+filter_chains:
+  - name: passthrough
+    filters:
+      - filter: static_response
+        status: 200
+"#,
+        )
+        .expect("omit config");
+        reload_pipelines(
+            &omitted,
+            &initial,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+        )
+        .expect("omitting the store listener should reload");
+        assert!(
+            Arc::ptr_eq(&live.get("left").expect("left stays bound").load_full(), &left_before),
+            "omitted listener must keep its live pipeline slot"
+        );
+
+        let restored = Config::from_yaml(
+            r#"
+listeners:
+  - name: left
+    address: "127.0.0.1:18081"
+    filter_chains: [responses, conversations]
+filter_chains:
+  - name: responses
+    filters:
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        responses_table: responses
+        conversations_table: conversations
+  - name: conversations
+    filters:
+      - filter: openai_conversations
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        conversations_table: conversations
+        items_table: items
+"#,
+        )
+        .expect("restore combined config");
+        for _ in 0..2 {
+            let error = reload_pipelines(
+                &restored,
+                &omitted,
+                &registry,
+                &live,
+                &health_shutdown,
+                &kv_stores,
+                &inflight_registry,
+                &client,
+                &store_reload,
+                &health_slot,
+            )
+            .expect_err("restore with Conversations must require a restart")
+            .to_string();
+            assert!(error.contains("requires a restart"), "{error}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        shutdown_tx.send(true).expect("provisioner should receive shutdown");
+        running.await.expect("provisioner task should stop");
+    }
+
+    /// Nathan #2626: omit Conversations-only, then restore with both. Without a
+    /// Conversations-side cache reconstruct this opens a new empty private DB.
+    #[cfg(all(feature = "store-sqlite", feature = "openai-conversations"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn omit_conversations_only_then_restore_combined_requires_restart() {
+        use pingora_core::services::background::BackgroundService as _;
+        use tokio::sync::watch;
+
+        use crate::store_provision::StoreReadiness;
+
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let health_registry: HealthRegistry = Arc::new(HashMap::new());
+        let kv_stores = empty_kv_stores();
+        let inflight_registry = empty_inflight_registry();
+        let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
+        let health_slot = crate::SharedHealthRegistry::default();
+
+        let initial = Config::from_yaml(
+            r#"
+listeners:
+  - name: left
+    address: "127.0.0.1:18085"
+    filter_chains: [conversations]
+filter_chains:
+  - name: conversations
+    filters:
+      - filter: openai_conversations
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        conversations_table: conversations
+        items_table: items
+"#,
+        )
+        .expect("initial Conversations-only config");
+        let (store_registries, provisioner, store_reload, mut readiness) =
+            crate::store_provision::build_store_wiring(&initial).expect("store wiring");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn(async move { provisioner.start(shutdown_rx).await });
+        readiness.wait_ready().await;
+        assert_eq!(readiness.current(), StoreReadiness::Ready);
+
+        let live = resolve_pipelines_with_stores(
+            &initial,
+            &registry,
+            &health_registry,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_registries,
+        )
+        .expect("initial live pipelines");
+
+        let omitted = Config::from_yaml(
+            r#"
+listeners:
+  - name: other
+    address: "127.0.0.1:18086"
+    filter_chains: [passthrough]
+filter_chains:
+  - name: passthrough
+    filters:
+      - filter: static_response
+        status: 200
+"#,
+        )
+        .expect("omit config");
+        reload_pipelines(
+            &omitted,
+            &initial,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+        )
+        .expect("omitting the Conversations listener should reload");
+
+        let restored = Config::from_yaml(
+            r#"
+listeners:
+  - name: left
+    address: "127.0.0.1:18085"
+    filter_chains: [responses, conversations]
+filter_chains:
+  - name: responses
+    filters:
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        responses_table: responses
+        conversations_table: conversations
+  - name: conversations
+    filters:
+      - filter: openai_conversations
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        conversations_table: conversations
+        items_table: items
+"#,
+        )
+        .expect("restore combined config");
+        let error = reload_pipelines(
+            &restored,
+            &omitted,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+        )
+        .expect_err("Conversations-only omit then combined restore must require a restart")
+        .to_string();
+        assert!(error.contains("requires a restart"), "{error}");
+
+        shutdown_tx.send(true).expect("provisioner should receive shutdown");
+        running.await.expect("provisioner task should stop");
+    }
+
+    #[cfg(all(feature = "store-sqlite", feature = "openai-conversations"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remove_store_then_restore_combined_succeeds_after_drain() {
+        use pingora_core::services::background::BackgroundService as _;
+        use tokio::sync::watch;
+
+        use crate::store_provision::StoreReadiness;
+
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let health_registry: HealthRegistry = Arc::new(HashMap::new());
+        let kv_stores = empty_kv_stores();
+        let inflight_registry = empty_inflight_registry();
+        let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
+        let health_slot = crate::SharedHealthRegistry::default();
+
+        let initial = Config::from_yaml(
+            r#"
+listeners:
+  - name: left
+    address: "127.0.0.1:18083"
+    filter_chains: [responses]
+filter_chains:
+  - name: responses
+    filters:
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        responses_table: responses
+        conversations_table: conversations
+"#,
+        )
+        .expect("initial responses-only config");
+        let (store_registries, provisioner, store_reload, mut readiness) =
+            crate::store_provision::build_store_wiring(&initial).expect("store wiring");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn(async move { provisioner.start(shutdown_rx).await });
+        readiness.wait_ready().await;
+        assert_eq!(
+            readiness.current(),
+            StoreReadiness::Ready,
+            "initial store generation should become ready"
+        );
+
+        let live = resolve_pipelines_with_stores(
+            &initial,
+            &registry,
+            &health_registry,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_registries,
+        )
+        .expect("initial live pipelines");
+
+        let storeless = Config::from_yaml(
+            r#"
+listeners:
+  - name: left
+    address: "127.0.0.1:18083"
+    filter_chains: [passthrough]
+filter_chains:
+  - name: passthrough
+    filters:
+      - filter: static_response
+        status: 200
+"#,
+        )
+        .expect("storeless config");
+        reload_pipelines(
+            &storeless,
+            &initial,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+        )
+        .expect("removing store filters should reload");
+
+        let restored = Config::from_yaml(
+            r#"
+listeners:
+  - name: left
+    address: "127.0.0.1:18083"
+    filter_chains: [responses, conversations]
+filter_chains:
+  - name: responses
+    filters:
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        responses_table: responses
+        conversations_table: conversations
+  - name: conversations
+    filters:
+      - filter: openai_conversations
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        conversations_table: conversations
+        items_table: items
+"#,
+        )
+        .expect("restore combined config");
+        // release_after_drain retires asynchronously; poll until the lease is gone.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match reload_pipelines(
+                    &restored,
+                    &storeless,
+                    &registry,
+                    &live,
+                    &health_shutdown,
+                    &kv_stores,
+                    &inflight_registry,
+                    &client,
+                    &store_reload,
+                    &health_slot,
+                ) {
+                    Ok(()) => break,
+                    Err(error) => {
+                        let message = error.to_string();
+                        assert!(
+                            message.contains("requires a restart"),
+                            "unexpected restore failure: {message}"
+                        );
+                        tokio::task::yield_now().await;
+                    },
+                }
+            }
+        })
+        .await
+        .expect("restore after drain must succeed when the listener stayed bound");
+
+        shutdown_tx.send(true).expect("provisioner should receive shutdown");
+        running.await.expect("provisioner task should stop");
+    }
+
     #[cfg(feature = "store-sqlite")]
     #[test]
     fn invalid_store_candidate_is_rejected_before_provisioning() {
