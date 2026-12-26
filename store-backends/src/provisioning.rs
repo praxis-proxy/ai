@@ -942,6 +942,33 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_effective_key_keeps_table_spelling() {
+        // Private pools of standalone listeners must stay separate even when
+        // their table names differ only in case; pairing folds case in the planner.
+        let factory = SqliteBackendFactory;
+        let config = |field: &str, table: &str| {
+            let mut config = json!({
+                "database_url": "sqlite::memory:",
+                "responses_table": "responses",
+                "conversations_table": "conversations",
+                "items_table": "items",
+            });
+            config
+                .as_object_mut()
+                .expect("config object")
+                .insert(field.to_owned(), json!(table));
+            factory.effective_key(&config).expect("SQLite key")
+        };
+        for (field, lower, upper) in [
+            ("responses_table", "responses", "RESPONSES"),
+            ("conversations_table", "conversations", "CONVERSATIONS"),
+            ("items_table", "items", "ITEMS"),
+        ] {
+            assert_ne!(config(field, lower), config(field, upper), "{field}");
+        }
+    }
+
+    #[test]
     fn sqlite_namespace_key_ignores_pool_and_compression() {
         let base = json!({
             "database_url": "sqlite:///tmp/praxis-namespace.db?mode=rwc",
