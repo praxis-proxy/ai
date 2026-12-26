@@ -558,6 +558,38 @@ fn local_tool_guardrail_handoff_rejects_oversized_result_before_copying() {
 
 #[cfg(feature = "openai-responses")]
 #[test]
+fn local_tool_guardrail_failure_keeps_an_earlier_dispatch_failure() {
+    let mut extensions = RequestExtensions::default();
+    let mut state = state::ResponsesState::default();
+    state.dispatch_failure = Some(state::DispatchFailure {
+        status: 502,
+        code: "server_error",
+        message: "earlier dispatcher failure".to_owned(),
+    });
+    extensions.insert(state);
+
+    assert!(
+        record_local_tool_guardrail_failure(&mut extensions, 403, "content_blocked", "blocked".to_owned()),
+        "the guardrail still records its verdict"
+    );
+    let state = extensions
+        .get::<state::ResponsesState>()
+        .expect("Responses state should remain");
+    let failure = state
+        .dispatch_failure
+        .as_ref()
+        .expect("the round keeps a terminal failure");
+    assert_eq!(failure.status, 502, "the first failure of the round wins");
+    assert_eq!(failure.code, "server_error");
+    assert_eq!(failure.message, "earlier dispatcher failure");
+    assert!(
+        state.suppress_local_tool_output,
+        "the rejected result is still suppressed"
+    );
+}
+
+#[cfg(feature = "openai-responses")]
+#[test]
 fn local_tool_guardrail_failure_stays_with_responses_state() {
     let mut extensions = RequestExtensions::default();
     extensions.insert(state::ResponsesState::default());
@@ -578,4 +610,10 @@ fn local_tool_guardrail_failure_stays_with_responses_state() {
     assert_eq!(failure.status, 403);
     assert_eq!(failure.code, "content_blocked");
     assert_eq!(failure.message, "blocked local result");
+    assert!(
+        extensions
+            .get::<state::ResponsesState>()
+            .is_some_and(|state| state.suppress_local_tool_output),
+        "a rejected tool result must not be flushed to a committed stream"
+    );
 }

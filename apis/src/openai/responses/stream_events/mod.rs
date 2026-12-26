@@ -798,7 +798,9 @@ fn reserve_local_synthesis(ctx: &mut HttpFilterContext<'_>) -> bool {
     let Some(state) = ctx.extensions.get::<ResponsesState>() else {
         return true;
     };
-    if state.simple_budget.is_none() {
+    if state.suppress_local_tool_output || state.simple_budget.is_none() {
+        // A guardrail-rejected round emits only the error frame, so it must
+        // neither reserve nor fail on synthesis budget it will never spend.
         return true;
     }
     let mut item_bytes = 0_usize;
@@ -2166,6 +2168,12 @@ fn flush_local_output_items(ctx: &mut HttpFilterContext<'_>, output: &mut Vec<u8
 /// (and the invalidation state a cache would need) buys nothing over recomputing it
 /// against the small, round-stable item set.
 fn collect_pending_local_items(state: &ResponsesState) -> Vec<PendingItem> {
+    if state.suppress_local_tool_output {
+        // A guardrail verdict rejected this round's tool results; the terminal
+        // error frame is the only client-visible payload (see
+        // [`ResponsesState::suppress_local_tool_output`]).
+        return Vec::new();
+    }
     state
         .accumulated_output
         .iter()

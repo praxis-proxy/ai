@@ -954,6 +954,15 @@ pub(crate) struct ResponsesState {
     /// [`DispatchFailure`]).
     pub dispatch_failure: Option<DispatchFailure>,
 
+    /// Whether a local-tool guardrail verdict rejected this round's tool results.
+    ///
+    /// The verdict runs after the dispatchers appended the results, so the
+    /// terminal error path must not flush those same locally executed items to
+    /// the client: emitting `mcp_call`/`web_search_call`/`file_search_call`
+    /// output before the SSE error would leak the unscreened payload the
+    /// guardrail rejected. Only the error frame may close the stream.
+    pub suppress_local_tool_output: bool,
+
     /// A locally-detected security-context failure (e.g. a missing/invalid required per-user
     /// callout credential). Write-once via [`ResponsesState::record_security_failure`]; the
     /// agentic loop converts it into a terminal 401 BEFORE any generic [`Self::dispatch_failure`],
@@ -1219,6 +1228,7 @@ impl Default for ResponsesState {
             pending_local_tool_synthesis: Vec::new(),
             provider_streamed_terminal_ids: BTreeSet::new(),
             dispatch_failure: None,
+            suppress_local_tool_output: false,
             security_failure: None,
         }
     }
