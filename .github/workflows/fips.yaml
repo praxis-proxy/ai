@@ -87,7 +87,7 @@ jobs:
 
       - name: Build, report and scan the FIPS image
         id: save
-        uses: praxis-proxy/cargo-fips-check@9605a62524312a5ac8f4e129edc8667f13d908be # provider certificate evidence
+        uses: praxis-proxy/cargo-fips-check@a920bbcb76ca8b8d3fb5867d7e52343a1d8d387c # provider certificate evidence
         with:
           base-images: ${{ steps.pins.outputs.base-images }}
           image: ${{ steps.pins.outputs.image }}

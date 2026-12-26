@@ -240,7 +240,7 @@ outside what this repository can prove:
   against the intended host and image; a failure needs investigation and is not
   an expected result. Package names alone do not establish the loaded module's
   status. See the
-  [shared tool's certified-module inventory](https://github.com/praxis-proxy/cargo-fips-check/blob/9605a62524312a5ac8f4e129edc8667f13d908be/assets/certified-modules.json)
+  [shared tool's certified-module inventory](https://github.com/praxis-proxy/cargo-fips-check/blob/a920bbcb76ca8b8d3fb5867d7e52343a1d8d387c/assets/certified-modules.json)
   for exact builds and sources.
 - **The operating environment.** The certificate lists tested operating
   environments; running elsewhere relies on the CMVP porting rules.
