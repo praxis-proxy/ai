@@ -78,7 +78,7 @@ RUN --mount=type=cache,id=praxis-ai-fips-registry,target=/cargo/registry \
     cargo install cargo-auditable --version "${CARGO_AUDITABLE_VERSION}" --locked
 
 # Keep this pin in sync with FIPS_CHECK_REV in the Makefile.
-ARG CARGO_FIPS_CHECK_REV=a8dae23f90eb77e6890cc86df5ec6cf6da4e2e79
+ARG CARGO_FIPS_CHECK_REV=a920bbcb76ca8b8d3fb5867d7e52343a1d8d387c
 RUN --mount=type=cache,id=praxis-ai-fips-registry,target=/cargo/registry \
     --mount=type=cache,id=praxis-ai-fips-git,target=/cargo/git \
     cargo install --locked --git https://github.com/praxis-proxy/cargo-fips-check \
@@ -103,6 +103,7 @@ COPY apis apis
 COPY filters filters
 COPY server server
 COPY examples/configs examples/configs
+COPY docs/conformance/specs/openai-openapi.yaml docs/conformance/specs/openai-openapi.yaml
 COPY integrations integrations
 COPY tests tests
 COPY xtask xtask
@@ -160,7 +161,10 @@ ARG CARGO_ARGS
 # The rest of the unit tests run in the standard CI (`make test-fips`).
 RUN --mount=type=cache,id=praxis-ai-fips-registry,target=/cargo/registry \
     --mount=type=cache,id=praxis-ai-fips-target,target=/src/target \
-    { features="praxis-ai-proxy/$(printf '%s' "${CARGO_FEATURES}" | sed 's#,#,praxis-ai-proxy/#g')"; \
+    { features=""; \
+      if [ -n "${CARGO_FEATURES}" ]; then \
+        features="praxis-ai-proxy/$(printf '%s' "${CARGO_FEATURES}" | sed 's#,#,praxis-ai-proxy/#g')"; \
+      fi; \
       PRAXIS_TEST_FIPS_PROVIDER=1 cargo test --release --locked --lib \
         -p praxis-ai-proxy -p praxis-ai-filters -p praxis-ai-apis \
         --no-default-features --features "${features}" ${CARGO_ARGS} \
@@ -170,12 +174,13 @@ RUN --mount=type=cache,id=praxis-ai-fips-registry,target=/cargo/registry \
     ; true
 
 RUN --mount=type=cache,id=praxis-ai-fips-registry,target=/cargo/registry \
+    sha256sum /fips/praxis-ai > /fips/binary.sha256 && \
     cargo fips-check report /fips/praxis-ai --features "${CARGO_FEATURES}" --offline --out /fips/report.txt; \
     status=$?; \
     [ -s /fips/report.txt ] || exit 1; \
     echo "$status" > /fips/status
 
-CMD ["sh", "-c", "cat /fips/tests.txt /fips/report.txt; test \"$(cat /fips/tests-status)\" -eq 0 && exit $(cat /fips/status); echo 'crypto unit tests on the FIPS provider failed (see above)'; exit 1"]
+CMD ["sh", "-c", "cat /fips/binary.sha256 /fips/tests.txt /fips/report.txt; test \"$(cat /fips/tests-status)\" -eq 0 && exit $(cat /fips/status); echo 'crypto unit tests on the FIPS provider failed (see above)'; exit 1"]
 
 # ------------------------------------------------------------------------------
 # Stage 4: runtime
