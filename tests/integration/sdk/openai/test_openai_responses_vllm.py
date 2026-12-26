@@ -12571,6 +12571,7 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
     """Run the shipped file-search pipeline against strict, local-only backends."""
     model_requests = []
     searches = []
+    citation_case = getattr(request, "param", None) == "citations"
 
     class Backend(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -12590,6 +12591,12 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
                         "search_query": ["rain"], "data": [],
                         "has_more": False, "next_page": None,
                     }
+                    if citation_case:
+                        response["data"] = [{
+                            "file_id": "file-42", "filename": "handbook.txt", "score": 0.98,
+                            "content": [{"type": "text", "text": "Rain is in the forecast."}],
+                            "attributes": None,
+                        }]
             else:
                 assert self.path == "/v1/responses", "model requests must use the Responses endpoint"
                 model_requests.append(body)
@@ -12604,11 +12611,22 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
                     "status": "completed",
                 }
                 if round_number == 2:
+                    part = {"type": "output_text", "text": "Done", "annotations": [], "logprobs": []}
+                    if citation_case:
+                        marker = "<|file-42|>"
+                        part["text"] = marker + "AB"
+                        part["annotations"] = [
+                            {"type": "url_citation", "start_index": start, "end_index": end,
+                             "url": f"https://example.test/{title}", "title": title}
+                            for start, end, title in [
+                                (0, len(marker) - 1, "removed"),
+                                (len(marker), len(marker), "survives"),
+                            ]
+                        ]
                     item = {
                         "id": "msg_filters", "type": "message",
                         "role": "assistant", "status": "completed",
-                        "content": [{"type": "output_text", "text": "Done",
-                                     "annotations": [], "logprobs": []}],
+                        "content": [part],
                     }
                 response = {
                     "id": f"resp_filters_{round_number}", "object": "response",
@@ -12730,6 +12748,32 @@ def test_file_search_nullable_filters(file_search_filters_env, filter_fields, st
             f"{search['path']}: each search must preserve the query and rewrite policy; "
             "null or omitted filters must be absent, and structured filters must remain unchanged"
         )
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize("native_call", [False])
+@pytest.mark.parametrize("file_search_filters_env", ["citations"], indirect=True)
+def test_file_search_drops_url_citations_whose_text_was_removed(file_search_filters_env, stream):
+    client, _, searches = file_search_filters_env
+    response = client.responses.create(
+        model="gpt-4.1", input="Search for rain",
+        tools=[{"type": "file_search", "vector_store_ids": ["vs_a"]}],
+        store=False, stream=stream,
+    )
+    if stream:
+        completed = [event.response for event in response if event.type == "response.completed"]
+        assert len(completed) == 1
+        response = completed[0]
+    assert response.status == "completed"
+    assert len(searches) == 1
+    message = next(item for item in response.output if item.type == "message")
+    part = message.content[0]
+    assert part.text == "AB"
+    assert [annotation.type for annotation in part.annotations] == ["url_citation", "file_citation"]
+    url, file = part.annotations
+    assert (url.title, url.start_index, url.end_index) == ("survives", 0, 0)
+    assert file.file_id == "file-42"
 
 
 @qualification_profile("supporting")

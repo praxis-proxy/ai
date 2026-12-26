@@ -530,6 +530,7 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+    reason: Replay covers the private Chat tool shape. The OpenAI SDK suite uses controlled native Responses and vector-store backends to check URL citation cleanup in buffered and streamed terminal responses. Independent search callouts are outside the one-exchange replay model.
   - id: responses.file_search.nullable_filters
     scopes:
       - responses_agentic_loop
