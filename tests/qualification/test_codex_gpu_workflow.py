@@ -87,7 +87,11 @@ class CodexGpuScheduleTest(unittest.TestCase):
         stop = job_body("gpu-stop-runner")
         self.assertIn(CODEX_JOB, stop)
         self.assertIn("always() &&", stop)
-        self.assertIn("needs.gpu-start-runner.outputs.ec2-instance-id != ''", stop)
+        self.assertIn("needs.gpu-start-runner.result != 'skipped'", stop)
+        self.assertNotIn(
+            "needs.gpu-start-runner.outputs.ec2-instance-id != ''",
+            stop,
+        )
         summary = " ".join(job_body("gpu-qualification-summary").split())
         self.assertIn(CODEX_JOB, summary)
         self.assertIn("if: always()", summary)
@@ -289,6 +293,46 @@ class CodexGpuDispatchTest(unittest.TestCase):
                     capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_gpu_runner_cleans_orphans_before_fallback_and_on_failure(self):
+        start = job_body("gpu-start-runner")
+        primary_cleanup = step_block(
+            "gpu-start-runner", "Clean up failed primary GPU runner"
+        )
+        fallback = step_block(
+            "gpu-start-runner", "Start EC2 GPU runner (fallback)"
+        )
+        self.assertLess(start.index(primary_cleanup), start.index(fallback))
+        self.assertIn("steps.start.outcome == 'failure'", primary_cleanup)
+        self.assertIn(
+            "steps.start.outputs.ec2-instance-id == ''",
+            primary_cleanup,
+        )
+        self.assertNotIn("continue-on-error:", primary_cleanup)
+        acceptance_tag = (
+            "run-tag: >- ${{ format( '{0}-{1}-{2}-acceptance', "
+            "github.repository_id, github.run_id, github.run_attempt ) }}"
+        )
+        suite_tag = (
+            "run-tag: >- ${{ format( '{0}-{1}-{2}-suite', "
+            "github.repository_id, github.run_id, github.run_attempt ) }}"
+        )
+        self.assertIn(acceptance_tag, " ".join(primary_cleanup.split()))
+        self.assertIn(acceptance_tag, " ".join(fallback.split()))
+        self.assertNotIn(suite_tag, " ".join(primary_cleanup.split()))
+
+        for stop_job, start_job, expected_tag in (
+            ("gpu-stop-runner", "gpu-start-runner", acceptance_tag),
+            ("gpu-stop-suite-runner", "gpu-start-suite-runner", suite_tag),
+        ):
+            stop = job_body(stop_job)
+            normalized_stop = " ".join(stop.split())
+            condition = normalized_stop.split("runs-on:", 1)[0]
+            self.assertIn("always()", condition)
+            self.assertIn(f"needs.{start_job}.result != 'skipped'", condition)
+            self.assertIn("uses: ./.github/actions/stop-ec2-runner", stop)
+            # Stop reuses the exact start tag so rerunning only the stop job keeps the original attempt.
+            self.assertIn(f"run-tag: ${{{{ needs.{start_job}.outputs.run-tag }}}}", normalized_stop)
 
     def test_gpu_runner_falls_back_across_instance_profiles(self):
         start = " ".join(job_body("gpu-start-runner").split())
