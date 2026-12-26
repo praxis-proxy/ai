@@ -577,7 +577,10 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-          cache-dependency-glob: tests/integration/sdk/openai/test_openai_agents_sdk.py
+          cache-dependency-glob: |
+            tests/integration/sdk/openai/test_openai_agents_sdk.py
+            tests/integration/sdk/openai/test_openai_error_formatter.py
+            tests/integration/sdk/anthropic/test_anthropic_error_formatter.py
 
       - name: Build Praxis with experimental Responses
         run: cargo build -p praxis-ai-proxy --features openai-all,store-sqlite
@@ -587,6 +590,14 @@ jobs:
 
       - name: Run You.com web-search result preservation E2E tests
         run: uv run tests/integration/sdk/test_you_web_search.py -s
+
+      # The error formatter fixture uses openai_responses_request, which the
+      # default build leaves out, so both SDKs run against this build.
+      - name: Run OpenAI error formatter Python SDK tests
+        run: uv run tests/integration/sdk/openai/test_openai_error_formatter.py -s
+
+      - name: Run Anthropic error formatter Python SDK tests
+        run: uv run tests/integration/sdk/anthropic/test_anthropic_error_formatter.py -s
 
   # Anthropic Python SDK vs Chat Completions translation (local fake backend)
   # ----------------------------------------------------------------------------

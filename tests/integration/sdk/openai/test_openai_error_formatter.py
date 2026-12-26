@@ -135,4 +135,4 @@ class TestOpenAIErrorFormatter:
 
 
 if __name__ == "__main__":
-    pytest.main([__file__, *sys.argv[1:]])
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))
