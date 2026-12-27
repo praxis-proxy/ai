@@ -2,6 +2,10 @@
 // Copyright (c) 2024 Praxis Contributors
 
 //! Hot config reload: validate, build, and atomically swap filter pipelines.
+//!
+//! AI temporarily carries over endpoint health locally because the Core helper
+//! is private. [Praxis #1985](https://github.com/praxis-proxy/praxis/issues/1985)
+//! tracks delegating AI reloads to Core through `ServerComposition`.
 
 use std::{
     collections::HashMap,

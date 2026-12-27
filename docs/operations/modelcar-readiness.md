@@ -80,6 +80,19 @@ the release record's `sha256:…` hash and its matching Pod label to the first
 the loopback probes from the fixture and set CPU and memory requests and limits
 for the demo worker. The chart sets `RAYON_NUM_THREADS=1` when ModelCar is enabled.
 
+The chart passes both pins to the gateway when `semanticClassifier.enabled` is true.
+
+| Environment variable | Chart value | Expected value |
+| --- | --- | --- |
+| `PRAXIS_MODELCAR_DIGEST` | `semanticClassifier.modelCar.digest` | `sha256:<64 lowercase hex digits>` for the ModelCar OCI image, pinned in the init container's image reference |
+| `PRAXIS_MODELCAR_MANIFEST_SHA256` | `semanticClassifier.modelCar.manifestSha256` | `sha256:<64 lowercase hex digits>` of the exact `delivery.json` bytes |
+
+Set both variables to enable managed ModelCar verification at gateway startup
+and during `--validate`. If either variable is set on its own, both commands
+fail. If neither is set, the gateway skips managed ModelCar verification. A
+configured classifier still checks its `expected_digest` against the mounted
+model files.
+
 Start with the [embedded classifier example](../../examples/configs/embedded-classifier.yaml).
 Bind the inference listener to the Gateway container port, and set
 `admin.metrics_address: 127.0.0.1:9901`. Use `/models/complexity` as
