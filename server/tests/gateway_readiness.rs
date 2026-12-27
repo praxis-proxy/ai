@@ -24,6 +24,9 @@ mod tests {
 
     const POLL: Duration = Duration::from_millis(25);
 
+    #[cfg(feature = "llmd-semantic-classifier")]
+    const BUILD_CLASSIFIER_REVISION: Option<&str> = option_env!("PRAXIS_BUILD_CLASSIFIER_REVISION");
+
     #[test]
     fn managed_modelcar_without_classifier_refuses_to_start() {
         let mut gateway = Gateway::start_with_env(
@@ -62,19 +65,22 @@ mod tests {
     fn managed_modelcar_rejects_incompatible_classifier_revision() {
         check_managed_revision(
             Some("incompatible-taxonomy"),
-            env!("PRAXIS_BUILD_CLASSIFIER_REVISION"),
+            BUILD_CLASSIFIER_REVISION
+                .filter(|revision| !revision.is_empty())
+                .unwrap_or(&"0".repeat(40)),
             "ModelCar revisions differ from the embedded classifier's qualified release",
         );
     }
 
     #[cfg(feature = "llmd-semantic-classifier")]
     #[test]
-    fn managed_modelcar_rejects_incompatible_implementation_revision() {
-        check_managed_revision(
-            None,
-            &"0".repeat(40),
-            "ModelCar implementation revision differs from the gateway build",
-        );
+    fn managed_modelcar_requires_a_matching_implementation_revision() {
+        let error = if BUILD_CLASSIFIER_REVISION.is_some_and(|revision| !revision.is_empty()) {
+            "ModelCar implementation revision differs from the gateway build"
+        } else {
+            "Managed ModelCar verification requires a gateway built with a resolved llm-d-sc Git commit"
+        };
+        check_managed_revision(None, &"0".repeat(40), error);
     }
 
     #[cfg(all(feature = "complexity-policy", not(feature = "llmd-semantic-classifier")))]

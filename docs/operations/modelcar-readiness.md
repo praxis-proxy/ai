@@ -45,7 +45,11 @@ alongside `praxis.yaml`.
 Set `schema_version` to `1` in `delivery.json`. Set `implementation_revision`
 to the classifier library Git commit pinned in the Gateway build's
 `Cargo.lock`. The gateway checks this commit before warming the model at startup
-and during `--validate`. Set `classifier` to the five-field tuple used by the policy,
+and during `--validate`. A build without a resolved classifier Git commit emits a
+warning. It can run without managed ModelCar verification, and rejects startup
+and `--validate` when managed verification is enabled.
+
+Set `classifier` to the five-field tuple used by the policy,
 `expected_digest` to the qualified `blake3:…` pin, and `max_payload_bytes` to
 the release's byte ceiling, at most 768 MiB. List each payload file in `files`
 with its relative `path`, byte count `bytes`, and prefixed `sha256`.

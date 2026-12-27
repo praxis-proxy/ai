@@ -112,6 +112,18 @@ mod managed {
     use super::{DeploymentError, ListenerPipelines};
     use crate::modelcar::{MANIFEST_NAME, ManifestPin, ModelCarManifest};
 
+    /// Bind the manifest to the classifier commit recorded by the build script.
+    #[cfg(feature = "llmd-semantic-classifier")]
+    fn verify_implementation_revision(build: Option<&str>, manifest: &str) -> Result<(), &'static str> {
+        let build = build
+            .filter(|revision| !revision.is_empty())
+            .ok_or("Managed ModelCar verification requires a gateway built with a resolved llm-d-sc Git commit")?;
+        if manifest != build {
+            return Err("ModelCar implementation revision differs from the gateway build");
+        }
+        Ok(())
+    }
+
     /// Verified inputs shared by every classifier-enabled listener in this process.
     pub(super) struct Binding {
         /// Model mount checked during startup.
@@ -154,9 +166,10 @@ mod managed {
                 return Err("ModelCar revisions differ from the embedded classifier's qualified release".into());
             }
             #[cfg(feature = "llmd-semantic-classifier")]
-            if manifest.implementation_revision() != env!("PRAXIS_BUILD_CLASSIFIER_REVISION") {
-                return Err("ModelCar implementation revision differs from the gateway build".into());
-            }
+            verify_implementation_revision(
+                option_env!("PRAXIS_BUILD_CLASSIFIER_REVISION"),
+                manifest.implementation_revision(),
+            )?;
             Ok(Self { directory, manifest })
         }
 
@@ -288,6 +301,19 @@ mod managed {
     #[expect(clippy::expect_used, reason = "ModelCar deployment test fixtures")]
     mod tests {
         use super::*;
+
+        #[cfg(feature = "llmd-semantic-classifier")]
+        #[test]
+        fn managed_verification_requires_a_known_implementation_revision() {
+            let revision = "a".repeat(40);
+            for unavailable in [None, Some("")] {
+                assert_eq!(
+                    verify_implementation_revision(unavailable, &revision),
+                    Err("Managed ModelCar verification requires a gateway built with a resolved llm-d-sc Git commit")
+                );
+            }
+            assert_eq!(verify_implementation_revision(Some(&revision), &revision), Ok(()));
+        }
 
         /// Installed release, independent of the policy that an operator reloads.
         fn binding() -> Binding {
