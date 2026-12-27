@@ -1,10 +1,12 @@
 # FIPS 140-3
 
-Praxis AI performs all of its cryptography in the system OpenSSL library. On
-a Red Hat Enterprise Linux 9 host in FIPS mode that library's provider is the
-validated module (Red Hat Enterprise Linux 9 OpenSSL FIPS Provider, CMVP
-certificate #4857 at the time of writing; Red Hat keeps the current list at
-<https://access.redhat.com/compliance/fips>), so a praxis-ai running there
+The FIPS build of Praxis AI performs its cryptography in the system OpenSSL
+library. On a Red Hat Enterprise Linux 9 host in FIPS mode, that provider is the
+validated module when the loaded build is covered by an active certificate.
+Provider `3.0.7-cda111b5812c30d4` is covered by
+[CMVP certificate #5573](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5573).
+Red Hat keeps the current list at <https://access.redhat.com/compliance/fips>.
+A praxis-ai running with that provider in approved mode
 does its TLS, hashing and random numbers inside a FIPS 140-3 validated
 boundary. Praxis AI itself is not a validated module and never enables FIPS
 mode on its own: FIPS mode comes from the host, and praxis-ai reports and, on
@@ -231,13 +233,15 @@ above prove that praxis-ai routes its cryptography through the OpenSSL provider
 the image carries and behaves as a FIPS deployment must. Three facts stay
 outside what this repository can prove:
 
-- **The module build.** A certificate names one exact build of
-  `fips.so`. The pinned UBI 9 images carry a build rebuilt for a CVE fix
-  that is still in validation with NIST; `fips-host-check` says so on every
-  run (a warning, or a failure under `--require-certified`) rather than
-  letting the package name imply a certificate. See
-  the [shared tool's certified-module inventory](https://github.com/praxis-proxy/cargo-fips-check/blob/a8dae23f90eb77e6890cc86df5ec6cf6da4e2e79/assets/certified-modules.json)
-  for the builds and sources.
+- **The module build.** A certificate names one exact build of `fips.so`.
+  The pinned UBI 9 images carry `3.0.7-cda111b5812c30d4`, covered by active
+  certificate #5573. The older `3.0.7-395c1a240fbfffd8` belongs to historical
+  certificate #4857. Run `make fips-host-check FIPS_HOST_CHECK_ARGS=--require-certified`
+  against the intended host and image; a failure needs investigation and is not
+  an expected result. Package names alone do not establish the loaded module's
+  status. See the
+  [shared tool's certified-module inventory](https://github.com/praxis-proxy/cargo-fips-check/blob/a920bbcb76ca8b8d3fb5867d7e52343a1d8d387c/assets/certified-modules.json)
+  for exact builds and sources.
 - **The operating environment.** The certificate lists tested operating
   environments; running elsewhere relies on the CMVP porting rules.
 - **The architecture.** rustls performing the TLS handshake over the
