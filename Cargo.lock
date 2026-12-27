@@ -4248,6 +4248,7 @@ version = "0.15.1"
 dependencies = [
  "cargo_metadata",
  "tempfile",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -4340,6 +4341,7 @@ dependencies = [
  "clap",
  "futures",
  "http",
+ "metrics",
  "nix 0.32.0",
  "notify",
  "percent-encoding",

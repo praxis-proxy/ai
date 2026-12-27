@@ -22,7 +22,9 @@ use praxis_ai_apis::RecordAiMetadata as _;
 use praxis_filter::{FilterError, HttpFilterContext};
 
 use super::{Config, execution, executor::Executor, result};
-use crate::inference::complexity_policy::{ClassificationCause, ClassificationFailure, ComplexityEvidence};
+use crate::inference::complexity_policy::{
+    ClassificationCause, ClassificationFailure, ClassifierRevision, ComplexityEvidence,
+};
 
 /// Pipelines own residency; a rejected candidate cannot retain a global commitment.
 pub(super) static RESIDENT: Mutex<(Weak<Resident>, Weak<()>)> = Mutex::new((Weak::new(), Weak::new()));
@@ -33,6 +35,20 @@ pub(super) const QUALIFIED_DIGEST: &str = "blake3:d6a7f9582d3af81a88673f53c95124
 const MODEL_REVISION: &str = "c5f55ef419d268ba843c544dc00988d1e9878044";
 /// Anchor taxonomy qualified with the mounted digest.
 const TAXONOMY_REVISION: &str = "scr-default-anchors-v1";
+
+/// Return the revision tuple the embedded classifier requires for this artifact.
+///
+/// Loading the model verifies the runtime metadata against this same tuple.
+#[must_use]
+pub fn qualified_model_revision(artifact_digest: &str) -> Option<ClassifierRevision> {
+    (artifact_digest == QUALIFIED_DIGEST).then(|| ClassifierRevision {
+        classifier_id: "complexity".to_owned(),
+        model_revision: MODEL_REVISION.to_owned(),
+        tokenizer_revision: MODEL_REVISION.to_owned(),
+        taxonomy_revision: TAXONOMY_REVISION.to_owned(),
+        score_semantics: result::score_semantics(llm_d_sc::classify::RankingMode::AnchorCosine).to_owned(),
+    })
+}
 
 /// Deterministic native-forward entry and release signals for the reload test.
 #[cfg(test)]
@@ -167,12 +183,7 @@ fn load_classifier(cfg: &Config) -> Result<Box<CandleClassifier>, FilterError> {
     if metadata.artifact_digest.as_deref() != Some(cfg.expected_digest.as_str()) {
         return Err("semantic_classifier: ModelCar changed while loading".into());
     }
-    if metadata.model_revision != MODEL_REVISION
-        || metadata.tokenizer_revision != MODEL_REVISION
-        || metadata.taxonomy_revision != TAXONOMY_REVISION
-        || metadata.classifier_id != "complexity"
-        || metadata.ranking_mode != llm_d_sc::classify::RankingMode::AnchorCosine
-    {
+    if qualified_model_revision(&cfg.expected_digest) != Some(result::revision(&metadata)) {
         return Err("semantic_classifier: qualified artifact revision tuple mismatch".into());
     }
     let warmup = classifier
