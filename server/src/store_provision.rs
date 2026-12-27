@@ -271,6 +271,7 @@ fn is_in_memory_sqlite(store_ref: &StoreRef) -> bool {
 /// Preserve exact active cache keys for logically unchanged filter stores.
 #[cfg(feature = "openai-conversations")]
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "active key preservation and restart-required in-memory promotion are one reload decision"
 )]
@@ -451,13 +452,6 @@ pub(crate) fn store_listener_names(config: &Config) -> Vec<String> {
 /// [`build_listener_store_plans`], while each declaration still has its paired
 /// reaper policy. After [`plan::deduplicate_refs`], same-name refs collapse to
 /// one identity, so that check must not wait until here.
-#[cfg_attr(
-    feature = "openai-conversations",
-    expect(
-        clippy::too_many_lines,
-        reason = "promotion preservation and cross-store validation stay one provisioning decision"
-    )
-)]
 fn validate_and_deduplicate_refs(
     plans: &mut [ListenerStorePlan],
     factories: &[Arc<dyn StoreBackendFactory>],
