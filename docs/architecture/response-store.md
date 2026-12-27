@@ -33,6 +33,9 @@ Responses and Conversations share one pool when their effective backend
 configuration matches. The provisioner then promotes the two filter configs to
 one combined table set: Responses supplies the responses table, Conversations
 supplies the items table, and both must select the same conversations table.
+SQLite compares `conversations_table` without ASCII case, as SQLite resolves
+identifiers; other backends compare it exactly. When one filter has an
+exactly spelled partner, a case-only match does not pair it.
 Both registry names resolve the same backend lease and SQL pool.
 
 `praxis_ai_apis::store::plan` exposes offline discovery, config normalization,
@@ -86,15 +89,17 @@ and validates the replacement generation first, the watcher swaps pipelines
 atomically only after that succeeds, and the old generation keeps its leases
 until request-held pipeline references drain. Identical configurations reuse
 the cached pool; changed configurations retire the previous pool after drain.
-Expanding an active in-memory SQLite Responses or Conversations store into a
-combined topology requires a restart, because a replacement pool would be a
-different transient database and the active store state would be lost. An
-omitted listener stays bound with its old pipeline until restart, so restoring
-an omitted Responses-only or Conversations-only listener into a combined
-topology also requires a restart: the reload guard sees the still-leased
-private pool in the backend cache, and `reload_pipelines` never swaps that live
-slot away. If the listener stays in the config and only its store is removed,
-the pool can be replaced once in-flight requests drain.
+Expanding an active SQLite Responses or Conversations store into a combined
+Responses and Conversations topology requires a restart when its database is
+private to the pool (an in-memory URL, an empty path, or a `vfs=memdb` name
+that SQLite does not share across connections), because a replacement pool
+would be a different transient database and the active store state would be
+lost. An omitted listener stays bound with its old pipeline until restart, so
+restoring an omitted Responses-only or Conversations-only listener into a
+combined topology also requires a restart: the reload guard sees the
+still-leased private pool in the backend cache, and `reload_pipelines` never
+swaps that live slot away. If the listener stays in the config and only its
+store is removed, the pool can be replaced once in-flight requests drain.
 
 ## Store provisioning
 

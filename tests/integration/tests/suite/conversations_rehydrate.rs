@@ -89,6 +89,38 @@ async fn rehydrates_from_conversation_object_form() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rehydrates_across_case_variant_conversations_tables_in_private_memory() {
+    let echo = start_echo_backend();
+    // The first match is the Conversations filter; Responses keeps lowercase.
+    let yaml = pipeline_yaml(free_port(), echo.port(), "sqlite::memory:").replacen(
+        "conversations_table: test_conversations",
+        "conversations_table: TEST_CONVERSATIONS",
+        1,
+    );
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+
+    let conv_id = create_conversation(
+        &proxy,
+        r#"{"metadata":{},"items":[
+            {"id":"item_1","type":"message","role":"user","content":"stored turn"}
+        ]}"#,
+    );
+    let body = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "next turn",
+        "conversation": conv_id,
+    });
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &body.to_string()));
+    assert_eq!(parse_status(&raw), 200, "Responses should find the conversation: {raw}");
+
+    let forwarded: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    let input = forwarded["input"].as_array().expect("input should be an array");
+    assert_eq!(input.len(), 2, "stored item and new message should be forwarded");
+    assert!(input[0].to_string().contains("stored turn"), "got {input:?}");
+    assert!(input[1].to_string().contains("next turn"), "got {input:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejects_conflicting_history_selectors() {
     let (proxy, _backend, _db) = start_test_env();
 
