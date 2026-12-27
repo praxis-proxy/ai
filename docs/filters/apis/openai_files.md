@@ -11,11 +11,17 @@ Serves Files metadata, downloads, and deletion for the caller's tenant.
 
 To support transfers up to the Files maximum, set the top-level `body_limits.max_response_bytes` to at least the maximum file size. Set `body_limits.max_request_bytes` high enough for the full multipart upload, including the file, form fields, and multipart overhead. Both limits default to 10 MiB. If a stored file exceeds the response limit, its download can be cut off after it starts. See [Praxis body limits](https://praxis.fast/praxis/v0.8.0/operating/configuration/#payload-size-limits).
 
-A delete hides the file at once and marks it for physical deletion. The background cleanup that removes the bytes is not implemented yet. Only the delete that hides the file succeeds.
+A delete hides the file at once and marks it for physical deletion. The proxy server runs a background cleanup for every configured catalog; the filter itself never deletes bytes. Each pass purges expired, deleted and failed files from the byte store and releases their quota. Every reaper treats an upload still pending after 90 minutes as abandoned. This gives uploads up to 60 minutes for upload and reconciliation, plus a 30-minute margin. A deleted file's quota stays held until its purge, so lower `sweep_interval` to release it sooner. Every replica sweeps; the catalog keeps them from purging a file twice.
 
 Place `state_owner` earlier in the chain to establish a trusted owner. Local requests without one return 401. Missing, expired, pending, failed, deleted and other tenants' files return 404. Invalid request parameters return 400. Catalog and byte-store failures before streaming return a generic 500. A failure during streaming terminates the response.
 
 Production use requires working S3 transport and filter registration (#504). The `store` identity is `s3:{bucket}/{prefix}`. The catalog binds to it on first start, and a start or reload with a different bucket or prefix against the same `files_table` fails. The bucket must be unversioned and have a lifecycle rule that aborts incomplete multipart uploads.
+
+Praxis identifies each file store by its bucket and normalized prefix, `s3:{bucket}/{prefix}`. The catalog records this identity on first use and rejects a different bucket or prefix for the same `files_table`.
+
+Use a distinct bucket and prefix combination for each independent S3 store. All cluster endpoints serving a catalog must reach the same backing store, including after a reload. The catalog binding check allows cluster changes with a matching bucket and prefix. If the new cluster reaches a different store, cleanup can release quota while the original object remains.
+
+Use an unversioned bucket with a lifecycle rule that aborts incomplete multipart uploads.
 
 Unknown fields are rejected so a misspelled setting fails at pipeline construction.
 
@@ -47,8 +53,10 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
 | `store.s3.credentials.secret_access_key` | CredentialSource | yes | Secret access key. |
 | `store.s3.credentials.session_token` | CredentialSource | no | Optional session token for temporary credentials. |
 | `max_file_bytes` | integer | no | Maximum size of one file in bytes. Defaults to 512 MiB. |
-| `upload_timeout` | Duration | no | Time allowed for one upload, from quota reservation through catalog completion (humantime, for example `15m`). Defaults to 5 minutes. |
+| `upload_timeout` | Duration | no | Time allowed for one upload, from quota reservation through catalog completion (humantime, for example `15m`). Defaults to 5 minutes. Together with `reconciliation_timeout`, it must be at most 60 minutes. |
 | `reconciliation_timeout` | Duration | no | Extra time to recover a timed-out catalog completion or to clean up a failed upload; `0s` leaves cleanup to the reaper. Defaults to 10 seconds. |
+| `sweep_interval` | Duration | no | Time between cleanup passes (humantime). Defaults to 1 minute. |
+| `sweep_batch_size` | NonZeroU32 | no | Batch size limit for file cleanup. Defaults to 100. |
 
 ## Example
 

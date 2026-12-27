@@ -5,10 +5,7 @@
 
 mod upload;
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use futures::TryStreamExt as _;
@@ -24,8 +21,8 @@ pub enum FileServiceConfigError {
     /// The main upload deadline must allow time for the upload to run.
     #[error("upload_timeout must be greater than zero")]
     ZeroUploadTimeout,
-    /// The combined timeouts cannot form a monotonic clock deadline.
-    #[error("upload_timeout plus reconciliation_timeout exceeds the supported deadline range")]
+    /// The combined timeouts exceed 60 minutes.
+    #[error("upload_timeout plus reconciliation_timeout must be at most 60 minutes")]
     UploadDeadlineOutOfRange,
 }
 
@@ -44,6 +41,14 @@ pub struct FileServiceLimits {
 }
 
 impl FileServiceLimits {
+    /// Upper bound on the combined upload and reconciliation time across all Files services.
+    pub(crate) const MAX_UPLOAD_DURATION: Duration = Duration::from_mins(60);
+
+    /// Maximum active upload duration, including reconciliation.
+    pub const fn max_upload_duration(&self) -> Duration {
+        self.max_upload_duration
+    }
+
     /// Validate the limits.
     ///
     /// `upload_timeout` covers reservation through normal catalog completion.
@@ -56,7 +61,7 @@ impl FileServiceLimits {
     /// # Errors
     ///
     /// Returns [`FileServiceConfigError`] if `upload_timeout` is zero or the
-    /// combined timeouts cannot be added to the current monotonic clock reading.
+    /// combined timeouts exceed 60 minutes.
     pub fn new(
         upload_timeout: Duration,
         reconciliation_timeout: Duration,
@@ -67,7 +72,7 @@ impl FileServiceLimits {
         }
         let max_upload_duration = upload_timeout
             .checked_add(reconciliation_timeout)
-            .filter(|&duration| Instant::now().checked_add(duration).is_some())
+            .filter(|&duration| duration <= Self::MAX_UPLOAD_DURATION)
             .ok_or(FileServiceConfigError::UploadDeadlineOutOfRange)?;
         Ok(Self {
             upload_timeout,
@@ -97,7 +102,7 @@ impl DefaultFileService {
     /// Maximum active upload duration, including reconciliation.
     /// The reaper's abandonment threshold must exceed this by a safety margin.
     pub const fn max_upload_duration(&self) -> Duration {
-        self.limits.max_upload_duration
+        self.limits.max_upload_duration()
     }
 
     /// Look up a ready file visible to the caller's tenant.
@@ -204,6 +209,17 @@ mod tests {
         table: String,
     }
 
+    /// A catalog table name unique to this process, instant and call.
+    fn unique_table_name() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sequence = NEXT_TABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        format!("files_svc_{pid:x}_{nanos:x}_{sequence:x}")
+    }
+
     impl Fixture {
         async fn new() -> Self {
             Self::with_max_file_bytes(512 * 1024 * 1024).await
@@ -211,13 +227,7 @@ mod tests {
 
         async fn with_max_file_bytes(max_file_bytes: u64) -> Self {
             let url = std::env::var("DATABASE_URL").expect("disposable test database");
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let sequence = NEXT_TABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let pid = std::process::id();
-            let table = format!("files_svc_{pid:x}_{nanos:x}_{sequence:x}");
+            let table = unique_table_name();
             let tls = PgTlsConfig {
                 ssl_mode: Some(SslMode::Disable),
                 ..PgTlsConfig::default()
