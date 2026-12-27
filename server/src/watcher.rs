@@ -402,6 +402,7 @@ filter_chains:
         const ENABLES_ENDPOINT_PICKER: &str = r#"
 runtime:
   work_stealing: false
+clusters: [{name: picker, endpoints: ['picker.example:50051'], http: {version: h2}}]
 listeners:
   - name: web
     address: "127.0.0.1:8080"
@@ -410,7 +411,7 @@ filter_chains:
   - name: main
     filters:
       - filter: ext_proc
-        target: "http://127.0.0.1:50051"
+        cluster: picker
         endpoint_picker_protocol: true
         processing_mode:
           request_body_mode: full_duplex_streamed
@@ -421,7 +422,6 @@ filter_chains:
 "#;
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("praxis.yaml");
-        std::fs::write(&config_path, ENABLES_ENDPOINT_PICKER).unwrap();
 
         let startup = Config::from_yaml(STARTUP).unwrap();
         let client = test_client();
@@ -458,8 +458,20 @@ filter_chains:
             store_reload: crate::StoreReloadHandle::default(),
             health_slot: crate::SharedHealthRegistry::default(),
         };
-        handle_reload(&params, &mut current_config);
-
+        let reload = |current_config: &mut Config, contents: &str| {
+            std::fs::write(&params.config_path, contents).unwrap();
+            handle_reload(&params, current_config);
+        };
+        reload(
+            &mut current_config,
+            &ENABLES_ENDPOINT_PICKER.replace("cluster: picker", "cluster: absent"),
+        );
+        assert_eq!(Arc::as_ptr(&pipelines.get("web").unwrap().load()), old_ptr);
+        assert_eq!(
+            current_config.filter_chains[0].filters[0].filter_type,
+            "static_response"
+        );
+        reload(&mut current_config, ENABLES_ENDPOINT_PICKER);
         assert_ne!(
             Arc::as_ptr(&pipelines.get("web").unwrap().load()),
             old_ptr,

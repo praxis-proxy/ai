@@ -35,6 +35,65 @@ OpenAI-compatible request
 The mock processor is **not** the real `llm-d` Go EPP. The tests prove the
 transport and routing integration, not `llm-d` scheduling policy.
 
+## Connecting to the picker
+
+Set `ext_proc.cluster` to a declared HTTP/2 cluster. Each request uses one
+bidirectional gRPC call to one picker instance. EPP chooses the worker.
+For example, the following native Praxis cluster verifies a private service
+certificate and presents a client identity when the picker requests one.
+
+```yaml
+clusters:
+  - name: picker
+    endpoints: ["picker.models.svc:9002"]
+    trusted_private_endpoints: ["picker.models.svc"]
+    http: {version: h2}
+    tls:
+      sni: picker.models.svc
+      ca: {ca_path: /etc/praxis/picker/ca.pem}
+      client_cert:
+        cert_path: /etc/praxis/picker/client.pem
+        key_path: /etc/praxis/picker/client-key.pem
+```
+
+For a private Service hostname, list the hostname without its port in
+`trusted_private_endpoints`. This allows that hostname to resolve to private
+network addresses. `insecure_options.allow_private_upstreams` does not grant
+picker access. For local testing with a literal loopback address, the
+[routing example](../../examples/configs/llmd-ext-proc-routing.yaml) uses
+`insecure_options.allow_private_endpoints: true`.
+
+Omit `client_cert` for server-only TLS. TLS verification defaults to enabled.
+Set `tls.ca.ca_path` on the picker cluster to trust a private CA. Praxis
+uses the system roots when the cluster omits `tls.ca`. Rebuild the pipeline to
+reload cluster certificate files.
+Set `ext_proc.status_on_error` and `endpoint_selector.status_on_required_failure`
+to 503 on the governed route. A failed handshake ends the request before
+forwarding to a worker.
+
+Use the deployment's readiness probe to check whether the picker can serve.
+Praxis rejects `health_check.type: grpc` on TLS clusters because that probe
+uses plaintext HTTP/2.
+
+To also track picker transport failures in Praxis, configure `health_check`
+with a `passive_unhealthy_threshold`. For example, add these settings to the
+picker cluster above:
+
+```yaml
+health_check:
+  type: tcp
+  passive_unhealthy_threshold: 3
+```
+
+The TCP probe checks port reachability. Passive tracking observes failures
+on actual picker connections, including TLS handshake errors.
+A successful TCP probe resets the shared failure count. Enough successful
+probes can mark the picker healthy again while TLS handshakes still fail.
+Praxis continues to verify TLS on picker connections.
+
+Use the [capacity planning guide](../operations/capacity-planning.md#llm-d-picker)
+when migrating from the shared picker channel to the cluster transport.
+
 ## Body-based routing and request policies
 
 Set `defer_request_processing: true` on the `ext_proc` filter when EPP
@@ -123,16 +182,19 @@ The eight environment tests:
 Run the routing example's Rust integration suite with
 `make test-environment-suite`. It covers a stalled pick and slow worker headers
 and first text. The target builds an `llmd-ext-proc`-enabled Praxis binary so
-the disconnect test can check the worker read error in its logs and verify
-that the next request succeeds. The tests distinguish the 500 ms picker
-message timeout, the 2-second picker lifecycle deadline, and the 4-second
-worker read timeout. In the slow-response test, the worker waits for the
-client to see the first text before it sends `[DONE]`, so buffering the
-full response fails the test.
+the worker-disconnect test can check the read error in its logs and verify
+that the next request succeeds. The suite exercises each connection limit
+on its own to verify that a client disconnect frees capacity. It also
+verifies that a config reload picks up a replacement picker client
+certificate at the same path. The timeout tests
+distinguish the 500 ms picker message timeout, the 2-second picker lifecycle
+deadline, and the 4-second worker read timeout. In the slow-response test,
+the worker waits for the client to see the first text before it sends
+`[DONE]`, so buffering the full response fails the test.
 
 ## Running the real EPP suite
 
-The [Real EPP integration workflow] runs all eight cases on pull requests
+The [Real EPP integration workflow] runs all nine cases on pull requests
 that change the llm-d ext_proc crate, the model-to-header filter, the routing
 example, the gateway server or build inputs, the real-EPP tests, or the
 workflow itself.
@@ -142,8 +204,8 @@ Use **Run workflow** in GitHub Actions to run it manually, or run it locally.
 make test-environment-real-epp
 ```
 
-Requires Linux amd64 with AVX2, Podman, kubectl, curl 7.84 or later, and
-Python 3.10 or later. Use [kind v0.33.0] or later; CI runs the suite with the
+Requires Linux amd64 with AVX2, Podman, kubectl, curl 7.84 or later, OpenSSL 3,
+and Python 3.10 or later. Use [kind v0.33.0] or later; CI runs the suite with the
 runner's preinstalled kind and records its version. Network access is
 required for the build dependencies, CRDs, images and model.
 Use a host with at least 4 CPUs. The two workers together request 2.5 CPUs
@@ -160,7 +222,14 @@ by revision. Startup output records the actual pod image IDs.
 
 The ordinary-worker chat requests use the same Praxis route, configured with
 `status_on_error: 503` and `status_on_required_failure: 503` from the routing
-example. The suite checks real worker selection and prefix-cache reuse on
+example. The runner gives EPP a certificate for its Service DNS name and
+requires a client certificate on the picker listener. Praxis loads the test CA
+from the picker's cluster TLS settings. A request without a client certificate returns
+503. The runner checks for a fresh missing-certificate rejection in the EPP
+logs and verifies there was no pick or worker traffic. The replacement Praxis
+pod mounts a separate ConfigMap that enables its client certificate. The suite
+verifies that the authenticated connection reaches the picked worker. All
+subsequent cases use mutual TLS. The suite checks prefix-cache reuse on
 both workers. During scale-down, a stale pick may produce a bounded 502.
 The suite follows worker logs before scaling down so it can check them after
 pod deletion. It accepts a 500 only when the response echoes the request ID
@@ -176,7 +245,7 @@ The kind streaming case verifies that EPP picked the worker that served the
 request and that the stream contains text, a finish reason, and `[DONE]`.
 It reports time to first text for diagnostics.
 
-After those seven cases, the runner reuses the same kind cluster, Praxis image,
+The final case reuses the same kind cluster, Praxis image,
 Praxis deployment, EPP deployment, CRDs, diagnostics, and port-forwarding
 helpers for one P/D contract case. It scales down the CPU vLLM workers and
 replaces the `InferencePool` and switches the EPP configuration to small

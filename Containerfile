@@ -18,9 +18,6 @@ ARG PRAXIS_AI_FEATURES=full
 ENV RUSTFLAGS="-C target-feature=-crt-static"
 
 RUN apk add --no-cache musl-dev openssl-dev pkgconf cmake make g++
-# The experimental producer's current library pin generates protobuf during
-# the build. Keep the compiler in the builder for feature-enabled demo images.
-RUN case ",${PRAXIS_AI_FEATURES}," in *,llmd-semantic-classifier,*) apk add --no-cache protoc ;; esac
 
 WORKDIR /src
 

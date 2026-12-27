@@ -20,7 +20,7 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
-praxis-filter = { workspace = true }
+praxis-filter = { workspace = true, features = ["cluster-grpc"] }
 prost-types = { workspace = true }
 prost = { workspace = true }
 prost-wkt-types = { workspace = true, features = ["vendored-protox"] }

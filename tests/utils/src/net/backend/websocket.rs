@@ -268,10 +268,6 @@ async fn accept_connection(
     }
 
     let handshake_events = event_tx.clone();
-    #[expect(
-        clippy::result_large_err,
-        reason = "Tungstenite's callback requires its HTTP error response type"
-    )]
     let callback = move |request: &http::Request<()>, response| {
         // The callback borrows its request. Owning the header map is required
         // because test assertions run after the handshake completes.

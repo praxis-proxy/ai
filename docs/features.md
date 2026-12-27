@@ -100,6 +100,7 @@ tracked in [#1717](https://github.com/praxis-proxy/ai/issues/1717).
 | Feature | Filters it adds | Notable dependencies |
 |---------|-----------------|----------------------|
 | `aws-sigv4-filter` (part of `standard`) | `aws_sigv4_sign` | `aws-credential-types`; the signature is computed by the system OpenSSL |
+| `llmd-semantic-classifier` (experimental opt-in) | `semantic_classifier` | `llm-d-sc` with upstream defaults off, Candle, and tokenizers. See [embedded classifier builds](guides/embedded-classifier.md). |
 | `openai-responses` | `openai_responses_request`, `openai_responses_proxy`, `openai_stream_events`, `openai_responses_to_chat_completions`, `openai_doc_extract`, `openai_client_tool_compat`, `openai_file_search_dispatch`, `openai_web_search_dispatch` | none beyond the default build |
 | `openai-agentic-loop` | `openai_agentic_loop` | `openai-responses`; activates `experimental` |
 | `openai-file-resolve-filter` | `openai_file_resolve` | none beyond `openai-responses`; uses the shared subrequest client |

@@ -8,6 +8,8 @@ readme = "../../README.md"
 publish = false
 
 [features]
+llmd-semantic-classifier = ["complexity-policy", "praxis-test-utils/llmd-semantic-classifier"]
+complexity-policy = ["praxis-test-utils/complexity-policy"]
 # Feature passthroughs mirroring praxis-ai-proxy (see its Cargo.toml). The
 # default is `full`; experimental filter suites require explicit opt-in.
 default = ["full"]
@@ -25,6 +27,7 @@ store-postgres-cert-auth = ["store", "praxis-test-utils/store-postgres-cert-auth
 store-sqlite = ["store", "praxis-test-utils/store-sqlite"]
 store-all = ["store-postgres", "store-sqlite"]
 openai-conversations = ["store", "praxis-test-utils/openai-conversations"]
+openai-files = ["store", "praxis-test-utils/openai-files"]
 openai-compact = ["store", "praxis-test-utils/openai-compact"]
 openai-mcp-tools = ["store", "praxis-test-utils/openai-mcp-tools"]
 openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-compact", "openai-mcp-tools"]

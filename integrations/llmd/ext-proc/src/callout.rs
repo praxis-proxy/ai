@@ -13,8 +13,7 @@
 use std::time::Duration;
 
 use futures::stream;
-use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
-use tonic::transport::Channel;
+use praxis_filter::{FilterAction, FilterError, HttpFilterContext, cluster_grpc::GrpcCall};
 
 use crate::{
     Phase,
@@ -59,7 +58,7 @@ pub(crate) enum CalloutError {
     expect(dead_code, reason = "kept for focused request-header callout tests")
 )]
 pub(crate) async fn process_request_headers(
-    channel: Channel,
+    call: GrpcCall,
     target: &str,
     timeout: Duration,
     max_timeout: Option<Duration>,
@@ -71,7 +70,7 @@ pub(crate) async fn process_request_headers(
         ..Default::default()
     };
 
-    let response = send_and_receive(channel, request, timeout, max_timeout, target).await?;
+    let response = send_and_receive(call, request, timeout, max_timeout, target).await?;
     dispatch_response(&response, ctx, Phase::Request)
 }
 
@@ -84,7 +83,7 @@ pub(crate) async fn process_request_headers(
     expect(dead_code, reason = "kept for focused response-header callout tests")
 )]
 pub(crate) async fn process_response_headers(
-    channel: Channel,
+    call: GrpcCall,
     target: &str,
     timeout: Duration,
     max_timeout: Option<Duration>,
@@ -96,7 +95,7 @@ pub(crate) async fn process_response_headers(
         ..Default::default()
     };
 
-    let response = send_and_receive(channel, request, timeout, max_timeout, target).await?;
+    let response = send_and_receive(call, request, timeout, max_timeout, target).await?;
     dispatch_response(&response, ctx, Phase::Response)
 }
 
@@ -112,7 +111,7 @@ pub(crate) async fn process_response_headers(
 /// new deadline replaces the original for the subsequent read,
 /// clamped to `max_timeout`.
 async fn send_and_receive(
-    channel: Channel,
+    call: GrpcCall,
     request: ProcessingRequest,
     timeout: Duration,
     max_timeout: Option<Duration>,
@@ -122,7 +121,7 @@ async fn send_and_receive(
         .checked_add(timeout)
         .ok_or(CalloutError::Timeout)?;
 
-    let mut streaming = match open_stream(channel, request, deadline).await {
+    let mut streaming = match Box::pin(open_stream(call, request, deadline)).await {
         Ok(s) => s,
         Err(CalloutError::Grpc(e)) => {
             tracing::warn!(target = %target, error = %e, "ext_proc stream open failed");
@@ -148,12 +147,12 @@ async fn send_and_receive(
 
 /// Open the processor stream before the initial callout deadline.
 async fn open_stream(
-    channel: Channel,
+    call: GrpcCall,
     request: ProcessingRequest,
     deadline: tokio::time::Instant,
 ) -> Result<tonic::Streaming<ProcessingResponse>, CalloutError> {
     tokio::time::timeout_at(deadline, async {
-        let mut client = ExternalProcessorClient::new(channel);
+        let mut client = ExternalProcessorClient::new(call);
         let request_stream = stream::once(async { request });
         let rpc = client.process(request_stream).await.map_err(CalloutError::Grpc)?;
         Ok::<_, CalloutError>(rpc.into_inner())

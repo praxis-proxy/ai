@@ -43,9 +43,9 @@
 
 use std::time::Duration;
 
+use praxis_filter::cluster_grpc::GrpcCall;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::Channel;
 
 use crate::{
     BodySendMode,
@@ -511,7 +511,7 @@ impl ExtProcExchange {
     /// [`send`]: Self::send
     /// [`receive`]: Self::receive
     /// [`open_with_request_headers`]: Self::open_with_request_headers
-    pub(crate) fn open(channel: Channel, config: &ExchangeConfig) -> Self {
+    pub(crate) fn open(call: GrpcCall, config: &ExchangeConfig) -> Self {
         let (tx, rx) = mpsc::channel(REQUEST_CHANNEL_CAPACITY);
         let protocol_config = ProtocolConfiguration {
             request_body_mode: config.request_body_mode.to_proto_i32(),
@@ -519,7 +519,7 @@ impl ExtProcExchange {
             send_body_without_waiting_for_header_response: false,
         };
         let request_stream = ReceiverStream::new(rx);
-        let mut client = ExternalProcessorClient::new(channel);
+        let mut client = ExternalProcessorClient::new(call);
         let pending: PinnedProcessFuture = Box::pin(async move { client.process(request_stream).await });
         Self {
             active_processing: None,
@@ -554,7 +554,7 @@ impl ExtProcExchange {
     /// [`RequestHeaders`]: processing_request::Request::RequestHeaders
     #[expect(clippy::too_many_lines, reason = "struct initialization + state commit")]
     pub(crate) fn open_with_request_headers(
-        channel: Channel,
+        call: GrpcCall,
         config: &ExchangeConfig,
         headers: processing_request::Request,
     ) -> Result<Self, ExchangeError> {
@@ -620,7 +620,7 @@ impl ExtProcExchange {
         exchange.apply_send_transition(&transition, checked_deadline);
 
         let request_stream = ReceiverStream::new(rx);
-        let mut client = ExternalProcessorClient::new(channel);
+        let mut client = ExternalProcessorClient::new(call);
         let pending: PinnedProcessFuture = Box::pin(async move { client.process(request_stream).await });
         exchange.bootstrap = BootstrapState::Pending(sync_wrapper::SyncWrapper::new(pending));
 
