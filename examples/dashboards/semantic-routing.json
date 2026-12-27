@@ -35,14 +35,14 @@
       "id": 2,
       "type": "timeseries",
       "title": "Degraded policy decisions",
-      "description": "Successful fallback decisions as a fraction of all policy decisions, including rejected requests in the denominator.",
+      "description": "Fallbacks and rejections with a degradation reason as a fraction of all policy decisions.",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "fieldConfig": { "defaults": { "unit": "percentunit" }, "overrides": [] },
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(praxis_ai_complexity_policy_decisions_total{outcome=\"degraded\"}[$__rate_interval])) or 0 * sum(rate(praxis_ai_complexity_policy_decisions_total[$__rate_interval]))) / sum(rate(praxis_ai_complexity_policy_decisions_total[$__rate_interval]))"
+          "expr": "(sum(rate(praxis_ai_complexity_policy_decisions_total{degrade_reason!=\"none\",degrade_reason!=\"\"}[$__rate_interval])) or 0 * sum(rate(praxis_ai_complexity_policy_decisions_total[$__rate_interval]))) / sum(rate(praxis_ai_complexity_policy_decisions_total[$__rate_interval]))"
         }
       ]
     },

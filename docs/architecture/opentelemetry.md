@@ -16,6 +16,9 @@ exporter. Exported gateway spans can include request paths, client addresses,
 user agents, and upstream routing metadata. Configure propagation, sampling,
 and request lifecycle tracing through Praxis Core.
 
+Use `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` until the
+[Core HTTP/protobuf export panic](https://github.com/praxis-proxy/praxis/issues/1835) is fixed.
+
 No span from this feature records request or response bodies, prompts,
 credentials, authorization headers, cookies, or session keys. `provider.route`
 also omits raw request identifiers.

@@ -529,6 +529,34 @@ fn message_names_are_identity_metadata_not_classifier_text() {
 
 
 #[test]
+fn classifier_outcome_counter_distinguishes_overload_and_deadline() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, || {
+        for (failure, cause) in [
+            (ClassificationFailure::Overload, ClassificationCause::LocalAdmission),
+            (ClassificationFailure::Timeout, ClassificationCause::LocalDeadline),
+        ] {
+            record_classifier_metrics(&result::failure(failure, cause), Duration::from_millis(4));
+        }
+    });
+    let mut outcomes = Vec::new();
+    for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+        if key.key().name() == "praxis_ai_classifier_outcomes_total" {
+            assert!(matches!(value, DebugValue::Counter(1)));
+            let labels = key.key().labels().collect::<Vec<_>>();
+            assert_eq!(labels.len(), 1);
+            assert_eq!(labels[0].key(), "outcome");
+            outcomes.push(labels[0].value().to_owned());
+        }
+    }
+    outcomes.sort_unstable();
+    assert_eq!(outcomes, ["deadline", "overload"]);
+}
+
+#[test]
 fn model_info_exposes_one_bounded_qualified_identity_series() {
     let recorder = metrics_util::debugging::DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();

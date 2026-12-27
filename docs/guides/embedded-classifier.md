@@ -120,8 +120,8 @@ snapshot. Queued depth includes canceled jobs awaiting worker discard;
 `.max_admitted` is the high-water bound across queued and started work.
 
 With OpenTelemetry enabled, the request trace includes `semantic_classify`.
-The span records the verified `classifier_id`, `model_revision`, and
-`taxonomy_revision`.
+The span records the verified `classifier_id`, `model_revision`,
+`taxonomy_revision`, and `artifact_digest`.
 Ranked results include the top label and raw margin. `classify_ms` measures the
 classifier attempt, including queue time. The downstream complexity policy
 records `degrade_reason` on the same span when it evaluates the result. The
@@ -133,8 +133,8 @@ the trace and access log against the pinned model.
 
 Import the [semantic routing dashboard](../../examples/dashboards/semantic-routing.json)
 into Grafana and select the Prometheus datasource that scrapes the gateway.
-It shows p95 classification latency, the fraction of policy decisions that
-degraded, and the distribution of complexity labels.
+It shows p95 classification latency, the fraction of policy decisions with a
+degradation reason (fallbacks and rejections), and the complexity-label distribution.
 
 Run `make test-embedded-classifier` for the named producer and native scheduler
 suites. For real-model filter checks, set `EMBEDDED_CLASSIFIER_MODEL_DIR` to

@@ -178,7 +178,7 @@ impl SemanticClassifierFilter {
 
     /// Publish bounded observations; request text and identifiers are never labels.
     fn observe(&self, ctx: &mut HttpFilterContext<'_>, evidence: &ComplexityEvidence, elapsed: Duration) {
-        let outcome = result::outcome(evidence);
+        let outcome = record_classifier_metrics(evidence, elapsed);
         if let ComplexityEvidence::Classified(value) = evidence {
             ctx.record_ai_metadata("semantic_classifier.label", value.top.as_str());
         }
@@ -192,10 +192,16 @@ impl SemanticClassifierFilter {
             },
         );
         ctx.record_ai_metadata("semantic_classifier.elapsed_us", elapsed.as_micros().to_string());
-        metrics::counter!("praxis_ai_classifier_outcomes_total", "outcome" => outcome).increment(1);
-        metrics::histogram!("praxis_ai_classifier_seconds", "outcome" => outcome).record(elapsed.as_secs_f64());
         self.resident.observe(ctx);
     }
+}
+
+/// Record metrics and return the bounded outcome used in access-log metadata.
+fn record_classifier_metrics(evidence: &ComplexityEvidence, elapsed: Duration) -> &'static str {
+    let outcome = result::outcome(evidence);
+    metrics::counter!("praxis_ai_classifier_outcomes_total", "outcome" => outcome).increment(1);
+    metrics::histogram!("praxis_ai_classifier_seconds", "outcome" => outcome).record(elapsed.as_secs_f64());
+    outcome
 }
 
 /// Create a child span with only verified identity and bounded result fields.
@@ -205,6 +211,7 @@ pub(super) fn classification_span(model: &RuntimeMetadata) -> tracing::Span {
         classifier_id = model.classifier_id.as_str(),
         model_revision = model.model_revision.as_str(),
         taxonomy_revision = model.taxonomy_revision.as_str(),
+        artifact_digest = model.artifact_digest.as_deref(),
         top_label = Empty,
         margin = Empty,
         classify_ms = Empty,

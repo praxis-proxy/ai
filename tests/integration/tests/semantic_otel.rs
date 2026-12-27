@@ -47,6 +47,8 @@ const PRIVACY_TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4739";
 const PRIVACY_MARKER: &str = "otel8f42b7";
 /// Model revision bound to the one qualified ModelCar in the producer.
 const REVISION: &str = "c5f55ef419d268ba843c544dc00988d1e9878044";
+/// Content digest of the verified ModelCar.
+const ARTIFACT_DIGEST: &str = "blake3:d6a7f9582d3af81a88673f53c9512427c6d13c35f9fc93ec574840d4841cf995";
 /// Taxonomy expected from the pinned ModelCar.
 const TAXONOMY: &str = "scr-default-anchors-v1";
 
@@ -357,14 +359,19 @@ fn assert_dashboard_metrics(metrics: &str) {
     )
     .and_then(|sample| sample.parse::<f64>().ok());
     assert!(p95.is_some_and(|seconds| seconds.is_finite() && seconds >= 0.0));
-    for (label, outcome) in [("SIMPLE", "ok"), ("REASONING", "ok"), ("none", "failed")] {
+    for (label, outcome, reason) in [
+        ("SIMPLE", "ok", "none"),
+        ("REASONING", "ok", "none"),
+        ("none", "failed", "abstain"),
+    ] {
         assert_eq!(
             metric_sample(
                 metrics,
                 "praxis_ai_complexity_policy_decisions_total{",
                 &[
                     &format!("complexity_label=\"{label}\""),
-                    &format!("outcome=\"{outcome}\"")
+                    &format!("outcome=\"{outcome}\""),
+                    &format!("degrade_reason=\"{reason}\""),
                 ],
             ),
             Some("1"),
@@ -467,6 +474,11 @@ fn assert_classification<'a>(spans: &[&'a Span], case: &Case) -> &'a Span {
     assert!(value(fields, "request_id").is_none(), "{fields:?}");
     assert_eq!(attribute(fields, "classifier_id"), Some("complexity"), "{fields:?}");
     assert_eq!(attribute(fields, "model_revision"), Some(REVISION), "{fields:?}");
+    assert_eq!(
+        attribute(fields, "artifact_digest"),
+        Some(ARTIFACT_DIGEST),
+        "{fields:?}"
+    );
     assert_eq!(attribute(fields, "taxonomy_revision"), Some(TAXONOMY), "{fields:?}");
     assert_eq!(attribute(fields, "top_label"), case.label, "{fields:?}");
     let usable = case.label.is_some();
