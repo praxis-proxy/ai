@@ -543,10 +543,11 @@ surfaces:
       logprobs:
         status: translated-lossy
         note: >-
-          top_logprobs force-injects logprobs:true into the Chat request, a
-          field the client never set, and the result is surfaced regardless of
-          `include`.
-        evidence: apis/src/openai/translation/chat_completions.rs:568-574; apis/src/openai/translation/chat_completions.rs:1956-1963
+          `include: ["message.output_text.logprobs"]` enables Chat logprobs
+          without setting an alternatives count. An explicit `top_logprobs`
+          also enables Chat logprobs. The adapter omits probabilities when
+          it cannot attribute them to output text.
+        evidence: apis/src/openai/translation/chat_completions.rs:611-624; apis/src/openai/translation/chat_completions.rs:2113-2135
       state-continuation:
         status: dropped
         note: >-

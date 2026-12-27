@@ -26,7 +26,7 @@ license = "Apache-2.0"
 repository = "https://github.com/praxis-proxy/ai"
 
 [workspace.dependencies]
-llm-d-sc = { git = "https://github.com/llm-d-incubation/llm-d-semantic-classifier", rev = "e660fff96a5c4a4f1c98e02e2220c4f29689fe25" }
+llm-d-sc = { git = "https://github.com/llm-d-incubation/llm-d-semantic-classifier", rev = "27f58f699f99b47875be07165ea2324feec50b60", default-features = false }
 tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
 rayon = "1.12.0"
 async-trait = "0.1.92"

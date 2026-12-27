@@ -284,6 +284,80 @@ async fn compact_multi_turn_compaction() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_reactive_accepts_stored_assistant_logprobs() {
+    const LOGPROB_MARKER: &str = "PRIVATE_LOGPROB_MARKER";
+    let mut first_response: serde_json::Value =
+        serde_json::from_str(FIRST_RESPONSE_JSON).expect("first response fixture should be JSON");
+    first_response["output"][0]["content"][0]["logprobs"] = serde_json::json!([{
+        "token": LOGPROB_MARKER,
+        "logprob": -0.1
+    }]);
+    let first_response_body = first_response.to_string();
+    let backend1 = Backend::fixed(&first_response_body)
+        .header("content-type", "application/json")
+        .start_with_shutdown();
+    let proxy_port = free_port();
+    let db = TempSqlite::new("compact_stored_logprobs");
+    let yaml = std::fs::read_to_string(example_config_path("openai/responses/compact.yaml"))
+        .expect("compact example config should exist");
+
+    let config1 = load_compact_config(&yaml, db.url(), proxy_port, backend1.port());
+    let proxy1 = start_proxy(&config1);
+    let raw1 = http_send(
+        proxy1.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"gpt-4.1","input":"Explain TCP vs UDP","include":["message.output_text.logprobs"]}"#,
+        ),
+    );
+    assert_eq!(parse_status(&raw1), 200, "logprob response should be stored: {raw1}");
+    drop(backend1);
+    drop(proxy1);
+
+    let backend2 = StatefulCapturingBackend::new(vec![
+        (200, CHAT_COMPLETIONS_RESPONSE.to_owned()),
+        (200, INFERENCE_RESPONSE.to_owned()),
+    ])
+    .start_with_shutdown();
+    let config2 = load_compact_config(&yaml, db.url(), proxy_port, backend2.port());
+    let proxy2 = start_proxy(&config2);
+    let raw2 = http_send(
+        proxy2.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"gpt-4.1","input":"Compare with QUIC","previous_response_id":"resp_compact","context_management":[{"type":"compaction","compact_threshold":1000}]}"#,
+        ),
+    );
+    assert_eq!(
+        parse_status(&raw2),
+        200,
+        "stored logprobs history should compact: {raw2}"
+    );
+
+    let posts: Vec<_> = backend2
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "POST")
+        .collect();
+    assert_eq!(posts.len(), 2, "compaction should summarize then infer");
+    let summary_request: serde_json::Value =
+        serde_json::from_str(&posts[0].body).expect("summarization request should be JSON");
+    let summary_prompt = summary_request["messages"][1]["content"]
+        .as_str()
+        .expect("summarizer input should be text");
+    assert!(
+        summary_prompt.contains("TCP is a connection-oriented protocol"),
+        "{summary_prompt}"
+    );
+    assert!(!summary_prompt.contains(LOGPROB_MARKER), "{summary_prompt}");
+
+    let inference_request: serde_json::Value =
+        serde_json::from_str(&posts[1].body).expect("inference request should be JSON");
+    assert!(!inference_request.to_string().contains(LOGPROB_MARKER));
+    drop(proxy2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compact_verifies_summarization_call_and_compacted_state() {
     let mut cited_response: serde_json::Value = serde_json::from_str(FIRST_RESPONSE_JSON).unwrap();
     cited_response["output"][0]["role"] = serde_json::json!("assistant");

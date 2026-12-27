@@ -3236,22 +3236,17 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "llm-d-sc"
 version = "0.1.0"
-source = "git+https://github.com/llm-d-incubation/llm-d-semantic-classifier?rev=e660fff96a5c4a4f1c98e02e2220c4f29689fe25#e660fff96a5c4a4f1c98e02e2220c4f29689fe25"
+source = "git+https://github.com/llm-d-incubation/llm-d-semantic-classifier?rev=27f58f699f99b47875be07165ea2324feec50b60#27f58f699f99b47875be07165ea2324feec50b60"
 dependencies = [
  "blake3",
  "candle-core",
  "candle-nn",
  "candle-transformers",
- "prost",
+ "lru 0.19.2",
  "serde",
  "serde_json",
  "tokenizers",
- "tokio",
- "tokio-stream",
  "toml 0.8.23",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
  "unicode-normalization",
  "unicode_categories",
 ]
@@ -3373,6 +3368,9 @@ name = "lru"
 version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
+dependencies = [
+ "hashbrown 0.17.1",
+]
 
 [[package]]
 name = "macro_rules_attribute"

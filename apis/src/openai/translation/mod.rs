@@ -1287,6 +1287,34 @@ mod tests {
     }
 
     #[test]
+    fn responses_include_logprobs_enables_chat_logprobs_without_top_logprobs() {
+        let mapped = map(&json!({
+            "model": "gpt-4o-mini",
+            "input": "hello",
+            "include": ["message.output_text.logprobs"]
+        }));
+
+        assert_eq!(
+            mapped["logprobs"], true,
+            "Responses include requests chosen-token probabilities from Chat"
+        );
+        assert!(
+            mapped.get("top_logprobs").is_none(),
+            "include does not specify an alternatives count"
+        );
+
+        let unrelated_include = map(&json!({
+            "model": "gpt-4o-mini",
+            "input": "hello",
+            "include": ["web_search_call.results"]
+        }));
+        assert!(
+            unrelated_include.get("logprobs").is_none(),
+            "an unrelated include must not enable Chat logprobs"
+        );
+    }
+
+    #[test]
     fn responses_text_format_maps_to_chat_response_format() {
         let json_object = map(&json!({
             "model": "gpt-4o-mini",
@@ -1793,6 +1821,45 @@ mod tests {
             json!([{"type": "refusal", "refusal": "No"}])
         );
         Ok(())
+    }
+
+    #[test]
+    fn chat_response_omits_logprobs_for_mixed_message_output() {
+        use super::chat_completions::{ResponseContext, chat_response_to_response_resource};
+
+        let request = json!({"model": "m", "input": "hi", "include": ["message.output_text.logprobs"]});
+        let cases = [
+            json!({"reasoning": "Think."}),
+            json!({"reasoning_content": "Think."}),
+            json!({"refusal": "No."}),
+            json!({"audio": {"id": "audio_1"}}),
+            json!({"tool_calls": [{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}),
+        ];
+        for options in [ReasoningOptions::default(), vllm_options()] {
+            let context = ResponseContext::from_responses_request(&request, "resp_mixed".to_owned(), 0)
+                .with_reasoning_options(options);
+            for extra in &cases {
+                let mut message = json!({"role": "assistant", "content": "Hi"});
+                message
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let response = json!({"choices":[{"finish_reason":"stop","message":message,
+                "logprobs":{"content":[
+                    {"token":"Hi","bytes":[72,105],"logprob":-0.1,"top_logprobs":[]},
+                    {"token":"unattributed","bytes":null,"logprob":-0.2,"top_logprobs":[]}
+                ]}}]});
+                let mapped = chat_response_to_response_resource(&response, &context).unwrap();
+                let item = mapped["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["type"] == "message")
+                    .unwrap();
+                assert_eq!(item["content"][0]["text"], "Hi", "{extra}");
+                assert_eq!(item["content"][0]["logprobs"], json!([]), "{extra}");
+            }
+        }
     }
 
     #[test]

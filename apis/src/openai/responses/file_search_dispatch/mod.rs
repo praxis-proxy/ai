@@ -105,6 +105,9 @@ const RETAINED_SEARCH_DECODER_HEADROOM: usize = 65_536;
 /// citation-annotated `file_search` lifecycle frames at EOS. Search queries are
 /// forwarded unchanged; model context and citation marker formatting are
 /// internal.
+///
+/// When marker cleanup removes the entire span of a URL citation, the response
+/// omits that citation. Citations with surviving text have their offsets remapped.
 pub struct FileSearchDispatchFilter {
     /// Callout client for the vector store API.
     client: FileSearchClient,

@@ -58,7 +58,7 @@ fn file_search_callout_example_runs_model_search_model_round_trip() {
             "status": "completed",
             "content": [{
                 "type": "output_text",
-                "text": "Q4 revenue was $42 million <|file-q4|>",
+                "text": "Q4 revenue was $42 million.  <|file-q4|><|file-q4|>",
                 "annotations": []
             }]
         }],
@@ -115,11 +115,19 @@ fn file_search_callout_example_runs_model_search_model_round_trip() {
     assert_eq!(response["output"][1]["type"], "message");
     assert_eq!(
         response["output"][1]["content"][0]["text"],
-        "Q4 revenue was $42 million"
+        "Q4 revenue was $42 million."
     );
     assert_eq!(
         response["output"][1]["content"][0]["annotations"][0]["file_id"],
         "file-q4"
+    );
+    assert_eq!(
+        response["output"][1]["content"][0]["annotations"][0]["index"], 27,
+        "first adjacent file citation index must fit cleaned output text"
+    );
+    assert_eq!(
+        response["output"][1]["content"][0]["annotations"][1]["index"], 27,
+        "second adjacent file citation index must fit cleaned output text"
     );
     assert_eq!(
         response["usage"],

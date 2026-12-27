@@ -84,6 +84,9 @@ pub(super) struct ChatDelta<'a> {
     /// Deprecated vLLM alias, decoded only if the preferred field has no text.
     #[serde(default, borrow)]
     pub reasoning_content: Option<&'a RawValue>,
+    /// Audio payload presence, used only to distinguish it from text output.
+    #[serde(default)]
+    pub audio: Option<IgnoredAny>,
     /// Message role, when the provider repeats it in a delta.
     #[serde(default, borrow, deserialize_with = "option_cow_str")]
     pub role: Option<Cow<'a, str>>,
@@ -108,6 +111,16 @@ pub(super) struct ChatDelta<'a> {
 }
 
 impl ChatDelta<'_> {
+    /// Detect payloads that make choice-level logprobs ambiguous, regardless of dialect.
+    pub(super) fn has_non_text_output(&self) -> bool {
+        self.audio.is_some()
+            || self.reasoning.is_some_and(|raw| raw.get() != "\"\"")
+            || self.reasoning_content.is_some_and(|raw| raw.get() != "\"\"")
+            || self.refusal.as_deref().is_some_and(|text| !text.is_empty())
+            || !self.tool_calls.is_empty()
+            || self.function_call.is_some()
+    }
+
     /// Borrow unescaped reasoning text and allocate only when JSON unescaping requires it.
     pub(super) fn raw_reasoning(&self, dialect: ReasoningDialect) -> Result<Option<Cow<'_, str>>, serde_json::Error> {
         #[derive(Deserialize)]
