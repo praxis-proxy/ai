@@ -41,6 +41,7 @@ COPY apis/benches ./apis/benches
 COPY apis/tests/s3_file_store.rs ./apis/tests/s3_file_store.rs
 COPY filters/Cargo.toml ./filters/Cargo.toml
 COPY server/Cargo.toml ./server/Cargo.toml
+COPY server/examples/verify_modelcar.rs ./server/examples/verify_modelcar.rs
 COPY server/build_support/Cargo.toml ./server/build_support/Cargo.toml
 
 # The server crate has a build.rs that discovers external filter

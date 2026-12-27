@@ -21,9 +21,13 @@ path = "src/lib.rs"
 name = "praxis-ai"
 path = "src/main.rs"
 
+[[example]]
+name = "verify_modelcar"
+required-features = ["complexity-policy"]
+
 [features]
-llmd-semantic-classifier = ["experimental", "complexity-policy", "praxis-ai-filters/llmd-semantic-classifier"]
-complexity-policy = ["praxis-ai-filters/complexity-policy", "experimental"]
+llmd-semantic-classifier = ["experimental", "complexity-policy", "praxis-ai-filters/llmd-semantic-classifier", "praxis-ai-build-support/classifier-revision"]
+complexity-policy = ["praxis-ai-filters/complexity-policy", "experimental", "dep:metrics"]
 default = ["full"]
 # Default-on filters that sit behind a gate so minimal builds can drop them.
 standard = ["aws-sigv4-filter", "policy-engine"]
@@ -85,6 +89,12 @@ model-catalog-filter = ["praxis-ai-filters/model-catalog-filter", "experimental"
 # Marker feature activated transitively by any experimental feature.
 experimental = ["praxis-ai-filters/experimental"]
 opentelemetry = ["praxis-ai-filters/opentelemetry"]
+otlp-export = [
+    "opentelemetry",
+    "praxis-core/otel",
+    "praxis-filter/otel",
+    "praxis-protocol/otel",
+]
 llmd-ext-proc = ["dep:praxis-ai-llmd-ext-proc"]
 praxis-main = ["praxis-ai-filters/praxis-main"]
 
@@ -96,6 +106,7 @@ async-trait = { workspace = true }
 clap = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
+metrics = { workspace = true, optional = true }
 notify = { workspace = true }
 percent-encoding = { workspace = true }
 pingora-core = { workspace = true }
