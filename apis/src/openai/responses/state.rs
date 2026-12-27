@@ -426,6 +426,8 @@ pub(crate) struct ResponsesState {
     pub(crate) simple_budget: Option<super::agentic_loop::budget::SimpleBudget>,
     /// Maps file IDs to filenames for citation annotation extraction.
     pub citation_files: HashMap<String, String>,
+    /// Message ids whose streamed closeout already applied file citation rewriting.
+    pub(crate) streamed_file_citation_rewrites: HashSet<String>,
     /// File IDs in [`Self::citation_files`] restored from a stored
     /// `previous_response_id` record rather than retrieved by this exchange.
     ///
@@ -1138,6 +1140,7 @@ impl Default for ResponsesState {
         Self {
             simple_budget: None,
             citation_files: HashMap::new(),
+            streamed_file_citation_rewrites: HashSet::new(),
             restored_citation_file_ids: HashSet::new(),
             context_management: None,
             conversation: None,

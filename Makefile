@@ -474,6 +474,8 @@ setup-lint-toolchains:
 # The first `cargo xtask` builds the full product tree once; grouping these
 # isolates that build from the clippy passes so the two halves run in parallel.
 lint-xtask: lint-license-headers
+	python3 scripts/test-fips-tooling.py
+	cargo test --locked -p xtask --no-default-features fips::
 	cargo xtask lint-deps
 	cargo xtask check-pins
 	$(MAKE) fips-deps
@@ -615,9 +617,14 @@ coverage-check:
 
 FIPS_DEFAULT_FEATURES   := aws-sigv4-filter
 FIPS_FEATURES           ?= $(FIPS_DEFAULT_FEATURES)
-# The same list qualified for a multi-package cargo invocation.
 _COMMA                  := ,
-FIPS_FEATURES_QUALIFIED := $(subst $(_COMMA),$(_COMMA)praxis-ai-proxy/,praxis-ai-proxy/$(FIPS_FEATURES))
+_FIPS_SPACE             := $(subst ,, )
+# Normalize Cargo's comma/whitespace lists before shell expansion, including
+# command-line overrides. Every builder and test runner receives one list.
+override FIPS_FEATURES  := $(subst $(_FIPS_SPACE),$(_COMMA),$(strip $(subst $(_COMMA),$(_FIPS_SPACE),$(FIPS_FEATURES))))
+# The same list qualified for a multi-package cargo invocation.
+FIPS_FEATURES_QUALIFIED := $(if $(FIPS_FEATURES),$(subst $(_COMMA),$(_COMMA)praxis-ai-proxy/,praxis-ai-proxy/$(FIPS_FEATURES)))
+FIPS_FEATURE_ARGS       := $(if $(FIPS_FEATURES),--features $(FIPS_FEATURES))
 # Overridable so the FIPS host run can point the whole recursion at a
 # container volume (see test-fips-host).
 FIPS_TARGET_DIR         ?= target/fips
@@ -626,9 +633,9 @@ FIPS_BIN                ?= $(FIPS_TARGET_DIR)/release/praxis-ai
 # --ignore-rust-version because Red Hat's rust-toolset may trail the
 # workspace's rust-version.
 FIPS_CARGO_EXTRA        ?=
-FIPS_CARGO_ARGS         := -p praxis-ai-proxy --no-default-features --features $(FIPS_FEATURES) --target-dir $(FIPS_TARGET_DIR)
+FIPS_CARGO_ARGS         := -p praxis-ai-proxy --no-default-features $(FIPS_FEATURE_ARGS) --target-dir $(FIPS_TARGET_DIR)
 FIPS_CHECK_REPO         := https://github.com/praxis-proxy/cargo-fips-check
-FIPS_CHECK_REV          := a8dae23f90eb77e6890cc86df5ec6cf6da4e2e79
+FIPS_CHECK_REV          := a920bbcb76ca8b8d3fb5867d7e52343a1d8d387c
 FIPS_TOOLS_DIR          := $(FIPS_TARGET_DIR)/tools/$(FIPS_CHECK_REV)
 FIPS_CHECK_INSTALLED    := $(FIPS_TOOLS_DIR)/bin/cargo-fips-check
 FIPS_CHECK              ?= $(FIPS_CHECK_INSTALLED)
@@ -752,7 +759,7 @@ lint-fips:
 test-fips:
 	cargo test --target-dir $(FIPS_TARGET_DIR) --no-default-features \
 		-p praxis-ai-proxy -p praxis-ai-filters -p praxis-ai-apis \
-		--features $(FIPS_FEATURES_QUALIFIED) $(FIPS_CARGO_EXTRA) $(_NOCAPTURE)
+		$(if $(FIPS_FEATURES_QUALIFIED),--features $(FIPS_FEATURES_QUALIFIED)) $(FIPS_CARGO_EXTRA) $(_NOCAPTURE)
 
 # The integration and schema suites resolved exactly as the FIPS build: no
 # default features anywhere, only FIPS_FEATURES on the test crates (which
@@ -769,11 +776,11 @@ test-fips:
 test-integration-fips: build-fips
 	PRAXIS_AI_BIN=$(abspath $(FIPS_TARGET_DIR))/debug/praxis-ai \
 	cargo test --target-dir $(FIPS_TARGET_DIR) -p praxis-tests-integration \
-		--no-default-features --features $(FIPS_FEATURES) $(FIPS_CARGO_EXTRA) $(_NOCAPTURE)
+		--no-default-features $(FIPS_FEATURE_ARGS) $(FIPS_CARGO_EXTRA) $(_NOCAPTURE)
 
 test-schema-fips:
 	cargo test --target-dir $(FIPS_TARGET_DIR) -p praxis-tests-schema \
-		--no-default-features --features $(FIPS_FEATURES) $(FIPS_CARGO_EXTRA) $(_NOCAPTURE)
+		--no-default-features $(FIPS_FEATURE_ARGS) $(FIPS_CARGO_EXTRA) $(_NOCAPTURE)
 
 # The certificate-authenticated PostgreSQL boundary on the actual FIPS host.
 # This runs outside the toolchain container because the test starts a sibling
@@ -883,7 +890,7 @@ test-fips-host: fips-toolchain
 		-e CARGO_TERM_COLOR=always \
 		$(FIPS_TOOLCHAIN_IMAGE) \
 		make fips-host-facts test-fips test-integration-fips test-schema-fips \
-			FIPS_TARGET_DIR=/target FIPS_CARGO_EXTRA=--ignore-rust-version $(if $(V),V=$(V))
+			FIPS_FEATURES='$(FIPS_FEATURES)' FIPS_TARGET_DIR=/target FIPS_CARGO_EXTRA=--ignore-rust-version $(if $(V),V=$(V))
 
 # What the process the suites run as actually sees, printed into the log next
 # to the results: the user, the kernel flag and boot parameter, the crypto
@@ -917,8 +924,8 @@ fips-host-facts:
 # the module the host's OpenSSL loads, then the same questions of the FIPS
 # image (the crypto policy podman propagates into it, and the build of
 # fips.so it carries, looked up in the shared tool).
-# Exit 1 on any unmet requirement; a module build still in validation is a
-# warning unless FIPS_HOST_CHECK_ARGS adds --require-certified. Writes the
+# Exit 1 on any unmet requirement; a module without an active certificate
+# warns unless FIPS_HOST_CHECK_ARGS adds --require-certified. Writes the
 # attestation to target/fips/ for CI to keep.
 FIPS_HOST_CHECK_ARGS    ?=
 fips-host-check: $(_FIPS_CHECK_DEP) | require-podman
@@ -933,7 +940,7 @@ fips-host-check: $(_FIPS_CHECK_DEP) | require-podman
 fips-runtime-probe: | require-podman
 	@mkdir -p $(FIPS_TARGET_DIR)
 	$(XTASK_FIPS) fips runtime-probe $(FIPS_IMAGE_REF) \
-		--toolchain-image $(FIPS_TOOLCHAIN_IMAGE) --log $(FIPS_TARGET_DIR)/runtime-probe.log
+		--features '$(FIPS_FEATURES)' --toolchain-image $(FIPS_TOOLCHAIN_IMAGE) --log $(FIPS_TARGET_DIR)/runtime-probe.log
 
 # Hand the built image to another machine as an archive (the FIPS runner
 # tests the exact image the hosted job built and scanned, not a rebuild).
@@ -977,8 +984,18 @@ fips-check-ubi: fips-verify-image
 		-t $(FIPS_CHECK_IMAGE) .
 	podman run --rm $(FIPS_CHECK_IMAGE)
 
+# Bind the compliance report to the exact executable shipped in the runtime.
+# Keep a failed comparison too; never treat a different binary as qualified.
+.PHONY: fips-image-compare
+fips-image-compare: | require-podman
+	@mkdir -p $(FIPS_TARGET_DIR)
+	@bash scripts/check-fips-image-binary.sh '$(FIPS_CHECK_IMAGE)' '$(FIPS_IMAGE_REF)' \
+		> $(FIPS_TARGET_DIR)/image-binary-comparison.txt 2>&1 \
+		|| { cat $(FIPS_TARGET_DIR)/image-binary-comparison.txt; exit 1; }
+	@cat $(FIPS_TARGET_DIR)/image-binary-comparison.txt
+
 fips-report: $(_FIPS_CHECK_DEP)
-	$(FIPS_CHECK) report --features $(FIPS_FEATURES) $(FIPS_BIN)
+	$(FIPS_CHECK) report --features '$(FIPS_FEATURES)' $(FIPS_BIN)
 
 fips-check-pins:
 	@grep -qx 'ARG CARGO_FEATURES="$(FIPS_DEFAULT_FEATURES)"' Containerfile.fips && \
@@ -994,7 +1011,7 @@ fips-check-pins:
 # features workspace-wide, and the test crates enable the policy engine and
 # the stores on the binary, so it cannot see the FIPS build's real graph.
 fips-deps: fips-check-pins $(_FIPS_CHECK_DEP)
-	$(FIPS_CHECK) report --deps-only --features $(FIPS_FEATURES)
+	$(FIPS_CHECK) report --deps-only --features '$(FIPS_FEATURES)'
 
 # --fail-on-warnings makes an inconclusive verdict (for example a binary
 # without a crate manifest) fail, as Red Hat's gated scans do. Needs a Linux
@@ -1159,3 +1176,4 @@ help:
 test-embedded-classifier:
 	cargo test --locked -p praxis-ai-filters --no-default-features --features llmd-semantic-classifier --lib semantic_classifier
 	cargo test --locked -p praxis-ai-proxy --no-default-features --features llmd-semantic-classifier --lib
+	cargo test --locked -p praxis-tests-integration --no-default-features --features llmd-semantic-classifier --test suite body_contracts::inventory

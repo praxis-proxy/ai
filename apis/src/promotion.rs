@@ -19,8 +19,9 @@ pub const MAX_PROMOTED_VALUE_LEN: usize = 256;
 
 /// Returns `true` if `s` is safe to promote to an HTTP header value.
 ///
-/// Byte-scan equivalent of `HeaderValue::from_str(s).is_ok()`: HTAB, SP,
-/// visible ASCII, and obs-text pass; other control bytes and DEL fail.
+/// Matches `HeaderValue::from_bytes(s.as_bytes())` without allocating a header.
+/// This accepts tabs, spaces, visible ASCII, and opaque bytes, and rejects DEL
+/// and all other ASCII control bytes.
 pub fn is_safe_promoted_value(s: &str) -> bool {
     s.bytes().all(|b| b == b'\t' || (b >= 0x20 && b != 0x7F))
 }
@@ -267,15 +268,15 @@ mod tests {
             };
             assert_eq!(
                 is_safe_promoted_value(s),
-                http::HeaderValue::from_str(s).is_ok(),
-                "byte 0x{byte:02x} must classify exactly like HeaderValue::from_str"
+                http::HeaderValue::from_bytes(s.as_bytes()).is_ok(),
+                "byte 0x{byte:02x} must classify exactly like HeaderValue::from_bytes"
             );
         }
         for s in ["caf\u{e9}", "\u{1F600}", "mixed caf\u{e9}\ttab", "nul\u{0}"] {
             assert_eq!(
                 is_safe_promoted_value(s),
-                http::HeaderValue::from_str(s).is_ok(),
-                "multi-byte sample {s:?} must classify exactly like HeaderValue::from_str"
+                http::HeaderValue::from_bytes(s.as_bytes()).is_ok(),
+                "multi-byte sample {s:?} must classify exactly like HeaderValue::from_bytes"
             );
         }
     }

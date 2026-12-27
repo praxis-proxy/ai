@@ -1,0 +1,183 @@
+{
+  "version": 1,
+  "scenario_id": "responses/chat-url-citations-stream",
+  "protocol": "openai_responses",
+  "provenance": {
+    "kind": "synthetic",
+    "provider": "synthetic",
+    "model": "synthetic-chat-model",
+    "source_id": "controlled-responses-chat-stream-citations"
+  },
+  "normalization": {
+    "version": 1,
+    "linked_ids": {
+      "chatcmpl-stream-citation": "chatcmpl-recorded-0003",
+      "msg_resp_stream_citation_chatcmpl-stream-citation": "msg_recorded_0002",
+      "resp_stream_citation": "resp_recorded_0001"
+    }
+  },
+  "turns": [
+    {
+      "name": "initial",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/responses",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "input": "Hi",
+              "model": "synthetic-chat-model",
+              "store": false,
+              "stream": true
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "text/event-stream"
+            ]
+          },
+          "body": {
+            "kind": "sse",
+            "frames": [
+              {
+                "event": "response.created",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":null,\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0001\",\"incomplete_details\":null,\"input\":\"Hi\",\"instructions\":null,\"max_output_tokens\":null,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-model\",\"object\":\"response\",\"output\":[],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"in_progress\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":[],\"top_logprobs\":0,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":null},\"sequence_number\":0,\"type\":\"response.created\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.in_progress",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":null,\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0001\",\"incomplete_details\":null,\"input\":\"Hi\",\"instructions\":null,\"max_output_tokens\":null,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-model\",\"object\":\"response\",\"output\":[],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"in_progress\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":[],\"top_logprobs\":0,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":null},\"sequence_number\":1,\"type\":\"response.in_progress\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_item.added",
+                "data": "{\"item\":{\"content\":[],\"id\":\"msg_recorded_0002\",\"role\":\"assistant\",\"status\":\"in_progress\",\"type\":\"message\"},\"output_index\":0,\"sequence_number\":2,\"type\":\"response.output_item.added\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.content_part.added",
+                "data": "{\"content_index\":0,\"item_id\":\"msg_recorded_0002\",\"output_index\":0,\"part\":{\"annotations\":[],\"logprobs\":[],\"text\":\"\",\"type\":\"output_text\"},\"sequence_number\":3,\"type\":\"response.content_part.added\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_text.delta",
+                "data": "{\"content_index\":0,\"delta\":\"Hi\",\"item_id\":\"msg_recorded_0002\",\"logprobs\":[],\"output_index\":0,\"sequence_number\":4,\"type\":\"response.output_text.delta\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_text.annotation.added",
+                "data": "{\"annotation\":{\"end_index\":2,\"start_index\":0,\"title\":\"Example\",\"type\":\"url_citation\",\"url\":\"https://example.com\"},\"annotation_index\":0,\"content_index\":0,\"item_id\":\"msg_recorded_0002\",\"output_index\":0,\"sequence_number\":5,\"type\":\"response.output_text.annotation.added\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_text.annotation.added",
+                "data": "{\"annotation\":{\"end_index\":2,\"start_index\":0,\"title\":\"Second source\",\"type\":\"url_citation\",\"url\":\"https://example.test/reference\"},\"annotation_index\":1,\"content_index\":0,\"item_id\":\"msg_recorded_0002\",\"output_index\":0,\"sequence_number\":6,\"type\":\"response.output_text.annotation.added\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_text.done",
+                "data": "{\"content_index\":0,\"item_id\":\"msg_recorded_0002\",\"logprobs\":[],\"output_index\":0,\"sequence_number\":7,\"text\":\"Hi\",\"type\":\"response.output_text.done\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.content_part.done",
+                "data": "{\"content_index\":0,\"item_id\":\"msg_recorded_0002\",\"output_index\":0,\"part\":{\"annotations\":[{\"end_index\":2,\"start_index\":0,\"title\":\"Example\",\"type\":\"url_citation\",\"url\":\"https://example.com\"},{\"end_index\":2,\"start_index\":0,\"title\":\"Second source\",\"type\":\"url_citation\",\"url\":\"https://example.test/reference\"}],\"logprobs\":[],\"text\":\"Hi\",\"type\":\"output_text\"},\"sequence_number\":8,\"type\":\"response.content_part.done\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_item.done",
+                "data": "{\"item\":{\"content\":[{\"annotations\":[{\"end_index\":2,\"start_index\":0,\"title\":\"Example\",\"type\":\"url_citation\",\"url\":\"https://example.com\"},{\"end_index\":2,\"start_index\":0,\"title\":\"Second source\",\"type\":\"url_citation\",\"url\":\"https://example.test/reference\"}],\"logprobs\":[],\"text\":\"Hi\",\"type\":\"output_text\"}],\"id\":\"msg_recorded_0002\",\"role\":\"assistant\",\"status\":\"completed\",\"type\":\"message\"},\"output_index\":0,\"sequence_number\":9,\"type\":\"response.output_item.done\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.completed",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":0,\"created_at\":0,\"error\":null,\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0001\",\"incomplete_details\":null,\"input\":\"Hi\",\"instructions\":null,\"max_output_tokens\":null,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-model\",\"object\":\"response\",\"output\":[{\"content\":[{\"annotations\":[{\"end_index\":2,\"start_index\":0,\"title\":\"Example\",\"type\":\"url_citation\",\"url\":\"https://example.com\"},{\"end_index\":2,\"start_index\":0,\"title\":\"Second source\",\"type\":\"url_citation\",\"url\":\"https://example.test/reference\"}],\"logprobs\":[],\"text\":\"Hi\",\"type\":\"output_text\"}],\"id\":\"msg_recorded_0002\",\"role\":\"assistant\",\"status\":\"completed\",\"type\":\"message\"}],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"completed\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":[],\"top_logprobs\":0,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":{\"input_tokens\":1,\"input_tokens_details\":{\"cache_write_tokens\":0,\"cached_tokens\":0},\"output_tokens\":1,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":2}},\"sequence_number\":10,\"type\":\"response.completed\"}",
+                "id": null,
+                "retry": null
+              }
+            ],
+            "done": false
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "messages": [
+                {
+                  "content": "Hi",
+                  "role": "user"
+                }
+              ],
+              "model": "synthetic-chat-model",
+              "stream": true,
+              "stream_options": {
+                "include_usage": true
+              }
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "text/event-stream"
+            ]
+          },
+          "body": {
+            "kind": "sse",
+            "frames": [
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{\"content\":\"Hi\",\"role\":\"assistant\"},\"index\":0}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-model\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"end_index\":2,\"start_index\":0,\"title\":\"Example\",\"url\":\"https://example.com\"}},{\"type\":\"url_citation\",\"url_citation\":{\"end_index\":2,\"start_index\":0,\"title\":\"Second source\",\"url\":\"https://example.test/reference\"}}]},\"finish_reason\":\"stop\",\"index\":0}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-model\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": null,
+                "data": "{\"choices\":[],\"usage\":{\"completion_tokens\":1,\"prompt_tokens\":1}}",
+                "id": null,
+                "retry": null
+              }
+            ],
+            "done": true
+          }
+        }
+      }
+    }
+  ]
+}
