@@ -544,7 +544,7 @@ fn combined_config(
         return Ok(None);
     };
     if connection_key(response, factory)? != connection_key(conversation, factory)?
-        || response.config.get("conversations_table") != conversation.config.get("conversations_table")
+        || !same_conversations_table(response, conversation)
     {
         return Ok(None);
     }
@@ -557,6 +557,23 @@ fn combined_config(
     };
     object.insert("items_table".to_owned(), items_table);
     Ok(Some(combined))
+}
+
+/// Compare `conversations_table` the way the backend resolves identifiers:
+/// SQLite folds ASCII case, other backends name tables exactly.
+#[cfg(feature = "openai-conversations")]
+fn same_conversations_table(response: &StoreRef, conversation: &StoreRef) -> bool {
+    match (
+        response.config.get("conversations_table"),
+        conversation.config.get("conversations_table"),
+    ) {
+        (Some(Value::String(response_table)), Some(Value::String(conversation_table)))
+            if response.backend_id.as_ref() == "sqlite" =>
+        {
+            response_table.eq_ignore_ascii_case(conversation_table)
+        },
+        (response_table, conversation_table) => response_table == conversation_table,
+    }
 }
 
 /// One compatible pairing and its complete factory-normalized identity.
@@ -572,6 +589,8 @@ struct CombinedCandidate {
     effective: EffectiveConfigKey,
     /// Combined factory configuration.
     config: Value,
+    /// Both filters spell `conversations_table` identically.
+    exact: bool,
 }
 
 /// Find references with one registry name across every plan.
@@ -612,11 +631,29 @@ fn combined_candidates<P: AsRef<[StoreRef]>>(
                     backend_id: Arc::clone(&response_ref.backend_id),
                     effective,
                     config,
+                    exact: response_ref.config.get("conversations_table")
+                        == conversation_ref.config.get("conversations_table"),
                 });
             }
         }
     }
+    retain_exact_pairings(&mut candidates);
     Ok(candidates)
+}
+
+/// Keep a case-only pairing only for references without an exact partner, so
+/// it never displaces or competes with an exact pairing.
+#[cfg(feature = "openai-conversations")]
+fn retain_exact_pairings(candidates: &mut Vec<CombinedCandidate>) {
+    let exactly_paired: HashSet<StoreRefLocation> = candidates
+        .iter()
+        .filter(|candidate| candidate.exact)
+        .flat_map(|candidate| [candidate.response, candidate.conversation])
+        .collect();
+    candidates.retain(|candidate| {
+        candidate.exact
+            || !(exactly_paired.contains(&candidate.response) || exactly_paired.contains(&candidate.conversation))
+    });
 }
 
 /// Select a pairing only when all candidates imply the same combined key.
@@ -1145,6 +1182,67 @@ mod tests {
         assert_eq!(plans[0][0].config, plans[1][0].config);
         assert_eq!(plans[0][0].config["items_table"], "items");
         validate_sql_namespace_collisions(&plans, &factories()).expect("combined schema");
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn sqlite_conversations_table_case_variants_share_backend() {
+        let mut response = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        response.config["responses_table"] = json!("Responses");
+        response.config["conversations_table"] = json!("conversations");
+        let mut conversation = reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:");
+        conversation.config["conversations_table"] = json!("CONVERSATIONS");
+        conversation.config["items_table"] = json!("Items");
+        let mut plans = vec![vec![response], vec![conversation]];
+
+        let promoted = coalesce_compatible_filter_refs(&mut plans, &factories()).expect("case variants pair");
+
+        assert_eq!(promoted.len(), 2);
+        assert_eq!(plans[0][0].config, plans[1][0].config);
+        assert_eq!(plans[0][0].config["responses_table"], "Responses");
+        assert_eq!(plans[0][0].config["conversations_table"], "conversations");
+        assert_eq!(plans[0][0].config["items_table"], "Items");
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn non_sqlite_conversations_table_case_variants_stay_separate() {
+        let mut response = reference(DEFAULT_STORE_NAME, "postgres://db");
+        response.backend_id = Arc::from("postgres");
+        response.config["conversations_table"] = json!("conversations");
+        let mut conversation = reference(CONVERSATIONS_STORE_NAME, "postgres://db");
+        conversation.backend_id = Arc::from("postgres");
+        conversation.config["conversations_table"] = json!("CONVERSATIONS");
+        conversation.config["items_table"] = json!("items");
+        let factory: &dyn StoreBackendFactory = &TestFactory;
+        let factories = HashMap::from([("postgres", factory)]);
+        let mut plans = vec![vec![response, conversation]];
+
+        let promoted = coalesce_compatible_filter_refs(&mut plans, &factories).expect("valid refs");
+
+        assert!(promoted.is_empty(), "only SQLite folds identifier case");
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn exact_conversations_pairing_wins_over_case_variant() {
+        let mut exact = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        exact.config["responses_table"] = json!("responses_a");
+        exact.config["conversations_table"] = json!("conversations");
+        let mut variant = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        variant.config["responses_table"] = json!("responses_b");
+        variant.config["conversations_table"] = json!("Conversations");
+        let mut conversation = reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:");
+        conversation.config["conversations_table"] = json!("conversations");
+        conversation.config["items_table"] = json!("items");
+        let variant_config = variant.config.clone();
+        let mut plans = vec![vec![exact, conversation], vec![variant]];
+
+        let promoted = coalesce_compatible_filter_refs(&mut plans, &factories()).expect("exact pair");
+
+        assert_eq!(promoted, HashSet::from([(0, 0), (0, 1)]));
+        assert_eq!(plans[0][0].config, plans[0][1].config);
+        assert_eq!(plans[1][0].config, variant_config, "case variant stays standalone");
     }
 
     #[cfg(feature = "openai-conversations")]
