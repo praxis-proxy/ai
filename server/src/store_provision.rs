@@ -2588,7 +2588,11 @@ filter_chains:
         let old_pipeline_observer = Arc::downgrade(&live_slot);
         tokio::task::spawn_blocking({
             let handle = handle.clone();
-            move || handle.commit(omit_prepared, vec![("left".to_owned(), old_pipeline_observer)], || Ok(()))
+            move || {
+                handle.commit(omit_prepared, vec![("left".to_owned(), old_pipeline_observer)], || {
+                    Ok(())
+                })
+            }
         })
         .await
         .expect("omit commit task")
@@ -2686,7 +2690,13 @@ filter_chains:
             let handle = handle.clone();
             let left = Arc::downgrade(&live_left);
             let right = Arc::downgrade(&live_right);
-            move || handle.commit(omit_left, vec![("left".to_owned(), left), ("right".to_owned(), right)], || Ok(()))
+            move || {
+                handle.commit(
+                    omit_left,
+                    vec![("left".to_owned(), left), ("right".to_owned(), right)],
+                    || Ok(()),
+                )
+            }
         })
         .await
         .expect("omit-left commit task")
@@ -2775,7 +2785,13 @@ filter_chains:
         drop(old_pipeline);
         tokio::task::spawn_blocking({
             let handle = handle.clone();
-            move || handle.commit(storeless_prepared, vec![("left".to_owned(), old_pipeline_observer)], || Ok(()))
+            move || {
+                handle.commit(
+                    storeless_prepared,
+                    vec![("left".to_owned(), old_pipeline_observer)],
+                    || Ok(()),
+                )
+            }
         })
         .await
         .expect("storeless commit task")
