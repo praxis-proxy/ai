@@ -102,6 +102,15 @@ impl PraxisProcess {
         strip_ansi(&format!("{}{}", read("stdout.log"), read("stderr.log")))
     }
 
+    /// Replace the watched configuration; callers must wait for reload completion.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the configuration cannot be written.
+    pub fn write_config(&self, config_yaml: &str) {
+        let _path = crate::write_praxis_yaml_for_harness(self.dir.path(), config_yaml);
+    }
+
     /// Send SIGTERM, wait for exit, and return the exit status. Buffered
     /// logs are flushed by the graceful shutdown.
     ///
