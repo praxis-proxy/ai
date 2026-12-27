@@ -319,8 +319,9 @@ fn is_in_memory_sqlite(store_ref: &StoreRef) -> bool {
 /// Preserve exact active cache keys for logically unchanged filter stores.
 #[cfg(feature = "openai-conversations")]
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "active key preservation and restart-required in-memory promotion are one reload decision"
+    reason = "active key preservation and restart-required in-memory promotion/demotion are one reload decision"
 )]
 fn preserve_active_store_configs(
     plans: &mut [ListenerStorePlan],
@@ -406,12 +407,13 @@ fn preserve_active_store_configs(
                     if live_ref.backend_id != store_ref.backend_id {
                         continue;
                     }
-                    let live_key = factory.effective_key(&live_ref.config).map_err(|source| {
-                        ProvisionError::Backend {
-                            name: Arc::clone(&store_ref.name),
-                            source,
-                        }
-                    })?;
+                    let live_key =
+                        factory
+                            .effective_key(&live_ref.config)
+                            .map_err(|source| ProvisionError::Backend {
+                                name: Arc::clone(&store_ref.name),
+                                source,
+                            })?;
                     if live_key == candidate_key {
                         continue;
                     }
@@ -430,13 +432,12 @@ fn preserve_active_store_configs(
             for (active_ref, fold_case) in active_identity_candidates(active_plans, &plan.listener)
                 .chain(orphaned_live_refs.iter().map(|r| (r, true)))
             {
-                let same =
-                    same_filter_identity(store_ref, active_ref, *factory, fold_case).map_err(|source| {
-                        ProvisionError::Backend {
-                            name: Arc::clone(&store_ref.name),
-                            source,
-                        }
-                    })?;
+                let same = same_filter_identity(store_ref, active_ref, *factory, fold_case).map_err(|source| {
+                    ProvisionError::Backend {
+                        name: Arc::clone(&store_ref.name),
+                        source,
+                    }
+                })?;
                 if same && cache.contains(active_ref)? {
                     store_ref.config.clone_from(&active_ref.config);
                     break;
@@ -544,6 +545,13 @@ fn validate_and_deduplicate_refs(
         )
     )]
     active_plans: Option<&[ListenerStorePlan]>,
+    #[cfg_attr(
+        not(feature = "openai-conversations"),
+        expect(
+            unused_variables,
+            reason = "orphaned leases are only needed for cross-filter promotion"
+        )
+    )]
     orphaned_live_refs: &[StoreRef],
 ) -> Result<(), ProvisionError> {
     let factories: HashMap<&str, &dyn StoreBackendFactory> = factories
@@ -565,18 +573,9 @@ fn validate_and_deduplicate_refs(
                 let mut refs = plan.refs.clone();
                 plan::deduplicate_refs(&format!("listener '{}'", plan.listener), &mut refs, &factories)?;
             }
-            preserve_active_store_configs(
-                plans,
-                active_plans,
-                orphaned_live_refs,
-                &factories,
-                cache,
-                &promoted,
-            )?;
+            preserve_active_store_configs(plans, active_plans, orphaned_live_refs, &factories, cache, &promoted)?;
         }
     }
-    #[cfg(not(feature = "openai-conversations"))]
-    let _ = orphaned_live_refs;
 
     #[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
     validate_cross_store_collisions(plans, &factories)?;
