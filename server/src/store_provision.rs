@@ -201,30 +201,21 @@ fn active_identity_candidates<'a>(
     refs(true).chain(refs(false))
 }
 
-/// Private in-memory SQLite ref kept leased after its listener left committed
-/// plans (omit keeps the live slot). Promotion checks are listener-scoped so a
-/// peer's lease cannot reject an unrelated listener's restore.
+/// Private in-memory SQLite ref still leased by a live outgoing pipeline
+/// generation. Covers omit (live slot retained) and in-flight generations after
+/// an unchanged reload (`kept` config) so promotion cannot miss an older Strong
+/// that `release_after_drain` has not released yet. Listener-scoped so a peer's
+/// lease cannot reject an unrelated restore.
 #[derive(Clone, Debug)]
 struct OrphanedLiveRef {
-    /// Listener that owned this ref when it left the committed plans.
-    #[cfg_attr(
-        not(feature = "openai-conversations"),
-        expect(dead_code, reason = "orphaned leases are only used with Conversations stores")
-    )]
+    /// Listener that owned this ref on the outgoing generation.
     listener: String,
-    /// Exact store configuration still held by the omitted live pipeline.
-    #[cfg_attr(
-        not(feature = "openai-conversations"),
-        expect(dead_code, reason = "orphaned leases are only used with Conversations stores")
-    )]
+    /// Exact store configuration still held by that live pipeline.
     store_ref: StoreRef,
-    /// Live pipeline slot for that listener; dropped when omit ends or the
-    /// listener swaps away. Retention uses this, not global cache membership,
-    /// so a peer sharing the same private key cannot keep a stale orphan.
-    #[cfg_attr(
-        not(feature = "openai-conversations"),
-        expect(dead_code, reason = "orphaned leases are only used with Conversations stores")
-    )]
+    /// Outgoing pipeline for that listener. Retention uses this Weak, not global
+    /// cache membership, so a peer sharing the same private key cannot keep a
+    /// stale record. Distinct generations with the same store config keep
+    /// separate records (`Weak::ptr_eq`), including when the config stayed kept.
     live_pipeline: Weak<FilterPipeline>,
 }
 
@@ -280,14 +271,12 @@ fn is_in_memory_sqlite(store_ref: &StoreRef) -> bool {
 /// Preserve exact active cache keys for logically unchanged filter stores.
 #[cfg(feature = "openai-conversations")]
 #[expect(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "active key preservation and restart-required in-memory promotion are one reload decision"
 )]
 fn preserve_active_store_configs(
     plans: &mut [ListenerStorePlan],
     active_plans: &[ListenerStorePlan],
-    pre_coalesce_private: &[(String, StoreRef)],
     orphaned_live_refs: &[OrphanedLiveRef],
     factories: &HashMap<&str, &dyn StoreBackendFactory>,
     cache: &BackendCache,
@@ -307,24 +296,16 @@ fn preserve_active_store_configs(
                                 name: Arc::clone(&store_ref.name),
                                 source,
                             })?;
-                    // Listener-scoped live refs only: reconstructed keys against
-                    // the global cache would reject an unrelated peer that happens
-                    // to lease the same private table spelling. Pre-coalesce
-                    // spelling (before Responses overwrites a case-only partner)
-                    // and omitted leases kept by this listener's live slot.
-                    let live_priors = pre_coalesce_private
+                    // Only refs this listener previously leased: omitted live
+                    // slots and still-active plans. Replacement-config snapshots
+                    // are not prior ownership and must not probe the global cache.
+                    for prior_ref in orphaned_live_refs
                         .iter()
-                        .filter(|(listener, _)| listener == &plan.listener)
-                        .map(|(_, store_ref)| store_ref)
-                        .chain(
-                            orphaned_live_refs
-                                .iter()
-                                .filter(|orphaned| {
-                                    orphaned.listener == plan.listener && orphaned.live_pipeline.strong_count() > 0
-                                })
-                                .map(|orphaned| &orphaned.store_ref),
-                        );
-                    for prior_ref in live_priors {
+                        .filter(|orphaned| {
+                            orphaned.listener == plan.listener && orphaned.live_pipeline.strong_count() > 0
+                        })
+                        .map(|orphaned| &orphaned.store_ref)
+                    {
                         let is_source =
                             same_filter_identity(store_ref, prior_ref, *factory, true).map_err(|source| {
                                 ProvisionError::Backend {
@@ -470,9 +451,12 @@ pub(crate) fn store_listener_names(config: &Config) -> Vec<String> {
 /// [`build_listener_store_plans`], while each declaration still has its paired
 /// reaper policy. After [`plan::deduplicate_refs`], same-name refs collapse to
 /// one identity, so that check must not wait until here.
-#[expect(
-    clippy::too_many_lines,
-    reason = "promotion preservation and cross-store validation stay one provisioning decision"
+#[cfg_attr(
+    feature = "openai-conversations",
+    expect(
+        clippy::too_many_lines,
+        reason = "promotion preservation and cross-store validation stay one provisioning decision"
+    )
 )]
 fn validate_and_deduplicate_refs(
     plans: &mut [ListenerStorePlan],
@@ -510,17 +494,6 @@ fn validate_and_deduplicate_refs(
         // narrower backend key. Otherwise adding Conversations to an active
         // Responses-only configuration pins the raw Responses pool and leaves
         // the replacement generation split across two pools.
-        // Snapshot private SQLite refs before coalesce copies Responses' table
-        // spelling onto a case-only Conversations partner.
-        let pre_coalesce_private: Vec<(String, StoreRef)> = plans
-            .iter()
-            .flat_map(|plan| {
-                plan.refs
-                    .iter()
-                    .filter(|store_ref| is_in_memory_sqlite(store_ref))
-                    .map(|store_ref| (plan.listener.clone(), store_ref.clone()))
-            })
-            .collect();
         let promoted = coalesce_compatible_filter_refs(plans, &factories)?;
         if let (Some(cache), Some(active_plans)) = (cache, active_plans) {
             // Preservation can copy one active config into differently spelled
@@ -529,15 +502,7 @@ fn validate_and_deduplicate_refs(
                 let mut refs = plan.refs.clone();
                 plan::deduplicate_refs(&format!("listener '{}'", plan.listener), &mut refs, &factories)?;
             }
-            preserve_active_store_configs(
-                plans,
-                active_plans,
-                &pre_coalesce_private,
-                orphaned_live_refs,
-                &factories,
-                cache,
-                &promoted,
-            )?;
+            preserve_active_store_configs(plans, active_plans, orphaned_live_refs, &factories, cache, &promoted)?;
         }
     }
 
@@ -1314,9 +1279,9 @@ impl StoreProvisionService {
             },
         };
         let mut active_plans = self.plans.clone();
-        // Private pools whose listeners left committed plans but whose leases
-        // remain (omit keeps the live slot). Promotion checks are scoped by
-        // listener so a peer lease cannot reject an unrelated restore.
+        // Private pools still leased by a live outgoing pipeline (omit, or an
+        // in-flight generation after an unchanged reload). Promotion checks are
+        // scoped by listener so a peer lease cannot reject an unrelated restore.
         let mut orphaned_live_refs: Vec<OrphanedLiveRef> = Vec::new();
         let mut reapers: HashMap<EffectiveConfigKey, ReaperHandle> = HashMap::new();
         // Box the reconcile future so the cold reload path does not inflate this
@@ -1382,22 +1347,19 @@ impl StoreProvisionService {
                                         if !still_leased {
                                             continue;
                                         }
-                                        let kept = active_plans
-                                            .iter()
-                                            .filter(|plan| plan.listener == previous.listener)
-                                            .flat_map(|plan| &plan.refs)
-                                            .any(|next| {
-                                                next.name == previous_ref.name
-                                                    && next.backend_id == previous_ref.backend_id
-                                                    && next.config == previous_ref.config
-                                            });
+                                        // Record every live outgoing generation,
+                                        // including when the store config stayed
+                                        // (`kept`): an older Strong may still hold
+                                        // the pool via `release_after_drain` after
+                                        // a later storeless commit drains.
                                         let already_orphaned = orphaned_live_refs.iter().any(|orphaned| {
                                             orphaned.listener == previous.listener
                                                 && orphaned.store_ref.name == previous_ref.name
                                                 && orphaned.store_ref.backend_id == previous_ref.backend_id
                                                 && orphaned.store_ref.config == previous_ref.config
+                                                && orphaned.live_pipeline.ptr_eq(live_pipeline)
                                         });
-                                        if !kept && !already_orphaned {
+                                        if !already_orphaned {
                                             orphaned_live_refs.push(OrphanedLiveRef {
                                                 listener: previous.listener.clone(),
                                                 store_ref: previous_ref,
@@ -3182,7 +3144,8 @@ filter_chains:
         assert!(mixed_error.to_string().contains("requires a restart"), "{mixed_error}");
 
         // A peer listener's leased Conversations pool must not reject this
-        // listener's unrelated combined restore.
+        // listener's unrelated combined restore: prior ownership is
+        // listener-scoped orphan/active state, not a global cache probe.
         let mut peer_only = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
         set_store_field(&mut peer_only, "conversations", "conversations_table", "CONVERSATIONS");
         peer_only.listeners.truncate(1);
@@ -3214,6 +3177,250 @@ filter_chains:
         for lease in leases.into_iter().chain(mixed_leases).chain(peer_leases) {
             lease.release().await;
         }
+    }
+
+    /// Successive omits for one listener keep distinct pipeline Weaks so the
+    /// later generation still guards after the earlier Strong drains.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn successive_omit_keeps_distinct_pipeline_orphans() {
+        let builds = Arc::new(AtomicUsize::new(0));
+        let factory: Arc<dyn StoreBackendFactory> = Arc::new(TableAwareFactory {
+            backend_id: "sqlite",
+            builds: Arc::clone(&builds),
+            retires: Arc::new(AtomicUsize::new(0)),
+        });
+        let factories = vec![Arc::clone(&factory)];
+        let mut initial = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        initial.listeners.truncate(1);
+        initial.listeners.first_mut().expect("left").name = "left".to_owned();
+        initial.listeners.first_mut().expect("left").filter_chains = vec!["conversations".to_owned()];
+        set_store_field(&mut initial, "conversations", "conversations_table", "CoNvErSaTiOnS");
+        let mut plans = build_listener_store_plans(&initial).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut plans, &factories, None, None, &[]).expect("initial plans");
+        let (readiness, mut readiness_rx) = watch::channel(StoreReadiness::Pending);
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let handle = StoreReloadHandle { commands };
+        let service = Arc::new(StoreProvisionService {
+            cache: Arc::new(BackendCache::new(factories.clone())),
+            factories,
+            plans,
+            readiness,
+            commands: AsyncMutex::new(Some(command_rx)),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.start(shutdown_rx).await }
+        });
+        readiness_rx
+            .wait_for(|state| *state == StoreReadiness::Ready)
+            .await
+            .expect("initial generation should become ready");
+
+        let registry = FilterRegistry::with_builtins();
+        let mut entries = [];
+        let first_pipeline = Arc::new(FilterPipeline::build(&mut entries, &registry).expect("first pipeline"));
+        let omitted: Config = {
+            let mut omitted = initial.clone();
+            omitted.listeners.clear();
+            omitted
+        };
+        let omit_first = tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            let omitted = omitted.clone();
+            move || handle.prepare(&omitted)
+        })
+        .await
+        .expect("first omit prepare task")
+        .expect("first omit should provision");
+        tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            let first = Arc::downgrade(&first_pipeline);
+            move || handle.commit(omit_first, vec![("left".to_owned(), first)])
+        })
+        .await
+        .expect("first omit commit task")
+        .expect("first omit should commit");
+
+        // Bring the listener back storeless while holding the first Strong so its
+        // orphan record remains; Commit records a second generation on the next omit.
+        let mut storeless = initial.clone();
+        storeless.listeners.first_mut().expect("left").filter_chains = Vec::new();
+        let storeless_prepared = tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.prepare(&storeless)
+        })
+        .await
+        .expect("storeless prepare task")
+        .expect("storeless restore should provision");
+        let second_pipeline = Arc::new(FilterPipeline::build(&mut entries, &registry).expect("second pipeline"));
+        tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            let second = Arc::downgrade(&second_pipeline);
+            move || handle.commit(storeless_prepared, vec![("left".to_owned(), second)])
+        })
+        .await
+        .expect("storeless commit task")
+        .expect("storeless generation should commit");
+
+        let restored = initial.clone();
+        let restore_conversations = tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.prepare(&restored)
+        })
+        .await
+        .expect("conversations restore prepare task")
+        .expect("exact Conversations restore should provision");
+        let third_pipeline = Arc::new(FilterPipeline::build(&mut entries, &registry).expect("third pipeline"));
+        tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            let third = Arc::downgrade(&third_pipeline);
+            move || handle.commit(restore_conversations, vec![("left".to_owned(), third)])
+        })
+        .await
+        .expect("conversations restore commit task")
+        .expect("conversations restore should commit");
+
+        let omit_second = tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            let omitted = omitted.clone();
+            move || handle.prepare(&omitted)
+        })
+        .await
+        .expect("second omit prepare task")
+        .expect("second omit should provision");
+        tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            let third = Arc::downgrade(&third_pipeline);
+            move || handle.commit(omit_second, vec![("left".to_owned(), third)])
+        })
+        .await
+        .expect("second omit commit task")
+        .expect("second omit should commit");
+
+        // Drop the first generation; the second omit's Weak must still reject a
+        // case-only combined restore.
+        drop(first_pipeline);
+        drop(second_pipeline);
+        let mut combined = initial.clone();
+        combined.listeners.first_mut().expect("left").filter_chains =
+            vec!["responses".to_owned(), "conversations".to_owned()];
+        set_store_field(&mut combined, "conversations", "conversations_table", "conversations");
+        let restore_error = tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.prepare(&combined)
+        })
+        .await
+        .expect("combined restore prepare task")
+        .err()
+        .expect("second omit's pipeline must keep rejecting combined restore");
+        assert!(restore_error.contains("requires a restart"), "{restore_error}");
+
+        drop(third_pipeline);
+        shutdown_tx.send(true).expect("service should still receive shutdown");
+        running.await.expect("provisioner task should stop");
+    }
+
+    /// An unchanged reload must still record the outgoing pipeline when its
+    /// store config stayed: after a later storeless commit drains, that older
+    /// Strong can be the only holder of the private pool.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unchanged_reload_tracks_kept_pipeline_across_storeless_drain() {
+        let builds = Arc::new(AtomicUsize::new(0));
+        let factory: Arc<dyn StoreBackendFactory> = Arc::new(TableAwareFactory {
+            backend_id: "sqlite",
+            builds: Arc::clone(&builds),
+            retires: Arc::new(AtomicUsize::new(0)),
+        });
+        let factories = vec![Arc::clone(&factory)];
+        let mut initial = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        initial.listeners.truncate(1);
+        initial.listeners.first_mut().expect("left").name = "left".to_owned();
+        initial.listeners.first_mut().expect("left").filter_chains = vec!["conversations".to_owned()];
+        set_store_field(&mut initial, "conversations", "conversations_table", "CoNvErSaTiOnS");
+        let mut plans = build_listener_store_plans(&initial).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut plans, &factories, None, None, &[]).expect("initial plans");
+        let (readiness, mut readiness_rx) = watch::channel(StoreReadiness::Pending);
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let handle = StoreReloadHandle { commands };
+        let service = Arc::new(StoreProvisionService {
+            cache: Arc::new(BackendCache::new(factories.clone())),
+            factories,
+            plans,
+            readiness,
+            commands: AsyncMutex::new(Some(command_rx)),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.start(shutdown_rx).await }
+        });
+        readiness_rx
+            .wait_for(|state| *state == StoreReadiness::Ready)
+            .await
+            .expect("initial generation should become ready");
+
+        let registry = FilterRegistry::with_builtins();
+        let mut entries = [];
+        let first_pipeline = Arc::new(FilterPipeline::build(&mut entries, &registry).expect("first pipeline"));
+        let unchanged = tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            let initial = initial.clone();
+            move || handle.prepare(&initial)
+        })
+        .await
+        .expect("unchanged prepare task")
+        .expect("unchanged reload should provision");
+        tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            let first = Arc::downgrade(&first_pipeline);
+            move || handle.commit(unchanged, vec![("left".to_owned(), first)])
+        })
+        .await
+        .expect("unchanged commit task")
+        .expect("unchanged reload should commit");
+
+        let mut storeless = initial.clone();
+        storeless.listeners.first_mut().expect("left").filter_chains = Vec::new();
+        let storeless_prepared = tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.prepare(&storeless)
+        })
+        .await
+        .expect("storeless prepare task")
+        .expect("storeless reload should provision");
+        let second_pipeline = Arc::new(FilterPipeline::build(&mut entries, &registry).expect("second pipeline"));
+        tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            let second = Arc::downgrade(&second_pipeline);
+            move || handle.commit(storeless_prepared, vec![("left".to_owned(), second)])
+        })
+        .await
+        .expect("storeless commit task")
+        .expect("storeless reload should commit");
+
+        // Drain the storeless generation; the kept first pipeline must still
+        // reject a case-only combined restore.
+        drop(second_pipeline);
+        let mut combined = initial.clone();
+        combined.listeners.first_mut().expect("left").filter_chains =
+            vec!["responses".to_owned(), "conversations".to_owned()];
+        set_store_field(&mut combined, "conversations", "conversations_table", "conversations");
+        let restore_error = tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.prepare(&combined)
+        })
+        .await
+        .expect("combined restore prepare task")
+        .err()
+        .expect("kept outgoing pipeline must still reject combined restore");
+        assert!(restore_error.contains("requires a restart"), "{restore_error}");
+
+        drop(first_pipeline);
+        shutdown_tx.send(true).expect("service should still receive shutdown");
+        running.await.expect("provisioner task should stop");
     }
 
     #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
