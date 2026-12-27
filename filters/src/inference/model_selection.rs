@@ -324,6 +324,17 @@ impl ModelSelectionFilter {
             SelectionMode::AutoRoute => "auto_route",
         };
         ctx.record_ai_metadata("model_selection.mode", mode);
+        #[cfg(feature = "complexity-policy")]
+        if ctx
+            .extensions
+            .get::<super::complexity_policy::PolicyRouteBinding>()
+            .is_some()
+        {
+            tracing::debug!(
+                chosen_model = ctx.filter_metadata.get(EFFECTIVE_MODEL),
+                "semantic model stamped"
+            );
+        }
         Ok(())
     }
 
