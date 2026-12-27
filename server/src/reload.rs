@@ -150,7 +150,7 @@ pub(crate) fn reload_pipelines(
     #[cfg(feature = "_store-backend")]
     let old_pipelines = crate::store_provision::store_listener_names(old_config)
         .into_iter()
-        .filter_map(|name| live.get(&name).map(|slot| Arc::downgrade(&slot.load_full())))
+        .filter_map(|name| live.get(&name).map(|slot| (name, Arc::downgrade(&slot.load_full()))))
         .collect();
 
     // Promotion cannot fail after this acknowledgement, and the ArcSwap stores

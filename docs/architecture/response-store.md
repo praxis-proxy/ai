@@ -97,9 +97,12 @@ would be a different transient database and the active store state would be
 lost. An omitted listener stays bound with its old pipeline until restart, so
 restoring an omitted Responses-only or Conversations-only listener into a
 combined topology also requires a restart: the reload guard sees the
-still-leased private pool in the backend cache, and `reload_pipelines` never
-swaps that live slot away. If the listener stays in the config and only its
-store is removed, the pool can be replaced once in-flight requests drain.
+still-leased private pool in the backend cache (including when SQLite paired
+the filters through a case-only `conversations_table` match), and
+`reload_pipelines` never swaps that live slot away. If the listener stays in
+the config and only its store is removed, the pool can be replaced once
+in-flight requests drain. The reverse demotion (omitted combined listener
+restored as Responses-only or Conversations-only) is a separate follow-up.
 
 ## Store provisioning
 
