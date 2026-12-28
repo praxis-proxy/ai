@@ -264,7 +264,12 @@ mod tests {
         });
         assert_eq!(gateway.ready(), Some(503));
         #[cfg(feature = "_store-backend")]
-        assert_eq!(status(gateway.store, "/ready"), Some(503));
+        gateway.wait_for(|| {
+            status(gateway.store, "/ready").is_some_and(|code| {
+                assert_eq!(code, 503);
+                true
+            })
+        });
 
         gateway.upstream_healthy.store(true, Ordering::Relaxed);
         gateway.wait_for(|| gateway.ready() == Some(200));

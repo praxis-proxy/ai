@@ -13770,6 +13770,9 @@ def chat_logprob_bytes_client(tmp_path, request, null_target):
                      "logprobs": {"content": [record]}},
                     {"index": 0, "delta": {}, "finish_reason": "stop"},
                 ]
+                if not body.get("logprobs"):
+                    for choice in choices:
+                        choice.pop("logprobs", None)
                 frames = [
                     {**identity, "object": "chat.completion.chunk", "choices": [choice]}
                     for choice in choices
@@ -13780,12 +13783,14 @@ def chat_logprob_bytes_client(tmp_path, request, null_target):
                 ).encode()
                 content_type = "text/event-stream"
             else:
+                choice = {
+                    "index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "Hello"},
+                }
+                if body.get("logprobs"):
+                    choice["logprobs"] = {"content": [record]}
                 payload = json.dumps({
-                    **identity, "object": "chat.completion", "choices": [{
-                        "index": 0, "finish_reason": "stop",
-                        "message": {"role": "assistant", "content": "Hello"},
-                        "logprobs": {"content": [record]},
-                    }],
+                    **identity, "object": "chat.completion", "choices": [choice],
                 }).encode()
                 content_type = "application/json"
             self.send_response(200)
@@ -13847,7 +13852,8 @@ def chat_logprob_bytes_client(tmp_path, request, null_target):
     "null_target", [None, "main", "alternative", "both", "main_noninteger", "alternative_noninteger"]
 )
 @pytest.mark.parametrize("stream", [False, True])
-def test_chat_logprob_bytes_contract(chat_logprob_bytes_client, null_target, stream):
+@pytest.mark.parametrize("top_logprobs", [None, 1], ids=["include-only", "with-top-logprobs"])
+def test_chat_logprob_bytes_contract(chat_logprob_bytes_client, null_target, stream, top_logprobs):
     """Legal nullable Chat bytes must never become invalid Responses logprobs."""
     client, captured, database_path = chat_logprob_bytes_client
     expected_message = (
@@ -13856,8 +13862,10 @@ def test_chat_logprob_bytes_contract(chat_logprob_bytes_client, null_target, str
     )
     options = dict(
         model="synthetic-chat-logprobs", input="Hi", store=True, stream=stream,
-        top_logprobs=1, include=["message.output_text.logprobs"],
+        include=["message.output_text.logprobs"],
     )
+    if top_logprobs is not None:
+        options["top_logprobs"] = top_logprobs
     if null_target is not None and not stream:
         with pytest.raises(APIStatusError) as error:
             client.responses.create(**options)
@@ -13900,8 +13908,25 @@ def test_chat_logprob_bytes_contract(chat_logprob_bytes_client, null_target, str
     path, upstream = captured[0]
     assert path == "/v1/chat/completions"
     assert upstream["logprobs"] is True
-    assert upstream["top_logprobs"] == 1
+    if top_logprobs is None:
+        assert "top_logprobs" not in upstream
+    else:
+        assert upstream["top_logprobs"] == top_logprobs
     assert upstream["stream"] is stream
+
+    if null_target is not None and top_logprobs is None:
+        options.pop("include")
+        options["store"] = False
+        retried = client.responses.create(**options)
+        if stream:
+            events = list(retried)
+            assert events[-1].type == "response.completed"
+            retried = events[-1].response
+        assert retried.status == "completed"
+        assert retried.output_text == ("AHello" if stream else "Hello")
+        assert not retried.output[0].content[0].logprobs
+        assert len(captured) == 2, captured
+        assert not captured[-1][1].get("logprobs")
 
 
 @requires_vllm_compat
