@@ -408,11 +408,16 @@ class AcceptanceTests(unittest.TestCase):
     def test_local_latency_keeps_defaults_without_a_release_profile(self):
         del self.settings["release"]
         del self.settings["load"]
+        self.settings.update(semantic.local_settings())
         serve = self.track_workers()
         misses = 0
 
-        def batch(mode, requests, **_options):
+        def batch(mode, requests, **options):
             nonlocal misses
+            if options.get("rate"):
+                # Simulate a slow worker: every earlier stream is still active
+                # at the scheduled start of the next request.
+                self.assertLessEqual(len(requests), options["concurrency"])
             rows = []
             for pool, _, _, _ in requests:
                 misses += int(mode == "auto")
@@ -433,7 +438,7 @@ class AcceptanceTests(unittest.TestCase):
         semantic.run_case(self.env, "latency")
         report = json.loads((self.root / "latency.json").read_text())
         self.assertIsNone(report["slo_ms"])
-        self.assertEqual((report["requests_per_pool"], report["paired_runs"]), (5, 3))
+        self.assertEqual((report["requests_per_pool"], report["paired_runs"]), (2, 3))
         self.assertTrue(report["vllm_prefix_cache_matched"])
 
     def test_unexpected_cache_hits_fail_even_if_p95_is_under_budget(self):

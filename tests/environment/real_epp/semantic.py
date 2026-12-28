@@ -510,6 +510,8 @@ def local_settings():
             }
             for pool, model in POOLS.items()
         },
+        # A paced kind batch must fit even if all CPU streams are still active.
+        "load": {"requests_per_pool": 2, "concurrency": 4, "max_tokens": 8},
     }
 
 

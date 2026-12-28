@@ -113,10 +113,12 @@ Praxis reads the request body under its configured body limits. The normal
 request phase sends the effective headers and the buffered body to EPP
 before selecting a worker. The picker receives only the inference headers in
 the table, HTTP request metadata (`Host`, `Content-Type`, `Content-Length`),
-and correlation headers already present after policy (`X-Request-ID`,
-`traceparent`, `tracestate`). When present, `Content-Length` is calculated
-from the body sent to EPP. Pending upstream header injections, including
-credentials and IDs injected by `trace_context`, stay on the worker request.
+and correlation headers present after policy (`X-Request-ID`, `traceparent`,
+`tracestate`). If the effective headers omit `X-Request-ID`, EPP also
+receives the request-scoped trace ID when it matches the ID queued for the
+worker. Other pending upstream header injections, including credentials,
+stay on the worker request. When present, `Content-Length` is calculated
+from the body sent to EPP.
 Praxis clears any existing `x-gateway-destination-endpoint` before asking
 EPP to supply the destination for `endpoint_selector`. EPP body replacements
 are applied after endpoint selection, before forwarding. Chat response
@@ -288,8 +290,10 @@ gateway with the embedded classifier and EPP, stages the verified model
 fixture and starts two InferencePools and two pickers. The two pools use
 different public names and Pods with the same lightweight pinned vLLM model
 for local development. Their model downloads share a volume on the disposable
-kind node. The lab run uses the demo build and the two model pools declared
-in the deployed manifests.
+kind node. The local latency case uses two requests per pool per arm and
+caps generation at eight tokens. A batch fits the runner's concurrency
+limit even if all four streams overlap. The lab run uses its declared load
+profile and the demo build and pools from its deployed manifests.
 
 Run against the deployed lab resources with the same entry point.
 

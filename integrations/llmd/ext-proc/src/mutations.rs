@@ -15,7 +15,7 @@
 use std::borrow::Cow;
 
 use bytes::Bytes;
-use praxis_filter::{FilterAction, HttpFilterContext, Rejection, TrustedHeaderMutation};
+use praxis_filter::{FilterAction, HttpFilterContext, Rejection, TraceContext, TrustedHeaderMutation};
 
 use crate::{
     Phase,
@@ -29,6 +29,8 @@ use crate::{
 const EPP_DESTINATION_NAME: &str = "x-gateway-destination-endpoint";
 /// Typed key for the reserved destination in Core's mutation queues.
 const EPP_DESTINATION: http::HeaderName = http::HeaderName::from_static(EPP_DESTINATION_NAME);
+/// Request correlation header shared by the picker and worker.
+const REQUEST_ID: &str = "x-request-id";
 
 /// Deferred llm-d callouts carry the routing contract and request correlation.
 /// Credentials from ingress or gateway policy can use arbitrary header names.
@@ -37,7 +39,7 @@ const EPP_REQUEST_HEADERS: &[&str] = &[
     "host",
     "traceparent",
     "tracestate",
-    "x-request-id",
+    REQUEST_ID,
     "x-gateway-model-name",
     "x-gateway-base-model-name",
     "x-llm-d-inference-objective",
@@ -135,16 +137,37 @@ fn serialize_request_headers(
         }
         headers.push(proto_header_value(name.as_str(), value));
     }
-    if epp_only
-        && request_headers.contains_key(http::header::CONTENT_LENGTH)
-        && let Some(body) = &ctx.buffered_request_body
-    {
-        headers.push(proto_header("content-length", &body.len().to_string()));
+    if epp_only {
+        append_picker_headers(ctx, request_headers, &mut headers);
     }
 
     HttpHeaders {
         headers: Some(HeaderMap { headers }),
         end_of_stream: false,
+    }
+}
+
+/// Append the request correlation and body length for the picker hop.
+fn append_picker_headers(
+    ctx: &HttpFilterContext<'_>,
+    request_headers: &http::HeaderMap,
+    headers: &mut Vec<HeaderValue>,
+) {
+    // Core can move the canonical request ID into the worker-only queue.
+    // Use TraceContext as the source and leave other pending headers private.
+    if !request_headers.contains_key(REQUEST_ID)
+        && let Some(trace) = ctx.extensions.get::<TraceContext>()
+        && ctx
+            .extra_request_headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case(REQUEST_ID) && value == trace.request_id())
+    {
+        headers.push(proto_header(REQUEST_ID, trace.request_id()));
+    }
+    if request_headers.contains_key(http::header::CONTENT_LENGTH)
+        && let Some(body) = &ctx.buffered_request_body
+    {
+        headers.push(proto_header("content-length", &body.len().to_string()));
     }
 }
 
