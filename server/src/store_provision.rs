@@ -367,6 +367,29 @@ fn preserve_active_store_configs(
                 }
                 continue;
             }
+            // Prefer this listener's omitted live lease so omit-then-restore of
+            // one filter reuses the combined private pool. Peer orphans stay out.
+            let mut adopted = false;
+            for orphaned in orphaned_live_refs
+                .iter()
+                .filter(|orphaned| orphaned.listener == plan.listener && orphaned.live_pipeline.strong_count() > 0)
+            {
+                let live_ref = &orphaned.store_ref;
+                let same = same_filter_identity(store_ref, live_ref, *factory, true).map_err(|source| {
+                    ProvisionError::Backend {
+                        name: Arc::clone(&store_ref.name),
+                        source,
+                    }
+                })?;
+                if same && cache.contains(live_ref)? {
+                    store_ref.config.clone_from(&live_ref.config);
+                    adopted = true;
+                    break;
+                }
+            }
+            if adopted {
+                continue;
+            }
             for (active_ref, fold_case) in active_identity_candidates(active_plans, &plan.listener) {
                 let same = same_filter_identity(store_ref, active_ref, *factory, fold_case).map_err(|source| {
                     ProvisionError::Backend {
