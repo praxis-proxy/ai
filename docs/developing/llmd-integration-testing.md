@@ -270,7 +270,7 @@ log follower exit status observed before cleanup.
 
 ## Qualifying embedded semantic routing
 
-Use the existing real-EPP target with the semantic profile for [#2621].
+Use the semantic profile to run the [QE matrix](semantic-routing-qe.md) for [#2621].
 Run from the AI checkout on a Linux host with Podman, kind, kubectl, curl,
 OpenSSL and Python with PyYAML for local fixture rendering. Allow capacity
 for four vLLM workers. The target runs the existing Python runner tests before
@@ -299,7 +299,8 @@ make test-environment-real-epp REAL_EPP_PROFILE=semantic REAL_EPP_CASE=all \
 ```
 
 Use a dedicated namespace and a kubeconfig scoped to reading Pods, Services,
-InferencePools, EndpointSlices and logs, and forwarding ports. The runner
+InferencePools, EndpointSlices and logs, watching Pods and EndpointSlices,
+reading worker metrics through `pods/proxy` and forwarding ports. The runner
 observes the installed resources. For the lab's mounted-files deployment,
 verify the pinned files with `scripts/fetch-classifier-model.py` and mount
 them read-only at `/models/complexity`. Record the gateway image digest and
@@ -324,23 +325,76 @@ Put a `release.json` file in the release directory with:
   `policy_revision`, `overlay_revision` and `workload_revisions`.
   Set `model_delivery: mounted_files` for the lab and supply the pinned
   `model_revision` and qualified BLAKE3 `model_artifact_digest`. The runner
-  checks the read-only mount and the identity in the warmup event. For
-  `model_delivery: modelcar_oci`, supply the separate digest-pinned
+  checks each gateway image pin against the Pod spec and runtime status.
+  For mounted files it checks the read-only mount and the warmup identity.
+  For `model_delivery: modelcar_oci`, supply the separate digest-pinned
   `modelcar_image` and `manifest_sha256`. Set `modelcar_container` if the
-  init container name differs from `modelcar`.
+  init container name differs from `modelcar`. The init container's
+  runtime image reference or image ID must confirm the ModelCar pin.
+  When the runtime exposes only the resolved platform manifest digest,
+  use that platform pullspec as the pin.
 - `load` with `requests_per_pool`, `paired_runs`, `requests_per_second`,
-  `concurrency`, optional `max_tokens`, the documented `classifier_p95_ms`
-  and its `slo_source`. The runner primes each arm and reports warm-cache
-  TTFT. It fails a comparison if client concurrency prevents a scheduled
-  arrival. Keep the rollout receipts and the load and cache conditions with
-  the results.
+  `concurrency`, optional `max_tokens`, the documented `classifier_p95_ms`,
+  `slo_source` and `classifier_cache_hit_fraction` (0–1). Select these
+  values from the SLO workload. The release case checks that these fields
+  are present before scraping metrics or sending requests. Each trial measures twice
+  `requests_per_pool` requests per arm. Choose a sample size that can
+  represent the hit fraction exactly. Both arms prime vLLM through the
+  bypass listener. The native classifier is primed for the specified hits,
+  and its measured cache-hit and miss deltas must match that cohort.
+  Keep the workers isolated during the latency case. The runner uses vLLM
+  completion counters to exclude priming and confirm the serving Pods,
+  then compares prefix-cache queried and cached token counts per pool
+  for each trial. Matching trials can have zero hits. A failed worker
+  metrics scrape, an unavailable counter, unrelated traffic, or mismatched
+  counts blocks the comparison.
 
-Evidence goes to `target/semantic-epp/<run-id>/` or `REAL_EPP_OUTPUT_DIR`.
-Each case records its result, sanitized per-request gateway/EPP/worker
-receipts, Pod identities and images. The affinity and latency cases also
-write cache deltas and timing samples. The lab latency case records a paired
-measurement and marks the SLO check blocked when the documented threshold
-or its source is missing.
+Start both watches in the release directory **before creating the gateway
+Pod**, using the namespace, auto listener selector and Service from
+`release.json`. Keep each command running in a separate terminal until
+the new Pod and its Service endpoint are Ready. Use synchronized clocks. The
+EndpointSlice check correlates the native Service controller’s readiness
+with the Pod watch and requires `publishNotReadyAddresses` to be off.
+For a custom EndpointSlice controller retain the timestamp of the ready update.
+
+```bash
+cd "$REAL_EPP_RELEASE_DIR"
+NS=$(jq -er .namespace release.json)
+SELECTOR=$(jq -er .listeners.auto.selector release.json)
+kubectl -n "$NS" get pods -l "$SELECTOR" --watch --output-watch-events \
+  -o 'jsonpath={.type}{"|"}{.object.metadata.uid}{"|"}{.object.status.conditions[?(@.type=="Ready")].status}{"|"}{.object.status.conditions[?(@.type=="Ready")].lastTransitionTime}{"\n"}' > pod-watch.log
+```
+
+```bash
+cd "$REAL_EPP_RELEASE_DIR"
+NS=$(jq -er .namespace release.json)
+SERVICE=$(jq -er .release.service release.json)
+jq -nc --arg service "$SERVICE" '{service:$service, started:now}' > endpoint-watch.jsonl
+kubectl -n "$NS" get endpointslices -l "kubernetes.io/service-name=$SERVICE" \
+  --watch --output-watch-events -o json | jq --unbuffered -c \
+  '{type, observed:now, service:.object.metadata.labels["kubernetes.io/service-name"],
+    managed_by:.object.metadata.labels["endpointslice.kubernetes.io/managed-by"],
+    triggered_at:.object.metadata.annotations["endpoints.kubernetes.io/last-change-trigger-time"],
+    ready_uids:[.object.endpoints[]? | select(.conditions.ready == true) | .targetRef.uid]}' >> endpoint-watch.jsonl
+```
+
+Keep the two watch files with the release evidence. A readiness case with
+missing creation history or ambiguous timestamp ordering is blocked.
+The local kind fixture keeps its Pod watch open through readiness evaluation.
+It waits for the first Ready event for the gateway Pod UID and records a
+blocked verdict if the watch exits or the event is missing at the deadline.
+
+Evidence goes to a new run ID under `target/semantic-epp/` or
+`REAL_EPP_OUTPUT_DIR`. Each case saves `result.json`. Inspect
+`gateways.json` for the images and UIDs of the participating listeners,
+`requests.jsonl` for routing receipts and `rejection-drain.jsonl` for rejected
+IDs checked again after recovery through both pools. Keep the gateway
+isolated for the bypass cases. `classifier-calls.jsonl` records the classifier
+and HTTP counters for the positive control and bypass requests.
+Readiness writes `startup.json`, affinity writes `affinity.jsonl`, and
+latency writes `samples.csv` and `latency.json` with per-worker and per-pool
+prefix-cache deltas for each measured arm. A release without the documented
+threshold, source or workload records a blocked latency verdict.
 
 Run the deterministic unavailable and trusted caller-budget variants in the
 HTTP/gRPC pipeline suite:

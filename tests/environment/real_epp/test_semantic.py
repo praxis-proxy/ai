@@ -15,12 +15,11 @@ from semantic import (
     POLICY,
     POOL,
     add_receipts,
-    assert_ready_order,
     assert_route,
-    check_mounted_files,
     load_release,
-    percentile,
 )
+from semantic_rollout import assert_ready_order, check_mounted_files
+from semantic_latency import percentile
 from semantic_fixture import EXAMPLES, FIXTURE, config, workload_resources
 
 
@@ -133,8 +132,9 @@ class ReceiptTests(unittest.TestCase):
     def test_missing_latency_samples_cannot_pass(self):
         self.assertEqual(percentile([5, 15, 10], 0.95), 15)
         for samples in ([], [float("nan")], [0]):
-            with self.subTest(samples=samples), self.assertRaisesRegex(
-                RuntimeError, "timing samples"
+            with (
+                self.subTest(samples=samples),
+                self.assertRaisesRegex(RuntimeError, "timing samples"),
             ):
                 percentile(samples, 0.95)
 

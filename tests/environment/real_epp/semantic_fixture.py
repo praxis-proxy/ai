@@ -25,6 +25,7 @@ EXAMPLES = REPO / "examples" / "configs"
 MOUNT = "/etc/praxis"
 OVERLAY = "complexity-routing-overlay.json"
 CACHE_CLAIM = "semantic-model-cache"
+CLASSIFIER = "metadata.semantic_classifier."
 FIELDS = [
     "request_header.x-request-id",
     "status",
@@ -32,6 +33,8 @@ FIELDS = [
     "metadata.semantic_classifier.outcome",
     "metadata.semantic_classifier.label",
     "metadata.semantic_classifier.elapsed_us",
+    CLASSIFIER + "cache_hits",
+    CLASSIFIER + "cache_misses",
     "metadata.model_selection.effective_model",
     "metadata.intelligent_route.cluster",
     "metadata.complexity_policy.outcome",

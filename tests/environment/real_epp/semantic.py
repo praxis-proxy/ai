@@ -4,16 +4,13 @@
 """Qualify embedded classification and pool-specific real EPP selection."""
 
 from collections import defaultdict
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
-import csv
 from dataclasses import asdict
-from datetime import datetime
 import ipaddress
 import json
-import math
 import os
-from pathlib import Path, PurePosixPath
-import random
+from pathlib import Path
 import re
 import signal
 import subprocess
@@ -24,11 +21,14 @@ from request_log import WORKER_INGRESS
 from run import (
     REPO,
     READY,
+    FAILURE_TIMEOUT,
     Cluster,
     build_gateway,
     chat,
     interrupted,
     kind_cluster,
+    json_log_records,
+    metric_samples,
     metric_total,
     require,
     run,
@@ -36,7 +36,16 @@ from run import (
     wait_for,
     worker_counters,
 )
-from semantic_fixture import FIELDS, POOLS, PORTS, deploy, model_image
+from semantic_rollout import (
+    Blocked,
+    capture_pod_history,
+    check_readiness,
+    gateway_receipt,
+    image_receipts,
+    verify_pinned_image,
+)
+from semantic_latency import measure_latency
+from semantic_fixture import CLASSIFIER, FIELDS, POOLS, PORTS, deploy, model_image
 
 PROMPTS = {
     "small": "What is the capital of Portugal?",
@@ -46,7 +55,6 @@ PROMPTS = {
     ),
 }
 LABELS = {"small": "SIMPLE", "reasoning": "REASONING"}
-CLASSIFIER = "metadata.semantic_classifier."
 POLICY = "metadata.complexity_policy."
 MODEL = "metadata.model_selection.effective_model"
 POOL = "metadata.intelligent_route.cluster"
@@ -65,16 +73,6 @@ RUN_CASES = (
 )
 
 
-def records(log):
-    for line in log.splitlines():
-        try:
-            data = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(data, dict):
-            yield data
-
-
 def add_receipts(index, pod, pool, kind, log):
     """Keep an allowlist of fields and index inputs by the client's request ID."""
     if kind == "worker":
@@ -84,7 +82,7 @@ def add_receipts(index, pod, pool, kind, log):
                 if request_id:
                     index[request_id]["worker"].append({"pool": pool, "pod": pod})
         return
-    for event in records(log):
+    for event in json_log_records(log):
         if kind == "gateway":
             fields = event.get("fields", event)
             if fields.get("message") == "access" and "record" in fields:
@@ -205,10 +203,14 @@ def assert_route(
 
 
 class Environment:
-    def __init__(self, cluster, settings, output):
+    def __init__(self, cluster, settings, output, rollout_dir=None, *, pod_watch=None):
         self.cluster = cluster
         self.settings = settings
         self.output = output
+        self.rollout_dir = rollout_dir
+        self.pod_watch = pod_watch
+        self.rejections = []
+        self.gateway_images = {}
 
     def logs(self, pod, container, *, timestamps=False):
         flags = ["--timestamps"] if timestamps else []
@@ -298,6 +300,13 @@ class Environment:
     def gateway(self, mode):
         listener = self.settings["listeners"][mode]
         (pod,) = self.pods(listener["selector"])
+        receipt = gateway_receipt(pod, listener)
+        history = self.gateway_images.setdefault(mode, [])
+        if not history or history[-1] != receipt:
+            history.append(receipt)
+            self.save("gateways.json", self.gateway_images)
+        if binding := self.settings.get("release"):
+            verify_pinned_image(receipt, binding["gateway_image"], f"{mode}: gateway")
         return pod, listener
 
     def receipts(self, gateway, container, inventory):
@@ -372,6 +381,7 @@ class Environment:
                     or (
                         index[r.request_id].get("worker")
                         and index[r.request_id].get("pick")
+                        and index[r.request_id].get("epp_ingress")
                     )
                 )
                 for r in responses
@@ -408,8 +418,8 @@ class Environment:
             f"{mode}: pod IDs or images changed during attribution",
         )
         require(
-            gateway["metadata"]["uid"] == self.gateway(mode)[0]["metadata"]["uid"],
-            f"{mode}: gateway was replaced during attribution",
+            gateway_receipt(gateway, listener) == gateway_receipt(*self.gateway(mode)),
+            f"{mode}: gateway changed during attribution",
         )
         for response, (pool, _, label, outcome) in zip(
             responses, requests, strict=True
@@ -433,30 +443,53 @@ class Environment:
                     index[response.request_id],
                 )
             )
+        rejected = [
+            (r, expected_error or alternate_error) for r in responses if r.status == 503
+        ]
+        if rejected:
+            self.rejections.append(
+                (
+                    mode,
+                    gateway_receipt(gateway, listener),
+                    inventory,
+                    rejected,
+                    time.monotonic(),
+                )
+            )
         return rows
 
-
-def image_receipts(pod):
-    spec = pod["spec"]
-    status = pod["status"]
-    return {
-        field: [
-            {
-                "name": container["name"],
-                "image": container["image"],
-                "imageID": by_name.get(container["name"], {}).get("imageID"),
-                "restarts": by_name.get(container["name"], {}).get("restartCount"),
-            }
-            for container in spec.get(field, [])
-        ]
-        for field, status_field in (
-            ("containers", "containerStatuses"),
-            ("initContainers", "initContainerStatuses"),
-        )
-        for by_name in [
-            {entry["name"]: entry for entry in status.get(status_field, [])}
-        ]
-    }
+    def confirm_rejections(self):
+        """Reread both pools after the successful recovery controls and the log drain."""
+        for mode, gateway, inventory, rejected, observed in self.rejections:
+            time.sleep(max(0, observed + FAILURE_TIMEOUT - time.monotonic()))
+            require(
+                self.snapshot() == inventory, "pool inventory changed before log drain"
+            )
+            require(
+                gateway_receipt(*self.gateway(mode)) == gateway,
+                "gateway changed before log drain",
+            )
+            index = self.receipts(gateway["pod"], gateway["name"], inventory)
+            receipts = {r.request_id: index.get(r.request_id, {}) for r, _ in rejected}
+            with (self.output / "rejection-drain.jsonl").open("a") as evidence:
+                evidence.write(
+                    json.dumps(
+                        {
+                            "gateway": gateway,
+                            "inventory": inventory,
+                            "rejections": receipts,
+                            "elapsed_since_initial_read_s": time.monotonic() - observed,
+                        }
+                    )
+                    + "\n"
+                )
+            for response, error in rejected:
+                assert_route(receipts[response.request_id], response, error=error)
+            require(
+                self.snapshot() == inventory
+                and gateway_receipt(*self.gateway(mode)) == gateway,
+                "pods changed during the final log read",
+            )
 
 
 def local_settings():
@@ -480,308 +513,34 @@ def local_settings():
     }
 
 
-def timestamp(value):
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
-
-
-def assert_ready_order(warm, ready, init_completed=None):
-    require(
-        len(warm) == len(ready) == 1, "missing or ambiguous warmup and Ready events"
-    )
-    # Kubelet timestamps transitions at second precision.
-    require(
-        timestamp(warm[0]).replace(microsecond=0)
-        <= timestamp(ready[0]["lastTransitionTime"]),
-        "gateway became Ready before warmup",
-    )
-    if init_completed:
-        require(
-            timestamp(init_completed) <= timestamp(warm[0]),
-            "ModelCar init completed after startup warmup",
-        )
-
-
-def check_managed_modelcar(gateway, images, container, binding):
-    (init,) = [
-        item
-        for item in images["initContainers"]
-        if item["name"] == binding.get("modelcar_container", "modelcar")
-    ]
-    require(
-        init["image"] == binding["modelcar_image"] and init["imageID"],
-        "ModelCar differs from the release pullspec or has no runtime image ID",
-    )
-    (ended,) = [
-        item["state"].get("terminated")
-        for item in gateway["status"]["initContainerStatuses"]
-        if item["name"] == init["name"]
-    ]
-    require(ended and ended["exitCode"] == 0, "ModelCar init container did not succeed")
-    values = {
-        item["name"]: item.get("value")
-        for workload in gateway["spec"]["containers"]
-        if workload["name"] == container
-        for item in workload.get("env", [])
-    }
-    require(
-        values.get("PRAXIS_MODELCAR_DIGEST")
-        == binding["modelcar_image"].split("@", 1)[1]
-        and values.get("PRAXIS_MODELCAR_MANIFEST_SHA256") == binding["manifest_sha256"],
-        "managed ModelCar environment pins differ from release",
-    )
-    return ended["finishedAt"]
-
-
-def check_mounted_files(container, log_lines, binding):
-    model_directory = PurePosixPath("/models/complexity")
-    covering_mounts = [
-        mount
-        for mount in container.get("volumeMounts", [])
-        if model_directory.is_relative_to(mount["mountPath"])
-    ]
-    require(covering_mounts, "the gateway must mount /models/complexity")
-    mount = max(
-        covering_mounts, key=lambda entry: len(PurePosixPath(entry["mountPath"]).parts)
-    )
-    require(mount.get("readOnly") is True, "the model volume must be read-only")
-    warm = []
-    for line in log_lines:
-        _, _, body = line.partition(" ")
-        for event in records(body):
-            fields = event.get("fields", event)
-            if fields.get("message") == "semantic_classifier_model_warmed":
-                warm.append(fields)
-    require(len(warm) == 1, "expected one structured classifier warmup record")
-    record = warm[0]
-    require(
-        record.get("model_revision") == binding["model_revision"],
-        "the warmed classifier model revision differs from the recorded revision",
-    )
-    expected_digest = binding["model_artifact_digest"]
-    require(
-        record.get("artifact_digest")
-        in (expected_digest, f'Some("{expected_digest}")'),
-        "the warmed model files differ from the recorded artifact digest",
-    )
-    return {
-        "mount": mount,
-        "model_revision": record["model_revision"],
-        "artifact_digest": expected_digest,
-    }
-
-
-def check_readiness(env):
-    gateway, listener = env.gateway("auto")
-    name = gateway["metadata"]["name"]
-    container = listener.get("container", "praxis")
-    lines = env.logs(name, container, timestamps=True).splitlines()
-    warm = [
-        line.split(" ", 1)[0]
-        for line in lines
-        if "semantic_classifier_model_warmed" in line
-    ]
-    ready = [
-        item
-        for item in gateway["status"]["conditions"]
-        if item["type"] == "Ready" and item["status"] == "True"
-    ]
-    images = image_receipts(gateway)
-    evidence = {
-        "pod": name,
-        "uid": gateway["metadata"]["uid"],
-        "warm": warm,
-        "ready": ready,
-        "images": images,
-    }
-    binding = env.settings.get("release")
-    if binding:
-        (gateway_image,) = [
-            item for item in images["containers"] if item["name"] == container
-        ]
-        require(
-            gateway_image["image"] == binding["gateway_image"]
-            and gateway_image["imageID"],
-            "gateway differs from the release pullspec or has no runtime image ID",
-        )
-        if binding["model_delivery"] == "mounted_files":
-            (workload,) = [
-                item
-                for item in gateway["spec"]["containers"]
-                if item["name"] == container
-            ]
-            evidence["mounted_model"] = check_mounted_files(workload, lines, binding)
-        else:
-            evidence["init_completed"] = check_managed_modelcar(
-                gateway, images, container, binding
-            )
-        slices = env.cluster.get(
-            "endpointslices", "-l", f"kubernetes.io/service-name={binding['service']}"
-        )["items"]
-        evidence["ready_endpoints"] = [
-            endpoint["targetRef"]["uid"]
-            for item in slices
-            for endpoint in item["endpoints"]
-            if endpoint.get("targetRef") and endpoint["conditions"].get("ready")
-        ]
-        require(
-            evidence["uid"] in evidence["ready_endpoints"],
-            "gateway not Ready in EndpointSlice",
-        )
-    env.save("startup.json", evidence)
-    assert_ready_order(warm, ready, evidence.get("init_completed"))
-    require(
-        all(item["restarts"] == 0 for item in images["containers"]),
-        "restarted gateway cannot establish initial readiness",
-    )
-    with env.cluster.port_forward(
-        f"pod/{name}", listener.get("admin_port", 9901)
-    ) as port:
-        run(
-            "curl",
-            "-fsS",
-            "--max-time",
-            "5",
-            f"http://127.0.0.1:{port}/ready",
-            capture=True,
-        )
-        if binding and binding["model_delivery"] == "modelcar_oci":
-            metrics = run(
-                "curl",
-                "-fsS",
-                "--max-time",
-                "5",
-                f"http://127.0.0.1:{port}/metrics",
-                capture=True,
-            )
-            require(
-                metric_total(metrics, "praxis_ai_modelcar_info") == 1,
-                "gateway did not verify the managed ModelCar",
-            )
-
-
-def percentile(samples, quantile):
-    require(
-        samples and all(math.isfinite(value) and value > 0 for value in samples),
-        "missing or invalid timing samples",
-    )
-    return sorted(samples)[math.ceil(quantile * len(samples)) - 1]
-
-
 def check_latency(env):
-    settings = env.settings.get("load", {})
-    count = settings.get("requests_per_pool", 5)
-    repeats = settings.get("paired_runs", 3)
-    rate = settings.get("requests_per_second", 0.5)
-    concurrency = settings.get("concurrency", 4)
-    max_tokens = settings.get("max_tokens", 24)
-    require(
-        type(count) is int
-        and count > 0
-        and type(repeats) is int
-        and repeats > 0
-        and type(concurrency) is int
-        and concurrency > 0
-        and type(max_tokens) is int
-        and max_tokens >= 2
-        and math.isfinite(rate)
-        and rate > 0,
-        "invalid load profile",
-    )
-    samples = []
-    for trial in range(repeats):
-        corpus = [
-            (pool, f"{prompt} Reference {trial}-{i}.", LABELS[pool], "ok")
-            for i in range(count)
-            for pool, prompt in PROMPTS.items()
+    release = env.settings.get("release")
+    if release:
+        load = env.settings.get("load")
+        if load is None:
+            load = {}
+        require(isinstance(load, dict), "release load profile must be an object")
+        missing = [
+            key
+            for key in (
+                "classifier_p95_ms",
+                "requests_per_second",
+                "concurrency",
+                "requests_per_pool",
+                "paired_runs",
+                "classifier_cache_hit_fraction",
+            )
+            if load.get(key) is None
         ]
-        random.Random(trial).shuffle(corpus)
-        modes = ("auto", "respect") if trial % 2 == 0 else ("respect", "auto")
-        for mode in modes:
-            requests = (
-                corpus
-                if mode == "auto"
-                else [(p, q, None, None) for p, q, _, _ in corpus]
-            )
-            # Prime each arm in the same order. Report this as a warm-cache comparison.
-            env.batch(
-                mode,
-                requests,
-                streaming=True,
-                rate=rate,
-                concurrency=concurrency,
-                max_tokens=max_tokens,
-            )
-            results = env.batch(
-                mode,
-                requests,
-                streaming=True,
-                rate=rate,
-                concurrency=concurrency,
-                max_tokens=max_tokens,
-            )
-            for (pool, _, _, _), (response, record, _) in zip(
-                requests, results, strict=True
-            ):
-                samples.append(
-                    {
-                        "trial": trial,
-                        "mode": mode,
-                        "pool": pool,
-                        "id": response.request_id,
-                        "ttft_ms": response.first_text * 1000,
-                        "classifier_ms": (
-                            float(record[CLASSIFIER + "elapsed_us"]) / 1000
-                            if mode == "auto"
-                            else None
-                        ),
-                    }
-                )
-    with (env.output / "samples.csv").open("w", newline="") as artifact:
-        writer = csv.DictWriter(artifact, fieldnames=list(samples[0]))
-        writer.writeheader()
-        writer.writerows(samples)
-    p95 = percentile(
-        [row["classifier_ms"] for row in samples if row["mode"] == "auto"], 0.95
-    )
-    report = {
-        "classifier_p95_ms": p95,
-        "samples": len(samples),
-        "cache": "warm",
-        "requests_per_second": rate,
-        "concurrency": concurrency,
-        "max_tokens": max_tokens,
-        "ttft": {},
-    }
-    slo = settings.get("classifier_p95_ms")
-    if slo is not None:
-        require(math.isfinite(slo) and slo > 0, "invalid documented classifier p95 SLO")
-    for pool in POOLS:
-        for label, quantile in (("p50", 0.50), ("p95", 0.95)):
-            on, off = [
-                percentile(
-                    [
-                        row["ttft_ms"]
-                        for row in samples
-                        if row["pool"] == pool and row["mode"] == mode
-                    ],
-                    quantile,
-                )
-                for mode in ("auto", "respect")
-            ]
-            report["ttft"][f"{pool}/{label}"] = {
-                "on_ms": on,
-                "off_ms": off,
-                "delta_ms": on - off,
-                "delta_percent": (on - off) * 100 / off,
-            }
-    report["slo_ms"] = slo
-    report["slo_source"] = settings.get("slo_source")
-    env.save("latency.json", report)
-    if env.settings.get("release"):
-        if slo is None or not settings.get("slo_source"):
-            raise Blocked(
-                "documented classifier p95 SLO and source are required for sign-off"
-            )
+        source = load.get("slo_source")
+        if not isinstance(source, str) or not source.strip():
+            missing.append("slo_source")
+        if missing:
+            raise Blocked(f"release latency requires load fields: {', '.join(missing)}")
+
+    report = measure_latency(env, PROMPTS, LABELS)
+    if release:
+        p95, slo = report["classifier_p95_ms"], report["slo_ms"]
         require(p95 <= slo, f"classifier p95 {p95:.2f} ms exceeds {slo} ms")
 
 
@@ -855,8 +614,66 @@ def check_affinity(env):
                     )
 
 
-class Blocked(RuntimeError):
-    """A release prerequisite or observation is missing."""
+def observed_calls(env, mode, request, *, classified):
+    pod, listener = env.gateway(mode)
+    gateway = gateway_receipt(pod, listener)
+    with env.cluster.port_forward(
+        f"pod/{gateway['pod']}", listener.get("admin_port", 9901)
+    ) as port:
+
+        def counters():
+            scrape = run(
+                "curl",
+                "-fsS",
+                "--max-time",
+                "5",
+                f"http://127.0.0.1:{port}/metrics",
+                capture=True,
+            )
+            # Both metric families can be absent until their first request.
+            return {
+                key: sum(value for _, value in metric_samples(scrape, family))
+                for key, family in (
+                    ("http", "praxis_http_requests_total"),
+                    ("classifier", "praxis_ai_classifier_outcomes_total"),
+                )
+            }
+
+        before = counters()
+        ((response, _, _),) = env.batch(mode, request)
+
+        def completed(_deadline):
+            after = counters()
+            return after if after["http"] > before["http"] else None
+
+        after = wait_for(
+            f"{mode}: one HTTP request in gateway metrics", completed, timeout=10
+        )
+    require(
+        gateway_receipt(*env.gateway(mode)) == gateway,
+        "gateway changed between counter scrapes",
+    )
+    with (env.output / "classifier-calls.jsonl").open("a") as artifact:
+        artifact.write(
+            json.dumps(
+                {
+                    "mode": mode,
+                    "id": response.request_id,
+                    "gateway": gateway,
+                    "before": before,
+                    "after": after,
+                }
+            )
+            + "\n"
+        )
+    require(
+        after["http"] == before["http"] + 1,
+        f"{mode}: expected one HTTP request on the isolated gateway",
+    )
+    require(
+        after["classifier"] == before["classifier"] + int(classified),
+        f"{mode}: unexpected classifier call count",
+    )
 
 
 def run_case(env, case):
@@ -872,7 +689,8 @@ def run_case(env, case):
             "auto", reasoning, requested_model=env.settings["pools"]["small"]["model"]
         )
     elif case == "respect-client":
-        env.batch("respect", bypass)
+        observed_calls(env, "auto", simple, classified=True)
+        observed_calls(env, "respect", bypass, classified=False)
     elif case == "disabled":
         gateway, listener = env.gateway("disabled")
         name = gateway["metadata"]["name"]
@@ -904,8 +722,9 @@ def run_case(env, case):
             not in env.logs(name, listener.get("container", "praxis")),
             "classification-disabled installation warmed a model",
         )
-        env.batch("ordinary", bypass)
-        env.batch("disabled", bypass)
+        observed_calls(env, "auto", simple, classified=True)
+        observed_calls(env, "ordinary", bypass, classified=False)
+        observed_calls(env, "disabled", bypass, classified=False)
     elif case == "low-margin":
         env.batch("auto", simple + reasoning)
         env.batch("low_margin", reasoning, expected_error="low_margin")
@@ -1016,14 +835,17 @@ def load_release(directory):
     return settings
 
 
-def execute(cluster, settings, output, cases):
+def execute(cluster, settings, output, cases, *, rollout_dir=None, pod_watch=None):
     failures = []
     for case in cases:
         directory = output / case
         directory.mkdir()
-        env = Environment(cluster, settings, directory)
+        env = Environment(
+            cluster, settings, directory, rollout_dir, pod_watch=pod_watch
+        )
         try:
             run_case(env, case)
+            env.confirm_rejections()
         except Blocked as failure:
             failures.append(case)
             result = {"status": "blocked", "detail": str(failure)}
@@ -1079,6 +901,7 @@ def main():
             settings,
             output,
             case_sets[case],
+            rollout_dir=Path(directory),
         )
     else:
         settings = local_settings()
@@ -1088,23 +911,36 @@ def main():
         )
         image = model_image(image)
         with kind_cluster(image) as (cluster, directory):
-            deploy(cluster, image, directory)
-            # Wait for each EPP to observe both workers before collecting any probe receipts.
-            for pool in POOLS:
-                wait_for(
-                    f"{pool} picker endpoints",
-                    lambda deadline: any(
-                        metric_total(
-                            cluster.metrics(pod, 9090, deadline=deadline), READY
-                        )
-                        == 2
-                        for pod in cluster.ready_pods(
-                            f"picker-{pool}", deadline=deadline
-                        )
-                    ),
-                    timeout=90,
+            history = (
+                capture_pod_history(cluster, output / "pod-watch.log")
+                if "readiness" in case_sets[case]
+                else nullcontext()
+            )
+            with history as pod_watch:
+                deploy(cluster, image, directory)
+                # Wait for each EPP to see both workers before collecting receipts.
+                for pool in POOLS:
+                    wait_for(
+                        f"{pool} picker endpoints",
+                        lambda deadline: any(
+                            metric_total(
+                                cluster.metrics(pod, 9090, deadline=deadline), READY
+                            )
+                            == 2
+                            for pod in cluster.ready_pods(
+                                f"picker-{pool}", deadline=deadline
+                            )
+                        ),
+                        timeout=90,
+                    )
+                execute(
+                    cluster,
+                    settings,
+                    output,
+                    case_sets[case],
+                    rollout_dir=output,
+                    pod_watch=pod_watch,
                 )
-            execute(cluster, settings, output, case_sets[case])
 
 
 if __name__ == "__main__":

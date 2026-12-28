@@ -124,6 +124,17 @@ def stop_process(process):
         process.wait()
 
 
+def json_log_records(log):
+    """Yield structured records from a log that may also contain plain text."""
+    for line in log.splitlines():
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            yield data
+
+
 def metric_samples(metrics, name):
     pattern = rf"^{re.escape(name)}(?:\{{([^\n]*)\}})?\s+(\S+)"
     return [
