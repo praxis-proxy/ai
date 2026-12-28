@@ -94,16 +94,17 @@ Responses and Conversations topology requires a restart when its database is
 private to the pool (an in-memory URL, an empty path, or a `vfs=memdb` name
 that SQLite does not share across connections), because a replacement pool
 would be a different transient database and the active store state would be
-lost. Narrowing the other way — restoring only Responses or only Conversations
-while a combined private pool is still leased — also requires a restart. An
-omitted listener stays bound with its old pipeline until restart, so restoring
-an omitted Responses-only or Conversations-only listener into a combined
-topology, or restoring an omitted combined listener as Responses-only or
-Conversations-only, requires a restart: the reload guard sees the still-leased
-private pool in the backend cache (including leases whose listeners left the
-committed plans), and `reload_pipelines` never swaps that live slot away. If the
-listener stays in the config and only its store is removed, the pool can be
-replaced once in-flight requests drain.
+lost. While a listener stays omitted, its live pipeline slot remains bound and
+its private pool lease can still be seen by the reload guard (including when
+SQLite paired the filters through a case-only `conversations_table` match), so
+restoring that omitted listener into a combined topology requires a restart.
+Restoring an omitted combined listener as Responses-only or Conversations-only
+reuses the still-leased private pool. Restoring the listener with a non-store
+pipeline can swap the slot and let an earlier drain release the pool without a
+restart. If the listener stays in the config and only its store is removed, or
+only one of Responses or Conversations is dropped while the other remains, the
+active private pool is kept and a later combined restore does not need a
+restart; the old pool is retired once in-flight requests drain.
 
 ## Store provisioning
 

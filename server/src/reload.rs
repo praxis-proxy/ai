@@ -158,7 +158,7 @@ pub(crate) fn reload_pipelines(
     #[cfg(feature = "_store-backend")]
     let old_pipelines = crate::store_provision::store_listener_names(old_config)
         .into_iter()
-        .filter_map(|name| live.get(&name).map(|slot| Arc::downgrade(&slot.load_full())))
+        .filter_map(|name| live.get(&name).map(|slot| (name, Arc::downgrade(&slot.load_full()))))
         .collect();
 
     let mut replacements = Vec::new();
@@ -1031,8 +1031,8 @@ filter_chains:
         running.await.expect("provisioner task should stop");
     }
 
-    /// Nathan #2626: omit Conversations-only, then restore with both. Without a
-    /// Conversations-side cache reconstruct this opens a new empty private DB.
+    /// Omit Conversations-only, then restore with both. Without an omit-scoped
+    /// lease record this opens a new empty private DB.
     #[cfg(all(feature = "store-sqlite", feature = "openai-conversations"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn omit_conversations_only_then_restore_combined_requires_restart() {
@@ -1160,12 +1160,15 @@ filter_chains:
         running.await.expect("provisioner task should stop");
     }
 
-    /// Omit a combined listener, then restore Responses-only. Without scanning
-    /// orphaned leases this opens a new empty private database.
+    /// Omit a combined listener, then restore Responses-only. The omitted
+    /// lease keeps the private pool, so restore reuses it instead of opening
+    /// an empty database.
     #[cfg(all(feature = "store-sqlite", feature = "openai-conversations"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn omit_combined_then_restore_responses_only_requires_restart() {
+    async fn omit_combined_then_restore_responses_only_reuses_pool() {
         use pingora_core::services::background::BackgroundService as _;
+        use praxis_ai_store::{ConversationRecord, StateOwner};
+        use serde_json::json;
         use tokio::sync::watch;
 
         use crate::store_provision::StoreReadiness;
@@ -1208,6 +1211,22 @@ filter_chains:
         let running = tokio::spawn(async move { provisioner.start(shutdown_rx).await });
         readiness.wait_ready().await;
         assert_eq!(readiness.current(), StoreReadiness::Ready);
+
+        let owner = StateOwner::from_trusted_parts("tenant", "issuer", "subject").expect("owner");
+        store_registries
+            .get("left")
+            .expect("left registry")
+            .get_scoped(praxis_ai_apis::store::CONVERSATIONS_STORE_NAME, &owner)
+            .expect("Conversations store")
+            .upsert_conversation(&ConversationRecord {
+                conversation_id: "conv_omit_restore".to_owned(),
+                owner: owner.clone(),
+                created_at: 1,
+                metadata: json!({}),
+                messages: json!([{"role": "user", "content": "keep me"}]),
+            })
+            .await
+            .expect("seed conversation before omit");
 
         let live = resolve_pipelines_with_stores(
             &initial,
@@ -1267,37 +1286,50 @@ filter_chains:
 "#,
         )
         .expect("restore Responses-only config");
-        for _ in 0..2 {
-            let error = reload_pipelines(
-                &restored,
-                &omitted,
-                &registry,
-                &live,
-                &health_shutdown,
-                &kv_stores,
-                &inflight_registry,
-                &client,
-                &store_reload,
-                &health_slot,
-                &LifecycleHandle::new(),
-                &ListenerMetaStore::default(),
-            )
-            .expect_err("combined omit then Responses-only restore must require a restart")
-            .to_string();
-            assert!(error.contains("requires a restart"), "{error}");
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        reload_pipelines(
+            &restored,
+            &omitted,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect("combined omit then Responses-only restore must reuse the leased pool");
+
+        let prepared = store_reload
+            .prepare(&restored)
+            .expect("unchanged restore generation should prepare");
+        let conversation = prepared
+            .registries
+            .get("left")
+            .expect("restored left registry")
+            .get_scoped(praxis_ai_apis::store::DEFAULT_STORE_NAME, &owner)
+            .expect("Responses store")
+            .get_conversation("conv_omit_restore")
+            .await
+            .expect("read conversation through restored Responses")
+            .expect("restored Responses must see the pre-omit conversation");
+        assert_eq!(conversation.messages, json!([{"role": "user", "content": "keep me"}]));
+        store_reload.abort(prepared).expect("release probe generation");
 
         shutdown_tx.send(true).expect("provisioner should receive shutdown");
         running.await.expect("provisioner task should stop");
     }
 
     /// Omit a combined listener, then restore Conversations-only. Same
-    /// orphaned-lease demotion guard as Responses-only.
+    /// orphaned-lease reuse as Responses-only.
     #[cfg(all(feature = "store-sqlite", feature = "openai-conversations"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn omit_combined_then_restore_conversations_only_requires_restart() {
+    async fn omit_combined_then_restore_conversations_only_reuses_pool() {
         use pingora_core::services::background::BackgroundService as _;
+        use praxis_ai_store::{ConversationRecord, StateOwner};
+        use serde_json::json;
         use tokio::sync::watch;
 
         use crate::store_provision::StoreReadiness;
@@ -1340,6 +1372,22 @@ filter_chains:
         let running = tokio::spawn(async move { provisioner.start(shutdown_rx).await });
         readiness.wait_ready().await;
         assert_eq!(readiness.current(), StoreReadiness::Ready);
+
+        let owner = StateOwner::from_trusted_parts("tenant", "issuer", "subject").expect("owner");
+        store_registries
+            .get("left")
+            .expect("left registry")
+            .get_scoped(praxis_ai_apis::store::CONVERSATIONS_STORE_NAME, &owner)
+            .expect("Conversations store")
+            .upsert_conversation(&ConversationRecord {
+                conversation_id: "conv_omit_conv_only".to_owned(),
+                owner: owner.clone(),
+                created_at: 1,
+                metadata: json!({}),
+                messages: json!([{"role": "user", "content": "keep me too"}]),
+            })
+            .await
+            .expect("seed conversation before omit");
 
         let live = resolve_pipelines_with_stores(
             &initial,
@@ -1399,7 +1447,7 @@ filter_chains:
 "#,
         )
         .expect("restore Conversations-only config");
-        let error = reload_pipelines(
+        reload_pipelines(
             &restored,
             &omitted,
             &registry,
@@ -1413,17 +1461,36 @@ filter_chains:
             &LifecycleHandle::new(),
             &ListenerMetaStore::default(),
         )
-        .expect_err("combined omit then Conversations-only restore must require a restart")
-        .to_string();
-        assert!(error.contains("requires a restart"), "{error}");
+        .expect("combined omit then Conversations-only restore must reuse the leased pool");
+
+        let prepared = store_reload
+            .prepare(&restored)
+            .expect("unchanged restore generation should prepare");
+        let conversation = prepared
+            .registries
+            .get("left")
+            .expect("restored left registry")
+            .get_scoped(praxis_ai_apis::store::CONVERSATIONS_STORE_NAME, &owner)
+            .expect("Conversations store")
+            .get_conversation("conv_omit_conv_only")
+            .await
+            .expect("read conversation through restored Conversations")
+            .expect("restored Conversations must see the pre-omit conversation");
+        assert_eq!(
+            conversation.messages,
+            json!([{"role": "user", "content": "keep me too"}])
+        );
+        store_reload.abort(prepared).expect("release probe generation");
 
         shutdown_tx.send(true).expect("provisioner should receive shutdown");
         running.await.expect("provisioner task should stop");
     }
 
+    /// Listener stays configured while its store is removed, then a combined
+    /// store is restored while an in-flight Arc still holds the old pipeline.
     #[cfg(all(feature = "store-sqlite", feature = "openai-conversations"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn remove_store_then_restore_combined_succeeds_after_drain() {
+    async fn remove_store_then_restore_combined_succeeds_while_draining() {
         use pingora_core::services::background::BackgroundService as _;
         use tokio::sync::watch;
 
@@ -1475,6 +1542,9 @@ filter_chains:
             &store_registries,
         )
         .expect("initial live pipelines");
+        // Hold the pre-storeless pipeline across both reloads so restore is
+        // proven while the old generation is still draining.
+        let inflight = live.get("left").expect("left listener").load_full();
 
         let storeless = Config::from_yaml(
             r#"
@@ -1530,38 +1600,26 @@ filter_chains:
 "#,
         )
         .expect("restore combined config");
-        // release_after_drain retires asynchronously; poll until the lease is gone.
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                match reload_pipelines(
-                    &restored,
-                    &storeless,
-                    &registry,
-                    &live,
-                    &health_shutdown,
-                    &kv_stores,
-                    &inflight_registry,
-                    &client,
-                    &store_reload,
-                    &health_slot,
-                    &LifecycleHandle::new(),
-                    &ListenerMetaStore::default(),
-                ) {
-                    Ok(()) => break,
-                    Err(error) => {
-                        let message = error.to_string();
-                        assert!(
-                            message.contains("requires a restart"),
-                            "unexpected restore failure: {message}"
-                        );
-                        tokio::task::yield_now().await;
-                    },
-                }
-            }
-        })
-        .await
-        .expect("restore after drain must succeed when the listener stayed bound");
+        // Listener stayed configured: omit-scoped orphans do not apply, so a
+        // combined restore must succeed even while `inflight` keeps the old
+        // pipeline alive.
+        reload_pipelines(
+            &restored,
+            &storeless,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect("combined restore while the removed-store pipeline drains should succeed");
 
+        drop(inflight);
         shutdown_tx.send(true).expect("provisioner should receive shutdown");
         running.await.expect("provisioner task should stop");
     }
