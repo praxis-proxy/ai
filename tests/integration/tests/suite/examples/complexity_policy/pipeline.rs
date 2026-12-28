@@ -9,6 +9,80 @@ use serde_json::{Value, json};
 use super::*;
 
 #[test]
+fn semantic_pipeline_applies_degradation_before_opening_either_picker() {
+    let fixture = Fixture::new();
+    let small = start_mock_endpoint_picker_processor(&format!("127.0.0.1:{}", fixture.small.port()));
+    let reasoning = start_mock_endpoint_picker_processor(&format!("127.0.0.1:{}", fixture.reasoning.port()));
+    let mut yaml = serde_yaml::to_value(fixture.config(true)).unwrap();
+    install_pickers(
+        &mut yaml,
+        &[
+            ("small-model", "small", small.port()),
+            ("reasoning-model", "reasoning", reasoning.port()),
+        ],
+    );
+    let start = |yaml: &serde_yaml::Value| {
+        let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(yaml).unwrap()).unwrap();
+        start_proxy_with_registry(&config, &registry())
+    };
+    let failures = |proxy: &str, cases: &[(&str, &str, &str, u16)]| {
+        for &(label, extra, error, status) in cases {
+            let response = http_send(proxy, &post(label, extra));
+            assert_eq!(parse_status(&response), status, "{label}: {response}");
+            if !error.is_empty() {
+                let body: Value = serde_json::from_str(&parse_body(&response)).unwrap();
+                assert_eq!(body["error"]["code"], error, "{label}");
+            }
+            assert_eq!(small.stream_count(), 0, "{label}: small EPP was called");
+            assert_eq!(reasoning.stream_count(), 0, "{label}: reasoning EPP was called");
+            fixture.assert_no_requests();
+        }
+    };
+    let policy = &mut configured_filter(&mut yaml, "model_selection")["complexity_policy"]["on_failure"];
+    policy["low_margin"] = serde_yaml::from_str("{action: reject, status: 503}").unwrap();
+    let rejecting = start(&yaml);
+    failures(
+        rejecting.addr(),
+        &[
+            ("UNAVAILABLE", "", "unavailable", 503),
+            ("LOW-MARGIN", "", "low_margin", 503),
+            ("TIMEOUT", "", "timeout", 503),
+            ("TIMEOUT-UNBOUNDED", "", "timeout", 503),
+        ],
+    );
+    drop(rejecting);
+    yaml["listeners"][0]["address"] = format!("127.0.0.1:{}", free_port()).into();
+    let policy = &mut configured_filter(&mut yaml, "model_selection")["complexity_policy"]["on_failure"];
+    for reason in ["unavailable", "low_margin"] {
+        policy[reason] = serde_yaml::from_str("{action: fallback, model: small-model}").unwrap();
+    }
+    let falling_back = start(&yaml);
+    failures(
+        falling_back.addr(),
+        &[
+            ("OVERLOAD", "", "overload", 503),
+            ("TIMEOUT-EXPIRED", "", "timeout", 503),
+            ("TIMEOUT-UNKNOWN", "", "timeout", 503),
+            ("LATE-SIMPLE", "", "timeout", 503),
+            ("UNAVAILABLE", "X-Test-Deny: small-model\r\n", "", 403),
+        ],
+    );
+    for (index, label) in ["UNAVAILABLE", "LOW-MARGIN", "TIMEOUT", "TIMEOUT-UNBOUNDED"]
+        .into_iter()
+        .enumerate()
+    {
+        let response = http_send(falling_back.addr(), &post(label, ""));
+        assert_eq!(parse_status(&response), 200, "{label}: {response}");
+        assert_eq!(parse_body(&response), "pool-a", "{label}");
+        assert_eq!(small.stream_count(), u32::try_from(index + 1).unwrap(), "{label}");
+        assert_eq!(fixture.small.requests().len(), index + 1, "{label}");
+        assert_eq!(reasoning.stream_count(), 0, "{label}");
+        assert!(fixture.reasoning.requests().is_empty());
+        assert!(fixture.remote.requests().is_empty());
+    }
+}
+
+#[test]
 fn semantic_pipeline_authorizes_selected_model_before_pool_specific_epp() {
     let fixture = Fixture::new();
     let small = start_mock_endpoint_picker_processor(&format!("127.0.0.1:{}", fixture.small.port()));

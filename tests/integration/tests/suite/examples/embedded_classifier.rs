@@ -86,15 +86,20 @@ fn embedded_classifier_example_covers_policy_failure_bypass_and_streaming() {
         .unwrap();
     let proxy = start_proxy_with_registry(&config, &registry);
     for (text, expected, model, name) in [
-        ("What is the capital of France?", "small", "small-model", None),
+        ("What is the capital of Portugal?", "small", "small-model", None),
         (
             "Prove by mathematical induction that the sum of the first n odd positive integers equals n squared.",
             "reasoning",
             "reasoning-model",
             None,
         ),
-        ("What is the capital of France?", sse, "small-model", None),
-        ("What is the capital of France?", "small", "small-model", Some("Alice")),
+        ("What is the capital of Portugal?", sse, "small-model", None),
+        (
+            "What is the capital of Portugal?",
+            "small",
+            "small-model",
+            Some("Alice"),
+        ),
     ] {
         let mut input = serde_json::json!({"model":"untrusted-hint","messages":[{"role":"user","content":text}],"extra":{"preserve":true},"stream":expected.starts_with("data:")});
         if let Some(name) = name {

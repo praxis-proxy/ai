@@ -420,9 +420,17 @@ test-environment:
 	cargo test -p praxis-ai-llmd-ext-proc $(_NOCAPTURE)
 	cargo test -p praxis-tests-environment --features llmd-ext-proc $(_NOCAPTURE)
 
+REAL_EPP_PROFILE ?= default
 test-environment-real-epp:
 	python3 -B -m unittest discover -s tests/environment/real_epp
+ifeq ($(REAL_EPP_PROFILE),default)
 	python3 tests/environment/real_epp/run.py
+else ifeq ($(REAL_EPP_PROFILE),semantic)
+	python3 tests/environment/real_epp/semantic.py
+else
+	@echo "Unknown REAL_EPP_PROFILE. Use default or semantic." >&2
+	@exit 2
+endif
 
 # The llmd-ext-proc integration suite is the heaviest compile in this group;
 # split into its own parallel CI job so it no longer serializes behind the

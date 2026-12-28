@@ -268,6 +268,99 @@ log follower exit status observed before cleanup.
 [image and Triton setting from the live CPU workflow]: ../../.github/workflows/vllm-integration.yaml
 [Real EPP integration workflow]: ../../.github/workflows/real-epp.yaml
 
+## Qualifying embedded semantic routing
+
+Use the existing real-EPP target with the semantic profile for [#2621].
+Run from the AI checkout on a Linux host with Podman, kind, kubectl, curl,
+OpenSSL and Python with PyYAML for local fixture rendering. Allow capacity
+for four vLLM workers. The target runs the existing Python runner tests before
+creating the cluster.
+
+```console
+make test-environment-real-epp REAL_EPP_PROFILE=semantic
+make test-environment-real-epp REAL_EPP_PROFILE=semantic REAL_EPP_CASE=all
+```
+
+The default semantic case set exercises the Portugal and induction prompts,
+explicit model choice, an installation without classification, trusted routing
+metadata and warmup before readiness. The disposable kind fixture builds the
+gateway with the embedded classifier and EPP, stages the verified model
+fixture and starts two InferencePools and two pickers. The two pools use
+different public names and Pods with the same lightweight pinned vLLM model
+for local development. Their model downloads share a volume on the disposable
+kind node. The lab run uses the demo build and the two model pools declared
+in the deployed manifests.
+
+Run against the deployed lab resources with the same entry point.
+
+```console
+make test-environment-real-epp REAL_EPP_PROFILE=semantic REAL_EPP_CASE=all \
+  KUBECONFIG=/path/to/qe-kubeconfig REAL_EPP_RELEASE_DIR=/path/to/release
+```
+
+Use a dedicated namespace and a kubeconfig scoped to reading Pods, Services,
+InferencePools, EndpointSlices and logs, and forwarding ports. The runner
+observes the installed resources. For the lab's mounted-files deployment,
+verify the pinned files with `scripts/fetch-classifier-model.py` and mount
+them read-only at `/models/complexity`. Record the gateway image digest and
+capture the rollout. For managed ModelCar OCI delivery, follow the
+[ModelCar runbook]. Set `PRAXIS_LOG_FORMAT=json` and enable projected access
+logs with the fields in [semantic_fixture.py]. Use EPP JSON logging with
+the per-request pick at verbosity 3, and the [worker ingress middleware] in
+both pools. Complete the live rejection cases on controlled QE listeners
+with the policy variants in the fixture. These variants belong on a QE
+deployment.
+
+Put a `release.json` file in the release directory with:
+
+- `namespace`, `listeners` and `pools`. Set each listener's Pod `selector`
+  and `port` and optionally `container` and `admin_port`. Use the names
+  `auto`, `respect`, `ordinary`, `disabled`, `low_margin`, `fallback`,
+  `overload` and `timeout` for the corresponding cases. The `disabled`
+  selector points to a separate installation. Describe pools under `small`
+  and `reasoning` with `model`, `inference_pool` and `picker_service`.
+- `release` with a digest-pinned `gateway_image`, the gateway `service`,
+  and `gateway_revision`, `deployment_revision`, `classifier_revision`,
+  `policy_revision`, `overlay_revision` and `workload_revisions`.
+  Set `model_delivery: mounted_files` for the lab and supply the pinned
+  `model_revision` and qualified BLAKE3 `model_artifact_digest`. The runner
+  checks the read-only mount and the identity in the warmup event. For
+  `model_delivery: modelcar_oci`, supply the separate digest-pinned
+  `modelcar_image` and `manifest_sha256`. Set `modelcar_container` if the
+  init container name differs from `modelcar`.
+- `load` with `requests_per_pool`, `paired_runs`, `requests_per_second`,
+  `concurrency`, optional `max_tokens`, the documented `classifier_p95_ms`
+  and its `slo_source`. The runner primes each arm and reports warm-cache
+  TTFT. It fails a comparison if client concurrency prevents a scheduled
+  arrival. Keep the rollout receipts and the load and cache conditions with
+  the results.
+
+Evidence goes to `target/semantic-epp/<run-id>/` or `REAL_EPP_OUTPUT_DIR`.
+Each case records its result, sanitized per-request gateway/EPP/worker
+receipts, Pod identities and images. The affinity and latency cases also
+write cache deltas and timing samples. The lab latency case records a paired
+measurement and marks the SLO check blocked when the documented threshold
+or its source is missing.
+
+Run the deterministic unavailable and trusted caller-budget variants in the
+HTTP/gRPC pipeline suite:
+
+```console
+cargo test --locked -p praxis-tests-integration --features full,complexity-policy,llmd-ext-proc \
+  --test suite semantic_pipeline_applies_degradation_before_opening_either_picker
+```
+
+Attach those results alongside the lab evidence. For joined acceptance,
+induce a controlled runtime classification error on a valid request while
+the gateway remains healthy. Record the permitted fallback or the rejection
+before dispatch. Record a manual QE disposition if the build exposes no
+supported control for the case.
+
+[#2621]: https://github.com/praxis-proxy/ai/issues/2621
+[ModelCar runbook]: ../operations/modelcar-readiness.md
+[semantic_fixture.py]: ../../tests/environment/real_epp/semantic_fixture.py
+[worker ingress middleware]: ../../tests/environment/real_epp/request_log.py
+
 ## Dependency and build notes
 
 The AI workspace tracks Praxis core `main` (pinned in `Cargo.lock`), which
