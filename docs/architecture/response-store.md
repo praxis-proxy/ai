@@ -99,8 +99,9 @@ restoring an omitted Responses-only or Conversations-only listener into a
 combined topology also requires a restart: the reload guard sees that
 listener's still-leased private pool (including when SQLite paired the filters
 through a case-only `conversations_table` match). If the listener stays in the
-config and only its store is removed, the pool can be replaced once in-flight
-requests drain.
+config and only its store is removed, a combined store can be added on a later
+reload without a restart; the old pool is retired once in-flight requests
+drain.
 
 ## Store provisioning
 

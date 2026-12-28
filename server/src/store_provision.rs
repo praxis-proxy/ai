@@ -1344,19 +1344,14 @@ impl StoreProvisionService {
                                     if !still_leased {
                                         continue;
                                     }
-                                    let already_orphaned = orphaned_live_refs.iter().any(|orphaned| {
-                                        orphaned.listener == previous.listener
-                                            && orphaned.store_ref.name == previous_ref.name
-                                            && orphaned.store_ref.backend_id == previous_ref.backend_id
-                                            && orphaned.store_ref.config == previous_ref.config
+                                    // An omitted listener is absent from later
+                                    // `previous_plans`, so the same omit cannot
+                                    // be recorded twice in one Commit.
+                                    orphaned_live_refs.push(OrphanedLiveRef {
+                                        listener: previous.listener.clone(),
+                                        store_ref: previous_ref,
+                                        live_pipeline: Weak::clone(live_pipeline),
                                     });
-                                    if !already_orphaned {
-                                        orphaned_live_refs.push(OrphanedLiveRef {
-                                            listener: previous.listener.clone(),
-                                            store_ref: previous_ref,
-                                            live_pipeline: Weak::clone(live_pipeline),
-                                        });
-                                    }
                                 }
                             }
                             // Drop orphans whose listener is configured again: restore

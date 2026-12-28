@@ -1160,9 +1160,11 @@ filter_chains:
         running.await.expect("provisioner task should stop");
     }
 
+    /// Listener stays configured while its store is removed, then a combined
+    /// store is restored while an in-flight Arc still holds the old pipeline.
     #[cfg(all(feature = "store-sqlite", feature = "openai-conversations"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn remove_store_then_restore_combined_succeeds_after_drain() {
+    async fn remove_store_then_restore_combined_succeeds_while_draining() {
         use pingora_core::services::background::BackgroundService as _;
         use tokio::sync::watch;
 
@@ -1214,6 +1216,9 @@ filter_chains:
             &store_registries,
         )
         .expect("initial live pipelines");
+        // Hold the pre-storeless pipeline across both reloads so restore is
+        // proven while the old generation is still draining.
+        let inflight = live.get("left").expect("left listener").load_full();
 
         let storeless = Config::from_yaml(
             r#"
@@ -1270,8 +1275,8 @@ filter_chains:
         )
         .expect("restore combined config");
         // Listener stayed configured: omit-scoped orphans do not apply, so a
-        // combined restore must not take the restart path while the old pipeline
-        // drains.
+        // combined restore must succeed even while `inflight` keeps the old
+        // pipeline alive.
         reload_pipelines(
             &restored,
             &storeless,
@@ -1286,8 +1291,9 @@ filter_chains:
             &LifecycleHandle::new(),
             &ListenerMetaStore::default(),
         )
-        .expect("combined restore after removing store filters should succeed");
+        .expect("combined restore while the removed-store pipeline drains should succeed");
 
+        drop(inflight);
         shutdown_tx.send(true).expect("provisioner should receive shutdown");
         running.await.expect("provisioner task should stop");
     }
