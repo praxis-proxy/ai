@@ -2885,7 +2885,7 @@ filter_chains:
         let mut replacement = active.clone();
         set_store_field(&mut replacement, "responses", "responses_table", "RESPONSES");
         let mut plans = build_listener_store_plans(&replacement).expect("listener store plans");
-        validate_and_deduplicate_refs(&mut plans, &factories, Some(&cache), Some(&active_plans))
+        validate_and_deduplicate_refs(&mut plans, &factories, Some(&cache), Some(&active_plans), &[])
             .expect("case-only responses_table keeps the live pool");
         let config = plans
             .first()
@@ -2917,7 +2917,7 @@ filter_chains:
             .expect("combined listener")
             .filter_chains = vec!["responses".to_owned(), "conversations".to_owned()];
         let mut plans = build_listener_store_plans(&replacement).expect("listener store plans");
-        let error = validate_and_deduplicate_refs(&mut plans, &factories, Some(&cache), Some(&active_plans))
+        let error = validate_and_deduplicate_refs(&mut plans, &factories, Some(&cache), Some(&active_plans), &[])
             .expect_err("case-only responses_table must still see the live private pool");
         assert!(error.to_string().contains("requires a restart"), "{error}");
 
