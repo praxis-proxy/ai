@@ -1160,6 +1160,332 @@ filter_chains:
         running.await.expect("provisioner task should stop");
     }
 
+    /// Omit a combined listener, then restore Responses-only. The omitted
+    /// lease keeps the private pool, so restore reuses it instead of opening
+    /// an empty database.
+    #[cfg(all(feature = "store-sqlite", feature = "openai-conversations"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn omit_combined_then_restore_responses_only_reuses_pool() {
+        use pingora_core::services::background::BackgroundService as _;
+        use praxis_ai_store::{ConversationRecord, StateOwner};
+        use serde_json::json;
+        use tokio::sync::watch;
+
+        use crate::store_provision::StoreReadiness;
+
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let health_registry: HealthRegistry = Arc::new(HashMap::new());
+        let kv_stores = empty_kv_stores();
+        let inflight_registry = empty_inflight_registry();
+        let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
+        let health_slot = crate::SharedHealthRegistry::default();
+
+        let initial = Config::from_yaml(
+            r#"
+listeners:
+  - name: left
+    address: "127.0.0.1:18087"
+    filter_chains: [responses, conversations]
+filter_chains:
+  - name: responses
+    filters:
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        responses_table: responses
+        conversations_table: conversations
+  - name: conversations
+    filters:
+      - filter: openai_conversations
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        conversations_table: conversations
+        items_table: items
+"#,
+        )
+        .expect("initial combined config");
+        let (store_registries, provisioner, store_reload, mut readiness) =
+            crate::store_provision::build_store_wiring(&initial).expect("store wiring");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn(async move { provisioner.start(shutdown_rx).await });
+        readiness.wait_ready().await;
+        assert_eq!(readiness.current(), StoreReadiness::Ready);
+
+        let owner = StateOwner::from_trusted_parts("tenant", "issuer", "subject").expect("owner");
+        store_registries
+            .get("left")
+            .expect("left registry")
+            .get_scoped(praxis_ai_apis::store::CONVERSATIONS_STORE_NAME, &owner)
+            .expect("Conversations store")
+            .upsert_conversation(&ConversationRecord {
+                conversation_id: "conv_omit_restore".to_owned(),
+                owner: owner.clone(),
+                created_at: 1,
+                metadata: json!({}),
+                messages: json!([{"role": "user", "content": "keep me"}]),
+            })
+            .await
+            .expect("seed conversation before omit");
+
+        let live = resolve_pipelines_with_stores(
+            &initial,
+            &registry,
+            &health_registry,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_registries,
+        )
+        .expect("initial live pipelines");
+
+        let omitted = Config::from_yaml(
+            r#"
+listeners:
+  - name: other
+    address: "127.0.0.1:18088"
+    filter_chains: [passthrough]
+filter_chains:
+  - name: passthrough
+    filters:
+      - filter: static_response
+        status: 200
+"#,
+        )
+        .expect("omit config");
+        reload_pipelines(
+            &omitted,
+            &initial,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect("omitting the combined listener should reload");
+
+        let restored = Config::from_yaml(
+            r#"
+listeners:
+  - name: left
+    address: "127.0.0.1:18087"
+    filter_chains: [responses]
+filter_chains:
+  - name: responses
+    filters:
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        responses_table: responses
+        conversations_table: conversations
+"#,
+        )
+        .expect("restore Responses-only config");
+        reload_pipelines(
+            &restored,
+            &omitted,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect("combined omit then Responses-only restore must reuse the leased pool");
+
+        let prepared = store_reload
+            .prepare(&restored)
+            .expect("unchanged restore generation should prepare");
+        let conversation = prepared
+            .registries
+            .get("left")
+            .expect("restored left registry")
+            .get_scoped(praxis_ai_apis::store::DEFAULT_STORE_NAME, &owner)
+            .expect("Responses store")
+            .get_conversation("conv_omit_restore")
+            .await
+            .expect("read conversation through restored Responses")
+            .expect("restored Responses must see the pre-omit conversation");
+        assert_eq!(conversation.messages, json!([{"role": "user", "content": "keep me"}]));
+        store_reload.abort(prepared).expect("release probe generation");
+
+        shutdown_tx.send(true).expect("provisioner should receive shutdown");
+        running.await.expect("provisioner task should stop");
+    }
+
+    /// Omit a combined listener, then restore Conversations-only. Same
+    /// orphaned-lease reuse as Responses-only.
+    #[cfg(all(feature = "store-sqlite", feature = "openai-conversations"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn omit_combined_then_restore_conversations_only_reuses_pool() {
+        use pingora_core::services::background::BackgroundService as _;
+        use praxis_ai_store::{ConversationRecord, StateOwner};
+        use serde_json::json;
+        use tokio::sync::watch;
+
+        use crate::store_provision::StoreReadiness;
+
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let health_registry: HealthRegistry = Arc::new(HashMap::new());
+        let kv_stores = empty_kv_stores();
+        let inflight_registry = empty_inflight_registry();
+        let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
+        let health_slot = crate::SharedHealthRegistry::default();
+
+        let initial = Config::from_yaml(
+            r#"
+listeners:
+  - name: left
+    address: "127.0.0.1:18089"
+    filter_chains: [responses, conversations]
+filter_chains:
+  - name: responses
+    filters:
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        responses_table: responses
+        conversations_table: conversations
+  - name: conversations
+    filters:
+      - filter: openai_conversations
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        conversations_table: conversations
+        items_table: items
+"#,
+        )
+        .expect("initial combined config");
+        let (store_registries, provisioner, store_reload, mut readiness) =
+            crate::store_provision::build_store_wiring(&initial).expect("store wiring");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn(async move { provisioner.start(shutdown_rx).await });
+        readiness.wait_ready().await;
+        assert_eq!(readiness.current(), StoreReadiness::Ready);
+
+        let owner = StateOwner::from_trusted_parts("tenant", "issuer", "subject").expect("owner");
+        store_registries
+            .get("left")
+            .expect("left registry")
+            .get_scoped(praxis_ai_apis::store::CONVERSATIONS_STORE_NAME, &owner)
+            .expect("Conversations store")
+            .upsert_conversation(&ConversationRecord {
+                conversation_id: "conv_omit_conv_only".to_owned(),
+                owner: owner.clone(),
+                created_at: 1,
+                metadata: json!({}),
+                messages: json!([{"role": "user", "content": "keep me too"}]),
+            })
+            .await
+            .expect("seed conversation before omit");
+
+        let live = resolve_pipelines_with_stores(
+            &initial,
+            &registry,
+            &health_registry,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_registries,
+        )
+        .expect("initial live pipelines");
+
+        let omitted = Config::from_yaml(
+            r#"
+listeners:
+  - name: other
+    address: "127.0.0.1:18090"
+    filter_chains: [passthrough]
+filter_chains:
+  - name: passthrough
+    filters:
+      - filter: static_response
+        status: 200
+"#,
+        )
+        .expect("omit config");
+        reload_pipelines(
+            &omitted,
+            &initial,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect("omitting the combined listener should reload");
+
+        let restored = Config::from_yaml(
+            r#"
+listeners:
+  - name: left
+    address: "127.0.0.1:18089"
+    filter_chains: [conversations]
+filter_chains:
+  - name: conversations
+    filters:
+      - filter: openai_conversations
+        backend: sqlite
+        database_url: "sqlite::memory:"
+        conversations_table: conversations
+        items_table: items
+"#,
+        )
+        .expect("restore Conversations-only config");
+        reload_pipelines(
+            &restored,
+            &omitted,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect("combined omit then Conversations-only restore must reuse the leased pool");
+
+        let prepared = store_reload
+            .prepare(&restored)
+            .expect("unchanged restore generation should prepare");
+        let conversation = prepared
+            .registries
+            .get("left")
+            .expect("restored left registry")
+            .get_scoped(praxis_ai_apis::store::CONVERSATIONS_STORE_NAME, &owner)
+            .expect("Conversations store")
+            .get_conversation("conv_omit_conv_only")
+            .await
+            .expect("read conversation through restored Conversations")
+            .expect("restored Conversations must see the pre-omit conversation");
+        assert_eq!(
+            conversation.messages,
+            json!([{"role": "user", "content": "keep me too"}])
+        );
+        store_reload.abort(prepared).expect("release probe generation");
+
+        shutdown_tx.send(true).expect("provisioner should receive shutdown");
+        running.await.expect("provisioner task should stop");
+    }
+
     /// Listener stays configured while its store is removed, then a combined
     /// store is restored while an in-flight Arc still holds the old pipeline.
     #[cfg(all(feature = "store-sqlite", feature = "openai-conversations"))]
