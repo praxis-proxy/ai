@@ -19,3 +19,10 @@ network policy: labels do not enforce tenant access control. Durable
 usage/cost reporting remains a separate concern tracked by
 [`ai#301`](https://github.com/praxis-proxy/ai/issues/301) and
 [`ai#211`](https://github.com/praxis-proxy/ai/issues/211).
+
+## Semantic routing
+
+Import [`semantic-routing.json`](semantic-routing.json) and select the
+Prometheus datasource that scrapes the gateway's admin metrics endpoint.
+See the [embedded classifier guide](../../docs/guides/embedded-classifier.md)
+for model setup and verification.

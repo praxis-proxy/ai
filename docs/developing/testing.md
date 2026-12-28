@@ -16,7 +16,7 @@ its `paths:` filter or its `changes` job.
 | Lane | Checks | Make target | Workflow | Runs on |
 | --- | --- | --- | --- | --- |
 | Unit | Each crate's tests under its feature permutations | `make test-unit` (CI: `test-unit-apis`, `test-unit-filters`, `test-unit-proxy`) | `tests.yaml` | PR, push, merge queue |
-| Embedded classifier | Tracked-only container configuration/schema fixtures, clean native build without `protoc`, classifier and feature-off dependency graphs, opt-in producer, executor, policy integration, native body-contract inventory, reload, pinned real-model and fresh-process Rayon startup rejection/retry regressions | `bash scripts/check-container-test-fixtures.sh`, `make test-embedded-classifier` plus the build, graph, and real-model checks in CI | `tests.yaml` | PR, push, merge queue |
+| Embedded classifier | Tracked-only container configuration/schema fixtures, clean native build without `protoc`, classifier and feature-off dependency graphs, build revision lookup, opt-in producer, executor, ModelCar startup and readiness, policy integration, native body-contract inventory, reload, pinned real-model and fresh-process Rayon startup rejection/retry regressions, OTLP traces with controlled evidence and the pinned ModelCar, and real-model classifier metrics | `bash scripts/check-container-test-fixtures.sh`, `make test-embedded-classifier` plus the build, graph, OTLP, and real-model checks in CI | `tests.yaml` | PR, push, merge queue |
 | Store feature graph | Store backend dependency graphs, per-group Clippy, and store API tests | `make test-store-features` | `tests.yaml` | PR, push, merge queue |
 | Lint | Clippy, rustfmt, dependency budget, Python and xtask FIPS-tooling regressions (feature reports, fixture failures and image-binary comparison), docs and registry sync checks | `make lint` (CI: `lint-clippy`, `lint-xtask`) | `tests.yaml` | PR, push, merge queue |
 | Microbenchmarks | Routing lookup latency | `make bench-model-to-provider`, `make bench-model-to-header` | `tests.yaml` | PR, push, merge queue |
@@ -69,6 +69,11 @@ also reruns on each push while the label is present.
 Run `bedrock-runtime-smoke.yaml`, `oidc-smoke.yaml`, and
 `vllm-dev-endpoint.yaml` manually; they have no schedule or pull request
 trigger.
+
+The `test-embedded-classifier` CI job runs both variants of the
+[semantic routing OTLP test](../architecture/semantic-pipeline.md#verification).
+Use the same commands locally to validate exported events against the gateway's
+access log.
 
 ## Related pages
 

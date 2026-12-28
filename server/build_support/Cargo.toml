@@ -17,8 +17,12 @@ path = "src/lib.rs"
 [lints]
 workspace = true
 
+[features]
+classifier-revision = ["dep:toml"]
+
 [dependencies]
 cargo_metadata = { workspace = true }
+toml = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
