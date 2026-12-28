@@ -101,10 +101,11 @@ restoring that omitted listener into a combined topology requires a restart.
 Restoring an omitted combined listener as Responses-only or Conversations-only
 reuses the still-leased private pool. Restoring the listener with a non-store
 pipeline can swap the slot and let an earlier drain release the pool without a
-restart. If the listener stays in the config and only its store is removed, or
-only one of Responses or Conversations is dropped while the other remains, the
-active private pool is kept and a later combined restore does not need a
-restart; the old pool is retired once in-flight requests drain.
+restart. If only one of Responses or Conversations is dropped while the other
+remains, the active private pool is kept. If the listener stays in the config
+and its store is removed, a combined store can be added on a later reload
+without a restart, but it starts empty; the old pool is retired once in-flight
+requests drain.
 
 ## Store provisioning
 
