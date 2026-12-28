@@ -29,6 +29,8 @@ use cargo_metadata::{CargoOpt, Metadata};
 const MANIFEST_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 
 fn main() {
+    #[cfg(feature = "llmd-semantic-classifier")]
+    emit_classifier_revision();
     let Some(metadata) = load_metadata() else {
         // `cargo metadata` could not resolve this package in isolation. That
         // happens whenever the manifest is read away from its workspace: notably a
@@ -53,6 +55,18 @@ fn main() {
     let code = build_support::generate_registration_code(&crates);
     write_generated_file(&code);
     emit_rerun_directives(&metadata);
+}
+
+/// Embed the resolved library commit when the workspace lockfile identifies it.
+#[cfg(feature = "llmd-semantic-classifier")]
+fn emit_classifier_revision() {
+    let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock");
+    let revision = build_support::classifier_revision(&lock_path).unwrap_or_else(|reason| {
+        println!("cargo::warning=praxis-ai-proxy: managed ModelCar verification unavailable: {reason}");
+        // Clear any inherited value when the lockfile cannot establish provenance.
+        String::new()
+    });
+    println!("cargo::rustc-env=PRAXIS_BUILD_CLASSIFIER_REVISION={revision}");
 }
 
 /// Report that external filter discovery was skipped, naming the cause.

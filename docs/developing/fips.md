@@ -7,6 +7,9 @@ clean local report predicts a clean scan. The build targets
 (`make release-fips`, `make container-fips`) are in
 [Getting Started](getting-started.md#fips-build-and-compliance-check).
 
+For an opt-in native producer build and its deployment handoff, follow
+[embedded gateway qualification](embedded-classifier-qualification.md).
+
 The Makefile installs the pinned [cargo-fips-check] tool on first use, under
 `target/fips/tools/<revision>/bin/`, for compliance reports, image
 verification, signature-store setup, and host attestation. Set `FIPS_CHECK` to
@@ -16,16 +19,20 @@ stage use the same pinned revision. `fips-check.toml` defines the Praxis AI
 package, feature profile, source guards, and test graph.
 `cargo xtask fips runtime-probe` drives the Praxis AI listener checks.
 
+An explicit `FIPS_FEATURES=` selects no optional features in builds, host
+suites and reports; it does not restore the default profile. Defaults remain disabled.
+
 [cargo-fips-check]: https://github.com/praxis-proxy/cargo-fips-check
 
 | Command | Makefile | Purpose |
 |---|---|---|
 | `cargo fips-check report [--deps-only] [--features LIST] [--offline] [--out FILE] [BINARY]` | `fips-deps`, `fips-report`, `fips-check` | The compliance report: environment, dependency graph, binary structure, source guards, with a reason and a pointer for every finding. Exit status 1 while findings remain. |
+| `bash scripts/check-fips-image-binary.sh REPORT_IMAGE RUNTIME_IMAGE` | `fips-image-compare` | Resolves both images to immutable local IDs and rejects unequal executable SHA-256 values. Make retains the comparison, including failures, beside the qualification receipts. |
 | `cargo fips-check verify-image REFERENCE` | `fips-verify-image` (run by `container-fips` and `fips-check` first) | Refuses any base image that is not digest-pinned, from `registry.access.redhat.com`, and signed by Red Hat's release key. |
 | `cargo fips-check signature-store [--install]` | `fips-signature-store` | Whether podman's `registries.d` names Red Hat's signature store, without which every Red Hat image looks unsigned; `--install` adds the bundled entry for the current user on hosts whose podman packaging ships none (Debian, Ubuntu, GitHub's runners). CI runs it before `fips-verify-image`. |
 | `check-payload scan image ...` | `fips-scanner`, `fips-oc`, `fips-scan` | Red Hat's own scanner at a pinned revision, run against the FIPS image with warnings fatal: the actual gate. |
-| `cargo fips-check host-check [--image IMAGE] [--require-certified] [--out FILE] [--json FILE]` | `fips-host-check` | The FIPS-host attestation: the kernel flag, `fips=1` on the command line, the `FIPS` crypto policy, `fips-mode-setup --check`, the module the host's OpenSSL loads; with `--image`, the crypto policy podman propagates into the container and the build of `fips.so` inside it, graded against the tool's certified-module inventory. Exit 1 on any unmet requirement; a module in validation warns unless `--require-certified`. |
-| `cargo xtask fips runtime-probe IMAGE [--toolchain-image IMAGE] [--host-cargo] [--log FILE]` | `fips-runtime-probe` | Runs the shipped FIPS image under `PRAXIS_REQUIRE_FIPS=1` with a generated listener config, waits for a real TLS handshake, drives the `fips::listener_` probes of the integration suite against it (from the toolchain image, or with the host's cargo), and checks the startup status line reports FIPS on both signals. |
+| `cargo fips-check host-check [--image IMAGE] [--require-certified] [--out FILE] [--json FILE]` | `fips-host-check` | The FIPS-host attestation: the kernel flag, `fips=1` on the command line, the `FIPS` crypto policy, `fips-mode-setup --check`, the module the host's OpenSSL loads; with `--image`, the crypto policy podman propagates into the container and the build of `fips.so` inside it, graded against the tool's certified-module inventory. Exit 1 on any unmet requirement; a module without an active certificate warns unless `--require-certified` makes it a failure. |
+| `cargo xtask fips runtime-probe IMAGE [--features LIST] [--toolchain-image IMAGE] [--host-cargo] [--log FILE]` | `fips-runtime-probe` | Runs the shipped FIPS image under `PRAXIS_REQUIRE_FIPS=1` with a generated listener config, waits for a real TLS handshake, drives the `fips::listener_` probes with the image's selected Cargo features and locked dependencies, and checks the startup status line reports FIPS on both signals. The default is the published FIPS profile; Make forwards `FIPS_FEATURES` for an opt-in build. |
 | `PRAXIS_TEST_FIPS_PROVIDER=1 cargo test ... --config 'target."cfg(all())".runner=["env","OPENSSL_CONF='"$PWD"'/xtask/assets/fips/fips-provider.cnf"]'` | `test-fips-provider` | The FIPS feature set's unit tests with the RHEL FIPS provider active (`fips=yes` default properties) in every test process, so the digests and MACs the code computes, `aws_sigv4_sign`'s HMAC-SHA256 included, must come from the provider. The runner sets `OPENSSL_CONF` on the test binaries only, because cargo itself (its libgit2) cannot run under it; for the same reason only lib and bin unit tests run. The path must be absolute (cargo runs each test binary from its package directory). OpenSSL silently ignores a configuration file it cannot find, so `PRAXIS_TEST_FIPS_PROVIDER` makes the apis and filters test processes assert that the provider reports FIPS-approved default properties and refuses MD5: a run that never reached the provider fails. Needs the host's `fips.so`. The UBI 9 report stage (`fips-check`) runs the crypto tests (`hash::`, `aws::`) the same way. |
 
 ## What the report checks
@@ -64,6 +71,16 @@ entry, and the certified-module inventory. See its
 [documentation][cargo-fips-check] for provenance. This repository keeps
 `xtask/assets/fips/fips-provider.cnf`, the `OPENSSL_CONF` used by tests
 that exercise the RHEL FIPS provider.
+
+Strict qualification requires the exact loaded module build on both the host
+and image to have an active certificate. The provider covered by
+[NIST #5573](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5573)
+is `3.0.7-cda111b5812c30d4`; the older `3.0.7-395c1a240fbfffd8` is covered by
+[historical #4857](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/4857).
+Check the certificate's Security Policy for the supported environment and
+installation procedure. Update host packages through Red Hat's signed
+repositories while FIPS is enabled; changing the checker alone cannot qualify
+an older host module.
 
 ## cargo-auditable
 

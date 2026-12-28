@@ -327,6 +327,123 @@ fn complexity_policy_example_routes_two_pools_and_explicit_fallback() {
 }
 
 #[test]
+fn complexity_policy_example_reports_decisions_without_prompt_content() {
+    const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const REVISION: &str = "observability-518-fixture";
+    let fixture = Fixture::new();
+    let log_dir = tempfile::tempdir().unwrap();
+    let log_path = log_dir.path().join("access.ndjson");
+    let mut yaml = serde_yaml::to_value(fixture.config(true)).unwrap();
+    let metrics_addr = format!("127.0.0.1:{}", free_port());
+    yaml["admin"]["metrics_address"] = metrics_addr.clone().into();
+    configured_filter(&mut yaml, "model_selection")["complexity_policy"]["revision"] = REVISION.into();
+    yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap().insert(
+        1,
+        serde_yaml::to_value(serde_json::json!({
+            "filter": "access_log",
+            "fields": [
+                "request_id", "status", "cluster",
+                "metadata.model_selection.effective_model", "metadata.complexity_policy.outcome"
+            ],
+            "sink": { "type": "file", "path": log_path }
+        }))
+        .unwrap(),
+    );
+    let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    let proxy = start_proxy_with_registry(&config, &registry());
+    let cases = [
+        ("SIMPLE", "small-model", "small", "ok", 200),
+        ("REASONING", "reasoning-model", "reasoning", "ok", 200),
+        ("OVERLOAD", "-", "-", "failed", 503),
+        ("TIMEOUT-EXPIRED", "-", "-", "failed", 503),
+    ];
+    for (input, _, _, _, status) in cases {
+        let headers = format!("X-Request-ID: obs-{input}\r\nTraceparent: 00-{TRACE_ID}-00f067aa0ba902b7-01\r\n");
+        let response = http_send(proxy.addr(), &post(input, &headers));
+        assert_eq!(parse_status(&response), status, "{response}");
+    }
+    for (backend, label) in [(&fixture.small, "SIMPLE"), (&fixture.reasoning, "REASONING")] {
+        let requests = backend.requests();
+        let [request] = requests.as_slice() else {
+            panic!("{label} reached its pool {} times", requests.len());
+        };
+        let header_values = |name: &str| {
+            request
+                .headers
+                .lines()
+                .filter_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case(name).then(|| value.trim())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(header_values("x-request-id"), [format!("obs-{label}")]);
+        let traceparents = header_values("traceparent");
+        let [traceparent] = traceparents.as_slice() else {
+            panic!("{label} must forward one traceparent: {traceparents:?}");
+        };
+        let fields: Vec<_> = traceparent.split('-').collect();
+        let ["00", trace_id, hop_id, "01"] = fields.as_slice() else {
+            panic!("invalid upstream traceparent: {traceparent}");
+        };
+        assert_eq!(*trace_id, TRACE_ID);
+        assert_eq!(hop_id.len(), 16);
+        assert_ne!(*hop_id, "00f067aa0ba902b7");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let log = loop {
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        if log.ends_with('\n') && log.lines().count() >= cases.len() {
+            break log;
+        }
+        assert!(Instant::now() < deadline, "incomplete access log: {log}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!log.contains("private-marker-513"), "{log}");
+    let records: Vec<serde_json::Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(records.len(), cases.len());
+    for (input, model, cluster, outcome, status) in cases {
+        let record = records
+            .iter()
+            .find(|record| record["request_id"] == format!("obs-{input}"))
+            .unwrap();
+        assert_eq!(record["status"], status.to_string(), "{record}");
+        assert_eq!(record["cluster"], cluster, "{record}");
+        assert_eq!(record["metadata.model_selection.effective_model"], model, "{record}");
+        assert_eq!(record["metadata.complexity_policy.outcome"], outcome, "{record}");
+    }
+
+    praxis_test_utils::net::wait::wait_for_tcp(&metrics_addr);
+    let (status, metrics) = praxis_test_utils::http_get(&metrics_addr, "/metrics", None);
+    assert_eq!(status, 200);
+    let decision_samples: Vec<_> = metrics
+        .lines()
+        .filter(|line| line.starts_with("praxis_ai_complexity_policy_decisions_total{"))
+        .filter(|line| line.contains(&format!("policy_revision=\"{REVISION}\"")))
+        .collect();
+    assert_eq!(decision_samples.len(), cases.len(), "{decision_samples:?}");
+    for (label, model, outcome, reason) in [
+        ("SIMPLE", "small-model", "ok", "none"),
+        ("REASONING", "reasoning-model", "ok", "none"),
+        ("none", "none", "failed", "overload"),
+        ("none", "none", "failed", "timeout"),
+    ] {
+        assert!(
+            decision_samples.iter().any(|sample| {
+                sample.contains(&format!("complexity_label=\"{label}\""))
+                    && sample.contains(&format!("chosen_model=\"{model}\""))
+                    && sample.contains(&format!("outcome=\"{outcome}\""))
+                    && sample.contains(&format!("degrade_reason=\"{reason}\""))
+                    && sample.ends_with(" 1")
+            }),
+            "{decision_samples:?}"
+        );
+    }
+    assert!(!metrics.contains("private-marker-513"));
+}
+
+#[test]
 fn complexity_policy_failures_and_authorization_never_reach_inference() {
     let fixture = Fixture::new();
     let proxy = start_proxy_with_registry(&fixture.config(true), &registry());
