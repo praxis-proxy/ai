@@ -212,6 +212,12 @@ struct OrphanedLiveRef {
     /// Listener that owned this ref when it was omitted from the config.
     listener: String,
     /// Exact store configuration still held by the omitted live pipeline.
+    /// Read by Conversations promotion; retained on other store builds so omit
+    /// Commit stays feature-agnostic.
+    #[cfg_attr(
+        not(feature = "openai-conversations"),
+        expect(dead_code, reason = "promotion reads this only with Conversations stores")
+    )]
     store_ref: StoreRef,
     /// Live pipeline slot for that omitted listener. Retention uses this Weak,
     /// not global cache membership.
