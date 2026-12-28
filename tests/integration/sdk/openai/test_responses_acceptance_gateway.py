@@ -22,7 +22,7 @@ import pytest
 
 from run_responses_acceptance import gateway, run_template
 from test_responses_conformance import (
-    REPO_ROOT, _ensure_suite, _find_binary, _free_port, _run_compliance, _wait_for_proxy,
+    REPO_ROOT, _ensure_suite, _find_binary, _free_port, _run_compliance, _store_readiness_env, _wait_for_proxy,
 )
 
 
@@ -59,6 +59,7 @@ def acceptance_gateway(tmp_path_factory):
     directory = tmp_path_factory.mktemp("openresponses-acceptance")
     config = (REPO_ROOT / "tests/conformance/openresponses/managed.yaml").read_text()
     port = _free_port()
+    readiness_port, env = _store_readiness_env(port)
     config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
     config = config.replace("127.0.0.1:3001", f"127.0.0.1:{backend.server_port}")
     config = config.replace("sqlite://acceptance.db?mode=rwc", f"sqlite://{directory}/responses.db?mode=rwc")
@@ -67,9 +68,11 @@ def acceptance_gateway(tmp_path_factory):
     log_path = directory / "praxis.log"
     try:
         with log_path.open("w") as log:
-            process = subprocess.Popen([_find_binary(), "-c", str(config_path)], stdout=log, stderr=subprocess.STDOUT)
+            process = subprocess.Popen(
+                [_find_binary(), "-c", str(config_path)], stdout=log, stderr=subprocess.STDOUT, env=env
+            )
             try:
-                _wait_for_proxy(port, process, log_path)
+                _wait_for_proxy(port, process, log_path, readiness_port=readiness_port)
                 yield f"http://127.0.0.1:{port}/v1", captured
             finally:
                 process.send_signal(signal.SIGTERM)

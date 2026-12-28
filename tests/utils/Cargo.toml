@@ -8,6 +8,7 @@ readme = "../../README.md"
 publish = false
 
 [features]
+llmd-semantic-classifier = ["praxis-ai-proxy/llmd-semantic-classifier"]
 complexity-policy = ["praxis-ai-proxy/complexity-policy"]
 # Feature passthroughs mirroring praxis-ai-proxy (see its Cargo.toml). The
 # default is `full`; experimental filter suites require explicit opt-in.
@@ -27,7 +28,7 @@ store-postgres-cert-auth = ["store", "_store-backend", "praxis-ai-proxy/store-po
 store-sqlite = ["store", "_store-backend", "praxis-ai-proxy/store-sqlite", "praxis-ai-apis/store-sqlite"]
 store-all = ["store-postgres", "store-sqlite"]
 openai-conversations = ["store", "praxis-ai-proxy/openai-conversations"]
-openai-files = ["praxis-ai-apis/openai-files"]
+openai-files = ["store", "praxis-ai-proxy/openai-files", "praxis-ai-apis/openai-files"]
 openai-compact = ["store", "praxis-ai-proxy/openai-compact"]
 openai-mcp-tools = ["store", "praxis-ai-proxy/openai-mcp-tools"]
 openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-files", "openai-compact", "openai-mcp-tools"]
@@ -38,7 +39,7 @@ llmd-ext-proc = [
     "praxis-ai-proxy/llmd-ext-proc",
     "dep:praxis-ai-llmd-ext-proc",
     "dep:tokio-stream",
-    "dep:tonic",
+    "tonic/tls-connect-info",
     "dep:prost-wkt-types",
 ]
 vertex-anthropic-filter = ["praxis-ai-proxy/vertex-anthropic-filter"]

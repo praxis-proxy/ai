@@ -6,6 +6,7 @@ example_config: openai/responses/responses-to-chat-completions.yaml
 upstream_authority: 127.0.0.1:3001
 features:
   - responses.chat.request
+  - responses.chat.request.include_logprobs
   - responses.chat.response.text
   - responses.chat.usage.missing_total
 turns:
@@ -21,6 +22,7 @@ turns:
         value:
           model: ${MODEL}
           input: Say hello in one sentence.
+          include: [message.output_text.logprobs]
           store: false
           stream: true
     expect:

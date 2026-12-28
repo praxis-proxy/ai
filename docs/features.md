@@ -100,6 +100,7 @@ tracked in [#1717](https://github.com/praxis-proxy/ai/issues/1717).
 | Feature | Filters it adds | Notable dependencies |
 |---------|-----------------|----------------------|
 | `aws-sigv4-filter` (part of `standard`) | `aws_sigv4_sign` | `aws-credential-types`; the signature is computed by the system OpenSSL |
+| `llmd-semantic-classifier` (experimental opt-in) | `semantic_classifier` | `llm-d-sc` with upstream defaults off, Candle, and tokenizers. See [embedded classifier builds](guides/embedded-classifier.md). |
 | `openai-responses` | `openai_responses_request`, `openai_responses_proxy`, `openai_stream_events`, `openai_responses_to_chat_completions`, `openai_doc_extract`, `openai_client_tool_compat`, `openai_file_search_dispatch`, `openai_web_search_dispatch` | none beyond the default build |
 | `openai-agentic-loop` | `openai_agentic_loop` | `openai-responses`; activates `experimental` |
 | `openai-file-resolve-filter` | `openai_file_resolve` | none beyond `openai-responses`; uses the shared subrequest client |
@@ -121,9 +122,9 @@ store-backed groups need a backend at runtime, so pair them with
 These features are also experimental and opt-in: `http-callout-filter`,
 `azure-ad-filter`, `gcp-adc-filter`, `token-rate-limit-filter`,
 `token-ceiling-filter`, `inflight-tracker-filter`, `vertex-anthropic-filter`,
-and `basic-auth-filter`. `llmd-ext-proc` and `opentelemetry` are opt-in as
-well. A configuration that names a filter the binary was built without fails
-at startup with an unknown filter type error.
+and `basic-auth-filter`. `llmd-ext-proc`, `opentelemetry`, and `otlp-export` are
+opt-in as well. A configuration that names a filter the binary was built without
+fails at startup with an unknown filter type error.
 
 The S3 byte store (`openai-files-s3`) requires an unversioned bucket. Use a
 bucket that has never had versioning enabled and keep it unversioned. The

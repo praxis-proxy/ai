@@ -43,7 +43,6 @@ spec:
   ports:
     - name: grpc
       port: 9002
-      appProtocol: kubernetes.io/h2c
 ---
 apiVersion: inference.networking.k8s.io/v1
 kind: InferencePool
@@ -77,16 +76,23 @@ spec:
         app: picker
     spec:
       serviceAccountName: picker
+      securityContext:
+        fsGroup: 2000
       containers:
         - name: picker
           image: ghcr.io/llm-d/llm-d-router-endpoint-picker:v1.1.0@sha256:66cac0fba6de24a582e3cc8b1bd5d4b803da8dbfcb78aec08fb1192faff60940
           command: ["/app/epp"]
+          env:
+            - name: GRPC_GO_LOG_SEVERITY_LEVEL
+              value: info
           args:
             - --pool-name=model
             - --pool-namespace=default
             - --grpc-port=9002
             - --grpc-health-port=9003
-            - --secure-serving=false
+            - --secure-serving=true
+            - --cert-path=/etc/epp-tls
+            - --client-ca-file=/etc/epp-tls/ca.crt
             - --metrics-endpoint-auth=false
             - --config-file=/etc/epp/picker.yaml
           ports:
@@ -101,10 +107,17 @@ spec:
             - name: config
               mountPath: /etc/epp
               readOnly: true
+            - name: picker-tls
+              mountPath: /etc/epp-tls
+              readOnly: true
       volumes:
         - name: config
           configMap:
             name: picker-config
+        - name: picker-tls
+          secret:
+            secretName: picker-tls
+            defaultMode: 0440
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -192,6 +205,8 @@ metadata:
   name: praxis
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: praxis
@@ -201,6 +216,8 @@ spec:
         app: praxis
     spec:
       automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 2000
       containers:
         - name: praxis
           image: localhost/praxis-ai:real-epp
@@ -215,7 +232,14 @@ spec:
             - name: config
               mountPath: /etc/praxis
               readOnly: true
+            - name: praxis-picker-tls
+              mountPath: /etc/praxis-tls
+              readOnly: true
       volumes:
         - name: config
           configMap:
             name: praxis-config
+        - name: praxis-picker-tls
+          secret:
+            secretName: praxis-picker-tls
+            defaultMode: 0440

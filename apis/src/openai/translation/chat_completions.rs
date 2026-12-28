@@ -10,7 +10,8 @@ use serde_json::{Map, Number, Value, json};
 use thiserror::Error;
 
 use super::reasoning::{
-    ReasoningOptions, ReplayBuffer, extract_reasoning_item, message_has_reasoning, reasoning_item_id, requested_summary,
+    ReasoningOptions, ReasoningTranslationOptions, ReplayBuffer, effective_reasoning_context, extract_reasoning_item,
+    message_has_reasoning, reasoning_item_id, requested_summary, validate_requested_reasoning,
 };
 use crate::web_search::is_web_search_tool_type;
 
@@ -321,6 +322,23 @@ pub(crate) enum TranslationError {
         "reasoning.summary is not supported by the configured reasoning dialect. Omit `reasoning.summary` or `reasoning.generate_summary`, or set the summary control to `auto`. For explicit summaries, ask your platform administrator for a route that supports them."
     )]
     UnsupportedReasoningSummary,
+    /// An explicit reasoning execution mode cannot be represented by Chat Completions.
+    #[error("{0}")]
+    UnsupportedReasoningMode(String),
+    /// A reasoning replay policy cannot be represented by the configured dialect.
+    #[error("{0}")]
+    UnsupportedReasoningContext(String),
+    /// The reasoning context control contained a value outside the Responses contract.
+    #[error("Responses reasoning context must be `auto`, `current_turn`, `all_turns`, or null")]
+    InvalidReasoningContext,
+    /// A reasoning mode or context control had the wrong JSON type.
+    #[error("Responses reasoning {field} must be a string or null, found {actual}")]
+    MalformedReasoningControl {
+        /// The reasoning control field name.
+        field: &'static str,
+        /// The observed JSON type.
+        actual: String,
+    },
     /// The request specified conflicting reasoning summary controls.
     #[error("reasoning.summary and reasoning.generate_summary conflict. Send only `reasoning.summary`.")]
     ConflictingReasoningSummary,
@@ -390,7 +408,11 @@ pub(crate) fn responses_request_to_chat_request(
     request: &Value,
     reasoning: &ReasoningOptions,
 ) -> Result<Value, TranslationError> {
-    translate_responses_request(request, RequestOverrides::default(), reasoning)
+    translate_responses_request(
+        request,
+        RequestOverrides::default(),
+        ReasoningTranslationOptions::strict(reasoning),
+    )
 }
 
 /// Map only Responses instructions and input to canonical conversation messages.
@@ -417,6 +439,23 @@ pub(crate) fn responses_state_to_chat_request<'a>(
     tool_choice: &Value,
     reasoning: &ReasoningOptions,
 ) -> Result<Value, TranslationError> {
+    responses_state_to_chat_request_with_options(
+        request,
+        messages,
+        tools,
+        tool_choice,
+        ReasoningTranslationOptions::strict(reasoning),
+    )
+}
+
+/// Convert canonical Responses state using the filter's reasoning options.
+pub(crate) fn responses_state_to_chat_request_with_options<'a>(
+    request: &Value,
+    messages: impl IntoIterator<Item = &'a Value> + 'a,
+    tools: &[Value],
+    tool_choice: &Value,
+    reasoning: ReasoningTranslationOptions<'_>,
+) -> Result<Value, TranslationError> {
     let messages: Vec<&Value> = messages.into_iter().collect();
     translate_responses_request(
         request,
@@ -433,18 +472,19 @@ pub(crate) fn responses_state_to_chat_request<'a>(
 fn translate_responses_request(
     request: &Value,
     overrides: RequestOverrides<'_>,
-    reasoning: &ReasoningOptions,
+    reasoning: ReasoningTranslationOptions<'_>,
 ) -> Result<Value, TranslationError> {
     let obj = request
         .as_object()
         .ok_or(TranslationError::ExpectedObject("Responses request"))?;
     validate_input_container(obj.get("input"))?;
     validate_representable_parameters(obj)?;
+    validate_requested_reasoning(obj, reasoning)?;
 
     let mut chat = Map::new();
     map_request_parameters(obj, &mut chat);
 
-    let messages = build_chat_messages(obj, overrides.messages, reasoning)?;
+    let messages = build_chat_messages(obj, overrides.messages, reasoning.reasoning)?;
     chat.insert("messages".to_owned(), Value::Array(messages));
 
     let tools = overrides
@@ -501,7 +541,7 @@ fn map_request_parameters(obj: &Map<String, Value>, chat: &mut Map<String, Value
     copy_field(obj, chat, "user");
     copy_field(obj, chat, "service_tier");
     copy_field(obj, chat, "extra_body");
-    map_top_logprobs(obj, chat);
+    map_logprobs(obj, chat);
     map_reasoning_effort(obj, chat);
     map_text_format(obj, chat);
     map_text_verbosity(obj, chat);
@@ -608,10 +648,17 @@ fn copy_field(source: &Map<String, Value>, target: &mut Map<String, Value>, key:
     }
 }
 
-/// Map `top_logprobs` and required Chat Completions `logprobs` toggle together.
-fn map_top_logprobs(source: &Map<String, Value>, target: &mut Map<String, Value>) {
+/// Responses `include` can request chosen-token probabilities without asking for
+/// alternatives; Chat requires its separate `logprobs` toggle for that output.
+fn map_logprobs(source: &Map<String, Value>, target: &mut Map<String, Value>) {
     if let Some(top_logprobs) = source.get("top_logprobs") {
         target.insert("top_logprobs".to_owned(), top_logprobs.clone());
+        target.insert("logprobs".to_owned(), Value::Bool(true));
+    } else if source.get("include").and_then(Value::as_array).is_some_and(|include| {
+        include
+            .iter()
+            .any(|item| item.as_str() == Some("message.output_text.logprobs"))
+    }) {
         target.insert("logprobs".to_owned(), Value::Bool(true));
     }
 }
@@ -1768,14 +1815,33 @@ pub(crate) fn chat_response_to_response_resource(
     response: &Value,
     context: &ResponseContext<'_>,
 ) -> Result<Value, TranslationError> {
+    translate_chat_response(response, context, None)
+}
+
+/// Build the streamed terminal using text logprobs attributed by the converter.
+pub(crate) fn chat_stream_to_response_resource(
+    response: &Value,
+    context: &ResponseContext<'_>,
+    text_logprobs: &[Value],
+) -> Result<Value, TranslationError> {
+    translate_chat_response(response, context, Some(text_logprobs))
+}
+
+/// Build a Responses resource using only logprobs attributable to text.
+fn translate_chat_response(
+    response: &Value,
+    context: &ResponseContext<'_>,
+    streamed_text_logprobs: Option<&[Value]>,
+) -> Result<Value, TranslationError> {
     let obj = response
         .as_object()
         .ok_or(TranslationError::ExpectedObject("Chat Completions response"))?;
 
-    let finish_reason = validate_chat_response(obj, &context.reasoning_options)?;
+    let text_logprobs = streamed_text_logprobs.unwrap_or_else(|| first_choice(obj).map_or(&[], finite_text_logprobs));
+    let finish_reason = validate_chat_response(obj, &context.reasoning_options, text_logprobs)?;
     let status = response_status(finish_reason);
     let incomplete_details = incomplete_details(finish_reason);
-    let output = build_output_items(obj, context, status)?;
+    let output = build_output_items(obj, context, status, text_logprobs)?;
     let usage = build_usage(obj);
     let service_tier = service_tier_value_with_context(obj.get("service_tier"), context);
     let parts = ResponseResourceParts {
@@ -1798,6 +1864,7 @@ pub(crate) fn chat_response_to_response_resource(
 fn validate_chat_response<'a>(
     obj: &'a Map<String, Value>,
     reasoning_options: &ReasoningOptions,
+    text_logprobs: &[Value],
 ) -> Result<&'a str, TranslationError> {
     let choices = obj
         .get("choices")
@@ -1825,7 +1892,7 @@ fn validate_chat_response<'a>(
         ));
     }
 
-    validate_chat_message(choice, finish_reason, reasoning_options)?;
+    validate_chat_message(choice, finish_reason, reasoning_options, text_logprobs)?;
     Ok(finish_reason)
 }
 
@@ -1834,6 +1901,7 @@ fn validate_chat_message(
     choice: &Map<String, Value>,
     finish_reason: &str,
     reasoning_options: &ReasoningOptions,
+    text_logprobs: &[Value],
 ) -> Result<(), TranslationError> {
     let message = choice
         .get("message")
@@ -1849,7 +1917,7 @@ fn validate_chat_message(
 
     let has_content = validate_chat_content(message)?;
     if has_content {
-        validate_logprob_bytes(chat_logprobs_content(choice.get("logprobs")))?;
+        validate_logprob_bytes(text_logprobs)?;
     }
     let has_refusal = validate_chat_refusal(message)?;
     let has_tool_calls = validate_chat_tool_calls(message, finish_reason)?;
@@ -2082,6 +2150,37 @@ pub(crate) fn chat_logprobs_content(logprobs: Option<&Value>) -> &[Value] {
         .map_or(&[], Vec::as_slice)
 }
 
+/// Choice-level probabilities can include other output in the same message.
+/// Check provider reasoning fields even when the configured dialect ignores them.
+fn finite_text_logprobs(choice: &Value) -> &[Value] {
+    let logprobs = chat_logprobs_content(choice.get("logprobs"));
+    let Some(message) = choice.get("message").filter(|_| !logprobs.is_empty()) else {
+        return &[];
+    };
+    let has_payload = |field| {
+        message.get(field).is_some_and(|value| match value {
+            Value::Null => false,
+            Value::String(text) => !text.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            _ => true,
+        })
+    };
+    if [
+        "reasoning",
+        "reasoning_content",
+        "refusal",
+        "tool_calls",
+        "function_call",
+        "audio",
+    ]
+    .into_iter()
+    .any(has_payload)
+    {
+        return &[];
+    }
+    logprobs
+}
+
 /// Reject token byte representations that Responses cannot carry faithfully.
 pub(crate) fn validate_logprob_bytes(logprobs: &[Value]) -> Result<(), TranslationError> {
     for logprob in logprobs {
@@ -2172,10 +2271,16 @@ fn reasoning_value(context: &ResponseContext<'_>) -> Result<Value, TranslationEr
         return Ok(Value::Null);
     };
     let summary = requested_summary(reasoning)?.map_or(Value::Null, |summary| Value::String(summary.to_owned()));
-    Ok(json!({
-        "effort": reasoning.get("effort").cloned().unwrap_or(Value::Null),
-        "summary": summary,
-    }))
+    let mut result = Map::new();
+    result.insert(
+        "effort".to_owned(),
+        reasoning.get("effort").cloned().unwrap_or(Value::Null),
+    );
+    result.insert("summary".to_owned(), summary);
+    if let Some(context) = effective_reasoning_context(reasoning, context.reasoning_options.dialect) {
+        result.insert("context".to_owned(), Value::from(context));
+    }
+    Ok(Value::Object(result))
 }
 
 /// Build the `tool_choice` response field.
@@ -2263,6 +2368,7 @@ fn build_output_items(
     obj: &Map<String, Value>,
     context: &ResponseContext<'_>,
     status: &str,
+    text_logprobs: &[Value],
 ) -> Result<Vec<Value>, TranslationError> {
     let mut output = Vec::new();
     let Some(choice) = first_choice(obj) else {
@@ -2279,8 +2385,7 @@ fn build_output_items(
     )? {
         output.push(reasoning_item);
     }
-    let logprobs = chat_logprobs_content(choice.get("logprobs"));
-    let content_items = message_content_items(message, logprobs);
+    let content_items = message_content_items(message, text_logprobs);
     if !content_items.is_empty() {
         output.push(message_output_item(context, status, content_items, chat_completion_id));
     }
@@ -2315,7 +2420,19 @@ pub(crate) fn message_output_item(
 
 /// Convert Chat assistant message content into `Responses` message content items.
 fn message_content_items(message: Option<&Value>, logprobs: &[Value]) -> Vec<Value> {
-    let mut content_items = output_text_items(message.and_then(|message| message.get("content")), logprobs);
+    let content = message.and_then(|message| message.get("content"));
+    let mut content_items = output_text_items(content, logprobs);
+    let annotations = message
+        .and_then(|message| message.get("annotations"))
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let annotations = chat_url_citation_annotations(annotations, content.and_then(Value::as_str));
+    if !annotations.is_empty()
+        && let Some(output_text) = content_items.first_mut()
+        && let Some(output_text) = output_text.as_object_mut()
+    {
+        output_text.insert("annotations".to_owned(), Value::Array(annotations));
+    }
 
     if let Some(refusal) = message
         .and_then(|message| message.get("refusal"))
@@ -2326,6 +2443,118 @@ fn message_content_items(message: Option<&Value>, logprobs: &[Value]) -> Vec<Val
     }
 
     content_items
+}
+
+/// Translate valid Chat URL citations to the flattened Responses annotation shape.
+///
+/// The Chat response schema defines offsets as the indexes of the first and last
+/// characters in the message (`docs/conformance/specs/openai-openapi.yaml`), so
+/// the documented end index is inclusive. Also accept an end at the text length
+/// for providers that use exclusive ends. Forward the offsets without shifting
+/// them, since offsets inside the text do not distinguish the two conventions.
+pub(crate) fn chat_url_citation_annotations(annotations: &[Value], content: Option<&str>) -> Vec<Value> {
+    chat_url_citations_in_text(annotations, content)
+        .filter_map(|(annotation, start, end, citation)| flatten_chat_url_citation(annotation, citation, start, end))
+        .collect()
+}
+
+/// Validate citation offsets against the completed text before emitting.
+fn chat_url_citations_in_text<'a>(
+    annotations: &'a [Value],
+    content: Option<&str>,
+) -> impl Iterator<Item = (&'a Value, u64, u64, &'a Value)> + use<'a> {
+    let char_count = if annotations.is_empty() {
+        0
+    } else {
+        content
+            .and_then(|text| u64::try_from(text.chars().count()).ok())
+            .unwrap_or(0)
+    };
+    annotations.iter().filter_map(move |annotation| {
+        let (start, end, citation) = chat_url_citation_fields(annotation)?;
+        (start <= end && start < char_count && end <= char_count).then_some((annotation, start, end, citation))
+    })
+}
+
+/// Whether a Chat annotation has the fields needed to be a URL citation.
+///
+/// Streaming can receive annotations before the full text is available, so this
+/// checks only the citation's self-contained shape. The final span check remains
+/// tied to the completed text in [`chat_url_citations_in_text`].
+pub(crate) fn is_well_formed_chat_url_citation(annotation: &Value) -> bool {
+    let Some((start_index, end_index, _citation)) = chat_url_citation_fields(annotation) else {
+        return false;
+    };
+    start_index <= end_index
+}
+
+/// Read the provider fields required to represent a URL citation.
+fn chat_url_citation_fields(annotation: &Value) -> Option<(u64, u64, &Value)> {
+    if annotation.get("type").and_then(Value::as_str) != Some("url_citation") {
+        return None;
+    }
+    let citation = annotation.get("url_citation").filter(|value| value.is_object())?;
+    required_citation_string(citation, "url")?;
+    required_citation_string(citation, "title")?;
+    let start_index = required_citation_integer(citation, "start_index")?;
+    let end_index = required_citation_integer(citation, "end_index")?;
+    Some((start_index, end_index, citation))
+}
+
+/// Flatten a validated Chat citation while preserving provider extensions.
+fn flatten_chat_url_citation(annotation: &Value, citation: &Value, start_index: u64, end_index: u64) -> Option<Value> {
+    let url = required_citation_string(citation, "url")?;
+    let title = required_citation_string(citation, "title")?;
+    // The Responses shape flattens Chat's nested `url_citation` object. Copy
+    // its extension members before writing the canonical fields so provider
+    // metadata survives while normalized offsets and type remain authoritative.
+    let mut flattened = Map::new();
+    if let Some(citation_fields) = citation.as_object() {
+        for (key, value) in citation_fields {
+            if !matches!(key.as_str(), "url" | "title" | "start_index" | "end_index") {
+                flattened.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if let Some(annotation_fields) = annotation.as_object() {
+        for (key, value) in annotation_fields {
+            if !matches!(key.as_str(), "type" | "url_citation") {
+                flattened.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+    }
+    flattened.insert("type".to_owned(), Value::String("url_citation".to_owned()));
+    flattened.insert("url".to_owned(), Value::String(url.to_owned()));
+    flattened.insert("start_index".to_owned(), Value::from(start_index));
+    flattened.insert("end_index".to_owned(), Value::from(end_index));
+    flattened.insert("title".to_owned(), Value::String(title.to_owned()));
+    Some(Value::Object(flattened))
+}
+
+/// Return a required string field from a Chat URL citation.
+fn required_citation_string<'a>(citation: &'a Value, field: &str) -> Option<&'a str> {
+    citation.get(field).and_then(Value::as_str)
+}
+
+/// Return a required non-negative integer field from a Chat URL citation.
+fn required_citation_integer(citation: &Value, field: &str) -> Option<u64> {
+    citation.get(field).and_then(|value| {
+        let number = value.as_number()?;
+        number
+            .as_u64()
+            .or_else(|| number.as_f64().and_then(integral_float_to_u64))
+    })
+}
+
+/// Convert an in-range, integral, non-negative `f64` to `u64`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the finite non-negative range check and integral check prove this conversion is exact"
+)]
+fn integral_float_to_u64(value: f64) -> Option<u64> {
+    const U64_UPPER_BOUND: f64 = 18_446_744_073_709_552_000.0;
+    (value.is_finite() && (0.0..U64_UPPER_BOUND).contains(&value) && value.fract() == 0.0).then_some(value as u64)
 }
 
 /// Convert Chat assistant content into `Responses` output text items.

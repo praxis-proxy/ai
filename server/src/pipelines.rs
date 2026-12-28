@@ -211,6 +211,7 @@ fn build_listener_pipelines(
     let chains = expanded_chains.as_slices();
 
     let mut pipelines = HashMap::with_capacity(config.listeners.len());
+    let mut protocols = HashMap::with_capacity(config.listeners.len());
 
     for listener in &config.listeners {
         let mut entries = expanded_chains.for_listener(listener)?;
@@ -283,10 +284,11 @@ fn build_listener_pipelines(
         validate_provider_boundary(listener, &entries, &chains)?;
         validate_pipeline(&pipeline, &entries, &listener.name, &config.insecure_options)?;
 
+        protocols.insert(listener.name.clone(), (listener.protocol, listener.http1_only));
         pipelines.insert(listener.name.clone(), Arc::new(pipeline));
     }
 
-    Ok(ListenerPipelines::new(pipelines))
+    Ok(ListenerPipelines::with_bound_protocols(pipelines, protocols))
 }
 
 /// Require Endpoint Picker Protocol `ext_proc` to observe the worker's response.
@@ -1056,12 +1058,13 @@ mod tests {
     fn deferred_guardrails_must_precede_selected_body_writers() {
         let config = Config::from_yaml(
             "
+clusters: [{name: picker, endpoints: ['picker.example:50051'], http: {version: h2}}]
 listeners: [{name: inference, address: '127.0.0.1:8080', filter_chains: [main]}]
 filter_chains:
   - name: main
     filters:
       - filter: ext_proc
-        target: http://127.0.0.1:50051
+        cluster: picker
         defer_request_processing: true
         processing_mode: {request_body_mode: full_duplex_streamed}
       - filter: ai_guardrails
@@ -1104,6 +1107,7 @@ filter_chains:
             r#"
 runtime:
   work_stealing: false
+clusters: [{name: picker, endpoints: ['picker.example:50051'], http: {version: h2}}]
 listeners:
   - name: inference
     address: "127.0.0.1:8080"
@@ -1112,7 +1116,7 @@ filter_chains:
   - name: main
     filters:
       - filter: ext_proc
-        target: "http://127.0.0.1:50051"
+        cluster: picker
         endpoint_picker_protocol: true
         processing_mode:
           request_body_mode: full_duplex_streamed
@@ -1141,6 +1145,11 @@ filter_chains:
         let config = |response_conditions: &str| {
             Config::from_yaml(&format!(
                 r#"
+clusters:
+  - name: picker
+    endpoints: ['picker.example:50051']
+    http:
+      version: h2
 listeners:
   - name: inference
     address: "127.0.0.1:8080"
@@ -1149,7 +1158,7 @@ filter_chains:
   - name: main
     filters:
       - filter: ext_proc
-        target: "http://127.0.0.1:50051"
+        cluster: picker
         endpoint_picker_protocol: true
 {response_conditions}        processing_mode:
           request_body_mode: full_duplex_streamed
@@ -1197,6 +1206,11 @@ filter_chains:
         let config = |response_conditions: &str| {
             Config::from_yaml(&format!(
                 r#"
+clusters:
+  - name: picker
+    endpoints: ['picker.example:50051']
+    http:
+      version: h2
 listeners:
   - name: inference
     address: "127.0.0.1:8080"
@@ -1210,7 +1224,7 @@ filter_chains:
           - name: call-worker
             filters:
               - filter: ext_proc
-                target: "http://127.0.0.1:50051"
+                cluster: picker
                 endpoint_picker_protocol: true
 {response_conditions}                processing_mode:
                   request_body_mode: full_duplex_streamed
@@ -1255,17 +1269,22 @@ filter_chains:
     }
 
     #[cfg(feature = "llmd-ext-proc")]
+    fn picker_cluster() -> praxis_core::config::Cluster {
+        serde_yaml::from_str("name: picker\nendpoints: ['picker.example:50051']\nhttp: {version: h2}").unwrap()
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
     #[test]
     fn endpoint_picker_rejects_a_response_rewriter_listed_after_it() {
-        let picker = r#"
+        let picker = "
 - filter: ext_proc
-  target: "http://127.0.0.1:50051"
+  cluster: picker
   endpoint_picker_protocol: true
   processing_mode:
     request_body_mode: full_duplex_streamed
     response_header_mode: send
     response_body_mode: full_duplex_streamed
-"#;
+";
         let translator = "
 - filter: anthropic_messages_to_chat_completions_stream
 ";
@@ -1286,7 +1305,7 @@ filter_chains:
                 &registry,
                 &HashMap::new(),
                 &InsecureOptions::default(),
-                &[],
+                &[picker_cluster()],
                 "inference",
             );
             assert_eq!(result.is_err(), rejected, "order {order:?}: {result:?}");
@@ -1305,15 +1324,15 @@ filter_chains:
     #[cfg(feature = "llmd-ext-proc")]
     #[test]
     fn endpoint_picker_rejects_response_conditions() {
-        let picker = r#"
+        let picker = "
 - filter: ext_proc
-  target: "http://127.0.0.1:50051"
+  cluster: picker
   endpoint_picker_protocol: true
   processing_mode:
     request_body_mode: full_duplex_streamed
     response_header_mode: send
     response_body_mode: full_duplex_streamed
-"#;
+";
         let cases = [
             (
                 "header condition on the first EPP",
@@ -1339,7 +1358,7 @@ filter_chains:
                 &registry,
                 &HashMap::new(),
                 &InsecureOptions::default(),
-                &[],
+                &[picker_cluster()],
                 "inference",
             )
             .expect_err("endpoint picker response conditions must be rejected");
@@ -1357,7 +1376,7 @@ filter_chains:
     fn endpoint_picker_accepts_a_chain_binding_filter_listed_after_it() {
         let yaml = r#"
 - filter: ext_proc
-  target: "http://127.0.0.1:50051"
+  cluster: picker
   endpoint_picker_protocol: true
   processing_mode:
     request_body_mode: full_duplex_streamed
@@ -1376,7 +1395,7 @@ filter_chains:
             &registry,
             &HashMap::new(),
             &InsecureOptions::default(),
-            &[cluster],
+            &[picker_cluster(), cluster],
             "inference",
         )
         .expect("a filter that binds an outbound chain and does not rewrite response bodies must be accepted");

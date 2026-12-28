@@ -364,6 +364,7 @@ pub(crate) mod test_utils {
             response_body_bytes: 0,
             response_body_mode: praxis_filter::BodyMode::Stream,
             response_header: None,
+            upstream_head_ended_stream: false,
             response_headers_modified: false,
             subrequest_client: Some(&TEST_SUBREQUEST_CLIENT),
             subrequest_response_mode: praxis_filter::SubRequestResponseMode::Buffered,

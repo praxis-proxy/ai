@@ -8,6 +8,7 @@ readme = "../../README.md"
 publish = false
 
 [features]
+llmd-semantic-classifier = ["complexity-policy", "praxis-ai-proxy/llmd-semantic-classifier", "praxis-test-utils/llmd-semantic-classifier"]
 complexity-policy = ["praxis-ai-proxy/complexity-policy", "praxis-test-utils/complexity-policy"]
 # Feature passthroughs mirroring praxis-ai-proxy (see its Cargo.toml). The
 # default is `full`; experimental filter suites require explicit opt-in.
@@ -28,6 +29,7 @@ store-postgres-cert-auth = ["store", "praxis-ai-proxy/store-postgres-cert-auth",
 store-sqlite = ["store", "praxis-ai-proxy/store-sqlite", "praxis-test-utils/store-sqlite", "sqlx/sqlite"]
 store-all = ["store-postgres", "store-sqlite"]
 openai-conversations = ["store", "praxis-ai-proxy/openai-conversations", "praxis-test-utils/openai-conversations"]
+openai-files = ["store", "praxis-ai-proxy/openai-files", "praxis-test-utils/openai-files"]
 openai-compact = ["store", "praxis-ai-proxy/openai-compact", "praxis-test-utils/openai-compact"]
 openai-mcp-tools = ["store", "praxis-ai-proxy/openai-mcp-tools", "praxis-test-utils/openai-mcp-tools"]
 openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-compact", "openai-mcp-tools"]
@@ -68,9 +70,18 @@ model-catalog-filter = ["praxis-ai-proxy/model-catalog-filter"]
 llmd-ext-proc = ["praxis-test-utils/llmd-ext-proc"]
 no-mac-cert-rotation-tests = [] # We use this to disable testing cert rotation on macOS
 praxis-main = ["praxis-test-utils/praxis-main"]
+opentelemetry = ["praxis-ai-proxy/otlp-export", "dep:opentelemetry-proto", "dep:tonic"]
+
+[[test]]
+name = "semantic_otel"
+required-features = ["complexity-policy", "opentelemetry"]
 
 [lints]
 workspace = true
+
+[dependencies]
+opentelemetry-proto = { workspace = true, features = ["gen-tonic", "trace"], optional = true }
+tonic = { workspace = true, optional = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }

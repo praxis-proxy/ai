@@ -1231,6 +1231,12 @@ mod tests {
             manifest
                 .features
                 .iter()
+                .filter(|feature| {
+                    !matches!(
+                        feature.id.as_str(),
+                        "responses.chat.response.annotations" | "responses.chat.response.annotations.streaming"
+                    )
+                })
                 .map(|feature| feature.scopes.iter().map(String::as_str).collect::<Vec<_>>())
                 .collect::<Vec<_>>(),
             vec![
@@ -1284,12 +1290,14 @@ mod tests {
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
+                vec!["openai_responses_to_chat_completions"],
                 vec!["responses_agentic_loop", "openai_responses_to_chat_completions"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
                 vec!["openai_mcp_connector", "responses_agentic_loop"],
+                vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
@@ -1373,6 +1381,12 @@ mod tests {
             manifest
                 .features
                 .iter()
+                .filter(|feature| {
+                    !matches!(
+                        feature.id.as_str(),
+                        "responses.chat.response.annotations" | "responses.chat.response.annotations.streaming"
+                    )
+                })
                 .map(|feature| feature.status.clone())
                 .collect::<Vec<_>>(),
             vec![
@@ -1433,8 +1447,10 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1527,7 +1543,15 @@ mod tests {
             "manifest recording inventory count"
         );
         assert_eq!(
-            scenarios.keys().collect::<Vec<_>>(),
+            scenarios
+                .keys()
+                .filter(|id| {
+                    !matches!(
+                        id.as_str(),
+                        "responses/chat-url-citations" | "responses/chat-url-citations-stream"
+                    )
+                })
+                .collect::<Vec<_>>(),
             vec![
                 "azure/annotation-stream",
                 "azure/annotation-stream-preserved",
@@ -1634,10 +1658,73 @@ mod tests {
             ]
         );
         assert_eq!(manifest.version, 1);
+
+        let annotations_feature = manifest
+            .features
+            .iter()
+            .find(|feature| feature.id == "responses.chat.response.annotations")
+            .unwrap();
+        assert_eq!(annotations_feature.scopes, ["openai_responses_to_chat_completions"]);
+        assert_eq!(annotations_feature.status, CoverageStatus::SyntheticOnly);
+        assert_eq!(
+            annotations_feature.scenarios,
+            ["responses/chat-url-citations", "responses/chat-url-citations-stream"]
+        );
+        assert_eq!(
+            annotations_feature.providers["synthetic"].status,
+            CoverageStatus::SyntheticOnly
+        );
+        let annotations_scenario =
+            InferenceScenario::load(&root.join("scenarios/responses/chat-url-citations.yaml")).unwrap();
+        assert_eq!(annotations_scenario.features, ["responses.chat.response.annotations"]);
+        assert_eq!(annotations_scenario.turns.len(), 2);
+        let annotations_recording =
+            WireFixture::load(&root.join("recordings/synthetic/responses/chat-url-citations.json")).unwrap();
+        assert_eq!(annotations_recording.scenario_id, "responses/chat-url-citations");
+        assert_eq!(annotations_recording.turns.len(), 2);
+
+        let streaming_annotations_feature = manifest
+            .features
+            .iter()
+            .find(|feature| feature.id == "responses.chat.response.annotations.streaming")
+            .unwrap();
+        assert_eq!(
+            streaming_annotations_feature.scopes,
+            ["openai_responses_to_chat_completions"]
+        );
+        assert_eq!(streaming_annotations_feature.status, CoverageStatus::SyntheticOnly);
+        assert_eq!(
+            streaming_annotations_feature.scenarios,
+            ["responses/chat-url-citations-stream"]
+        );
+        let streaming_annotations_scenario =
+            InferenceScenario::load(&root.join("scenarios/responses/chat-url-citations-stream.yaml")).unwrap();
+        assert_eq!(
+            streaming_annotations_scenario.features,
+            [
+                "responses.chat.response.annotations",
+                "responses.chat.response.annotations.streaming"
+            ]
+        );
+        assert_eq!(streaming_annotations_scenario.turns.len(), 1);
+        let streaming_annotations_recording =
+            WireFixture::load(&root.join("recordings/synthetic/responses/chat-url-citations-stream.json")).unwrap();
+        assert_eq!(
+            streaming_annotations_recording.scenario_id,
+            "responses/chat-url-citations-stream"
+        );
+        assert_eq!(streaming_annotations_recording.turns.len(), 1);
+
         assert_eq!(
             manifest
                 .features
                 .iter()
+                .filter(|feature| {
+                    !matches!(
+                        feature.id.as_str(),
+                        "responses.chat.response.annotations" | "responses.chat.response.annotations.streaming"
+                    )
+                })
                 .map(|feature| (&feature.id, &feature.scenarios))
                 .collect::<Vec<_>>(),
             vec![
@@ -1831,6 +1918,13 @@ mod tests {
                     ]
                 ),
                 (
+                    &"responses.chat.request.include_logprobs".to_owned(),
+                    &vec![
+                        "responses/chat-basic-nonstream".to_owned(),
+                        "responses/chat-basic-stream".to_owned()
+                    ]
+                ),
+                (
                     &"responses.chat.tools.nullable_fields".to_owned(),
                     &vec!["responses/chat-nullable-function-tools".to_owned()]
                 ),
@@ -1961,6 +2055,10 @@ mod tests {
                         "responses/chat-reasoning-replay".to_owned(),
                         "responses/chat-reasoning-disabled".to_owned(),
                     ]
+                ),
+                (
+                    &"responses.chat.reasoning.controls".to_owned(),
+                    &vec!["responses/chat-reasoning-replay".to_owned()]
                 ),
                 (
                     &"responses.chat.structured_output_with_tools".to_owned(),
@@ -2336,8 +2434,11 @@ mod tests {
                 "responses.file_search.nullable_filters" => Some(
                     "Replay covers acceptance and public echo of nullable file-search filters. Strict local vector-store fan-out in buffered and streaming Responses loops is covered by tests/integration/sdk/openai/test_openai_responses_vllm.py; independent search callouts are outside the one-exchange replay model.",
                 ),
+                "responses.chat.file_search" => Some(
+                    "Replay covers the private Chat tool shape. The OpenAI SDK suite uses controlled native Responses and vector-store backends to check URL citation cleanup in buffered and streamed terminal responses. Independent search callouts are outside the one-exchange replay model.",
+                ),
                 "model_selection.respect_client" => Some(
-                    "This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. Production classifier and cancellation coverage are pending.",
+                    "This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. The optional native producer has separate real-model, executor-cancellation and joined HTTP example tests, including token and pre-parse raw-body limits, fresh-process Rayon startup rejection/retry, cancellation/expiry at Rayon model boundaries, and independent single-flight follower budgets; those are not provider wire recordings.",
                 ),
                 "responses.native.request" => Some(
                     "Native request ordering also has controlled local Files API and SDK evidence; independent file callouts are outside the one-exchange replay model.",
@@ -2679,6 +2780,7 @@ mod tests {
             responses_chat.features,
             [
                 "responses.chat.request",
+                "responses.chat.request.include_logprobs",
                 "responses.chat.response.text",
                 "responses.chat.continuation",
                 "responses.chat.auto_tool_choice_without_tools",
@@ -2713,6 +2815,11 @@ mod tests {
         );
         assert_eq!(value["store"], true);
         assert_eq!(value["stream"], false);
+        assert_eq!(
+            value["include"],
+            serde_json::json!(["message.output_text.logprobs"]),
+            "the non-streaming scenario requests output text logprobs"
+        );
         assert_eq!(value["tool_choice"], "auto");
         assert_eq!(
             value["safety_identifier"], "tenant-user",
@@ -2738,8 +2845,8 @@ mod tests {
         );
         assert_eq!(
             value.as_object().map(serde_json::Map::len),
-            Some(11),
-            "translated request must carry exactly the expected keys"
+            Some(12),
+            "client request must carry exactly the expected keys"
         );
         assert!(
             turn.expect.client_sse_events.is_empty(),
@@ -2911,6 +3018,7 @@ mod tests {
             responses_chat_stream.features,
             [
                 "responses.chat.request",
+                "responses.chat.request.include_logprobs",
                 "responses.chat.response.text",
                 "responses.chat.usage.missing_total",
             ]
@@ -2931,7 +3039,8 @@ mod tests {
         assert_eq!(value["input"], "Say hello in one sentence.");
         assert_eq!(value["store"], false);
         assert_eq!(value["stream"], true);
-        assert_eq!(value.as_object().map(serde_json::Map::len), Some(4));
+        assert_eq!(value["include"], json!(["message.output_text.logprobs"]));
+        assert_eq!(value.as_object().map(serde_json::Map::len), Some(5));
         assert_eq!(
             turn.expect.client_sse_events,
             [

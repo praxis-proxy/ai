@@ -41,6 +41,10 @@ const NON_REQUEST_MUTATORS: &[(&str, &str)] = &[
     ("ai_format", "classifies body format without rewriting it"),
     ("state_owner", "establishes trusted state ownership"),
     ("model_to_header", "reads the model into a routing header"),
+    (
+        "semantic_classifier",
+        "reads messages and publishes complexity evidence without rewriting request bytes",
+    ),
     ("intelligent_route", "chooses a route from policy and metadata"),
     ("credential_injection", "injects upstream authentication headers"),
     ("anthropic_messages_request", "classifies Messages requests"),

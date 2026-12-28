@@ -22,6 +22,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -191,31 +192,48 @@ def _patched_config(listener_port: int, backend_port: int, db_path: Path) -> str
     return text
 
 
-def _wait_for_proxy(port: int, proc: subprocess.Popen, log_path: Path, timeout: float = 30.0) -> None:
+def _store_readiness_env(listener_port: int) -> tuple[int, dict[str, str]]:
+    port = _free_port()
+    while port == listener_port:
+        port = _free_port()
+    return port, {**os.environ, "PRAXIS_STORE_READINESS_ADDR": f"127.0.0.1:{port}"}
+
+
+def _wait_for_proxy(
+    port: int, proc: subprocess.Popen, log_path: Path, timeout: float = 30.0, *, readiness_port: int | None = None
+) -> None:
+    """Wait for the listener and any configured store-readiness endpoint."""
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        exit_code = proc.poll()
-        if exit_code is not None:
-            raise RuntimeError(f"praxis-ai exited with code {exit_code} before binding {port}:\n{log_path.read_text()}")
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                return
-        except OSError:
+    readiness_url = None if readiness_port is None else f"http://127.0.0.1:{readiness_port}/ready"
+    with httpx.Client(timeout=0.5, trust_env=False) as client:
+        while time.monotonic() < deadline:
+            exit_code = proc.poll()
+            if exit_code is not None:
+                raise RuntimeError(f"praxis-ai exited with code {exit_code} before becoming ready:\n{log_path.read_text()}")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    if readiness_url is None or client.get(readiness_url).status_code == 200:
+                        return
+            except (httpx.HTTPError, OSError):
+                pass
             time.sleep(0.2)
-    raise TimeoutError(f"praxis-ai did not start within {timeout}s on port {port}:\n{log_path.read_text()}")
+    raise TimeoutError(f"praxis-ai did not become ready within {timeout}s on port {port}:\n{log_path.read_text()}")
 
 
 @pytest.fixture()
 def praxis_proxy(tmp_path):
     witness, witness_port, seen = _start_witness()
     listener_port = _free_port()
+    readiness_port, env = _store_readiness_env(listener_port)
     config_file = tmp_path / "conformance.yaml"
     config_file.write_text(_patched_config(listener_port, witness_port, tmp_path / "responses.db"))
     log_path = tmp_path / "praxis.log"
     with open(log_path, "w") as log_file:
-        proc = subprocess.Popen([_find_binary(), "-c", str(config_file)], stdout=log_file, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(
+            [_find_binary(), "-c", str(config_file)], stdout=log_file, stderr=subprocess.STDOUT, env=env
+        )
         try:
-            _wait_for_proxy(listener_port, proc, log_path)
+            _wait_for_proxy(listener_port, proc, log_path, readiness_port=readiness_port)
             yield listener_port, seen
         finally:
             proc.send_signal(signal.SIGINT)
@@ -224,6 +242,28 @@ def praxis_proxy(tmp_path):
             except subprocess.TimeoutExpired:
                 proc.kill()
             witness.shutdown()
+
+
+def test_wait_for_proxy_waits_for_store(monkeypatch, tmp_path):
+    """A bound proxy socket alone cannot pass the startup check."""
+    statuses = iter((503, 200))
+    observed = []
+
+    def readiness(request: httpx.Request) -> httpx.Response:
+        assert request.url == "http://127.0.0.1:9200/ready"
+        status = next(statuses)
+        observed.append(status)
+        return httpx.Response(status)
+
+    client = httpx.Client(transport=httpx.MockTransport(readiness))
+    monkeypatch.setattr(httpx, "Client", lambda **_: client)
+    proc = Mock(spec=subprocess.Popen)
+    proc.poll.return_value = None
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        _wait_for_proxy(listener.getsockname()[1], proc, tmp_path / "praxis.log", readiness_port=9200)
+    assert observed == [503, 200]
 
 
 def test_supported_run_groups_serializes_live_templates():

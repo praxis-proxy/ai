@@ -16,8 +16,9 @@ its `paths:` filter or its `changes` job.
 | Lane | Checks | Make target | Workflow | Runs on |
 | --- | --- | --- | --- | --- |
 | Unit | Each crate's tests under its feature permutations | `make test-unit` (CI: `test-unit-apis`, `test-unit-filters`, `test-unit-proxy`) | `tests.yaml` | PR, push, merge queue |
+| Embedded classifier | Tracked-only container configuration/schema fixtures, clean native build without `protoc`, classifier and feature-off dependency graphs, build revision lookup, opt-in producer, executor, ModelCar startup and readiness, policy integration, native body-contract inventory, reload, pinned real-model and fresh-process Rayon startup rejection/retry regressions, OTLP traces with controlled evidence and the pinned ModelCar, and real-model classifier metrics | `bash scripts/check-container-test-fixtures.sh`, `make test-embedded-classifier` plus the build, graph, OTLP, and real-model checks in CI | `tests.yaml` | PR, push, merge queue |
 | Store feature graph | Store backend dependency graphs, per-group Clippy, and store API tests | `make test-store-features` | `tests.yaml` | PR, push, merge queue |
-| Lint | Clippy, rustfmt, dependency budget, and the xtask docs and registry sync checks | `make lint` (CI: `lint-clippy`, `lint-xtask`) | `tests.yaml` | PR, push, merge queue |
+| Lint | Clippy, rustfmt, dependency budget, Python and xtask FIPS-tooling regressions (feature reports, fixture failures and image-binary comparison), docs and registry sync checks | `make lint` (CI: `lint-clippy`, `lint-xtask`) | `tests.yaml` | PR, push, merge queue |
 | Microbenchmarks | Routing lookup latency | `make bench-model-to-provider`, `make bench-model-to-header` | `tests.yaml` | PR, push, merge queue |
 | Coverage | 95% workspace line-coverage floor | `make coverage-check` | `coverage.yaml` | PR, push, merge queue |
 | Schema | Configuration schema validation | `make test-schema` (CI: runs in `coverage-check`) | `coverage.yaml` | PR, push, merge queue |
@@ -25,8 +26,8 @@ its `paths:` filter or its `changes` job.
 | Unicode safety | No hidden or bidirectional Unicode in the diff | none | `unicode-safety.yaml` | PR, merge queue |
 | Rustdoc | Docs build with `-D warnings` | `make doc` | `documentation.yaml` | PR, push, merge queue |
 | Supply chain | `cargo audit` and `cargo deny` | `make audit` | `supply-chain.yaml` | PR, push, merge queue |
-| FIPS image | The FIPS image builds and passes its compliance report and scan | `make fips-check`, `make container-fips`, `make fips-scan` | `fips.yaml` | PR, push, merge queue, weekly |
-| FIPS host | The FIPS suites pass on a RHEL 9 host in FIPS mode | `make test-fips-host` | `fips.yaml` | PR when the `run-fips-host` label is added, release tags, weekly, manual |
+| FIPS image | The FIPS image builds and passes its compliance report and scan; manual qualification also binds the report/runtime binary digests | `make fips-check`, `make container-fips`, `make fips-scan`; manual `make fips-image-compare` | `fips.yaml` | PR, push, merge queue, weekly |
+| FIPS host | The unit, integration and schema suites preserve the selected `FIPS_FEATURES` inside the RHEL 9 FIPS host container; runtime probes use the same feature selection and locked dependencies | `make test-fips-host`, `make fips-runtime-probe` | `fips.yaml` | PR when the `run-fips-host` label is added, release tags, weekly, manual |
 
 ## Scoped pull request lanes
 
@@ -38,7 +39,7 @@ its `paths:` filter or its `changes` job.
 | SDK clients | OpenAI, Anthropic, Agents SDK, and provider SDKs through the proxy | `make test-anthropic-sdk`; other SDK jobs call `uv run` directly | `integration.yaml` | PR (scoped), push, merge queue |
 | CLI harnesses on CPU | Codex, OpenCode, and Pi through the proxy | none | `integration.yaml` | PR (scoped), push, merge queue |
 | llm-d environment | ext-proc and environment crates, and the llmd-ext-proc suite | `make test-environment`, `make test-environment-suite` | `integration.yaml` | PR (scoped), push, merge queue |
-| Real EPP | Proxy against a real llm-d endpoint picker | `make test-environment-real-epp` | `real-epp.yaml` | PR (scoped) |
+| Real EPP | Packaged Praxis against a real llm-d endpoint picker over mutual TLS | `make test-environment-real-epp` | `real-epp.yaml` | PR (scoped) |
 | OpenAI conformance | Proxy against the OpenAI conformance suite and its reference report | `make openai-conformance` | `openai-conformance.yaml` | PR (scoped), push, merge queue |
 | OpenResponses conformance | Responses translation and acceptance | `make test-responses-conformance` | `openresponses-conformance.yaml` | PR (scoped), push, merge queue |
 | PostgreSQL store | Response and Conversations stores against PostgreSQL containers, including mTLS | `make test-postgres-unit`, `make test-postgres-integration` | `postgres.yaml` | PR (scoped), push, merge queue |
@@ -52,7 +53,7 @@ its `paths:` filter or its `changes` job.
 
 | Lane | Checks | Workflow | Schedule | Owner page |
 | --- | --- | --- | --- | --- |
-| Nightly | `make lint`, `make test-unit`, and `make doc` on main | `nightly.yaml` | Daily | none |
+| Nightly | `make lint`, `make test-unit` (as parallel apis, filters, and proxy jobs), and `make doc` on main | `nightly.yaml` | Daily | none |
 | GPU suite | SDK and CLI client paths against vLLM on GPU | `vllm-integration.yaml`, `anthropic-vllm-vision.yaml` | Daily; on PRs, see below | [GPU testing](gpu-nightly-suite.md) |
 | vLLM embeddings | Embeddings qualification on CPU | `vllm-embeddings.yaml` | Daily, and on scoped PRs | [vLLM qualification](vllm-qualification.md#cpu-embeddings) |
 | Hosted passthrough | Native forwarding to hosted OpenAI, Bedrock Runtime, and Anthropic | `hosted-passthrough-nightly.yaml` | Daily and weekly | [Hosted passthrough nightly](hosted-passthrough-nightly.md) |
@@ -68,6 +69,11 @@ also reruns on each push while the label is present.
 Run `bedrock-runtime-smoke.yaml`, `oidc-smoke.yaml`, and
 `vllm-dev-endpoint.yaml` manually; they have no schedule or pull request
 trigger.
+
+The `test-embedded-classifier` CI job runs both variants of the
+[semantic routing OTLP test](../architecture/semantic-pipeline.md#verification).
+Use the same commands locally to validate exported events against the gateway's
+access log.
 
 ## Related pages
 

@@ -251,6 +251,11 @@ fn register_request_metadata_filters(registry: &mut FilterRegistry) {
 
 /// Register request-model extraction and provider-resolution filters.
 fn register_inference_filters(registry: &mut FilterRegistry) {
+    #[cfg(feature = "llmd-semantic-classifier")]
+    praxis_filter::register_filters!(
+        @register registry,
+        http "semantic_classifier" => crate::inference::semantic_classifier::SemanticClassifierFilter::from_config
+    );
     praxis_filter::register_filters!(
         @register registry,
         http "model_selection" => ModelSelectionFilter::from_config

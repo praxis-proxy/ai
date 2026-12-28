@@ -1,0 +1,36 @@
+{
+  "repo": "cnuland/llm-d-sc-complexity",
+  "revision": "c5f55ef419d268ba843c544dc00988d1e9878044",
+  "files": [
+    {
+      "file": "model.safetensors",
+      "sha256": "7914abbd152278879b4c3235d188e3006753bb778b7de6266fbcbe4c4ba2ef2f",
+      "bytes": 90864192,
+      "expected_lfs_sha256": "7914abbd152278879b4c3235d188e3006753bb778b7de6266fbcbe4c4ba2ef2f"
+    },
+    {
+      "file": "tokenizer.json",
+      "sha256": "851ca67100d372ca3ae031a6abd168f53489eebfd7d89523f35c5c9b4d372c3c",
+      "bytes": 711649,
+      "expected_lfs_sha256": null
+    },
+    {
+      "file": "config.json",
+      "sha256": "d30ed7dc53e655350f82f44dd59e0c84cc506580cf8307f87ebed21bdb032e45",
+      "bytes": 744,
+      "expected_lfs_sha256": null
+    },
+    {
+      "file": "modules.json",
+      "sha256": "fa7d796a215e1b2416773062891923b191fc5a4849bc44e322997433c90f459c",
+      "bytes": 429,
+      "expected_lfs_sha256": null
+    },
+    {
+      "file": "1_Pooling/config.json",
+      "sha256": "4fef0a7e8c8ee36e74c0fad89bab60ade72324442d43f559ea219bb7c2580710",
+      "bytes": 90,
+      "expected_lfs_sha256": null
+    }
+  ]
+}

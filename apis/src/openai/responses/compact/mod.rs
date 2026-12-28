@@ -174,6 +174,14 @@ struct Summarization {
 ///   contract. A schema-valid empty conversation is not rejected: no callout is made and a no-op compaction is
 ///   persisted (issue #1139).
 ///
+/// Explicit and reactive compaction summarize output text without copying URL
+/// citation metadata or token probabilities into the summarizer request or the
+/// replacement summary.
+///
+/// Compaction readers built before this support reject non-empty assistant `logprobs` arrays. In mixed-version
+/// deployments, upgrade compaction readers before enabling `message.output_text.logprobs` on any writer. Stored
+/// responses are not rewritten, so an older reader can still fail to compact histories written by a newer version.
+///
 /// Direct input requests (full conversation in `input` with no stored history) skip reactive compaction because
 /// `state.input == state.messages` - there is no separable "current turn" to preserve after summarization.
 /// Requests without rehydrated history are released without compaction.
@@ -1536,10 +1544,11 @@ fn validate_representable_text_field(item_idx: usize, field: &str, value: Option
 
 /// Reject text-part fields that the summary renderer would silently omit.
 ///
-/// OpenAI output text commonly carries empty `annotations` and `logprobs`
-/// arrays, which contain no information and remain safe to collapse to text.
-/// Non-empty values and unknown extension fields are semantic metadata and
-/// therefore make the source unrepresentable.
+/// OpenAI output text may carry `annotations` and `logprobs` arrays. Non-empty
+/// annotations that are not supported URL citations remain unrepresentable.
+/// URL citations and token probabilities describe the original generation,
+/// rather than conversation meaning, so they are omitted from the summary input.
+/// Other non-empty metadata and unknown extension fields remain unrepresentable.
 fn validate_text_part_metadata(
     item_idx: usize,
     field: &str,
@@ -1557,14 +1566,43 @@ fn validate_text_part_metadata(
     };
     for (key, value) in object {
         let represented = matches!(key.as_str(), "type" | "text");
-        let empty_output_metadata = kind == "output_text"
-            && matches!(key.as_str(), "annotations" | "logprobs")
-            && (value.is_null() || value.as_array().is_some_and(Vec::is_empty));
-        if !represented && !empty_output_metadata {
+        let omitted_metadata = text_part_metadata_is_omitted(field, kind, key, value);
+        if !represented && !omitted_metadata {
             return Err(reject_unrepresentable_part_metadata(item_idx, field, part_idx, key));
         }
     }
     Ok(())
+}
+
+/// Metadata with no meaning in summarized text may be omitted from the callout.
+fn text_part_metadata_is_omitted(field: &str, kind: &str, key: &str, value: &Value) -> bool {
+    if kind != "output_text" {
+        return false;
+    }
+    match key {
+        "annotations" => {
+            value.is_null()
+                || value
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(is_compactable_url_citation))
+        },
+        "logprobs" => {
+            value.is_null()
+                || value
+                    .as_array()
+                    .is_some_and(|items| items.is_empty() || field == "content")
+        },
+        _ => false,
+    }
+}
+
+/// Recognize the URL citation shape emitted by Responses translation.
+fn is_compactable_url_citation(annotation: &Value) -> bool {
+    annotation.get("type").and_then(Value::as_str) == Some("url_citation")
+        && annotation.get("url").is_some_and(Value::is_string)
+        && annotation.get("title").is_some_and(Value::is_string)
+        && annotation.get("start_index").and_then(Value::as_u64).is_some()
+        && annotation.get("end_index").and_then(Value::as_u64).is_some()
 }
 
 /// Build a rejection for semantic content-part metadata omitted by rendering.

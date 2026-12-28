@@ -15,6 +15,7 @@ listeners:
 filter_chains:
   - name: inference
     filters:
+      - filter: trace_context
       - filter: static_response
         conditions:
           - when:
