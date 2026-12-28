@@ -1031,8 +1031,8 @@ filter_chains:
         running.await.expect("provisioner task should stop");
     }
 
-    /// Nathan #2626: omit Conversations-only, then restore with both. Without a
-    /// Conversations-side cache reconstruct this opens a new empty private DB.
+    /// Omit Conversations-only, then restore with both. Without an omit-scoped
+    /// lease record this opens a new empty private DB.
     #[cfg(all(feature = "store-sqlite", feature = "openai-conversations"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn omit_conversations_only_then_restore_combined_requires_restart() {
@@ -1269,37 +1269,24 @@ filter_chains:
 "#,
         )
         .expect("restore combined config");
-        // release_after_drain retires asynchronously; poll until the lease is gone.
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                match reload_pipelines(
-                    &restored,
-                    &storeless,
-                    &registry,
-                    &live,
-                    &health_shutdown,
-                    &kv_stores,
-                    &inflight_registry,
-                    &client,
-                    &store_reload,
-                    &health_slot,
-                    &LifecycleHandle::new(),
-                    &ListenerMetaStore::default(),
-                ) {
-                    Ok(()) => break,
-                    Err(error) => {
-                        let message = error.to_string();
-                        assert!(
-                            message.contains("requires a restart"),
-                            "unexpected restore failure: {message}"
-                        );
-                        tokio::task::yield_now().await;
-                    },
-                }
-            }
-        })
-        .await
-        .expect("restore after drain must succeed when the listener stayed bound");
+        // Listener stayed configured: omit-scoped orphans do not apply, so a
+        // combined restore must not take the restart path while the old pipeline
+        // drains.
+        reload_pipelines(
+            &restored,
+            &storeless,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect("combined restore after removing store filters should succeed");
 
         shutdown_tx.send(true).expect("provisioner should receive shutdown");
         running.await.expect("provisioner task should stop");
