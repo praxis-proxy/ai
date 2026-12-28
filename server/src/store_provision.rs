@@ -137,11 +137,22 @@ impl AsMut<[StoreRef]> for ListenerStorePlan {
     }
 }
 
+/// Lowercase SQLite table fields that decide whether two configs are the same
+/// store when ASCII case is ignored.
+#[cfg(feature = "openai-conversations")]
+fn fold_sqlite_identity_tables(object: &mut serde_json::Map<String, serde_json::Value>) {
+    for field in ["responses_table", "conversations_table", "items_table"] {
+        if let Some(serde_json::Value::String(table)) = object.get_mut(field) {
+            table.make_ascii_lowercase();
+        }
+    }
+}
+
 /// Return whether `candidate` is the same filter-owned store configuration as
 /// `active`, ignoring only the other filter's table added during promotion.
 ///
-/// `fold_case` compares SQLite `conversations_table` without ASCII case, the
-/// same rule the planner uses to pair Responses with Conversations.
+/// `fold_case` compares SQLite `responses_table`, `conversations_table`, and
+/// `items_table` without ASCII case, matching how SQLite resolves identifiers.
 #[cfg(feature = "openai-conversations")]
 fn same_filter_identity(
     candidate: &StoreRef,
@@ -172,11 +183,8 @@ fn same_filter_identity(
         _ => return Ok(false),
     }
     if fold_case && candidate.backend_id.as_ref() == "sqlite" {
-        for object in [candidate_object, active_object] {
-            if let Some(serde_json::Value::String(table)) = object.get_mut("conversations_table") {
-                table.make_ascii_lowercase();
-            }
-        }
+        fold_sqlite_identity_tables(candidate_object);
+        fold_sqlite_identity_tables(active_object);
     }
     Ok(factory.effective_key(&active_config)? == factory.effective_key(&candidate_config)?)
 }
@@ -2878,6 +2886,126 @@ filter_chains:
             for lease in leases {
                 lease.release().await;
             }
+        }
+    }
+
+    /// Case-only `responses_table` on a private in-memory Responses store must
+    /// keep the live pool, not open an empty database under a new effective key.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn reload_keeps_private_pool_when_only_responses_table_case_changes() {
+        let factories = table_aware_factories();
+        let mut active = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        active.listeners.truncate(1);
+        active.listeners.first_mut().expect("combined listener").filter_chains = vec!["responses".to_owned()];
+        let (active_plans, cache, leases) = provision_active(&active, &factories).await;
+        let active_config = active_plans
+            .first()
+            .and_then(|plan| plan.refs.first())
+            .map(|store_ref| store_ref.config.clone())
+            .expect("active Responses ref");
+
+        let mut replacement = active.clone();
+        set_store_field(&mut replacement, "responses", "responses_table", "RESPONSES");
+        let mut plans = build_listener_store_plans(&replacement).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut plans, &factories, Some(&cache), Some(&active_plans), &[])
+            .expect("case-only responses_table keeps the live pool");
+        let config = plans
+            .first()
+            .and_then(|plan| plan.refs.first())
+            .map(|store_ref| &store_ref.config);
+        assert_eq!(config, Some(&active_config), "reload must pin the active spelling");
+
+        for lease in leases {
+            lease.release().await;
+        }
+    }
+
+    /// Expanding into Conversations while only changing `responses_table` case
+    /// still targets the same private SQLite table and must require a restart.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn reload_rejects_adding_conversations_when_responses_table_case_changes() {
+        let factories = table_aware_factories();
+        let mut initial = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        initial.listeners.truncate(1);
+        initial.listeners.first_mut().expect("combined listener").filter_chains = vec!["responses".to_owned()];
+        let (active_plans, cache, leases) = provision_active(&initial, &factories).await;
+
+        let mut replacement = initial.clone();
+        set_store_field(&mut replacement, "responses", "responses_table", "RESPONSES");
+        replacement
+            .listeners
+            .first_mut()
+            .expect("combined listener")
+            .filter_chains = vec!["responses".to_owned(), "conversations".to_owned()];
+        let mut plans = build_listener_store_plans(&replacement).expect("listener store plans");
+        let error = validate_and_deduplicate_refs(&mut plans, &factories, Some(&cache), Some(&active_plans), &[])
+            .expect_err("case-only responses_table must still see the live private pool");
+        assert!(error.to_string().contains("requires a restart"), "{error}");
+
+        for lease in leases {
+            lease.release().await;
+        }
+    }
+
+    /// Case-only `items_table` on a private in-memory Conversations store must
+    /// keep the live pool, not open an empty database under a new effective key.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn reload_keeps_private_pool_when_only_items_table_case_changes() {
+        let factories = table_aware_factories();
+        let mut active = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        active.listeners.truncate(1);
+        active.listeners.first_mut().expect("combined listener").filter_chains = vec!["conversations".to_owned()];
+        let (active_plans, cache, leases) = provision_active(&active, &factories).await;
+        let active_config = active_plans
+            .first()
+            .and_then(|plan| plan.refs.first())
+            .map(|store_ref| store_ref.config.clone())
+            .expect("active Conversations ref");
+
+        let mut replacement = active.clone();
+        set_store_field(&mut replacement, "conversations", "items_table", "ITEMS");
+        let mut plans = build_listener_store_plans(&replacement).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut plans, &factories, Some(&cache), Some(&active_plans), &[])
+            .expect("case-only items_table keeps the live pool");
+        let config = plans
+            .first()
+            .and_then(|plan| plan.refs.first())
+            .map(|store_ref| &store_ref.config);
+        assert_eq!(config, Some(&active_config), "reload must pin the active spelling");
+
+        for lease in leases {
+            lease.release().await;
+        }
+    }
+
+    /// Expanding into Responses while only changing `items_table` case still
+    /// targets the same private SQLite table and must require a restart.
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn reload_rejects_adding_responses_when_items_table_case_changes() {
+        let factories = table_aware_factories();
+        let mut initial = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        initial.listeners.truncate(1);
+        initial.listeners.first_mut().expect("combined listener").filter_chains = vec!["conversations".to_owned()];
+        let (active_plans, cache, leases) = provision_active(&initial, &factories).await;
+
+        let mut replacement = initial.clone();
+        set_store_field(&mut replacement, "conversations", "items_table", "ITEMS");
+        replacement
+            .listeners
+            .first_mut()
+            .expect("combined listener")
+            .filter_chains = vec!["responses".to_owned(), "conversations".to_owned()];
+        let mut plans = build_listener_store_plans(&replacement).expect("listener store plans");
+        let error = validate_and_deduplicate_refs(&mut plans, &factories, Some(&cache), Some(&active_plans), &[])
+            .expect_err("case-only items_table must still see the live private pool");
+        assert!(error.to_string().contains("requires a restart"), "{error}");
+
+        for lease in leases {
+            lease.release().await;
         }
     }
 

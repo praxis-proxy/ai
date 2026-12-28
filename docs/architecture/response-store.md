@@ -33,9 +33,11 @@ Responses and Conversations share one pool when their effective backend
 configuration matches. The provisioner then promotes the two filter configs to
 one combined table set: Responses supplies the responses table, Conversations
 supplies the items table, and both must select the same conversations table.
-SQLite compares `conversations_table` without ASCII case, as SQLite resolves
-identifiers; other backends compare it exactly. When one filter has an
-exactly spelled partner, a case-only match does not pair it.
+SQLite compares `conversations_table` without ASCII case when pairing filters,
+and compares `responses_table`, `conversations_table`, and `items_table`
+without ASCII case when deciding whether a reload keeps a live private pool;
+other backends compare table names exactly. When one filter has an exactly
+spelled partner, a case-only match does not pair it.
 Both registry names resolve the same backend lease and SQL pool.
 
 `praxis_ai_apis::store::plan` exposes offline discovery, config normalization,
