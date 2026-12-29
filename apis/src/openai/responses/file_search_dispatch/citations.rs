@@ -585,7 +585,7 @@ fn annotate_text_fields(
 
 /// Apply the cleaned text and remapped annotations to the output part.
 fn apply_citation_extraction(
-    object: &mut serde_json::Map<String, Value>,
+    object: &mut Map<String, Value>,
     extraction: CitationExtraction,
     original_chars: usize,
     budget: &mut CitationBudget,
@@ -616,7 +616,7 @@ fn apply_citation_extraction(
 }
 
 /// Drop token-level scores whose text was changed by marker cleanup.
-fn clear_rewritten_logprobs(object: &mut serde_json::Map<String, Value>) {
+fn clear_rewritten_logprobs(object: &mut Map<String, Value>) {
     if object.contains_key("logprobs") {
         object.insert("logprobs".to_owned(), Value::Array(Vec::new()));
     }
@@ -647,11 +647,7 @@ fn remap_annotation_offsets(annotations: &mut Vec<Value>, removals: &[RemovedRan
 
 /// Test the largest possible cited span. Interior ends can be inclusive, while
 /// an end at the original text length can only be exclusive.
-fn url_citation_span_removed(
-    citation: &serde_json::Map<String, Value>,
-    removals: &[RemovedRange],
-    original_chars: usize,
-) -> bool {
+fn url_citation_span_removed(citation: &Map<String, Value>, removals: &[RemovedRange], original_chars: usize) -> bool {
     let offset = |field| {
         citation
             .get(field)
