@@ -938,12 +938,14 @@ pub fn build_store_wiring(config: &Config) -> Result<StoreWiring, ProvisionError
     };
     let (readiness, rx) = watch::channel(initial_readiness);
     let (commands, command_rx) = mpsc::unbounded_channel();
+    let bound_listeners = config.listeners.iter().map(|listener| listener.name.clone()).collect();
     Ok((
         registries,
         StoreProvisionService {
             cache,
             factories,
             plans,
+            bound_listeners,
             readiness,
             commands: AsyncMutex::new(Some(command_rx)),
         },
@@ -1077,22 +1079,26 @@ pub struct StoreProvisionService {
     factories: Vec<Arc<dyn StoreBackendFactory>>,
     /// Per-listener registries and references to provision.
     plans: Vec<ListenerStorePlan>,
+    /// Listeners bound at startup. Reloads never bind new listeners or unbind
+    /// existing ones, so only listeners in this set can hold a live slot.
+    bound_listeners: HashSet<String>,
     /// Publishes readiness transitions to observers.
     readiness: watch::Sender<StoreReadiness>,
     /// Single receiver taken when the background service starts.
     commands: AsyncMutex<Option<mpsc::UnboundedReceiver<StoreCommand>>>,
 }
 
-/// Return live `(store_ref, policy)` entries for listeners omitted from `config`.
+/// Return live `(store_ref, policy)` entries for bound listeners omitted from `config`.
 fn omitted_live_reaper_entries<'a>(
     config: &Config,
+    bound_listeners: &HashSet<String>,
     active_plans: &'a [ListenerStorePlan],
     orphaned_live_refs: &'a [OrphanedLiveRef],
 ) -> Vec<(&'a StoreRef, Option<ReaperPolicy>)> {
     let configured: HashSet<&str> = config.listeners.iter().map(|listener| listener.name.as_str()).collect();
     let mut omitted: Vec<_> = active_plans
         .iter()
-        .filter(|plan| !configured.contains(plan.listener.as_str()))
+        .filter(|plan| bound_listeners.contains(&plan.listener) && !configured.contains(plan.listener.as_str()))
         .flat_map(|plan| {
             plan.refs
                 .iter()
@@ -1127,7 +1133,8 @@ impl StoreProvisionService {
             orphaned_live_refs,
         )?;
         if !plans.is_empty() {
-            let omitted_live = omitted_live_reaper_entries(config, active_plans, orphaned_live_refs);
+            let omitted_live =
+                omitted_live_reaper_entries(config, &self.bound_listeners, active_plans, orphaned_live_refs);
             if !omitted_live.is_empty() {
                 let factories: HashMap<&str, &dyn StoreBackendFactory> = self
                     .factories
@@ -2647,10 +2654,12 @@ filter_chains:
         let (readiness, mut readiness_rx) = watch::channel(StoreReadiness::Pending);
         let (commands, command_rx) = mpsc::unbounded_channel();
         let handle = StoreReloadHandle { commands };
+        let bound_listeners = plans.iter().map(|plan| plan.listener.clone()).collect();
         let service = Arc::new(StoreProvisionService {
             cache: Arc::new(BackendCache::new(factories.clone())),
             factories,
             plans,
+            bound_listeners,
             readiness,
             commands: AsyncMutex::new(Some(command_rx)),
         });
@@ -3513,6 +3522,7 @@ filter_chains:
                 }],
                 reaper_bindings: Vec::new(),
             }],
+            bound_listeners: HashSet::from(["web".to_owned()]),
             readiness,
             commands: AsyncMutex::new(Some(command_rx)),
         });
@@ -3577,6 +3587,7 @@ filter_chains:
                     reaper_bindings: Vec::new(),
                 },
             ],
+            bound_listeners: HashSet::from(["failed".to_owned(), "healthy".to_owned()]),
             readiness,
             commands: AsyncMutex::new(Some(command_rx)),
         });
@@ -3643,6 +3654,7 @@ filter_chains:
                         }],
                         reaper_bindings: Vec::new(),
                     }],
+                    bound_listeners: HashSet::from(["failed".to_owned()]),
                     readiness,
                     commands: AsyncMutex::new(Some(command_rx)),
                 };
@@ -3701,6 +3713,7 @@ filter_chains:
                 }],
                 reaper_bindings: Vec::new(),
             }],
+            bound_listeners: HashSet::from(["recovering".to_owned()]),
             readiness,
             commands: AsyncMutex::new(Some(command_rx)),
         });
@@ -3737,6 +3750,7 @@ filter_chains:
             cache: Arc::new(BackendCache::new(vec![Arc::clone(&factory)])),
             factories: vec![factory],
             plans: Vec::new(),
+            bound_listeners: HashSet::new(),
             readiness,
             commands: AsyncMutex::new(Some(command_rx)),
         });
@@ -3780,10 +3794,12 @@ filter_chains:
         let (readiness, mut readiness_rx) = watch::channel(StoreReadiness::Pending);
         let (commands, command_rx) = mpsc::unbounded_channel();
         let handle = StoreReloadHandle { commands };
+        let bound_listeners = plans.iter().map(|plan| plan.listener.clone()).collect();
         let service = Arc::new(StoreProvisionService {
             cache: Arc::new(BackendCache::new(factories.clone())),
             factories,
             plans,
+            bound_listeners,
             readiness,
             commands: AsyncMutex::new(Some(command_rx)),
         });
@@ -3849,10 +3865,12 @@ filter_chains:
         let (readiness, mut readiness_rx) = watch::channel(StoreReadiness::Pending);
         let (commands, command_rx) = mpsc::unbounded_channel();
         let handle = StoreReloadHandle { commands };
+        let bound_listeners = plans.iter().map(|plan| plan.listener.clone()).collect();
         let service = Arc::new(StoreProvisionService {
             cache,
             factories,
             plans,
+            bound_listeners,
             readiness,
             commands: AsyncMutex::new(Some(command_rx)),
         });
@@ -4521,10 +4539,12 @@ filter_chains:
         validate_and_deduplicate_refs(&mut plans, &factories, None, None, &[]).expect("initial plans");
         let (readiness, readiness_rx) = watch::channel(StoreReadiness::Pending);
         let (commands, command_rx) = mpsc::unbounded_channel();
+        let bound_listeners = plans.iter().map(|plan| plan.listener.clone()).collect();
         let service = Arc::new(StoreProvisionService {
             cache: Arc::new(BackendCache::new(factories.clone())),
             factories,
             plans,
+            bound_listeners,
             readiness,
             commands: AsyncMutex::new(Some(command_rx)),
         });
@@ -4826,10 +4846,12 @@ filter_chains:
 
         let (readiness, _readiness_rx) = watch::channel(StoreReadiness::Pending);
         let (_commands, command_rx) = mpsc::unbounded_channel();
+        let bound_listeners = plans.iter().map(|plan| plan.listener.clone()).collect();
         let service = StoreProvisionService {
             cache,
             factories,
             plans: plans.clone(),
+            bound_listeners,
             readiness,
             commands: AsyncMutex::new(Some(command_rx)),
         };
@@ -5722,10 +5744,12 @@ filter_chains:
             let registries = registries_map(&plans);
             let (readiness_tx, readiness) = watch::channel(StoreReadiness::Pending);
             let (commands, command_rx) = mpsc::unbounded_channel();
+            let bound_listeners = plans.iter().map(|plan| plan.listener.clone()).collect();
             let service = Arc::new(StoreProvisionService {
                 cache: Arc::new(BackendCache::new(factories.clone())),
                 factories,
                 plans,
+                bound_listeners,
                 readiness: readiness_tx,
                 commands: AsyncMutex::new(Some(command_rx)),
             });

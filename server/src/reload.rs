@@ -1987,6 +1987,87 @@ filter_chains:
         running.await.expect("provisioner task should stop");
     }
 
+    /// A listener added only on a reload never acquired a bound slot; removing
+    /// it in a later reload must not block enabling `ttl` on the shared store.
+    #[cfg(feature = "store-sqlite")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removing_unbound_listener_does_not_block_reaper_ttl() {
+        use pingora_core::services::background::BackgroundService as _;
+        use tokio::sync::watch;
+
+        use crate::store_provision::StoreReadiness;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database_url = format!("sqlite://{}?mode=rwc", dir.path().join("unbound.db").display());
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let health_registry: HealthRegistry = HashMap::new().into();
+        let kv_stores = empty_kv_stores();
+        let inflight_registry = empty_inflight_registry();
+        let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
+        let health_slot = crate::SharedHealthRegistry::default();
+
+        // Startup binds only `right`.
+        let initial = shared_reaper_test_config(&database_url, None, ("responses", None), false);
+        let (store_registries, provisioner, store_reload, mut readiness) =
+            crate::store_provision::build_store_wiring(&initial).expect("store wiring");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn(async move { provisioner.start(shutdown_rx).await });
+        readiness.wait_ready().await;
+        assert_eq!(readiness.current(), StoreReadiness::Ready, "initial ready");
+
+        let live = resolve_pipelines_with_stores(
+            &initial,
+            &registry,
+            &health_registry,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_registries,
+        )
+        .expect("initial live pipelines");
+
+        // Reload 1 adds an unbound `left` sharing `right`'s store without `ttl`.
+        let with_unbound_left =
+            shared_reaper_test_config(&database_url, Some(("responses", None)), ("responses", None), false);
+        reload_pipelines(
+            &with_unbound_left,
+            &initial,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect("adding an unbound listener with matching policy should succeed");
+
+        // Reload 2 removes unbound `left` and enables `ttl` on `right`.
+        let right_with_ttl = shared_reaper_test_config(&database_url, None, ("responses", Some("1h")), false);
+        reload_pipelines(
+            &right_with_ttl,
+            &with_unbound_left,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect("removing a never-bound listener must not block enabling ttl on right");
+
+        shutdown_tx.send(true).expect("provisioner should receive shutdown");
+        running.await.expect("provisioner task should stop");
+    }
+
     #[cfg(feature = "store-sqlite")]
     #[test]
     fn invalid_store_candidate_is_rejected_before_provisioning() {
