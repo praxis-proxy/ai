@@ -36,11 +36,12 @@ follow [gemm #36](https://github.com/sarah-quinones/gemm/pull/36) and
 these pins after compatible maintained releases are available.
 
 Run `python3 scripts/fetch-classifier-model.py target/classifier-model` to
-fetch and verify the pinned fixture. Mount that directory read-only at
+fetch and verify the pinned fixture. For a local smoke test, mount it read-only at
 `/models/complexity`, set `RAYON_NUM_THREADS=1`, and start Praxis with
 [the example](../../examples/configs/embedded-classifier.yaml). The example
 reuses the existing published-model policy/catalog; it is a controlled fixture.
 Replace its upstreams and policy with an administrator-approved catalog.
+For the OpenShift demo, use the [Developer Preview deployment profile](../operations/modelcar-readiness.md#render-and-deploy).
 
 The producer runs before `model_selection` and only publishes evidence.
 The existing policy owns mapping and degradation. Keep respect-client and
