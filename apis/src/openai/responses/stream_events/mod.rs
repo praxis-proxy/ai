@@ -1603,11 +1603,14 @@ fn append_logical_event(
     {
         crate::openai::responses::web_search_dispatch::bound_streamed_search_action(ctx, item);
     }
-    if !state
-        .citation_closeout
-        .prepare(ctx, &event_type, &mut payload, state.output_index_offset, output)
-    {
-        return;
+    match state.citation_closeout.prepare(ctx, &event_type, &mut payload) {
+        citation_closeout::CloseoutAction::Forward => (),
+        citation_closeout::CloseoutAction::PublishAnnotations => {
+            state
+                .citation_closeout
+                .emit_annotations(ctx, &payload, state.output_index_offset, output);
+        },
+        citation_closeout::CloseoutAction::SuppressProviderAnnotation => return,
     }
     normalize_logical_payload(ctx, &mut payload, state.output_index_offset);
     encode_sse_event(&event_type, &payload, output);

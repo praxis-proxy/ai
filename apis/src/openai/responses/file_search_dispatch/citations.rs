@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::{collections::HashMap, fmt, mem::size_of};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 #[cfg(feature = "store")]
 use super::model_context::is_valid_filename;
@@ -25,14 +25,14 @@ pub(crate) fn annotation_event_payload(
     content_index: usize,
     annotation_index: usize,
     annotation: &Value,
-) -> Value {
-    serde_json::json!({
-        "item_id": item_id,
-        "output_index": output_index,
-        "content_index": content_index,
-        "annotation_index": annotation_index,
-        "annotation": annotation,
-    })
+) -> Map<String, Value> {
+    Map::from_iter([
+        ("item_id".to_owned(), Value::from(item_id)),
+        ("output_index".to_owned(), Value::from(output_index)),
+        ("content_index".to_owned(), Value::from(content_index)),
+        ("annotation_index".to_owned(), Value::from(annotation_index)),
+        ("annotation".to_owned(), annotation.clone()),
+    ])
 }
 
 /// Private `response_object` key carrying the gateway-derived citation map

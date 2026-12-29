@@ -186,7 +186,13 @@ pub(super) fn output_text_annotation_added(
 
     StreamEvent::new(
         OUTPUT_TEXT_ANNOTATION_ADDED,
-        annotation_event_payload(item_id, output_index, content_index, annotation_index, annotation),
+        Value::Object(annotation_event_payload(
+            item_id,
+            output_index,
+            content_index,
+            annotation_index,
+            annotation,
+        )),
     )
 }
 
