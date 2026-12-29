@@ -33,9 +33,11 @@ Responses and Conversations share one pool when their effective backend
 configuration matches. The provisioner then promotes the two filter configs to
 one combined table set: Responses supplies the responses table, Conversations
 supplies the items table, and both must select the same conversations table.
-SQLite compares `conversations_table` without ASCII case, as SQLite resolves
-identifiers; other backends compare it exactly. When one filter has an
-exactly spelled partner, a case-only match does not pair it.
+SQLite compares `conversations_table` without ASCII case when pairing filters,
+and compares `responses_table`, `conversations_table`, and `items_table`
+without ASCII case when deciding whether a reload keeps a live private pool;
+other backends compare table names exactly. When one filter has an exactly
+spelled partner, a case-only match does not pair it.
 Both registry names resolve the same backend lease and SQL pool.
 
 `praxis_ai_apis::store::plan` exposes offline discovery, config normalization,
@@ -404,7 +406,8 @@ a longer retention (or a store with no `ttl`) still needs, provisioning
 validates physical-table ownership. Within one database, no two stores may
 assign different policies to the same physical table, including TTL-enabled
 versus TTL-disabled; such a configuration is rejected before serving starts.
-The same policy on a shared table is allowed. The same check also applies when one
+On reload, the check also includes omitted listeners whose live pipelines
+remain bound. The same policy on a shared table is allowed. The same check also applies when one
 listener repeats the same store declaration (same registry name) more than once: every
 declaration must agree on `ttl` / `sweep_interval` / `sweep_batch_size`, including whether
 `ttl` is set at all, before duplicate refs collapse. For independent retention
