@@ -1624,6 +1624,450 @@ filter_chains:
         running.await.expect("provisioner task should stop");
     }
 
+    /// Build a two-listener or single-listener SQLite response-store config for
+    /// omitted-listener reaper tests.
+    #[cfg(feature = "store-sqlite")]
+    fn shared_reaper_test_config(
+        database_url: &str,
+        left_store: Option<(&str, Option<&str>)>,
+        right_store: (&str, Option<&str>),
+        left_passthrough: bool,
+    ) -> Config {
+        let retention = |ttl: Option<&str>| {
+            ttl.map_or_else(String::new, |ttl| {
+                format!("\n        ttl: {ttl}\n        sweep_interval: 50ms")
+            })
+        };
+        let left_listener = if left_passthrough {
+            "  - name: left\n    address: \"127.0.0.1:18091\"\n    filter_chains: [passthrough]\n"
+        } else if left_store.is_some() {
+            "  - name: left\n    address: \"127.0.0.1:18091\"\n    filter_chains: [left-store]\n"
+        } else {
+            ""
+        };
+        let left_chain = left_store.map_or_else(String::new, |(table, ttl)| {
+            let left_retention = retention(ttl);
+            format!(
+                "  - name: left-store\n    filters:\n      - filter: openai_responses_store\n        backend: sqlite\n        database_url: \"{database_url}\"\n        responses_table: {table}\n        conversations_table: conversations{left_retention}\n"
+            )
+        });
+        let (right_responses_table, right_ttl) = right_store;
+        let right_retention = retention(right_ttl);
+        Config::from_yaml(&format!(
+            "listeners:\n{left_listener}  - name: right\n    address: \"127.0.0.1:18092\"\n    filter_chains: [right-store]\nfilter_chains:\n{left_chain}  - name: right-store\n    filters:\n      - filter: openai_responses_store\n        backend: sqlite\n        database_url: \"{database_url}\"\n        responses_table: {right_responses_table}\n        conversations_table: conversations{right_retention}\n  - name: passthrough\n    filters:\n      - filter: static_response\n        status: 200\n"
+        ))
+        .expect("reaper omit test config")
+    }
+
+    /// Omitting one listener while enabling `ttl` on a peer sharing the same
+    /// SQLite store (in-memory or file-backed) must reject the reload so the
+    /// reaper cannot delete rows still served by the omitted live listener.
+    #[cfg(feature = "store-sqlite")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn omit_listener_blocks_reaper_ttl_on_shared_sqlite_store() {
+        use pingora_core::services::background::BackgroundService as _;
+        use praxis_ai_store::{ConversationRecord, StateOwner};
+        use serde_json::json;
+        use tokio::sync::watch;
+
+        use crate::store_provision::StoreReadiness;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared_file_url = format!("sqlite://{}?mode=rwc", dir.path().join("shared.db").display());
+        let overlap_file_url = format!("sqlite://{}?mode=rwc", dir.path().join("overlap.db").display());
+        let cases = [
+            ("in-memory", "sqlite::memory:", "responses", "responses", "in-memory"),
+            (
+                "file-backed",
+                shared_file_url.as_str(),
+                "responses",
+                "responses",
+                "responses",
+            ),
+            (
+                "file-backed-shared-table",
+                overlap_file_url.as_str(),
+                "responses_a",
+                "responses_b",
+                "conversations",
+            ),
+        ];
+
+        for (label, database_url, left_table, right_table, expected_target) in cases {
+            let client = test_client();
+            let registry = crate::build_full_registry(&client);
+            let health_registry: HealthRegistry = HashMap::new().into();
+            let kv_stores = empty_kv_stores();
+            let inflight_registry = empty_inflight_registry();
+            let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
+            let health_slot = crate::SharedHealthRegistry::default();
+
+            let initial = shared_reaper_test_config(database_url, Some((left_table, None)), (left_table, None), false);
+            let (store_registries, provisioner, store_reload, mut readiness) =
+                crate::store_provision::build_store_wiring(&initial).expect("store wiring");
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let running = tokio::spawn(async move { provisioner.start(shutdown_rx).await });
+            readiness.wait_ready().await;
+            assert_eq!(readiness.current(), StoreReadiness::Ready, "{label}: initial ready");
+
+            let owner = StateOwner::from_trusted_parts("tenant", "issuer", "subject").expect("owner");
+            let left_store = store_registries
+                .get("left")
+                .expect("left registry")
+                .get_scoped(praxis_ai_apis::store::DEFAULT_STORE_NAME, &owner)
+                .expect("left store");
+            left_store
+                .upsert_conversation(&ConversationRecord {
+                    conversation_id: format!("conv_{label}"),
+                    owner: owner.clone(),
+                    created_at: 1,
+                    metadata: json!({}),
+                    messages: json!([{"role": "user", "content": "keep me"}]),
+                })
+                .await
+                .expect("seed old conversation");
+
+            let live = resolve_pipelines_with_stores(
+                &initial,
+                &registry,
+                &health_registry,
+                &kv_stores,
+                &inflight_registry,
+                &client,
+                &store_registries,
+            )
+            .expect("initial live pipelines");
+
+            let omit_and_enable_ttl = shared_reaper_test_config(database_url, None, (right_table, Some("1s")), false);
+            let error = reload_pipelines(
+                &omit_and_enable_ttl,
+                &initial,
+                &registry,
+                &live,
+                &health_shutdown,
+                &kv_stores,
+                &inflight_registry,
+                &client,
+                &store_reload,
+                &health_slot,
+                &LifecycleHandle::new(),
+                &ListenerMetaStore::default(),
+            )
+            .expect_err("omitting left while enabling ttl on shared store must reject")
+            .to_string();
+            assert!(
+                error.contains("must retain its rows") && error.contains(expected_target),
+                "{label}: unexpected error: {error}"
+            );
+
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            assert!(
+                left_store
+                    .get_conversation(&format!("conv_{label}"))
+                    .await
+                    .expect("read seeded conversation")
+                    .is_some(),
+                "{label}: omitted listener's row must survive rejected reload"
+            );
+
+            shutdown_tx.send(true).expect("provisioner should receive shutdown");
+            running.await.expect("provisioner task should stop");
+        }
+    }
+
+    /// A listener omitted in an earlier reload stays live in `orphaned_live_refs`
+    /// and must still block a later reload from enabling `ttl` on the shared store,
+    /// until the listener is configured again (including as a storeless chain).
+    #[cfg(feature = "store-sqlite")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn omit_listener_across_reloads_still_blocks_later_reaper_ttl() {
+        use pingora_core::services::background::BackgroundService as _;
+        use tokio::sync::watch;
+
+        use crate::store_provision::StoreReadiness;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database_url = format!("sqlite://{}?mode=rwc", dir.path().join("two_step.db").display());
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let health_registry: HealthRegistry = HashMap::new().into();
+        let kv_stores = empty_kv_stores();
+        let inflight_registry = empty_inflight_registry();
+        let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
+        let health_slot = crate::SharedHealthRegistry::default();
+
+        let initial = shared_reaper_test_config(&database_url, Some(("responses", None)), ("responses", None), false);
+        let (store_registries, provisioner, store_reload, mut readiness) =
+            crate::store_provision::build_store_wiring(&initial).expect("store wiring");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn(async move { provisioner.start(shutdown_rx).await });
+        readiness.wait_ready().await;
+        assert_eq!(readiness.current(), StoreReadiness::Ready, "initial ready");
+
+        let live = resolve_pipelines_with_stores(
+            &initial,
+            &registry,
+            &health_registry,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_registries,
+        )
+        .expect("initial live pipelines");
+
+        // Reload 1: omit `left` without changing retention on `right`.
+        let omitted = shared_reaper_test_config(&database_url, None, ("responses", None), false);
+        reload_pipelines(
+            &omitted,
+            &initial,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect("omitting left with matching no-ttl policy should succeed");
+
+        // Reload 2: `left` is still omitted; enabling `ttl` on `right` must reject.
+        let later_ttl = shared_reaper_test_config(&database_url, None, ("responses", Some("1s")), false);
+        let error = reload_pipelines(
+            &later_ttl,
+            &omitted,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect_err("previously omitted live listener must still block enabling ttl")
+        .to_string();
+        assert!(
+            error.contains("must retain its rows"),
+            "unexpected error for previously omitted listener: {error}"
+        );
+
+        // Reload 3: configuring `left` as storeless swaps its pipeline, so `right` can enable `ttl`.
+        let left_storeless = shared_reaper_test_config(&database_url, None, ("responses", Some("1s")), true);
+        reload_pipelines(
+            &left_storeless,
+            &omitted,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect("replacing left with a storeless chain should allow enabling ttl on right");
+
+        shutdown_tx.send(true).expect("provisioner should receive shutdown");
+        running.await.expect("provisioner task should stop");
+    }
+
+    /// Omitting a TTL-enabled listener rejects conflicting or unset `ttl` on a
+    /// shared store while allowing a matching `ttl` or a storeless replacement.
+    #[cfg(feature = "store-sqlite")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn omit_ttl_listener_rejects_mismatch_and_allows_matching_policy() {
+        use pingora_core::services::background::BackgroundService as _;
+        use tokio::sync::watch;
+
+        use crate::store_provision::StoreReadiness;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database_url = format!("sqlite://{}?mode=rwc", dir.path().join("mismatch.db").display());
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let health_registry: HealthRegistry = HashMap::new().into();
+        let kv_stores = empty_kv_stores();
+        let inflight_registry = empty_inflight_registry();
+        let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
+        let health_slot = crate::SharedHealthRegistry::default();
+
+        let initial = shared_reaper_test_config(
+            &database_url,
+            Some(("responses", Some("2h"))),
+            ("responses", Some("2h")),
+            false,
+        );
+        let (store_registries, provisioner, store_reload, mut readiness) =
+            crate::store_provision::build_store_wiring(&initial).expect("store wiring");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn(async move { provisioner.start(shutdown_rx).await });
+        readiness.wait_ready().await;
+        assert_eq!(readiness.current(), StoreReadiness::Ready, "initial ready");
+
+        let live = resolve_pipelines_with_stores(
+            &initial,
+            &registry,
+            &health_registry,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_registries,
+        )
+        .expect("initial live pipelines");
+
+        let shorter_ttl = shared_reaper_test_config(&database_url, None, ("responses", Some("1h")), false);
+        let mismatch_err = reload_pipelines(
+            &shorter_ttl,
+            &initial,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect_err("omitting 2h listener while changing peer to 1h must reject")
+        .to_string();
+        assert!(
+            mismatch_err.contains("conflicting reaper policies"),
+            "unexpected mismatch error: {mismatch_err}"
+        );
+
+        let unset_ttl = shared_reaper_test_config(&database_url, None, ("responses", None), false);
+        let unset_err = reload_pipelines(
+            &unset_ttl,
+            &initial,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect_err("omitting 2h listener while clearing peer ttl must reject")
+        .to_string();
+        assert!(
+            unset_err.contains("must retain its rows"),
+            "unexpected unset error: {unset_err}"
+        );
+
+        let matching_ttl = shared_reaper_test_config(&database_url, None, ("responses", Some("2h")), false);
+        reload_pipelines(
+            &matching_ttl,
+            &initial,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect("omitting 2h listener while keeping matching 2h ttl should succeed");
+
+        shutdown_tx.send(true).expect("provisioner should receive shutdown");
+        running.await.expect("provisioner task should stop");
+    }
+
+    /// A listener added only on a reload never acquired a bound slot; removing
+    /// it in a later reload must not block enabling `ttl` on the shared store.
+    #[cfg(feature = "store-sqlite")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removing_unbound_listener_does_not_block_reaper_ttl() {
+        use pingora_core::services::background::BackgroundService as _;
+        use tokio::sync::watch;
+
+        use crate::store_provision::StoreReadiness;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database_url = format!("sqlite://{}?mode=rwc", dir.path().join("unbound.db").display());
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let health_registry: HealthRegistry = HashMap::new().into();
+        let kv_stores = empty_kv_stores();
+        let inflight_registry = empty_inflight_registry();
+        let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
+        let health_slot = crate::SharedHealthRegistry::default();
+
+        // Startup binds only `right`.
+        let initial = shared_reaper_test_config(&database_url, None, ("responses", None), false);
+        let (store_registries, provisioner, store_reload, mut readiness) =
+            crate::store_provision::build_store_wiring(&initial).expect("store wiring");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn(async move { provisioner.start(shutdown_rx).await });
+        readiness.wait_ready().await;
+        assert_eq!(readiness.current(), StoreReadiness::Ready, "initial ready");
+
+        let live = resolve_pipelines_with_stores(
+            &initial,
+            &registry,
+            &health_registry,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_registries,
+        )
+        .expect("initial live pipelines");
+
+        // Reload 1 adds an unbound `left` sharing `right`'s store without `ttl`.
+        let with_unbound_left =
+            shared_reaper_test_config(&database_url, Some(("responses", None)), ("responses", None), false);
+        reload_pipelines(
+            &with_unbound_left,
+            &initial,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect("adding an unbound listener with matching policy should succeed");
+
+        // Reload 2 removes unbound `left` and enables `ttl` on `right`.
+        let right_with_ttl = shared_reaper_test_config(&database_url, None, ("responses", Some("1h")), false);
+        reload_pipelines(
+            &right_with_ttl,
+            &with_unbound_left,
+            &registry,
+            &live,
+            &health_shutdown,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+            &store_reload,
+            &health_slot,
+            &LifecycleHandle::new(),
+            &ListenerMetaStore::default(),
+        )
+        .expect("removing a never-bound listener must not block enabling ttl on right");
+
+        shutdown_tx.send(true).expect("provisioner should receive shutdown");
+        running.await.expect("provisioner task should stop");
+    }
+
     #[cfg(feature = "store-sqlite")]
     #[test]
     fn invalid_store_candidate_is_rejected_before_provisioning() {
