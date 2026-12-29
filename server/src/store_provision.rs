@@ -211,22 +211,19 @@ fn active_identity_candidates<'a>(
 /// the candidate config (used to tell omit from storeless).
 type PendingGeneration = (Vec<BackendLease>, Vec<ListenerStorePlan>, HashSet<String>);
 
-/// Private in-memory SQLite ref kept leased after its listener left the
-/// configured set (omit keeps the live slot). Listener-scoped so a peer's lease
-/// cannot reject an unrelated restore; the exact `store_ref` preserves table
-/// spelling that coalesce would otherwise erase.
+/// Store reference kept leased after its listener left the configured set
+/// (omit keeps the live slot). Listener-scoped so a peer's lease cannot reject
+/// an unrelated restore; the exact `store_ref` preserves table spelling that
+/// coalesce would otherwise erase, and `policy` preserves the omitted
+/// listener's retention for reaper-conflict validation.
 #[derive(Clone, Debug)]
 struct OrphanedLiveRef {
     /// Listener that owned this ref when it was omitted from the config.
     listener: String,
     /// Exact store configuration still held by the omitted live pipeline.
-    /// Read by Conversations promotion; retained on other store builds so omit
-    /// Commit stays feature-agnostic.
-    #[cfg_attr(
-        not(feature = "openai-conversations"),
-        expect(dead_code, reason = "promotion reads this only with Conversations stores")
-    )]
     store_ref: StoreRef,
+    /// Reaper policy active on this store when its listener was omitted.
+    policy: Option<ReaperPolicy>,
     /// Live pipeline slot for that omitted listener. Retention uses this Weak,
     /// not global cache membership.
     live_pipeline: Weak<FilterPipeline>,
@@ -544,7 +541,7 @@ fn validate_and_deduplicate_refs(
     for plan in plans.iter_mut() {
         plan::deduplicate_refs(&format!("listener '{}'", plan.listener), &mut plan.refs, &factories)?;
     }
-    validate_reaper_policy_conflicts(plans, &factories)?;
+    validate_reaper_policy_conflicts(plans, &[], &factories)?;
     Ok(())
 }
 
@@ -633,6 +630,14 @@ const PENDING_APPROVALS_SUFFIX: &str = "_pending_approvals";
 /// Mirrors `schemas::events_table` in the store-backends crate.
 const EVENTS_SUFFIX: &str = "_events";
 
+/// Return the configured reaper policy for `store_name`, or `None` when no `ttl` is set.
+fn reaper_policy_for(bindings: &[(Arc<str>, ReaperPolicy)], store_name: &str) -> Option<ReaperPolicy> {
+    bindings
+        .iter()
+        .find(|(name, _)| name.as_ref() == store_name)
+        .map(|(_, policy)| *policy)
+}
+
 /// Reject a configuration whose store filters assign two different reaper policies
 /// to the same physical table.
 ///
@@ -657,7 +662,8 @@ const EVENTS_SUFFIX: &str = "_events";
 /// the same registry name before refs collapse) is checked earlier by
 /// [`validate_within_listener_declarations`] during [`build_listener_store_plans`].
 /// This function runs after [`plan::deduplicate_refs`] and catches cross-listener
-/// / cross-name physical overlap.
+/// / cross-name physical overlap, including `omitted_live` refs from listeners
+/// omitted from a reload whose live pipelines are still serving.
 ///
 /// The loop walks **every** provisioned store (`plan.refs`), not just the
 /// TTL-enabled ones in `plan.reaper_bindings`. A store without a `ttl` is recorded
@@ -668,30 +674,29 @@ const EVENTS_SUFFIX: &str = "_events";
 /// [`StoreProvisionService::desired_reapers`]).
 fn validate_reaper_policy_conflicts(
     plans: &[ListenerStorePlan],
+    omitted_live: &[(&StoreRef, Option<ReaperPolicy>)],
     factories: &HashMap<&str, &dyn StoreBackendFactory>,
 ) -> Result<(), ProvisionError> {
     let mut by_table = ReaperTableOwners::new();
     let mut by_effective_key: HashMap<EffectiveConfigKey, (Option<ReaperPolicy>, Arc<str>)> = HashMap::new();
-    for plan in plans {
-        for store_ref in &plan.refs {
-            let store_name = &store_ref.name;
-            let policy = plan
-                .reaper_bindings
-                .iter()
-                .find(|(name, _)| name == store_name)
-                .map(|(_, policy)| *policy);
-            let factory = binding_factory(store_ref, factories)?;
-            let namespace = factory
-                .namespace_key(&store_ref.config)
-                .map_err(|source| ProvisionError::Backend {
-                    name: Arc::clone(store_name),
-                    source,
-                })?;
-            if let Some(namespace) = namespace {
-                check_shared_table_policies(&mut by_table, &namespace, store_ref, store_name, policy)?;
-            } else {
-                check_in_memory_backend_policy(&mut by_effective_key, factory, store_ref, store_name, policy)?;
-            }
+    let candidate_entries = plans.iter().flat_map(|plan| {
+        plan.refs
+            .iter()
+            .map(|store_ref| (store_ref, reaper_policy_for(&plan.reaper_bindings, &store_ref.name)))
+    });
+    for (store_ref, policy) in candidate_entries.chain(omitted_live.iter().copied()) {
+        let store_name = &store_ref.name;
+        let factory = binding_factory(store_ref, factories)?;
+        let namespace = factory
+            .namespace_key(&store_ref.config)
+            .map_err(|source| ProvisionError::Backend {
+                name: Arc::clone(store_name),
+                source,
+            })?;
+        if let Some(namespace) = namespace {
+            check_shared_table_policies(&mut by_table, &namespace, store_ref, store_name, policy)?;
+        } else {
+            check_in_memory_backend_policy(&mut by_effective_key, factory, store_ref, store_name, policy)?;
         }
     }
     Ok(())
@@ -1078,6 +1083,33 @@ pub struct StoreProvisionService {
     commands: AsyncMutex<Option<mpsc::UnboundedReceiver<StoreCommand>>>,
 }
 
+/// Return live `(store_ref, policy)` entries for listeners omitted from `config`.
+fn omitted_live_reaper_entries<'a>(
+    config: &Config,
+    active_plans: &'a [ListenerStorePlan],
+    orphaned_live_refs: &'a [OrphanedLiveRef],
+) -> Vec<(&'a StoreRef, Option<ReaperPolicy>)> {
+    let configured: HashSet<&str> = config.listeners.iter().map(|listener| listener.name.as_str()).collect();
+    let mut omitted: Vec<_> = active_plans
+        .iter()
+        .filter(|plan| !configured.contains(plan.listener.as_str()))
+        .flat_map(|plan| {
+            plan.refs
+                .iter()
+                .map(|store_ref| (store_ref, reaper_policy_for(&plan.reaper_bindings, &store_ref.name)))
+        })
+        .collect();
+    omitted.extend(
+        orphaned_live_refs
+            .iter()
+            .filter(|orphaned| {
+                orphaned.live_pipeline.strong_count() > 0 && !configured.contains(orphaned.listener.as_str())
+            })
+            .map(|orphaned| (&orphaned.store_ref, orphaned.policy)),
+    );
+    omitted
+}
+
 impl StoreProvisionService {
     /// Validate one config and construct its fresh per-listener registries.
     fn prepare_plans(
@@ -1094,6 +1126,17 @@ impl StoreProvisionService {
             Some(active_plans),
             orphaned_live_refs,
         )?;
+        if !plans.is_empty() {
+            let omitted_live = omitted_live_reaper_entries(config, active_plans, orphaned_live_refs);
+            if !omitted_live.is_empty() {
+                let factories: HashMap<&str, &dyn StoreBackendFactory> = self
+                    .factories
+                    .iter()
+                    .map(|factory| (factory.backend_id(), factory.as_ref()))
+                    .collect();
+                validate_reaper_policy_conflicts(&plans, &omitted_live, &factories)?;
+            }
+        }
         let refs: Vec<StoreRef> = plans.iter().flat_map(|p| p.refs.iter().cloned()).collect();
         self.cache.validate(&refs)?;
         Ok(plans)
@@ -1376,17 +1419,20 @@ impl StoreProvisionService {
                                 if live_pipeline.strong_count() == 0 {
                                     continue;
                                 }
+                                let previous_bindings = previous.reaper_bindings;
                                 for previous_ref in previous.refs {
                                     let still_leased = self.cache.contains(&previous_ref).unwrap_or(false);
                                     if !still_leased {
                                         continue;
                                     }
+                                    let policy = reaper_policy_for(&previous_bindings, &previous_ref.name);
                                     // An omitted listener is absent from later
                                     // `previous_plans`, so the same omit cannot
                                     // be recorded twice in one Commit.
                                     orphaned_live_refs.push(OrphanedLiveRef {
                                         listener: previous.listener.clone(),
                                         store_ref: previous_ref,
+                                        policy,
                                         live_pipeline: Weak::clone(live_pipeline),
                                     });
                                 }
@@ -3059,6 +3105,7 @@ filter_chains:
                 plan.refs.iter().map(|store_ref| OrphanedLiveRef {
                     listener: plan.listener.clone(),
                     store_ref: store_ref.clone(),
+                    policy: None,
                     live_pipeline: Arc::downgrade(&orphan_slot),
                 })
             })
@@ -3093,6 +3140,7 @@ filter_chains:
                 plan.refs.iter().map(|store_ref| OrphanedLiveRef {
                     listener: plan.listener.clone(),
                     store_ref: store_ref.clone(),
+                    policy: None,
                     live_pipeline: Arc::downgrade(&orphan_slot),
                 })
             })
@@ -3125,6 +3173,7 @@ filter_chains:
                 plan.refs.iter().map(|store_ref| OrphanedLiveRef {
                     listener: plan.listener.clone(),
                     store_ref: store_ref.clone(),
+                    policy: None,
                     live_pipeline: Arc::downgrade(&orphan_slot),
                 })
             })
