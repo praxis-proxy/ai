@@ -12808,7 +12808,12 @@ def test_file_search_drops_url_citations_whose_text_was_removed(file_search_filt
         assert text_done.text == part_done.part.text == item_done.item.content[0].text == part.text
         assert part_done.part.annotations == item_done.item.content[0].annotations == part.annotations
         added = [event for event in events if event.type == "response.output_text.annotation.added"]
-        assert [event.annotation for event in added] == part.annotations
+        # SDK versions may expose event annotations as dictionaries or models.
+        added_annotations = [
+            annotation if isinstance(annotation, dict) else annotation.model_dump(exclude_unset=True)
+            for annotation in (event.annotation for event in added)
+        ]
+        assert added_annotations == [annotation.model_dump(exclude_unset=True) for annotation in part.annotations]
         assert [event.annotation_index for event in added] == [0, 1]
         for event in added:
             assert (event.item_id, event.output_index, event.content_index) == (

@@ -15,7 +15,7 @@
 
 use bytes::Bytes;
 use praxis_filter::{FilterAction, HttpFilter, SubRequestResponseMode};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::{
     ArmDecision, CompletionState, StreamEventsFilter, StreamEventsState, accumulate_response_object, arm_decision,
@@ -5014,33 +5014,9 @@ fn deferred_terminal_stores_moved_payload_without_deep_clone() {
 #[tokio::test]
 async fn parse_error_sets_metadata() {
     let (filter, mut ctx) = make_armed_context();
-    ctx.insert_filter_state(StreamEventsState {
-        frame_parser: SseFrameParser::new(10),
-        event_count: 0,
-        max_events: 100_000,
-        timeout: std::time::Duration::from_secs(300),
-        started_at: None,
-        completed_at: None,
-        completion_state: CompletionState::Open,
-        tool_call_args: std::collections::HashMap::new(),
-        rejected_tool_call_args: std::collections::HashSet::new(),
-        max_tool_call_argument_bytes: 1024 * 1024,
-        max_accumulated_bytes: 64 * 1024 * 1024,
-        max_output_items: 100_000,
-        iteration: 0,
-        output_index_offset: 0,
-        deferred_terminal: None,
-        deferred_done: false,
-        local_items_flushed: false,
-        local_synthesis_reserved: false,
-        local_tool_items: std::collections::HashMap::new(),
-        client_tool_items: Vec::new(),
-        client_tool_pending_opens: std::collections::BTreeSet::new(),
-        client_tool_staged: Vec::new(),
-        client_tool_staged_bytes: 0,
-        stream_failed: false,
-        retained_budget_failed: false,
-    });
+    let mut state = ctx.remove_filter_state::<StreamEventsState>().unwrap();
+    state.frame_parser = SseFrameParser::new(10);
+    ctx.insert_filter_state(state);
 
     let large_chunk =
         Bytes::from("event: response.created\ndata: {\"id\": \"resp_overflow_test_with_a_very_long_payload\"}\n\n");
@@ -5064,42 +5040,19 @@ fn incomplete_client_tool_lifecycle_fails_closed() {
     use crate::openai::responses::state::ClientToolRestore;
 
     let (_filter, mut ctx) = make_armed_context();
-    ctx.insert_filter_state(StreamEventsState {
-        frame_parser: SseFrameParser::new(10),
-        event_count: 0,
-        max_events: 100_000,
-        timeout: std::time::Duration::from_secs(300),
-        started_at: None,
-        completed_at: None,
-        // Terminal so the ONLY incomplete trigger is the stuck client-tool item.
-        completion_state: CompletionState::TerminalLifecycle,
-        tool_call_args: std::collections::HashMap::new(),
-        rejected_tool_call_args: std::collections::HashSet::new(),
-        max_tool_call_argument_bytes: 1024 * 1024,
-        max_accumulated_bytes: 64 * 1024 * 1024,
-        max_output_items: 100_000,
-        iteration: 0,
-        output_index_offset: 0,
-        deferred_terminal: None,
-        deferred_done: false,
-        local_items_flushed: false,
-        local_synthesis_reserved: false,
-        local_tool_items: std::collections::HashMap::new(),
-        client_tool_items: vec![ClientToolStreamItem {
-            key: "item:call_1".to_owned(),
-            private_name: "custom_run_python".to_owned(),
-            restore: ClientToolRestore::Custom,
-            format: CustomInputFormat::Text,
-            phase: ClientToolPhase::Opened, // never reached Done
-            output_index: 0,
-            item_id: Some("call_1".to_owned()),
-        }],
-        client_tool_pending_opens: std::collections::BTreeSet::new(),
-        client_tool_staged: Vec::new(),
-        client_tool_staged_bytes: 0,
-        stream_failed: false,
-        retained_budget_failed: false,
+    let mut state = ctx.remove_filter_state::<StreamEventsState>().unwrap();
+    // Terminal so the only incomplete trigger is the stuck client-tool item.
+    state.completion_state = CompletionState::TerminalLifecycle;
+    state.client_tool_items.push(ClientToolStreamItem {
+        key: "item:call_1".to_owned(),
+        private_name: "custom_run_python".to_owned(),
+        restore: ClientToolRestore::Custom,
+        format: CustomInputFormat::Text,
+        phase: ClientToolPhase::Opened,
+        output_index: 0,
+        item_id: Some("call_1".to_owned()),
     });
+    ctx.insert_filter_state(state);
 
     validate_stream_end(&mut ctx);
 
@@ -6289,7 +6242,7 @@ fn native_file_search_closes_text_and_part_with_canonical_citations() {
         ),
         &mut out,
     );
-    let events: Vec<Value> = std::str::from_utf8(&out)
+    let events: Vec<serde_json::Value> = std::str::from_utf8(&out)
         .unwrap()
         .lines()
         .filter_map(|line| line.strip_prefix("data: "))
