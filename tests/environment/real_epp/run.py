@@ -711,10 +711,11 @@ class Cluster:
             )
 
 
-def worker_counters(cluster, pods, *, deadline=None):
+def worker_counters(cluster, pods, *, ports=None, deadline=None):
     counters = {}
     for pod in pods:
-        metrics = cluster.metrics(pod, 8000, deadline=deadline)
+        port = ports[pod] if ports else 8000
+        metrics = cluster.metrics(pod, port, deadline=deadline)
         counters[pod] = (
             metric_total(metrics, SUCCESS),
             metric_total(metrics, CACHE_HITS),

@@ -10,7 +10,7 @@ from dataclasses import asdict
 import ipaddress
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import signal
 import subprocess
@@ -547,13 +547,13 @@ def check_latency(env):
 
 
 def cache_probe(env, mode, pool, pods, prompt, *, expected_worker=None):
-    before = worker_counters(env.cluster, pods)
+    before = worker_counters(env.cluster, pods, ports=pods)
     label, outcome = (LABELS[pool], "ok") if mode == "auto" else (None, None)
     response, _, events = env.batch(mode, [(pool, prompt, label, outcome)])[0]
     worker = events["worker"][0]["pod"]
 
     def completed(deadline):
-        after = worker_counters(env.cluster, pods, deadline=deadline)
+        after = worker_counters(env.cluster, pods, ports=pods, deadline=deadline)
         if after[worker][0] > before[worker][0]:
             return after
         return None
@@ -592,11 +592,11 @@ def cache_probe(env, mode, pool, pods, prompt, *, expected_worker=None):
 def check_affinity(env):
     inventory = env.snapshot()
     for pool, prompt in PROMPTS.items():
-        pods = [
-            name
+        pods = {
+            name: int(item["endpoint"].rsplit(":", 1)[-1])
             for name, item in inventory.items()
             if item["kind"] == "worker" and item["pool"] == pool
-        ]
+        }
         # The pinned CPU worker needs a full 128-token cache block. Keep
         # the pool's prompt within the embedded classifier's 256-token cap.
         repeats = 22 if pool == "small" else 8
@@ -703,9 +703,11 @@ def run_case(env, case):
             ),
             "classification-disabled installation started a ModelCar",
         )
+        model_directory = PurePosixPath("/models/complexity")
         require(
             not any(
-                mount["mountPath"].startswith("/models/complexity")
+                model_directory.is_relative_to(mount["mountPath"])
+                or PurePosixPath(mount["mountPath"]).is_relative_to(model_directory)
                 for container in gateway["spec"]["containers"]
                 for mount in container.get("volumeMounts", [])
             ),

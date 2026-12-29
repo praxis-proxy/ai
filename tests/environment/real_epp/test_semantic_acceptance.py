@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Praxis Contributors
 
 from contextlib import contextmanager, nullcontext
+import itertools
 import json
 import re
 import subprocess
@@ -149,6 +150,50 @@ class AcceptanceTests(unittest.TestCase):
                     else nullcontext()
                 ):
                     semantic.run_case(self.env, "respect-client")
+
+    def test_disabled_rejects_any_mount_that_exposes_the_model_directory(self):
+        self.env.logs = Mock(return_value=[])
+        container = self.pod["spec"]["containers"][0]
+        for path, exposed in (
+            ("/models", True),
+            ("/models/complexity", True),
+            ("/models/complexity/weights", True),
+            ("/models/complexity-unused", False),
+        ):
+            container["volumeMounts"] = [{"name": "volume", "mountPath": path}]
+            with (
+                self.subTest(path=path),
+                patch.object(semantic, "observed_calls"),
+                (
+                    self.assertRaisesRegex(RuntimeError, "still mounts a ModelCar")
+                    if exposed
+                    else nullcontext()
+                ),
+            ):
+                semantic.run_case(self.env, "disabled")
+
+    def test_affinity_scrapes_the_pool_target_port(self):
+        self.env.snapshot = Mock(
+            return_value={
+                "worker": {
+                    "kind": "worker",
+                    "pool": "small",
+                    "endpoint": "[fd00::1]:8080",
+                }
+            }
+        )
+        completed = itertools.count()
+        self.cluster.metrics.side_effect = lambda *_, **__: (
+            f"vllm:request_success_total {next(completed)}\n"
+            "vllm:prefix_cache_hits_total 0\n"
+        )
+        self.env.batch = Mock(
+            return_value=[(self.response, {}, {"worker": [{"pod": "worker"}]})]
+        )
+        with self.assertRaisesRegex(RuntimeError, "could not warm two workers"):
+            semantic.check_affinity(self.env)
+        ports = {call.args[1] for call in self.cluster.metrics.call_args_list}
+        self.assertEqual(ports, {8080})
 
     def track_workers(self):
         inventory = {
