@@ -115,7 +115,7 @@ before selecting a worker. The picker receives only the inference headers in
 the table, HTTP request metadata (`Host`, `Content-Type`, `Content-Length`),
 and correlation headers present after policy (`X-Request-ID`, `traceparent`,
 `tracestate`). If the effective headers omit `X-Request-ID`, EPP also
-receives the request-scoped trace ID when it matches the ID queued for the
+receives the request-scoped request ID when it matches the ID queued for the
 worker. Other pending upstream header injections, including credentials,
 stay on the worker request. When present, `Content-Length` is calculated
 from the body sent to EPP.
