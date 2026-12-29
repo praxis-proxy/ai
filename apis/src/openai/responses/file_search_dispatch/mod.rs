@@ -108,6 +108,9 @@ const RETAINED_SEARCH_DECODER_HEADROOM: usize = 65_536;
 ///
 /// When marker cleanup removes the entire span of a URL citation, the response
 /// omits that citation. Citations with surviving text have their offsets remapped.
+/// In native Responses streams, citation annotations and cleaned text are
+/// available at message closeout as well as in the terminal response. Live text
+/// deltas can still carry markers while the model is generating the answer.
 pub struct FileSearchDispatchFilter {
     /// Callout client for the vector store API.
     client: FileSearchClient,

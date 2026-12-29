@@ -9,7 +9,7 @@ Dispatches the loop owner's pending file-search assignments against a vector sto
 
 The enclosing iterative router owns model re-entry and `openai_agentic_loop` owns the loop decision; this filter only executes the assignments the owner recorded, at request-body EOS on re-entry. Streaming composes through the step-local `openai_stream_events` filter, whose finalizer synthesizes citation-annotated `file_search` lifecycle frames at EOS. Search queries are forwarded unchanged; model context and citation marker formatting are internal.
 
-When marker cleanup removes the entire span of a URL citation, the response omits that citation. Citations with surviving text have their offsets remapped.
+When marker cleanup removes the entire span of a URL citation, the response omits that citation. Citations with surviving text have their offsets remapped. In native Responses streams, citation annotations and cleaned text are available at message closeout as well as in the terminal response. Live text deltas can still carry markers while the model is generating the answer.
 
 ## Configuration
 

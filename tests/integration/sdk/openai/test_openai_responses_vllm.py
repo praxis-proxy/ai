@@ -12652,9 +12652,30 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
                      "response": {**response, "status": "in_progress",
                                   "completed_at": None, "output": []}},
                     {"type": "response.output_item.added", "output_index": 0, "item": item},
+                ]
+                if citation_case and round_number == 2:
+                    events[-1]["item"] = {**item, "status": "in_progress", "content": []}
+                    address = {"item_id": item["id"], "output_index": 0, "content_index": 0}
+                    events.extend([
+                        {"type": "response.content_part.added", **address,
+                         "part": {**part, "text": "", "annotations": []}},
+                        {"type": "response.output_text.delta", **address,
+                         "delta": part["text"], "logprobs": []},
+                    ])
+                    events.extend(
+                        {"type": "response.output_text.annotation.added", **address,
+                         "annotation_index": index, "annotation": annotation}
+                        for index, annotation in enumerate(part["annotations"])
+                    )
+                    events.extend([
+                        {"type": "response.output_text.done", **address,
+                         "text": part["text"], "logprobs": []},
+                        {"type": "response.content_part.done", **address, "part": part},
+                    ])
+                events.extend([
                     {"type": "response.output_item.done", "output_index": 0, "item": item},
                     {"type": "response.completed", "response": response},
-                ]
+                ])
                 payload = "".join(
                     f"event: {event['type']}\ndata: "
                     + json.dumps({**event, "sequence_number": index}) + "\n\n"
@@ -12762,9 +12783,12 @@ def test_file_search_drops_url_citations_whose_text_was_removed(file_search_filt
         store=False, stream=stream,
     )
     if stream:
-        completed = [event.response for event in response if event.type == "response.completed"]
+        events = list(response)
+        completed = [event.response for event in events if event.type == "response.completed"]
         assert len(completed) == 1
         response = completed[0]
+        text_done, = (event for event in events if event.type == "response.output_text.done")
+        assert text_done.text == "AB"
     assert response.status == "completed"
     assert len(searches) == 1
     message = next(item for item in response.output if item.type == "message")
@@ -12774,6 +12798,23 @@ def test_file_search_drops_url_citations_whose_text_was_removed(file_search_filt
     url, file = part.annotations
     assert (url.title, url.start_index, url.end_index) == ("survives", 0, 0)
     assert file.file_id == "file-42"
+    assert (file.filename, file.index) == ("handbook.txt", 0)
+    if stream:
+        part_done, = (event for event in events if event.type == "response.content_part.done")
+        item_done, = (
+            event for event in events
+            if event.type == "response.output_item.done" and event.item.type == "message"
+        )
+        assert text_done.text == part_done.part.text == item_done.item.content[0].text == part.text
+        assert part_done.part.annotations == item_done.item.content[0].annotations == part.annotations
+        added = [event for event in events if event.type == "response.output_text.annotation.added"]
+        assert [event.annotation for event in added] == part.annotations
+        assert [event.annotation_index for event in added] == [0, 1]
+        for event in added:
+            assert (event.item_id, event.output_index, event.content_index) == (
+                message.id, item_done.output_index, part_done.content_index,
+            )
+            assert event.sequence_number < part_done.sequence_number
 
 
 @qualification_profile("supporting")

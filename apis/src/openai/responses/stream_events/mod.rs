@@ -16,6 +16,7 @@
 //! [`ResponsesState`]: super::state::ResponsesState
 
 pub(crate) mod accumulator;
+mod citation_closeout;
 pub(super) mod client_tools;
 mod config;
 mod local_tools;
@@ -175,6 +176,8 @@ pub(super) struct StreamEventsState {
     stream_failed: bool,
     /// Budget exhaustion suppresses any later local synthesis or success tail.
     retained_budget_failed: bool,
+    /// Native file-search citation projections for this inference round.
+    citation_closeout: citation_closeout::CitationCloseout,
 }
 
 /// Composes the current IRR execution into one logical Responses stream.
@@ -272,6 +275,7 @@ impl StreamEventsFilter {
             client_tool_staged_bytes: 0,
             stream_failed: false,
             retained_budget_failed: false,
+            citation_closeout: citation_closeout::CitationCloseout::default(),
         }
     }
 
@@ -1598,6 +1602,12 @@ fn append_logical_event(
     ) && let Some(item) = payload.get_mut("item")
     {
         crate::openai::responses::web_search_dispatch::bound_streamed_search_action(ctx, item);
+    }
+    if !state
+        .citation_closeout
+        .prepare(ctx, &event_type, &mut payload, state.output_index_offset, output)
+    {
+        return;
     }
     normalize_logical_payload(ctx, &mut payload, state.output_index_offset);
     encode_sse_event(&event_type, &payload, output);

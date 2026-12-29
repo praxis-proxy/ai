@@ -180,15 +180,13 @@ pub(super) fn output_text_annotation_added(
     annotation_index: usize,
     annotation: &Value,
 ) -> StreamEvent {
+    use crate::openai::responses::file_search_dispatch::citations::{
+        OUTPUT_TEXT_ANNOTATION_ADDED, annotation_event_payload,
+    };
+
     StreamEvent::new(
-        "response.output_text.annotation.added",
-        json!({
-            "item_id": item_id,
-            "output_index": output_index,
-            "content_index": content_index,
-            "annotation_index": annotation_index,
-            "annotation": annotation,
-        }),
+        OUTPUT_TEXT_ANNOTATION_ADDED,
+        annotation_event_payload(item_id, output_index, content_index, annotation_index, annotation),
     )
 }
 

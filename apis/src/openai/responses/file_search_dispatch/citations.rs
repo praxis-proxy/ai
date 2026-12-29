@@ -15,6 +15,26 @@ use super::model_context::{MAX_FILE_ID_BYTES, MAX_FILENAME_BYTES, is_valid_file_
 #[cfg(feature = "store")]
 use crate::openai::responses::state::MAX_CITATION_FILES;
 
+/// SSE name for a citation added to an output-text part.
+pub(crate) const OUTPUT_TEXT_ANNOTATION_ADDED: &str = "response.output_text.annotation.added";
+
+/// Build the shared native and Chat-backed annotation event payload.
+pub(crate) fn annotation_event_payload(
+    item_id: &str,
+    output_index: usize,
+    content_index: usize,
+    annotation_index: usize,
+    annotation: &Value,
+) -> Value {
+    serde_json::json!({
+        "item_id": item_id,
+        "output_index": output_index,
+        "content_index": content_index,
+        "annotation_index": annotation_index,
+        "annotation": annotation,
+    })
+}
+
 /// Private `response_object` key carrying the gateway-derived citation map
 /// across stored continuations (#2036).
 ///
@@ -94,7 +114,7 @@ pub(crate) fn strip_stored_citation_files(response_object: &mut Value) {
 const MAX_CITATION_MARKERS: usize = 4_096;
 
 /// Maximum existing plus generated annotations processed in one response.
-const MAX_CITATION_ANNOTATIONS: usize = 2_048;
+pub(crate) const MAX_CITATION_ANNOTATIONS: usize = 2_048;
 
 /// Maximum complete citation marker length, including delimiters.
 const MAX_CITATION_MARKER_BYTES: usize = MAX_FILE_ID_BYTES + "<||>".len();
@@ -256,7 +276,7 @@ pub(crate) fn annotation_staging_bytes<'a>(
 }
 
 /// Response-wide allocation and work budget for citation rewriting.
-struct CitationBudget {
+pub(crate) struct CitationBudget {
     /// Existing and generated annotations still allowed.
     annotations_remaining: usize,
     /// Marker candidates still allowed.
@@ -488,7 +508,7 @@ fn annotate_output_items_with_budget<'a>(
 }
 
 /// Replace citation markers within one assistant message item.
-fn annotate_output_item(
+pub(crate) fn annotate_output_item(
     item: &mut Value,
     citation_files: &HashMap<String, String>,
     budget: &mut CitationBudget,
@@ -509,7 +529,7 @@ fn annotate_output_item(
 }
 
 /// Replace citation markers within one output-text part.
-fn annotate_text_part(
+pub(crate) fn annotate_text_part(
     part: &mut Value,
     citation_files: &HashMap<String, String>,
     budget: &mut CitationBudget,
@@ -517,6 +537,25 @@ fn annotate_text_part(
     if part.get("type").and_then(Value::as_str) != Some("output_text") {
         return Ok(false);
     }
+    annotate_text_fields(part, citation_files, budget, true)
+}
+
+/// Apply the same text cleanup to the text-only `response.output_text.done` projection.
+pub(crate) fn annotate_text_done(
+    payload: &mut Value,
+    citation_files: &HashMap<String, String>,
+    budget: &mut CitationBudget,
+) -> Result<bool, CitationRewriteError> {
+    annotate_text_fields(payload, citation_files, budget, false)
+}
+
+/// Rewrite the text and logprobs, optionally updating the annotations in the same projection.
+fn annotate_text_fields(
+    part: &mut Value,
+    citation_files: &HashMap<String, String>,
+    budget: &mut CitationBudget,
+    include_annotations: bool,
+) -> Result<bool, CitationRewriteError> {
     let Some(text) = part.get("text").and_then(Value::as_str) else {
         return Ok(false);
     };
@@ -535,7 +574,12 @@ fn annotate_text_part(
     let Some(object) = part.as_object_mut() else {
         return Ok(false);
     };
-    apply_citation_extraction(object, extraction, original_chars, budget)?;
+    if include_annotations {
+        apply_citation_extraction(object, extraction, original_chars, budget)?;
+    } else {
+        object.insert("text".to_owned(), Value::String(extraction.cleaned));
+        clear_rewritten_logprobs(object);
+    }
     Ok(true)
 }
 
@@ -551,6 +595,11 @@ fn apply_citation_extraction(
         annotations,
         removals,
     } = extraction;
+    if let Some(existing) = object.get("annotations").and_then(Value::as_array) {
+        for _annotation in existing {
+            budget.consume_annotation()?;
+        }
+    }
     object.insert("text".to_owned(), Value::String(cleaned));
     let existing = object
         .entry("annotations".to_owned())
@@ -559,16 +608,18 @@ fn apply_citation_extraction(
         *existing = Value::Array(Vec::new());
     }
     if let Value::Array(existing) = existing {
-        for _annotation in existing.iter() {
-            budget.consume_annotation()?;
-        }
         remap_annotation_offsets(existing, &removals, original_chars);
         existing.extend(annotations);
     }
+    clear_rewritten_logprobs(object);
+    Ok(())
+}
+
+/// Drop token-level scores whose text was changed by marker cleanup.
+fn clear_rewritten_logprobs(object: &mut serde_json::Map<String, Value>) {
     if object.contains_key("logprobs") {
         object.insert("logprobs".to_owned(), Value::Array(Vec::new()));
     }
-    Ok(())
 }
 
 /// Shift existing offsets and discard URL citations that have lost their text.

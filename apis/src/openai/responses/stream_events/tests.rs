@@ -15,7 +15,7 @@
 
 use bytes::Bytes;
 use praxis_filter::{FilterAction, HttpFilter, SubRequestResponseMode};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     ArmDecision, CompletionState, StreamEventsFilter, StreamEventsState, accumulate_response_object, arm_decision,
@@ -6248,6 +6248,70 @@ fn suppress_mode_drops_private_function_call_lifecycle() {
         "every event for a Suppress item (added/delta/arguments.done/output_item.done) must be dropped"
     );
     assert_eq!(state.local_tool_items.get("item:fc_1"), Some(&LocalToolMode::Suppress));
+}
+
+#[test]
+fn native_file_search_closes_text_and_part_with_canonical_citations() {
+    use super::{StreamEventsState, append_logical_event};
+
+    let mut ctx = test_ctx_with_hosted_file_search_tool();
+    let responses = ctx.extensions.get_mut::<ResponsesState>().unwrap();
+    responses.citation_files.insert("file-a".to_owned(), "a.txt".to_owned());
+    let filter = StreamEventsFilter::test_filter();
+    filter.arm(&mut ctx);
+    let mut state = ctx.remove_filter_state::<StreamEventsState>().unwrap();
+    state.output_index_offset = 2;
+    let mut out = Vec::new();
+
+    append_logical_event(
+        &mut state,
+        &mut ctx,
+        responses_event(
+            "response.output_text.done",
+            json!({"item_id":"msg_1","output_index":0,"content_index":1,"text":"Résumé <|file-a|>."}),
+        ),
+        &mut out,
+    );
+    let frames = std::str::from_utf8(&out).unwrap();
+    assert!(frames.contains(r#""text":"Résumé.""#), "{frames}");
+    assert!(!frames.contains("<|file-a|>"), "{frames}");
+
+    out.clear();
+    append_logical_event(
+        &mut state,
+        &mut ctx,
+        responses_event(
+            "response.content_part.done",
+            json!({
+                "item_id":"msg_1", "output_index":0, "content_index":1,
+                "part": {"type":"output_text","text":"Résumé <|file-a|>.","annotations":[]},
+            }),
+        ),
+        &mut out,
+    );
+    let events: Vec<Value> = std::str::from_utf8(&out)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|payload| serde_json::from_str(payload).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2, "{events:?}");
+    let annotation_added = &events[0];
+    let part_done = &events[1];
+    assert_eq!(annotation_added["type"], "response.output_text.annotation.added");
+    assert_eq!(annotation_added["item_id"], "msg_1");
+    assert_eq!(annotation_added["output_index"], 2);
+    assert_eq!(annotation_added["content_index"], 1);
+    assert_eq!(annotation_added["annotation_index"], 0);
+    assert_eq!(annotation_added["sequence_number"], 1);
+    assert_eq!(
+        annotation_added["annotation"],
+        json!({"type":"file_citation","file_id":"file-a","filename":"a.txt","index":6}),
+    );
+    assert_eq!(part_done["type"], "response.content_part.done");
+    assert_eq!(part_done["part"]["text"], "Résumé.");
+    assert_eq!(part_done["part"]["annotations"][0], annotation_added["annotation"]);
+    assert_eq!(part_done["sequence_number"], 2);
 }
 
 #[test]
