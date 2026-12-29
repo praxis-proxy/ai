@@ -6205,7 +6205,7 @@ fn suppress_mode_drops_private_function_call_lifecycle() {
 
 #[test]
 fn native_file_search_closes_text_and_part_with_canonical_citations() {
-    use super::{StreamEventsState, append_logical_event};
+    use super::{StreamEventsState, commit_chunk_events};
 
     let mut ctx = test_ctx_with_hosted_file_search_tool();
     let responses = ctx.extensions.get_mut::<ResponsesState>().unwrap();
@@ -6214,40 +6214,39 @@ fn native_file_search_closes_text_and_part_with_canonical_citations() {
     filter.arm(&mut ctx);
     let mut state = ctx.remove_filter_state::<StreamEventsState>().unwrap();
     state.output_index_offset = 2;
-    let mut out = Vec::new();
 
-    append_logical_event(
+    let out = commit_chunk_events(
         &mut state,
         &mut ctx,
-        responses_event(
-            "response.output_text.done",
-            json!({"item_id":"msg_1","output_index":0,"content_index":1,"text":"Résumé <|file-a|>."}),
-        ),
-        &mut out,
-    );
+        vec![
+            responses_event(
+                "response.output_text.done",
+                json!({"item_id":"msg_1","output_index":0,"content_index":1,"text":"Résumé <|file-a|>."}),
+            )
+            .into(),
+        ],
+    )
+    .unwrap();
     let frames = std::str::from_utf8(&out).unwrap();
     assert!(frames.contains(r#""text":"Résumé.""#), "{frames}");
     assert!(!frames.contains("<|file-a|>"), "{frames}");
 
-    out.clear();
-    append_logical_event(
+    let out = commit_chunk_events(
         &mut state,
         &mut ctx,
-        responses_event(
-            "response.content_part.done",
-            json!({
-                "item_id":"msg_1", "output_index":0, "content_index":1,
-                "part": {"type":"output_text","text":"Résumé <|file-a|>.","annotations":[]},
-            }),
-        ),
-        &mut out,
-    );
-    let events: Vec<serde_json::Value> = std::str::from_utf8(&out)
-        .unwrap()
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .map(|payload| serde_json::from_str(payload).unwrap())
-        .collect();
+        vec![
+            responses_event(
+                "response.content_part.done",
+                json!({
+                    "item_id":"msg_1", "output_index":0, "content_index":1,
+                    "part": {"type":"output_text","text":"Résumé <|file-a|>.","annotations":[]},
+                }),
+            )
+            .into(),
+        ],
+    )
+    .unwrap();
+    let events = citation_wire_events(&out);
     assert_eq!(events.len(), 2, "{events:?}");
     let annotation_added = &events[0];
     let part_done = &events[1];
@@ -6265,6 +6264,805 @@ fn native_file_search_closes_text_and_part_with_canonical_citations() {
     assert_eq!(part_done["part"]["text"], "Résumé.");
     assert_eq!(part_done["part"]["annotations"][0], annotation_added["annotation"]);
     assert_eq!(part_done["sequence_number"], 2);
+}
+
+/// Build one SSE chunk containing the three projections of a native text closeout.
+fn native_citation_chunk(round: usize, text: &str, annotations: &serde_json::Value) -> Bytes {
+    let item_id = format!("msg_{round}");
+    let part = json!({"type":"output_text", "text":text, "annotations":annotations});
+    let item = json!({"type":"message", "id":item_id, "role":"assistant", "content":[part.clone()]});
+    let text_done = json!({"item_id":item_id, "output_index":0, "content_index":0, "text":text});
+    let part_done = json!({"item_id":item_id, "output_index":0, "content_index":0, "part":part});
+    let item_done = json!({"output_index":0, "item":item});
+    let terminal = json!({"response":{"id":format!("resp_{round}"), "output":[item]}});
+    let mut chunk = Vec::new();
+    for (name, data) in [
+        ("response.output_text.done", text_done),
+        ("response.content_part.done", part_done),
+        ("response.output_item.done", item_done),
+        ("response.completed", terminal),
+    ] {
+        chunk.extend_from_slice(&make_sse_chunk(name, &data));
+    }
+    Bytes::from(chunk)
+}
+
+#[tokio::test]
+async fn terminal_item_with_new_id_keeps_the_streamed_citations() {
+    let (filter, mut ctx) = citation_stream_context(make_filter());
+    let text = "A <|file-a|>";
+    let part = json!({"type":"output_text","text":text,"annotations":[]});
+    let item = json!({"type":"message","id":"msg_streamed","role":"assistant","content":[part]});
+    let mut live = Some(citation_input(&[
+        make_sse_chunk(
+            "response.output_item.added",
+            &json!({"output_index":0,"item":{"type":"message","id":"msg_streamed","role":"assistant","content":[]}}),
+        ),
+        make_sse_chunk(
+            "response.output_text.done",
+            &json!({"output_index":0,"content_index":0,"item_id":"msg_streamed","text":text}),
+        ),
+        make_sse_chunk(
+            "response.content_part.done",
+            &json!({"output_index":0,"content_index":0,"item_id":"msg_streamed","part":part}),
+        ),
+        make_sse_chunk("response.output_item.done", &json!({"output_index":0,"item":item})),
+    ]));
+    filter.on_response_body(&mut ctx, &mut live, false).await.unwrap();
+    let events = citation_wire_events(live.as_ref().unwrap());
+    let live_item = &events.last().unwrap()["item"];
+    assert_eq!(live_item["content"][0]["text"], "A");
+    assert_eq!(live_item["content"][0]["annotations"][0]["file_id"], "file-a");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "response.output_text.annotation.added")
+            .count(),
+        1
+    );
+
+    let mut terminal_item = item;
+    terminal_item["id"] = json!("msg_terminal");
+    let mut terminal = Some(make_sse_chunk(
+        "response.completed",
+        &json!({"response":{"id":"resp_1","status":"completed","output":[terminal_item]}}),
+    ));
+    filter.on_response_body(&mut ctx, &mut terminal, true).await.unwrap();
+    let events = citation_wire_events(terminal.as_ref().unwrap());
+    assert_eq!(events.len(), 1, "{events:?}");
+    let completed = &events[0];
+    assert_eq!(completed["type"], "response.completed", "{completed:?}");
+    let terminal_item = &completed["response"]["output"][0];
+    assert_eq!(terminal_item["id"], "msg_terminal");
+    assert_eq!(terminal_item["content"], live_item["content"]);
+    assert_eq!(ctx.filter_metadata.get("responses.skip_persist"), None);
+}
+
+#[tokio::test]
+async fn terminal_reconciles_moved_and_merged_citation_messages() {
+    for merged in [false, true] {
+        let (filter, mut ctx) = citation_stream_context(make_filter());
+        let message = |id, text| {
+            json!({"type":"message","id":id,"role":"assistant","content":[
+                {"type":"output_text","text":text,"annotations":[]}
+            ]})
+        };
+        let first = message("msg_first", "One <|file-a|>.");
+        let tool = json!({"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{}"});
+        let last = message("msg_last", " Two.");
+        let mut frames = Vec::new();
+        for (index, item) in [&first, &tool, &last].into_iter().enumerate() {
+            let payload = json!({"output_index":index,"item":item});
+            frames.push(make_sse_chunk("response.output_item.added", &payload));
+            frames.push(make_sse_chunk("response.output_item.done", &payload));
+        }
+        let mut live = Some(citation_input(&frames));
+        filter.on_response_body(&mut ctx, &mut live, false).await.unwrap();
+        let events = citation_wire_events(live.as_ref().unwrap());
+        let annotations: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "response.output_text.annotation.added")
+            .collect();
+        assert_eq!(annotations.len(), 1, "{events:?}");
+        assert_eq!(annotations[0]["item_id"], "msg_first");
+
+        let (output, expected_index, expected_text) = if merged {
+            (
+                vec![message("msg_merged", "One <|file-a|>. Two."), tool],
+                0,
+                "One. Two.",
+            )
+        } else {
+            (vec![tool, last, first], 2, "One.")
+        };
+        let mut terminal = Some(make_sse_chunk(
+            "response.completed",
+            &json!({"response":{"id":"resp_1","status":"completed","output":output}}),
+        ));
+        filter.on_response_body(&mut ctx, &mut terminal, true).await.unwrap();
+        let events = citation_wire_events(terminal.as_ref().unwrap());
+        assert_eq!(
+            events.len(),
+            1,
+            "the terminal must not repeat the live citation event: {events:?}"
+        );
+        assert_eq!(events[0]["type"], "response.completed", "{events:?}");
+        let part = &events[0]["response"]["output"][expected_index]["content"][0];
+        assert_eq!(part["text"], expected_text);
+        assert_eq!(part["annotations"], json!([annotations[0]["annotation"]]));
+    }
+}
+
+#[test]
+fn native_citation_overflow_discards_all_projections_in_the_chunk() {
+    use crate::openai::responses::file_search_dispatch::citations::MAX_CITATION_ANNOTATIONS;
+    let (_, mut ctx) = make_armed_context();
+    let state = ctx.extensions.get_or_insert_with(ResponsesState::default);
+    state.citation_files.insert("file-a".into(), "a.txt".into());
+    let annotation = json!({"type":"url_citation","start_index":0,"end_index":0,"url":"https://example.test"});
+    let mut chunk = Some(native_citation_chunk(
+        1,
+        "A <|file-a|>",
+        &json!(vec![annotation; MAX_CITATION_ANNOTATIONS]),
+    ));
+    super::process_chunk(&mut ctx, &mut chunk);
+    assert!(
+        chunk.is_none(),
+        "a text-only projection must not escape a rejected part"
+    );
+    assert_eq!(ctx.filter_metadata.get("responses.skip_persist"), Some("true"));
+    assert_eq!(
+        ctx.extensions.get::<ResponsesState>().unwrap().logical_stream_sequence,
+        0
+    );
+
+    let mut terminal = Some(make_sse_chunk("response.completed", &json!({"response":{"output":[]}})));
+    super::process_chunk(&mut ctx, &mut terminal);
+    assert!(terminal.is_none());
+    assert!(ctx.get_filter_state::<StreamEventsState>().unwrap().stream_failed);
+}
+
+#[test]
+fn native_citation_projection_shares_a_logical_budget_across_rearms() {
+    use crate::openai::responses::file_search_dispatch::citations::MAX_CITATION_ANNOTATIONS;
+    for extra in [0, 1] {
+        let (filter, mut ctx) = make_armed_context();
+        let state = ctx.extensions.get_or_insert_with(ResponsesState::default);
+        state.citation_files.insert("file-a".into(), "a.txt".into());
+        let half = MAX_CITATION_ANNOTATIONS / 2;
+        let mut first = Some(native_citation_chunk(1, &"A <|file-a|>".repeat(half), &json!([])));
+        super::process_chunk(&mut ctx, &mut first);
+        let first_wire = std::str::from_utf8(first.as_ref().unwrap()).unwrap();
+        assert!(!first_wire.contains("<|file-a|>"));
+        assert!(!first_wire.contains("response.completed"));
+        let state = ctx.extensions.get_mut::<ResponsesState>().unwrap();
+        let round = std::mem::take(state.output_items_mut());
+        assert_eq!(round[0]["content"][0]["text"], "A".repeat(half));
+        state.accumulated_output.extend(round);
+        state.iteration += 1;
+        filter.arm(&mut ctx);
+
+        let mut second = Some(native_citation_chunk(
+            2,
+            &"B <|file-a|>".repeat(half + extra),
+            &json!([]),
+        ));
+        super::process_chunk(&mut ctx, &mut second);
+        if extra == 0 {
+            let second_wire = std::str::from_utf8(second.as_ref().unwrap()).unwrap();
+            assert!(!second_wire.contains("<|file-a|>"));
+            let state = ctx.extensions.get_mut::<ResponsesState>().unwrap();
+            let round = std::mem::take(state.output_items_mut());
+            state.accumulated_output.extend(round);
+            super::finalize_logical_stream(&mut ctx, &mut second);
+            let state = ctx.extensions.get::<ResponsesState>().unwrap();
+            assert!(state.logical_stream_terminal_emitted);
+            let output = state.output_items();
+            assert_eq!(output[0]["content"][0]["text"], "A".repeat(half));
+            assert_eq!(output[1]["content"][0]["text"], "B".repeat(half));
+            assert_eq!(output[1]["content"][0]["annotations"].as_array().unwrap().len(), half);
+        } else {
+            assert!(
+                second.is_none(),
+                "round two must not publish closeout beyond the aggregate cap"
+            );
+            super::finalize_logical_stream(&mut ctx, &mut second);
+            let error = std::str::from_utf8(second.as_ref().unwrap()).unwrap();
+            assert!(error.contains("event: error"));
+            assert!(!error.contains("response.completed"));
+        }
+    }
+}
+
+#[test]
+fn native_citation_events_preserve_marker_free_provider_annotations_past_the_rewrite_cap() {
+    use crate::openai::responses::file_search_dispatch::citations::MAX_CITATION_ANNOTATIONS;
+    let (_, mut ctx) = make_armed_context();
+    let state = ctx.extensions.get_or_insert_with(ResponsesState::default);
+    state.citation_files.insert("file-a".into(), "a.txt".into());
+    let annotation = json!({"type":"url_citation","start_index":0,"end_index":0,"url":"https://example.test"});
+    let mut first = Vec::new();
+    for content_index in 0..2 {
+        first.extend_from_slice(&make_sse_chunk(
+            "response.output_text.done",
+            &json!({
+                "item_id":"msg_a","output_index":0,"content_index":content_index,"text":"A",
+            }),
+        ));
+        let count = MAX_CITATION_ANNOTATIONS / 2 + 1;
+        for index in 0..count {
+            first.extend_from_slice(&make_sse_chunk(
+                "response.output_text.annotation.added",
+                &json!({
+                    "item_id":"msg_a","output_index":0,"content_index":content_index,
+                    "annotation_index":index,"annotation":annotation,
+                }),
+            ));
+        }
+        first.extend_from_slice(&make_sse_chunk(
+            "response.content_part.done",
+            &json!({
+                "item_id":"msg_a","output_index":0,"content_index":content_index,
+                "part":{"type":"output_text","text":"A","annotations":vec![annotation.clone();count]},
+            }),
+        ));
+    }
+    let mut first = Some(Bytes::from(first));
+    super::process_chunk(&mut ctx, &mut first);
+    let wire = std::str::from_utf8(first.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        wire.matches("event: response.output_text.annotation.added").count(),
+        MAX_CITATION_ANNOTATIONS + 2
+    );
+    assert_eq!(wire.matches("event: response.content_part.done").count(), 2);
+}
+
+#[test]
+fn native_citation_event_expansion_obeys_retained_byte_boundary() {
+    let (_, mut ctx) = make_armed_context();
+    let name = "n".repeat(1024);
+    let item_id = "\"".repeat(256);
+    let files = [(String::from("file-a"), name.clone())].into();
+    let part = json!({"type":"output_text","text":"A <|file-a|>","annotations":[]});
+    let annotation = json!({"type":"file_citation","file_id":"file-a","filename":name,"index":1});
+    let staging =
+        crate::openai::responses::file_search_dispatch::citations::text_staging_bytes(&part, &files, true).unwrap();
+    let annotation_bytes = serde_json::to_vec(&[annotation]).unwrap().len();
+    let event = (serde_json::to_vec(&item_id).unwrap().len() + 320 + annotation_bytes) * 4;
+    let retained_part = (serde_json::to_vec(&"A").unwrap().len() + annotation_bytes) * 4 + 11 * 512 + item_id.len();
+    for extra in [0, 1] {
+        let mut budget = SimpleBudget::new(1_048_576, 0).unwrap();
+        let remaining = budget.remaining_bytes().unwrap();
+        assert!(budget.reserve_additional_input(remaining - staging - event - retained_part + extra));
+        ctx.extensions.insert(ResponsesState {
+            simple_budget: Some(budget),
+            citation_files: files.clone(),
+            ..ResponsesState::default()
+        });
+        let mut citation = super::citation_closeout::CitationCloseout::new(1_048_576);
+        let result = citation.prepare_chunk(
+            &mut ctx,
+            vec![
+                responses_event(
+                    "response.content_part.done",
+                    json!({"item_id":item_id,"output_index":0,"content_index":0,"part":part}),
+                )
+                .into(),
+            ],
+        );
+        if extra == 0 {
+            assert_eq!(result.unwrap().len(), 2);
+        } else {
+            assert!(matches!(result, Err(SseParseError::RetainedPayloadLimitExceeded)));
+        }
+    }
+}
+
+#[test]
+fn citation_staging_charges_only_events_still_queued() {
+    let headroom = |with_staging| {
+        let (_, mut ctx) = citation_stream_context(make_filter());
+        let mut state = ctx.remove_filter_state::<StreamEventsState>().unwrap();
+        let response = ctx.extensions.get_mut::<ResponsesState>().unwrap();
+        response.simple_budget = SimpleBudget::new(1_048_576, 0);
+        if with_staging {
+            response.client_tool_lowering.insert(
+                "shell".into(),
+                LoweredClientTool {
+                    original_name: "shell".into(),
+                    namespace: None,
+                    restore: ClientToolRestore::Shell,
+                    format: CustomInputFormat::Text,
+                },
+            );
+        }
+
+        let shell_added = |index, id, call| {
+            responses_event(
+                "response.output_item.added",
+                json!({"output_index":index,"item":{
+                    "type":"function_call","id":id,"call_id":call,"name":"shell","arguments":""
+                }}),
+            )
+            .into()
+        };
+        let part_done = |index, id| {
+            responses_event(
+                "response.content_part.done",
+                json!({"item_id":id,"output_index":index,"content_index":0,
+                       "part":{"type":"output_text","text":"A <|file-a|>","annotations":[]}}),
+            )
+            .into()
+        };
+        let remaining = |ctx: &praxis_filter::HttpFilterContext<'_>| {
+            ctx.extensions
+                .get::<ResponsesState>()
+                .unwrap()
+                .simple_budget
+                .unwrap()
+                .remaining_bytes()
+                .unwrap()
+        };
+
+        let wire = super::commit_chunk_events(
+            &mut state,
+            &mut ctx,
+            vec![
+                shell_added(1, "fc_first", "call_first"),
+                shell_added(3, "fc_later", "call_later"),
+                responses_event(
+                    "response.output_text.delta",
+                    json!({"item_id":"msg_later","output_index":4,"content_index":0,"delta":"later"}),
+                )
+                .into(),
+                part_done(0, "msg_first"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(state.client_tool_staged.len(), usize::from(with_staging));
+        assert!(citation_wire_events(&wire).iter().any(|event| {
+            event["type"] == "response.output_text.annotation.added" && event["item_id"] == "msg_first"
+        }));
+        let published = remaining(&ctx);
+        let wire = super::commit_chunk_events(&mut state, &mut ctx, vec![part_done(2, "msg_middle")]).unwrap();
+        assert_eq!(wire.is_empty(), with_staging);
+        let waiting = remaining(&ctx);
+
+        super::commit_chunk_events(
+            &mut state,
+            &mut ctx,
+            vec![
+                responses_event(
+                    "response.function_call_arguments.done",
+                    json!({"output_index":1,"item_id":"fc_first","arguments":"{\"commands\":[\"pwd\"]}"}),
+                )
+                .into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(state.client_tool_staged.len(), usize::from(with_staging));
+        (published, waiting, remaining(&ctx))
+    };
+
+    let (published, waiting, released) = headroom(true);
+    let (baseline_published, baseline_waiting, baseline_released) = headroom(false);
+    assert_eq!(published, baseline_published);
+    assert!(waiting < baseline_waiting);
+    assert_eq!(released, baseline_released);
+}
+
+#[test]
+fn citation_chunk_settles_scratch_on_publication_and_rejection() {
+    let (_, mut ctx) = citation_stream_context(make_filter());
+    let mut state = ctx.remove_filter_state::<StreamEventsState>().unwrap();
+    let response = ctx.extensions.get_mut::<ResponsesState>().unwrap();
+    let mut budget = SimpleBudget::new(1_048_576, 0).unwrap();
+    let remaining = budget.remaining_bytes().unwrap();
+    assert!(budget.reserve_additional_input(remaining - 50_000));
+    response.simple_budget = Some(budget);
+    let text = format!("{} <|file-a|>", "A".repeat(32_768));
+
+    for content_index in 0..2 {
+        assert!(
+            super::commit_chunk_events(
+                &mut state,
+                &mut ctx,
+                vec![
+                    responses_event(
+                        "response.output_text.done",
+                        json!({
+                            "item_id":"msg_1","output_index":0,"content_index":content_index,"text":text,
+                        })
+                    )
+                    .into(),
+                ]
+            )
+            .is_ok()
+        );
+    }
+    let remaining = |ctx: &praxis_filter::HttpFilterContext<'_>| {
+        ctx.extensions
+            .get::<ResponsesState>()
+            .unwrap()
+            .simple_budget
+            .unwrap()
+            .remaining_bytes()
+            .unwrap()
+    };
+    let before = remaining(&ctx);
+    assert!(before > 49_000, "only the retained offset ranges should remain charged");
+    let result = super::commit_chunk_events(
+        &mut state,
+        &mut ctx,
+        vec![
+            responses_event(
+                "response.output_text.done",
+                json!({
+                    "item_id":"msg_1","output_index":0,"content_index":2,"text":text,
+                }),
+            )
+            .into(),
+            responses_event(
+                "response.content_part.done",
+                json!({
+                    "item_id":"msg_1","output_index":0,"content_index":2,
+                    "part":{"type":"output_text","text":"A","annotations":[]}
+                }),
+            )
+            .into(),
+        ],
+    );
+    assert!(matches!(result, Err(SseParseError::InconsistentCitationCloseout)));
+    assert_eq!(remaining(&ctx), before);
+}
+
+#[test]
+fn repeating_a_part_with_malformed_markers_does_not_spend_its_scan_budget_again() {
+    let (_, mut ctx) = citation_stream_context(make_filter());
+    let text = "<|file-bad.dot|>".repeat(2049);
+    let mut input = Some(native_citation_chunk(1, &text, &json!([])));
+    super::process_chunk(&mut ctx, &mut input);
+    let wire = std::str::from_utf8(input.as_ref().unwrap()).unwrap();
+    assert!(wire.contains("event: response.output_item.done"));
+    assert!(wire.contains(&text));
+}
+
+#[test]
+fn cached_citation_parts_obey_the_accumulation_limit_without_simple_budget() {
+    for (prefix, filename, frame_fits) in [(2048, 5, false), (0, 1024, true)] {
+        let (_, mut ctx) = citation_stream_context(make_filter_from("max_accumulated_bytes: 1024"));
+        let state = ctx.extensions.get_mut::<ResponsesState>().unwrap();
+        assert!(state.simple_budget.is_none());
+        state.citation_files.insert("file-a".into(), "a".repeat(filename));
+        let frame = make_sse_chunk(
+            "response.content_part.done",
+            &json!({
+                "item_id":"msg_1","output_index":0,"content_index":0,
+                "part":{"type":"output_text","text":format!("{} <|file-a|>", "x".repeat(prefix)),"annotations":[]}
+            }),
+        );
+        assert_eq!(frame.len() < 1024, frame_fits);
+        let mut input = Some(frame);
+        super::process_chunk(&mut ctx, &mut input);
+        assert!(input.is_none(), "the oversized closeout must publish no bytes");
+        assert_eq!(ctx.filter_metadata.get("responses.stream_parse_error"), Some("true"));
+    }
+}
+
+#[tokio::test]
+async fn text_closeout_offsets_obey_the_accumulation_limit_without_simple_budget() {
+    use std::collections::HashMap;
+
+    use crate::openai::responses::file_search_dispatch::citations::{CitationBudget, annotate_text_done};
+
+    // One range per marker, without also consuming the generated-annotation budget.
+    let text = "A<|file-x|>".repeat(2049);
+    let payload = json!({
+        "type":"response.output_text.done","output_index":0,"content_index":0,"item_id":"msg_1","text":text,
+    });
+    let frame = make_sse_chunk("response.output_text.done", &payload);
+    let raw_bytes = serde_json::to_vec(&payload).unwrap().len();
+    let offsets = annotate_text_done(&mut payload.clone(), &HashMap::new(), &mut CitationBudget::default())
+        .unwrap()
+        .unwrap();
+    let expansion = offsets
+        .retained_bytes()
+        .checked_sub(text.len())
+        .expect("the offset buffer must expand");
+    let exact_limit = raw_bytes + expansion;
+    assert!(frame.len() < exact_limit - 1, "the incoming frame fits both limits");
+
+    for limit in [exact_limit - 1, exact_limit] {
+        let (filter, mut ctx) = citation_stream_context(make_filter_from(&format!("max_accumulated_bytes: {limit}")));
+        assert!(ctx.extensions.get::<ResponsesState>().unwrap().simple_budget.is_none());
+        let mut input = Some(frame.clone());
+        filter.on_response_body(&mut ctx, &mut input, false).await.unwrap();
+        if limit == exact_limit {
+            let events = citation_wire_events(input.as_ref().unwrap());
+            assert_eq!(events[0]["text"], "A".repeat(2049));
+        } else {
+            assert!(input.is_none(), "over-limit offsets must prevent publication");
+            assert_eq!(ctx.filter_metadata.get("responses.stream_parse_error"), Some("true"));
+        }
+    }
+}
+
+/// Create a stream with an active native file-search citation context.
+fn citation_stream_context(
+    filter: StreamEventsFilter,
+) -> (StreamEventsFilter, praxis_filter::HttpFilterContext<'static>) {
+    let (filter, mut ctx) = make_armed_context_with_filter(filter);
+    ctx.set_subrequest_response_mode(SubRequestResponseMode::Streaming);
+    let state = ctx.extensions.get_or_insert_with(ResponsesState::default);
+    state.citation_files.insert("file-a".into(), "a.txt".into());
+    (filter, ctx)
+}
+
+/// An annotation received before the corresponding part closes.
+fn provider_annotation(content_index: usize, title: &str) -> Bytes {
+    make_sse_chunk(
+        "response.output_text.annotation.added",
+        &json!({
+            "item_id":"msg_1", "output_index":0, "content_index":content_index, "annotation_index":0,
+            "annotation":{"type":"url_citation","start_index":0,"end_index":0,
+                          "url":"https://example.test","title":title}
+        }),
+    )
+}
+
+/// Concatenate complete SSE frames into one input chunk.
+fn citation_input(frames: &[Bytes]) -> Bytes {
+    Bytes::from(frames.concat())
+}
+
+/// Parse the JSON payloads from the public stream in their wire order.
+fn citation_wire_events(wire: &[u8]) -> Vec<serde_json::Value> {
+    std::str::from_utf8(wire)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|payload| serde_json::from_str(payload).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn pending_provider_annotations_arrive_in_order_before_terminal() {
+    for terminal in [
+        None,
+        Some("error"),
+        Some("response.incomplete"),
+        Some("response.failed"),
+        Some("response.completed"),
+    ] {
+        let (filter, mut ctx) = citation_stream_context(make_filter());
+        let mut annotations = Some(citation_input(&[
+            provider_annotation(1, "first-citation"),
+            provider_annotation(0, "second-citation"),
+        ]));
+        filter
+            .on_response_body(&mut ctx, &mut annotations, false)
+            .await
+            .unwrap();
+        assert!(annotations.is_none(), "annotations wait for finalized text");
+        let mut last = terminal.map(|kind| make_sse_chunk(kind, &json!({"response":{"id":"resp","output":[]}})));
+        filter.on_response_body(&mut ctx, &mut last, true).await.unwrap();
+        let wire = std::str::from_utf8(last.as_ref().unwrap()).unwrap();
+        let first = wire.find("first-citation").unwrap();
+        let second = wire.find("second-citation").unwrap();
+        let terminal = wire.find(&format!("event: {}", terminal.unwrap_or("error"))).unwrap();
+        assert!(first < second && second < terminal, "{wire}");
+        assert_eq!(wire.matches("event: response.output_text.annotation.added").count(), 2);
+    }
+}
+
+#[test]
+fn continuing_round_flushes_pending_provider_annotations_before_rearm() {
+    let (filter, mut ctx) = citation_stream_context(make_filter());
+    let mut before = Some(provider_annotation(0, "previous-round"));
+    super::process_chunk(&mut ctx, &mut before);
+    assert!(before.is_none());
+    let mut state = ctx.remove_filter_state::<StreamEventsState>().unwrap();
+    let mut wire = Vec::new();
+    super::finalize_emit_terminal(&mut ctx, &mut state, &mut wire, true);
+    assert!(std::str::from_utf8(&wire).unwrap().contains("previous-round"));
+    ctx.insert_filter_state(state);
+    filter.arm(&mut ctx);
+    let mut state = ctx.remove_filter_state::<StreamEventsState>().unwrap();
+    assert!(state.citation_closeout.take_pending().is_empty());
+}
+
+#[tokio::test]
+async fn later_closeout_publishes_canonical_annotations_for_unfinished_parts() {
+    for (closeout, early_annotation) in [
+        ("response.output_item.done", true),
+        ("response.incomplete", true),
+        ("response.output_item.done", false),
+        ("response.incomplete", false),
+    ] {
+        let (filter, mut ctx) = citation_stream_context(make_filter());
+        let stale = json!({
+            "type":"url_citation","start_index":0,"end_index":0,"url":"https://example.test","title":"stale-citation"
+        });
+        let unchanged = json!({
+            "type":"url_citation","start_index":0,"end_index":0,"url":"https://example.test","title":"unchanged-citation"
+        });
+        let item = json!({"type":"message","role":"assistant","id":"msg_1","content":[
+            {"type":"output_text","text":"<|file-a|>A","annotations":[stale]},
+            {"type":"output_text","text":"B","annotations":[unchanged]}
+        ]});
+        let terminal = closeout == "response.incomplete";
+        let payload = if terminal {
+            json!({"response":{"id":"resp","status":"incomplete","output":[item]}})
+        } else {
+            json!({"output_index":0,"item":item})
+        };
+        let mut frames = Vec::new();
+        if early_annotation {
+            frames.push(provider_annotation(0, "stale-citation"));
+        }
+        frames.push(provider_annotation(1, "unchanged-citation"));
+        frames.push(make_sse_chunk(closeout, &payload));
+        let mut input = Some(citation_input(&frames));
+        filter.on_response_body(&mut ctx, &mut input, terminal).await.unwrap();
+        let events = citation_wire_events(input.as_ref().unwrap());
+        let (closing, annotations) = events.split_last().unwrap();
+        assert_eq!(closing["type"], closeout, "{events:?}");
+        let item = if terminal {
+            &closing["response"]["output"][0]
+        } else {
+            &closing["item"]
+        };
+        let canonical = json!({"type":"file_citation","file_id":"file-a","filename":"a.txt","index":0});
+        assert_eq!(item["content"][0]["text"], "A");
+        assert_eq!(item["content"][0]["annotations"], json!([canonical]));
+        assert_eq!(item["content"][1]["annotations"], json!([unchanged]));
+        assert_eq!(annotations.len(), 2, "{events:?}");
+        for event in annotations {
+            assert_eq!(event["type"], "response.output_text.annotation.added");
+            let expected = match event["content_index"].as_u64() {
+                Some(0) => Some(&canonical),
+                Some(1) => Some(&unchanged),
+                _ => None,
+            };
+            assert_eq!(Some(&event["annotation"]), expected);
+        }
+        assert_ne!(annotations[0]["content_index"], annotations[1]["content_index"]);
+    }
+}
+
+#[test]
+fn later_search_cannot_add_citations_to_a_closed_round() {
+    for initially_active in [true, false] {
+        let (filter, mut ctx) = citation_stream_context(make_filter());
+        let first_text = "A <|file-late|>";
+        if !initially_active {
+            ctx.extensions
+                .get_mut::<ResponsesState>()
+                .unwrap()
+                .citation_files
+                .clear();
+        }
+        let mut first = Some(native_citation_chunk(1, first_text, &json!([])));
+        super::process_chunk(&mut ctx, &mut first);
+        let events = citation_wire_events(first.as_ref().unwrap());
+        assert_eq!(events.last().unwrap()["type"], "response.output_item.done");
+        let first_part = &events.last().unwrap()["item"]["content"][0];
+        assert_eq!(first_part["text"], if initially_active { "A" } else { first_text });
+        assert_eq!(first_part["annotations"], json!([]));
+
+        ctx.filter_results
+            .entry("openai_agentic_loop")
+            .or_default()
+            .set("action", "loop")
+            .unwrap();
+        super::finalize_logical_stream(&mut ctx, &mut first);
+        let state = ctx.extensions.get_mut::<ResponsesState>().unwrap();
+        let round = std::mem::take(state.output_items_mut());
+        state.accumulated_output.extend(round);
+        state.iteration += 1;
+        state.citation_files.insert("file-late".into(), "late.txt".into());
+        ctx.filter_results
+            .entry("openai_agentic_loop")
+            .or_default()
+            .set("action", "done")
+            .unwrap();
+        filter.arm(&mut ctx);
+
+        let mut second = Some(native_citation_chunk(2, "B <|file-late|>", &json!([])));
+        super::process_chunk(&mut ctx, &mut second);
+        let state = ctx.extensions.get_mut::<ResponsesState>().unwrap();
+        let round = std::mem::take(state.output_items_mut());
+        state.accumulated_output.extend(round);
+        super::finalize_logical_stream(&mut ctx, &mut second);
+        let events = citation_wire_events(second.as_ref().unwrap());
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["type"], "response.completed");
+        let output = &terminal["response"]["output"];
+        assert_eq!(&output[0]["content"][0], first_part);
+        assert_eq!(output[1]["content"][0]["text"], "B");
+        assert_eq!(
+            output[1]["content"][0]["annotations"],
+            json!([{"type":"file_citation","file_id":"file-late","filename":"late.txt","index":1}])
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejected_chunk_neither_leaks_nor_loses_pending_provider_annotations() {
+    let (filter, mut ctx) = citation_stream_context(make_filter_from("max_output_items: 1"));
+    let first_item = make_sse_chunk(
+        "response.output_item.added",
+        &json!({
+            "output_index":0, "item":{"type":"message","id":"msg_1","role":"assistant","content":[]}
+        }),
+    );
+    let mut admitted = Some(citation_input(&[
+        first_item,
+        provider_annotation(0, "committed-citation"),
+    ]));
+    filter.on_response_body(&mut ctx, &mut admitted, false).await.unwrap();
+    assert!(
+        !std::str::from_utf8(admitted.as_ref().unwrap())
+            .unwrap()
+            .contains("committed-citation")
+    );
+
+    let mut rejected = Some(citation_input(&[
+        make_sse_chunk(
+            "response.output_text.done",
+            &json!({
+                "item_id":"msg_1","output_index":0,"content_index":0,"text":"A"
+            }),
+        ),
+        provider_annotation(1, "uncommitted-citation"),
+        make_sse_chunk(
+            "response.output_item.added",
+            &json!({
+                "output_index":1, "item":{"type":"message","id":"msg_2","role":"assistant","content":[]}
+            }),
+        ),
+    ]));
+    filter.on_response_body(&mut ctx, &mut rejected, false).await.unwrap();
+    assert!(rejected.is_none());
+    let mut eos = None;
+    filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
+    let wire = std::str::from_utf8(eos.as_ref().unwrap()).unwrap();
+    assert!(!wire.contains("uncommitted-citation"));
+    assert!(
+        wire.find("committed-citation").unwrap() < wire.find("event: error").unwrap(),
+        "{wire}"
+    );
+}
+
+#[test]
+fn mismatched_citation_closeout_is_a_parse_error() {
+    let (_, mut ctx) = citation_stream_context(make_filter());
+    let mut input = Some(citation_input(&[
+        make_sse_chunk(
+            "response.output_text.done",
+            &json!({
+                "item_id":"msg_1","output_index":0,"content_index":0,"text":"A"
+            }),
+        ),
+        make_sse_chunk(
+            "response.content_part.done",
+            &json!({
+                "item_id":"msg_1","output_index":0,"content_index":0,
+                "part":{"type":"output_text","text":"A <|file-a|>","annotations":[]}
+            }),
+        ),
+    ]));
+    super::process_chunk(&mut ctx, &mut input);
+    assert!(input.is_none());
+    assert_eq!(
+        ctx.filter_metadata.get("responses.stream_error_message"),
+        Some("upstream Responses text and content-part closeouts disagree")
+    );
+    assert!(
+        !ctx.get_filter_state::<StreamEventsState>()
+            .unwrap()
+            .retained_budget_failed
+    );
 }
 
 #[test]

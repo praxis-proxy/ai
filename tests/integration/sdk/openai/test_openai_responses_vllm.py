@@ -12571,7 +12571,15 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
     """Run the shipped file-search pipeline against strict, local-only backends."""
     model_requests = []
     searches = []
-    citation_case = getattr(request, "param", None) == "citations"
+    citation_case = getattr(request, "param", None)
+    incomplete = citation_case in ("incomplete-url-citation", "incomplete-marker-citation", "incomplete-snapshot-citation")
+    error_after_text = citation_case == "error-after-text-citation"
+    interrupted = incomplete or error_after_text or citation_case == "interrupted-url-citation"
+    snapshot_only = citation_case in ("incomplete-snapshot-citation", "item-snapshot-citation")
+    marker_only_citation = snapshot_only or citation_case in ("incomplete-marker-citation", "item-marker-citation")
+    terminal_merges_messages = citation_case == "citations-terminal-merged-message"
+    terminal_id_changes = citation_case == "citations-terminal-id-changes" or terminal_merges_messages
+    structured_citations = citation_case == "citations" or terminal_id_changes
 
     class Backend(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -12612,7 +12620,16 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
                 }
                 if round_number == 2:
                     part = {"type": "output_text", "text": "Done", "annotations": [], "logprobs": []}
-                    if citation_case:
+                    if interrupted or marker_only_citation:
+                        marker = "<|file-42|>" if marker_only_citation or error_after_text else ""
+                        part["text"] = marker + "Done"
+                        start_index = len(marker) if error_after_text else 0
+                        end_index = len(marker if marker_only_citation else part["text"]) - 1
+                        part["annotations"] = [{
+                            "type": "url_citation", "start_index": start_index, "end_index": end_index,
+                            "url": "https://example.test/forecast", "title": "Forecast",
+                        }]
+                    elif structured_citations:
                         marker = "<|file-42|>"
                         part["text"] = marker + "AB"
                         part["annotations"] = [
@@ -12655,6 +12672,7 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
                 ]
                 if citation_case and round_number == 2:
                     events[-1]["item"] = {**item, "status": "in_progress", "content": []}
+                if citation_case and round_number == 2 and not snapshot_only:
                     address = {"item_id": item["id"], "output_index": 0, "content_index": 0}
                     events.extend([
                         {"type": "response.content_part.added", **address,
@@ -12667,15 +12685,41 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
                          "annotation_index": index, "annotation": annotation}
                         for index, annotation in enumerate(part["annotations"])
                     )
-                    events.extend([
-                        {"type": "response.output_text.done", **address,
-                         "text": part["text"], "logprobs": []},
-                        {"type": "response.content_part.done", **address, "part": part},
-                    ])
-                events.extend([
-                    {"type": "response.output_item.done", "output_index": 0, "item": item},
-                    {"type": "response.completed", "response": response},
-                ])
+                    if structured_citations or error_after_text:
+                        events.append({
+                            "type": "response.output_text.done", **address,
+                            "text": part["text"], "logprobs": [],
+                        })
+                    if structured_citations:
+                        events.append({"type": "response.content_part.done", **address, "part": part})
+                if incomplete and round_number == 2:
+                    events.append({
+                        "type": "response.incomplete",
+                        "response": {
+                            **response, "status": "incomplete",
+                            "incomplete_details": {"reason": "max_output_tokens"},
+                        },
+                    })
+                elif error_after_text and round_number == 2:
+                    events.append({
+                        "type": "error", "code": "server_error",
+                        "message": "Provider stream interrupted", "param": None,
+                    })
+                elif not (interrupted and round_number == 2):
+                    events.append({"type": "response.output_item.done", "output_index": 0, "item": item})
+                    if terminal_id_changes and round_number == 2:
+                        terminal_item = {**item, "id": "msg_terminal"}
+                        if terminal_merges_messages:
+                            tail = {**part, "text": " Two.", "annotations": []}
+                            tail_item = {**item, "id": "msg_tail", "content": [tail]}
+                            events.extend([
+                                {"type": "response.output_item.added", "output_index": 1,
+                                 "item": {**tail_item, "status": "in_progress", "content": []}},
+                                {"type": "response.output_item.done", "output_index": 1, "item": tail_item},
+                            ])
+                            terminal_item["content"] = [{**part, "text": part["text"] + tail["text"]}]
+                        response = {**response, "output": [terminal_item]}
+                    events.append({"type": "response.completed", "response": response})
                 payload = "".join(
                     f"event: {event['type']}\ndata: "
                     + json.dumps({**event, "sequence_number": index}) + "\n\n"
@@ -12772,10 +12816,16 @@ def test_file_search_nullable_filters(file_search_filters_env, filter_fields, st
 
 
 @qualification_profile("supporting")
-@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
 @pytest.mark.parametrize("native_call", [False])
-@pytest.mark.parametrize("file_search_filters_env", ["citations"], indirect=True)
-def test_file_search_drops_url_citations_whose_text_was_removed(file_search_filters_env, stream):
+@pytest.mark.parametrize(
+    ("stream", "file_search_filters_env", "message_id", "expected_text"),
+    [(False, "citations", "msg_filters", "AB"), (True, "citations", "msg_filters", "AB"),
+     (True, "citations-terminal-id-changes", "msg_terminal", "AB"),
+     (True, "citations-terminal-merged-message", "msg_terminal", "AB Two.")],
+    ids=["buffered", "streaming", "terminal-id-changes", "terminal-merged-message"],
+    indirect=["file_search_filters_env"],
+)
+def test_file_search_drops_url_citations_whose_text_was_removed(file_search_filters_env, stream, message_id, expected_text):
     client, _, searches = file_search_filters_env
     response = client.responses.create(
         model="gpt-4.1", input="Search for rain",
@@ -12792,8 +12842,9 @@ def test_file_search_drops_url_citations_whose_text_was_removed(file_search_filt
     assert response.status == "completed"
     assert len(searches) == 1
     message = next(item for item in response.output if item.type == "message")
+    assert message.id == message_id
     part = message.content[0]
-    assert part.text == "AB"
+    assert part.text == expected_text
     assert [annotation.type for annotation in part.annotations] == ["url_citation", "file_citation"]
     url, file = part.annotations
     assert (url.title, url.start_index, url.end_index) == ("survives", 0, 0)
@@ -12803,9 +12854,9 @@ def test_file_search_drops_url_citations_whose_text_was_removed(file_search_filt
         part_done, = (event for event in events if event.type == "response.content_part.done")
         item_done, = (
             event for event in events
-            if event.type == "response.output_item.done" and event.item.type == "message"
+            if event.type == "response.output_item.done" and event.item.id == "msg_filters"
         )
-        assert text_done.text == part_done.part.text == item_done.item.content[0].text == part.text
+        assert text_done.text == part_done.part.text == item_done.item.content[0].text == "AB"
         assert part_done.part.annotations == item_done.item.content[0].annotations == part.annotations
         added = [event for event in events if event.type == "response.output_text.annotation.added"]
         # SDK versions may expose event annotations as dictionaries or models.
@@ -12817,9 +12868,119 @@ def test_file_search_drops_url_citations_whose_text_was_removed(file_search_filt
         assert [event.annotation_index for event in added] == [0, 1]
         for event in added:
             assert (event.item_id, event.output_index, event.content_index) == (
-                message.id, item_done.output_index, part_done.content_index,
+                item_done.item.id, item_done.output_index, part_done.content_index,
             )
             assert event.sequence_number < part_done.sequence_number
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize("stream", [True])
+@pytest.mark.parametrize("native_call", [False])
+@pytest.mark.parametrize(
+    ("file_search_filters_env", "terminal_type"),
+    [("interrupted-url-citation", "error"), ("incomplete-url-citation", "response.incomplete")],
+    indirect=["file_search_filters_env"],
+)
+def test_file_search_preserves_provider_annotation_before_interrupted_closeout(
+    file_search_filters_env, terminal_type,
+):
+    client, _, searches = file_search_filters_env
+    with client.responses.create(
+        model="gpt-4.1", input="Search for rain",
+        tools=[{"type": "file_search", "vector_store_ids": ["vs_a"]}],
+        store=False, stream=True,
+    ) as stream:
+        events = list(stream)
+    assert len(searches) == 1
+    annotation, = (event for event in events if event.type == "response.output_text.annotation.added")
+    assert annotation.model_dump()["annotation"]["url"] == "https://example.test/forecast"
+    terminal, = (event for event in events if event.type == terminal_type)
+    assert annotation.sequence_number < terminal.sequence_number
+    assert not any(
+        event.type in ("response.output_text.done", "response.content_part.done", "response.completed")
+        for event in events
+    )
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize("stream", [True])
+@pytest.mark.parametrize("native_call", [False])
+@pytest.mark.parametrize(
+    ("file_search_filters_env", "terminal_type"),
+    [
+        ("incomplete-marker-citation", "response.incomplete"),
+        ("item-marker-citation", "response.completed"),
+        ("incomplete-snapshot-citation", "response.incomplete"),
+        ("item-snapshot-citation", "response.completed"),
+    ],
+    indirect=["file_search_filters_env"],
+)
+def test_file_search_replaces_provider_annotation_when_part_closeout_is_missing(
+    file_search_filters_env, terminal_type,
+):
+    client, _, searches = file_search_filters_env
+    with client.responses.create(
+        model="gpt-4.1", input="Search for rain",
+        tools=[{"type": "file_search", "vector_store_ids": ["vs_a"]}],
+        store=False, stream=True,
+    ) as stream:
+        events = list(stream)
+
+    assert len(searches) == 1
+    terminal, = (event for event in events if event.type == terminal_type)
+    (output_index, message), = (
+        (index, item) for index, item in enumerate(terminal.response.output) if item.type == "message"
+    )
+    part, = message.content
+    assert part.text == "Done"
+    file, = part.annotations
+    assert (file.type, file.file_id, file.filename, file.index) == ("file_citation", "file-42", "handbook.txt", 0)
+
+    annotation, = (event for event in events if event.type == "response.output_text.annotation.added")
+    assert annotation.model_dump()["annotation"] == file.model_dump(exclude_unset=True)
+    assert (annotation.item_id, annotation.output_index, annotation.content_index, annotation.annotation_index) == (
+        message.id, output_index, 0, 0,
+    )
+    assert annotation.sequence_number < terminal.sequence_number
+    if terminal_type == "response.completed":
+        item_done, = (
+            event for event in events
+            if event.type == "response.output_item.done" and event.item.type == "message"
+        )
+        assert item_done.item.content == message.content
+        assert annotation.output_index == item_done.output_index
+        assert annotation.sequence_number < item_done.sequence_number
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize("stream", [True])
+@pytest.mark.parametrize("native_call", [False])
+@pytest.mark.parametrize("file_search_filters_env", ["error-after-text-citation"], indirect=True)
+def test_file_search_remaps_surviving_url_citation_before_provider_error(file_search_filters_env):
+    client, _, searches = file_search_filters_env
+    with client.responses.create(
+        model="gpt-4.1", input="Search for rain",
+        tools=[{"type": "file_search", "vector_store_ids": ["vs_a"]}],
+        store=False, stream=True,
+    ) as stream:
+        events = list(stream)
+
+    assert len(searches) == 1
+    text_done, = (event for event in events if event.type == "response.output_text.done")
+    assert text_done.text == "Done"
+    url_event, = (
+        event for event in events
+        if event.type == "response.output_text.annotation.added"
+        and event.model_dump()["annotation"]["type"] == "url_citation"
+    )
+    assert url_event.model_dump()["annotation"] == {
+        "type": "url_citation", "start_index": 0, "end_index": 3,
+        "url": "https://example.test/forecast", "title": "Forecast",
+    }
+    error, = (event for event in events if event.type == "error")
+    assert text_done.sequence_number < error.sequence_number
+    assert url_event.sequence_number < error.sequence_number
+    assert not any(event.type == "response.completed" for event in events)
 
 
 @qualification_profile("supporting")

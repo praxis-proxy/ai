@@ -39,8 +39,10 @@ use tracing::{debug, trace, warn};
 
 #[cfg(test)]
 use self::accumulator::accumulate_response_object;
+pub(crate) use self::citation_closeout::ProjectionBudgets;
 use self::{
     accumulator::{accumulate_event, find_output_item, tool_call_key},
+    citation_closeout::{ChunkOutcome, DeliveryEvent, Publication},
     config::StreamEventsConfig,
 };
 use crate::{
@@ -75,8 +77,8 @@ struct StagedEvent {
     output_index: u64,
     /// Serialized byte size, charged against and refunded from the retained-byte total.
     byte_len: usize,
-    /// The deferred event.
-    event: ResponsesEvent,
+    /// The deferred event and its pending-annotation decision.
+    delivery: DeliveryEvent,
     /// Its planned client-tool disposition.
     disposition: client_tools::ClientToolDisposition,
 }
@@ -170,13 +172,15 @@ pub(super) struct StreamEventsState {
     /// `max_accumulated_bytes` so a deferred opening cannot retain an unbounded
     /// volume of later events (text/reasoning deltas are otherwise un-accumulated).
     client_tool_staged_bytes: usize,
+    /// Additional citation reservations owned by the currently staged events.
+    client_tool_staged_citation_bytes: usize,
     /// #1159 C1: once any chunk fails, the whole logical stream is poisoned; every
     /// later chunk is dropped closed so a post-failure event (e.g. a co-batched
     /// lowered `output_item.done` whose `.added` was rolled back) cannot emit.
     stream_failed: bool,
     /// Budget exhaustion suppresses any later local synthesis or success tail.
     retained_budget_failed: bool,
-    /// Native file-search citation projections for this inference round.
+    /// Native file-search citation projections and in-flight parts.
     citation_closeout: citation_closeout::CitationCloseout,
 }
 
@@ -273,9 +277,10 @@ impl StreamEventsFilter {
             client_tool_pending_opens: BTreeSet::new(),
             client_tool_staged: Vec::new(),
             client_tool_staged_bytes: 0,
+            client_tool_staged_citation_bytes: 0,
             stream_failed: false,
             retained_budget_failed: false,
-            citation_closeout: citation_closeout::CitationCloseout::default(),
+            citation_closeout: citation_closeout::CitationCloseout::new(self.max_accumulated_bytes),
         }
     }
 
@@ -706,6 +711,12 @@ fn handle_parse_error(ctx: &mut HttpFilterContext<'_>, body: &mut Option<Bytes>,
                 format!("client tool restoration failed: {reason}"),
             );
         },
+        SseParseError::InconsistentCitationCloseout => {
+            ctx.record_ai_metadata(
+                "responses.stream_error_message",
+                "upstream Responses text and content-part closeouts disagree",
+            );
+        },
         SseParseError::Timeout { .. } => {
             ctx.record_ai_metadata(
                 "responses.stream_error_message",
@@ -884,7 +895,7 @@ fn parse_chunk_events(
     ctx: &mut HttpFilterContext<'_>,
     frames: &[SseFrame],
     now: Instant,
-) -> Result<Vec<ResponsesEvent>, SseParseError> {
+) -> Result<Vec<DeliveryEvent>, SseParseError> {
     let mut events = Vec::with_capacity(frames.len());
     for frame in frames {
         if frame.data == b"[DONE]" {
@@ -904,7 +915,7 @@ fn parse_chunk_events(
         let event = ResponsesEvent::from_frame(frame)?;
         record_completion(state, &event, now)?;
         charge_accumulation_budget(state, ctx, &event, frame)?;
-        events.push(event);
+        events.push(event.into());
     }
     Ok(events)
 }
@@ -917,10 +928,8 @@ fn parse_chunk_events(
 /// `emitted_output_items` map (keyed by an owned `item_id`, with a
 /// `streamed_phases` set of owned event-type strings), and the terminal snapshot
 /// retained in `response_object` and the deferred terminal — by an aggregate byte
-/// ceiling. Each of these grows by a substring of the frame that drives it, so
-/// `frame.data.len()` is a conservative upper bound on the bytes each event
-/// contributes to shared state, and the budget bounds total accumulated memory even
-/// when every individual event stays within `max_buffer_bytes`.
+/// ceiling. Provider fields are covered by `frame.data.len()` and locally expanded
+/// citation fields are admitted separately before they enter the cache or accumulator.
 ///
 /// The running total lives in [`ResponsesState::stream_accumulated_bytes`], so it
 /// is charged once per request and survives the per-round re-arm: a multi-round
@@ -953,15 +962,27 @@ fn charge_accumulation_budget(
     event: &ResponsesEvent,
     frame: &SseFrame,
 ) -> Result<(), SseParseError> {
-    if !charges_accumulation_bytes(event) {
+    let citation_staging = matches!(
+        event,
+        ResponsesEvent::ContentPartAdded(_)
+            | ResponsesEvent::ContentPartDone(_)
+            | ResponsesEvent::OutputTextAnnotationAdded(_)
+            | ResponsesEvent::OutputTextDone(_)
+    ) && ctx
+        .extensions
+        .get::<ResponsesState>()
+        .is_some_and(|state| !state.citation_files.is_empty());
+    if !citation_staging && !charges_accumulation_bytes(event) {
         return Ok(());
     }
-    let accumulated_bytes = {
-        let responses = ctx.extensions.get_or_insert_with(ResponsesState::default);
-        responses.stream_accumulated_bytes = responses.stream_accumulated_bytes.saturating_add(frame.data.len());
-        responses.stream_accumulated_bytes
-    };
-    accumulation_bytes_exceeded(state, accumulated_bytes).map_or(Ok(()), Err)
+    let responses = ctx.extensions.get_or_insert_with(ResponsesState::default);
+    admit_accumulated_bytes(responses, state.max_accumulated_bytes, frame.data.len())
+}
+
+/// Charge a provider frame or data added by citation projection to the same limit.
+fn admit_accumulated_bytes(responses: &mut ResponsesState, limit: usize, bytes: usize) -> Result<(), SseParseError> {
+    responses.stream_accumulated_bytes = responses.stream_accumulated_bytes.saturating_add(bytes);
+    accumulation_bytes_exceeded(limit, responses.stream_accumulated_bytes).map_or(Ok(()), Err)
 }
 
 /// Whether an event's wire bytes grow retained accumulation state and so must be
@@ -995,15 +1016,16 @@ fn accumulation_budget_exceeded(state: &StreamEventsState, ctx: &HttpFilterConte
         .extensions
         .get::<ResponsesState>()
         .map_or(0, |responses| responses.stream_accumulated_bytes);
-    accumulation_bytes_exceeded(state, accumulated_bytes).or_else(|| accumulation_count_exceeded(state, ctx))
+    accumulation_bytes_exceeded(state.max_accumulated_bytes, accumulated_bytes)
+        .or_else(|| accumulation_count_exceeded(state, ctx))
 }
 
 /// The byte-budget error, if the request-wide charged total is over its cap.
-fn accumulation_bytes_exceeded(state: &StreamEventsState, accumulated_bytes: usize) -> Option<SseParseError> {
-    (accumulated_bytes > state.max_accumulated_bytes).then_some(SseParseError::AccumulationLimitExceeded {
+fn accumulation_bytes_exceeded(limit: usize, accumulated_bytes: usize) -> Option<SseParseError> {
+    (accumulated_bytes > limit).then_some(SseParseError::AccumulationLimitExceeded {
         dimension: "accumulated_bytes",
         value: accumulated_bytes,
-        limit: state.max_accumulated_bytes,
+        limit,
     })
 }
 
@@ -1046,33 +1068,37 @@ fn accumulation_count_exceeded(state: &StreamEventsState, ctx: &HttpFilterContex
 ///   already-executed tool's milestone survive a rejected chunk, dropping that tool from the client-visible stream).
 /// - Phase 2b records milestones and emits the logical bytes.
 ///
-/// On a rejected chunk phase 2a has already grown the retained output past a cap, so
-/// the request-wide guards in [`accumulation_budget_exceeded`] stay sticky for every
-/// later chunk and round. Phase 2b's only
-/// fallible step, the client-tool restoration plan pass (see
-/// [`restore_and_append_chunk`]), runs before any byte is appended or milestone is
-/// recorded, so a malformed lowered lifecycle fails the chunk closed with nothing
-/// delivered; every recorded milestone therefore still corresponds to bytes that
-/// actually reach the client. Returns the logical-stream bytes.
+/// The citation preflight runs before accumulation. The lowered client-tool plan
+/// and staging admission run after accumulation, before any delivery milestone or
+/// pending provider annotation changes. A rejected chunk publishes no bytes and
+/// leaves previously committed annotations available for stream finalization.
 fn commit_chunk_events(
     state: &mut StreamEventsState,
     ctx: &mut HttpFilterContext<'_>,
-    mut events: Vec<ResponsesEvent>,
+    events: Vec<DeliveryEvent>,
 ) -> Result<Vec<u8>, SseParseError> {
-    // Phase 2a: accumulate every event and capture lowered client-tool
-    // completion artifacts for the restore plan.
-    let completions = accumulate_chunk(state, ctx, &mut events);
-
-    // The retained item count only exists after phase 2a grows it. Enforce it here,
-    // before phase 2b records any delivery milestone, so a rejected chunk leaves no
-    // milestone for undelivered bytes. Any overshoot is bounded to a single chunk.
-    if let Some(error) = accumulation_count_exceeded(state, ctx) {
-        return Err(error);
+    let mut accumulated = false;
+    let result = (|| {
+        let mut chunk = state.citation_closeout.prepare_chunk(ctx, events)?;
+        let completions = accumulate_chunk(state, ctx, &mut chunk);
+        accumulated = true;
+        if let Some(error) = accumulation_count_exceeded(state, ctx) {
+            return Err(error);
+        }
+        restore_and_append_chunk(state, ctx, chunk, &completions)
+    })();
+    if result.is_err() {
+        state.citation_closeout.discard_cached_parts();
     }
-
-    // Phase 2b: plan lowered client-tool restoration (fallible) then append every
-    // committed event to the logical stream applying its disposition (infallible).
-    let logical_output = restore_and_append_chunk(state, ctx, events, &completions)?;
+    let outcome = if result.is_ok() {
+        ChunkOutcome::Published
+    } else if accumulated {
+        ChunkOutcome::Accumulated
+    } else {
+        ChunkOutcome::Rejected
+    };
+    settle_citation_chunk(ctx, outcome, state.client_tool_staged_citation_bytes)?;
+    let logical_output = result?;
 
     // Mirror the parser's deferred-`[DONE]` decision into shared response state,
     // but only now that the whole chunk has parsed and committed. Filter-local
@@ -1087,6 +1113,23 @@ fn commit_chunk_events(
     Ok(logical_output)
 }
 
+/// Release citation preflight admission once the outcome of the chunk is known.
+fn settle_citation_chunk(
+    ctx: &mut HttpFilterContext<'_>,
+    outcome: ChunkOutcome,
+    staged_citation_bytes: usize,
+) -> Result<(), SseParseError> {
+    if let Some(response) = ctx.extensions.get_mut::<ResponsesState>()
+        && let Some(budget) = &mut response.simple_budget
+        && !response
+            .stream_citation_budgets
+            .settle_chunk(budget, outcome, staged_citation_bytes)
+    {
+        return Err(SseParseError::RetainedPayloadLimitExceeded);
+    }
+    Ok(())
+}
+
 /// Phase 2a of the chunk commit: accumulate every event into `ResponsesState`,
 /// and capture lowered client-tool completion artifacts for the phase-2b
 /// restore plan (#1159).
@@ -1098,10 +1141,11 @@ fn commit_chunk_events(
 fn accumulate_chunk(
     state: &mut StreamEventsState,
     ctx: &mut HttpFilterContext<'_>,
-    events: &mut [ResponsesEvent],
+    events: &mut [DeliveryEvent],
 ) -> Vec<client_tools::ClientToolCompletion> {
     let mut completions: Vec<client_tools::ClientToolCompletion> = Vec::new();
-    for event in events {
+    for delivery in events {
+        let event = &mut delivery.event;
         accumulate_event(ctx, state, event);
         // Capture the just-completed lowered `function_call` item (now carrying its
         // final arguments in `ResponsesState`) so the plan pass can restore the
@@ -1165,18 +1209,12 @@ fn capture_client_tool_completion(
 /// Phase 2b of the chunk commit: plan lowered client-tool restoration, then append
 /// every committed event to the logical stream applying its disposition (#1159).
 ///
-/// The plan pass ([`client_tools::plan_client_tool_restore`]) is the only fallible
-/// step: it runs after phase 2a (accumulate) and before any byte is appended, so a
-/// malformed lowered lifecycle fails the chunk closed with nothing delivered. The
-/// lowering map + echo live on the shared `ResponsesState` (populated by
-/// `openai_client_tool_compat` earlier in this pipeline); the per-round lifecycle
-/// progress lives on this `StreamEventsState`. Native passthrough (no lowering
-/// armed) skips the plan pass entirely — zero overhead, no behavior change for
-/// non-lowered traffic. Appending each event is infallible.
+/// Both client-tool checks finish before publication begins. In the native path
+/// there is no restore plan or client-tool staging.
 fn restore_and_append_chunk(
     state: &mut StreamEventsState,
     ctx: &mut HttpFilterContext<'_>,
-    events: Vec<ResponsesEvent>,
+    events: Vec<DeliveryEvent>,
     completions: &[client_tools::ClientToolCompletion],
 ) -> Result<Vec<u8>, SseParseError> {
     let dispositions = match ctx.extensions.get::<ResponsesState>() {
@@ -1185,9 +1223,10 @@ fn restore_and_append_chunk(
                 &responses.client_tool_lowering,
                 responses.client_tool_echo.as_ref(),
                 &state.client_tool_items,
-                &events,
+                events.iter().map(|delivery| &delivery.event),
                 completions,
             )?;
+            check_projected_staging(state, &events, &plan.dispositions)?;
             state.client_tool_items = plan.next_items;
             Some(plan.dispositions)
         },
@@ -1196,39 +1235,30 @@ fn restore_and_append_chunk(
 
     let mut logical_output = Vec::new();
     match dispositions {
-        // Native / no lowering armed: no client-tool opening is ever deferred, so no
-        // staging can occur. Encode each event directly into the chunk output — no
-        // per-event scratch buffer or copy (#1767 keeps this path zero-overhead).
         None => {
-            for event in events {
-                append_logical_event(state, ctx, event, &mut logical_output);
+            for delivery in events {
+                append_citation_delivery(state, ctx, delivery, &mut logical_output);
             }
         },
         Some(dispositions) => {
-            append_lowered_chunk(state, ctx, events, dispositions, &mut logical_output)?;
+            for (delivery, disposition) in events.into_iter().zip(dispositions) {
+                append_or_stage_event(state, ctx, delivery, disposition, &mut logical_output);
+            }
         },
     }
     Ok(logical_output)
 }
 
-/// Append a lowered-traffic chunk, honoring #1767 output-item staging.
-///
-/// Fails the chunk closed BEFORE rendering any event — and therefore before any event
-/// commits a delivery milestone — if the events it would hold behind a deferred opening
-/// push the retained staged volume past the ceiling. Keeping the only fallible step ahead
-/// of every append preserves the invariant that a rejected chunk leaves no milestone for
-/// bytes the client never received.
-fn append_lowered_chunk(
-    state: &mut StreamEventsState,
-    ctx: &mut HttpFilterContext<'_>,
-    events: Vec<ResponsesEvent>,
-    dispositions: Vec<client_tools::ClientToolDisposition>,
-    output: &mut Vec<u8>,
+/// Validate newly staged client-tool bytes before committing any delivery.
+fn check_projected_staging(
+    state: &StreamEventsState,
+    events: &[DeliveryEvent],
+    dispositions: &[client_tools::ClientToolDisposition],
 ) -> Result<(), SseParseError> {
     let projected = state.client_tool_staged_bytes.saturating_add(projected_staged_bytes(
         &state.client_tool_pending_opens,
-        &events,
-        &dispositions,
+        events.iter().map(|delivery| &delivery.event),
+        dispositions,
     ));
     if projected > state.max_accumulated_bytes {
         return Err(SseParseError::AccumulationLimitExceeded {
@@ -1236,9 +1266,6 @@ fn append_lowered_chunk(
             value: projected,
             limit: state.max_accumulated_bytes,
         });
-    }
-    for (event, disposition) in events.into_iter().zip(dispositions) {
-        append_or_stage_event(state, ctx, event, disposition, output);
     }
     Ok(())
 }
@@ -1248,14 +1275,15 @@ fn append_lowered_chunk(
 /// opening-hole transitions over a scratch copy of the pending set without rendering.
 /// Intentionally does not model intra-chunk releases, so it is a safe upper bound on the
 /// staged volume this chunk can reach — used to admit the chunk before any event renders.
-fn projected_staged_bytes(
+#[expect(single_use_lifetimes, reason = "iterator item references require a named lifetime")]
+fn projected_staged_bytes<'a>(
     pending: &BTreeSet<u64>,
-    events: &[ResponsesEvent],
+    events: impl IntoIterator<Item = &'a ResponsesEvent>,
     dispositions: &[client_tools::ClientToolDisposition],
 ) -> usize {
     let mut pending = pending.clone();
     let mut total = 0_usize;
-    for (event, disposition) in events.iter().zip(dispositions) {
+    for (event, disposition) in events.into_iter().zip(dispositions) {
         let event_index = event_output_index(event);
         if matches!(disposition, client_tools::ClientToolDisposition::Suppress) {
             if matches!(event, ResponsesEvent::OutputItemAdded(_))
@@ -1294,13 +1322,13 @@ fn projected_staged_bytes(
 fn append_or_stage_event(
     state: &mut StreamEventsState,
     ctx: &mut HttpFilterContext<'_>,
-    event: ResponsesEvent,
+    delivery: DeliveryEvent,
     disposition: client_tools::ClientToolDisposition,
     output: &mut Vec<u8>,
 ) {
-    let event_index = event_output_index(&event);
+    let event_index = event_output_index(&delivery.event);
     if matches!(disposition, client_tools::ClientToolDisposition::Suppress) {
-        if matches!(event, ResponsesEvent::OutputItemAdded(_))
+        if matches!(delivery.event, ResponsesEvent::OutputItemAdded(_))
             && let Some(idx) = event_index
         {
             state.client_tool_pending_opens.insert(idx);
@@ -1317,10 +1345,10 @@ fn append_or_stage_event(
         && event_index.is_some_and(|idx| idx > min_pending)
     {
         // `event_index` is Some by the guard above.
-        stage_event(state, event_index.unwrap_or_default(), event, disposition);
+        stage_event(state, event_index.unwrap_or_default(), delivery, disposition);
         return;
     }
-    render_restored_event(state, ctx, event, disposition, output);
+    render_restored_event(state, ctx, delivery, disposition, output);
     if fills_hole {
         release_unblocked_staged(state, ctx, output);
     }
@@ -1340,16 +1368,16 @@ fn event_output_index(event: &ResponsesEvent) -> Option<u64> {
 fn render_restored_event(
     state: &mut StreamEventsState,
     ctx: &mut HttpFilterContext<'_>,
-    event: ResponsesEvent,
+    delivery: DeliveryEvent,
     disposition: client_tools::ClientToolDisposition,
     output: &mut Vec<u8>,
 ) {
     match disposition {
-        client_tools::ClientToolDisposition::Passthrough => append_logical_event(state, ctx, event, output),
+        client_tools::ClientToolDisposition::Passthrough => append_citation_delivery(state, ctx, delivery, output),
         client_tools::ClientToolDisposition::Suppress => {
             debug_assert!(false, "Suppress is handled before render_restored_event");
         },
-        other => apply_client_tool_disposition(state, ctx, &other, event, output),
+        other => apply_client_tool_disposition(state, ctx, &other, delivery.event, output),
     }
 }
 
@@ -1360,15 +1388,18 @@ fn render_restored_event(
 fn stage_event(
     state: &mut StreamEventsState,
     output_index: u64,
-    event: ResponsesEvent,
+    delivery: DeliveryEvent,
     disposition: client_tools::ClientToolDisposition,
 ) {
-    let byte_len = staged_event_bytes(&event, &disposition);
+    let byte_len = staged_event_bytes(&delivery.event, &disposition);
     state.client_tool_staged_bytes = state.client_tool_staged_bytes.saturating_add(byte_len);
+    state.client_tool_staged_citation_bytes = state
+        .client_tool_staged_citation_bytes
+        .saturating_add(delivery.staging_charge);
     state.client_tool_staged.push(StagedEvent {
         output_index,
         byte_len,
-        event,
+        delivery,
         disposition,
     });
 }
@@ -1427,7 +1458,10 @@ fn release_unblocked_staged(state: &mut StreamEventsState, ctx: &mut HttpFilterC
             retained.push(staged_event);
         } else {
             state.client_tool_staged_bytes = state.client_tool_staged_bytes.saturating_sub(staged_event.byte_len);
-            render_restored_event(state, ctx, staged_event.event, staged_event.disposition, output);
+            state.client_tool_staged_citation_bytes = state
+                .client_tool_staged_citation_bytes
+                .saturating_sub(staged_event.delivery.staging_charge);
+            render_restored_event(state, ctx, staged_event.delivery, staged_event.disposition, output);
         }
     }
     state.client_tool_staged = retained;
@@ -1446,8 +1480,9 @@ fn drain_remaining_staged(state: &mut StreamEventsState, ctx: &mut HttpFilterCon
     let mut staged = std::mem::take(&mut state.client_tool_staged);
     staged.sort_by_key(|staged_event| staged_event.output_index);
     state.client_tool_staged_bytes = 0;
+    state.client_tool_staged_citation_bytes = 0;
     for staged_event in staged {
-        render_restored_event(state, ctx, staged_event.event, staged_event.disposition, output);
+        render_restored_event(state, ctx, staged_event.delivery, staged_event.disposition, output);
     }
 }
 
@@ -1463,6 +1498,28 @@ fn is_response_lifecycle_creation(event: &ResponsesEvent) -> bool {
         event,
         ResponsesEvent::ResponseCreated(_) | ResponsesEvent::ResponseQueued(_) | ResponsesEvent::ResponseInProgress(_)
     )
+}
+
+/// Commit pending-annotation changes only after parsing, accumulation, restoration and staging checks.
+fn append_citation_delivery(
+    state: &mut StreamEventsState,
+    ctx: &mut HttpFilterContext<'_>,
+    delivery: DeliveryEvent,
+    output: &mut Vec<u8>,
+) {
+    let DeliveryEvent { event, publication, .. } = delivery;
+    let event = if matches!(publication, Publication::ProviderAnnotation) {
+        let Some(event) = state.citation_closeout.provider_annotation(event) else {
+            return;
+        };
+        event
+    } else {
+        event
+    };
+    for pending in state.citation_closeout.release_before(&event, publication) {
+        append_logical_event(state, ctx, pending, output);
+    }
+    append_logical_event(state, ctx, event, output);
 }
 
 /// Append one provider event to the logical stream or defer/suppress it.
@@ -1602,15 +1659,6 @@ fn append_logical_event(
     ) && let Some(item) = payload.get_mut("item")
     {
         crate::openai::responses::web_search_dispatch::bound_streamed_search_action(ctx, item);
-    }
-    match state.citation_closeout.prepare(ctx, &event_type, &mut payload) {
-        citation_closeout::CloseoutAction::Forward => (),
-        citation_closeout::CloseoutAction::PublishAnnotations => {
-            state
-                .citation_closeout
-                .emit_annotations(ctx, &payload, state.output_index_offset, output);
-        },
-        citation_closeout::CloseoutAction::SuppressProviderAnnotation => return,
     }
     normalize_logical_payload(ctx, &mut payload, state.output_index_offset);
     encode_sse_event(&event_type, &payload, output);
@@ -2696,8 +2744,21 @@ fn finalize_logical_stream(ctx: &mut HttpFilterContext<'_>, body: &mut Option<By
     let continues = logical_stream_continues(ctx); // re-read AFTER drain + arm-stop: a
     // (b)-site failure or the arm-stop above flips the owner action=done.
     finalize_emit_terminal(ctx, &mut parser_state, &mut output, continues);
+    release_citation_staging(ctx, &parser_state, &mut output);
     *body = (!output.is_empty()).then(|| Bytes::from(output));
     ctx.insert_filter_state(parser_state);
+}
+
+/// Refund temporary citation envelopes after the last staged event is consumed.
+fn release_citation_staging(ctx: &mut HttpFilterContext<'_>, state: &StreamEventsState, output: &mut Vec<u8>) {
+    if state.client_tool_staged.is_empty()
+        && let Some(response) = ctx.extensions.get_mut::<ResponsesState>()
+        && let Some(budget) = &mut response.simple_budget
+        && !response.stream_citation_budgets.release_staged(budget)
+    {
+        output.clear();
+        emit_retained_payload_error(ctx, state.output_index_offset, output);
+    }
 }
 
 /// Emit the logical stream's terminal frame: a locally recorded `error`, otherwise
@@ -2709,7 +2770,12 @@ fn finalize_emit_terminal(
     output: &mut Vec<u8>,
     continues: bool,
 ) {
-    if !continues && let Some(mut error) = logical_stream_error(ctx) {
+    if continues {
+        drain_remaining_staged(parser_state, ctx, output);
+        flush_pending_citations(parser_state, ctx, output);
+        return;
+    }
+    if let Some(mut error) = logical_stream_error(ctx) {
         // #276: surface any locally executed tool items that never reached the
         // client before the stream terminates with an error, so already-executed
         // tool activity is not silently dropped by a resumed-round parse failure.
@@ -2717,11 +2783,11 @@ fn finalize_emit_terminal(
             output.clear();
         } else {
             flush_local_output_items(ctx, output);
+            flush_pending_citations(parser_state, ctx, output);
         }
         normalize_logical_payload(ctx, &mut error, parser_state.output_index_offset);
         encode_sse_event("error", &error, output);
-    } else if !continues
-        && let Some(mut terminal) = parser_state.deferred_terminal.take()
+    } else if let Some(mut terminal) = parser_state.deferred_terminal.take()
         && let Err(e) = emit_deferred_terminal(ctx, &mut terminal, parser_state, output)
     {
         // #1159: a lossy terminal client-tool restore fails the whole logical stream
@@ -2733,6 +2799,13 @@ fn finalize_emit_terminal(
         } else {
             emit_deferred_terminal_restore_error(ctx, output, &e);
         }
+    }
+}
+
+/// Publish remaining committed provider annotations before the round ends.
+fn flush_pending_citations(state: &mut StreamEventsState, ctx: &mut HttpFilterContext<'_>, output: &mut Vec<u8>) {
+    for event in state.citation_closeout.take_pending() {
+        append_logical_event(state, ctx, event, output);
     }
 }
 
@@ -2772,7 +2845,13 @@ fn emit_deferred_terminal(
     // releases events a truncated stream left held behind an opening that never
     // arrived, keeping them ahead of the terminal rather than dropping them.
     drain_remaining_staged(parser_state, ctx, output);
+    flush_pending_citations(parser_state, ctx, output);
     let state = ctx.extensions.get_or_insert_with(ResponsesState::default);
+    if let Some(budget) = &mut state.simple_budget
+        && !state.stream_citation_budgets.release_staged(budget)
+    {
+        return Err(SseParseError::RetainedPayloadLimitExceeded);
+    }
     // Match the wire-rewrite decision so the persisted store source cannot disagree
     // with the streamed frame (#1150).
     let restore_previous_response_id = state.previous_response_id_stream_restore_armed;
@@ -2880,11 +2959,15 @@ pub(super) fn canonicalize_logical_response(
         let output_bytes = super::bounded_json_size(output, usize::MAX)
             .map_err(|_error| SseParseError::RetainedPayloadLimitExceeded)?
             .ok_or(SseParseError::RetainedPayloadLimitExceeded)?;
-        let citation_staging = crate::openai::responses::file_search_dispatch::citations::annotation_staging_bytes(
-            output.iter().filter(|item| needs_citation_rewrite(item)),
-            &state.citation_files,
-        )
-        .map_err(|_error| SseParseError::RetainedPayloadLimitExceeded)?;
+        let citation_staging = if state.stream_citation_budgets.terminal_prepared {
+            0
+        } else {
+            crate::openai::responses::file_search_dispatch::citations::annotation_staging_bytes(
+                output.iter().filter(|item| needs_citation_rewrite(item)),
+                &state.citation_files,
+            )
+            .map_err(|_error| SseParseError::RetainedPayloadLimitExceeded)?
+        };
         if !state.simple_budget.as_mut().is_some_and(|budget| {
             budget.admit_stream_terminal(output_bytes) && budget.reserve_additional_input(citation_staging)
         }) {
@@ -2909,26 +2992,22 @@ pub(super) fn canonicalize_logical_response(
     state.tool_search_calls.clear();
     state.web_search_calls.clear();
     state.stream_synthesis_reserved.clear();
-    // Rewrite file_search citation markers into typed annotations on the final
-    // assistant message, mirroring the buffered `annotate_response` finalize
-    // path. In streaming the dispatcher reconciled `citation_files` during a
-    // prior request-phase round. Skip messages the Chat converter already
-    // rewrote before emitting annotation and item closeout events.
-    // No-op when no dispatcher recorded citation files. Best-effort: the logical
-    // stream is already committed here, so a malformed marker degrades to
-    // un-annotated text rather than aborting the terminal.
-    let output = state
-        .response_object
-        .get_mut("output")
-        .and_then(Value::as_array_mut)
-        .map(Vec::as_mut_slice)
-        .unwrap_or_default();
-    if let Err(error) = crate::openai::responses::file_search_dispatch::citations::annotate_output_items(
-        output.iter_mut().filter(|item| needs_citation_rewrite(item)),
-        &state.citation_files,
-    ) {
-        tracing::warn!(%error, "failed to annotate logical stream response citations");
+    // Internal completions without a provider SSE snapshot still need citation cleanup.
+    // Streamed snapshots were already frozen in their own inference round.
+    if !state.stream_citation_budgets.terminal_prepared {
+        let output = state
+            .response_object
+            .get_mut("output")
+            .and_then(Value::as_array_mut)
+            .map(Vec::as_mut_slice)
+            .unwrap_or_default();
+        crate::openai::responses::file_search_dispatch::citations::annotate_output_items(
+            output.iter_mut().filter(|item| needs_citation_rewrite(item)),
+            &state.citation_files,
+        )
+        .map_err(|_error| SseParseError::RetainedPayloadLimitExceeded)?;
     }
+
     if let Some(response) = state.response_object.as_object_mut() {
         if let Some(logical_id) = logical_id {
             response.insert("id".to_owned(), Value::String(logical_id));
