@@ -290,6 +290,21 @@ pub(crate) fn bounded_json_size<T: serde::Serialize + ?Sized>(
     }
 }
 
+/// Count parsed JSON nodes and map keys without allocating an intermediate tree.
+#[cfg(feature = "openai-responses")]
+pub(crate) fn value_node_count(value: &serde_json::Value) -> Option<usize> {
+    match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .try_fold(1_usize, |count, item| count.checked_add(value_node_count(item)?)),
+        serde_json::Value::Object(fields) => fields.values().try_fold(1_usize, |count, item| {
+            count.checked_add(1)?.checked_add(value_node_count(item)?)
+        }),
+        _ => Some(1),
+    }
+}
+
+
 /// Read newly produced local tool results as request-rail messages.
 ///
 /// Local Responses dispatchers mark the canonical `messages` suffix they

@@ -428,6 +428,8 @@ pub(crate) struct ResponsesState {
     pub citation_files: HashMap<String, String>,
     /// Message ids whose streamed closeout already applied file citation rewriting.
     pub(crate) streamed_file_citation_rewrites: HashSet<String>,
+    /// Native closeout projection allowances shared across inference rounds.
+    pub(crate) stream_citation_budgets: super::stream_events::ProjectionBudgets,
     /// File IDs in [`Self::citation_files`] restored from a stored
     /// `previous_response_id` record rather than retrieved by this exchange.
     ///
@@ -1141,6 +1143,7 @@ impl Default for ResponsesState {
             simple_budget: None,
             citation_files: HashMap::new(),
             streamed_file_citation_rewrites: HashSet::new(),
+            stream_citation_budgets: super::stream_events::ProjectionBudgets::default(),
             restored_citation_file_ids: HashSet::new(),
             context_management: None,
             conversation: None,

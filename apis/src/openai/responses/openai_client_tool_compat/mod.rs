@@ -700,20 +700,7 @@ fn retained_value_charge(value: &Value) -> Option<usize> {
         .flatten()?;
     bytes
         .checked_mul(LOWERING_SOURCE_MULTIPLIER)?
-        .checked_add(value_node_count(value)?.checked_mul(LOWERING_NODE_RESERVE)?)
-}
-
-/// Count parsed JSON nodes and map keys without allocating an intermediate tree.
-fn value_node_count(value: &Value) -> Option<usize> {
-    match value {
-        Value::Array(items) => items
-            .iter()
-            .try_fold(1_usize, |count, item| count.checked_add(value_node_count(item)?)),
-        Value::Object(fields) => fields.iter().try_fold(1_usize, |count, (_, item)| {
-            count.checked_add(1)?.checked_add(value_node_count(item)?)
-        }),
-        _ => Some(1),
-    }
+        .checked_add(super::value_node_count(value)?.checked_mul(LOWERING_NODE_RESERVE)?)
 }
 
 /// A namespace header is copied into each flattened member declaration.

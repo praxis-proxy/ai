@@ -46,10 +46,10 @@ pub(crate) struct StreamEventsConfig {
     #[serde(default)]
     pub max_tool_call_argument_bytes: Option<usize>,
 
-    /// Maximum aggregate bytes accumulated across streaming output items and
-    /// function-call argument buffers before the stream fails closed. Bounds
-    /// total process memory even when every individual event is within
-    /// `max_buffer_bytes`. Default: 64 MiB.
+    /// Maximum aggregate bytes accumulated from streaming output items, function-call
+    /// arguments, and file-search text and part closeouts, including citation expansion.
+    /// The stream fails closed when this limit is exceeded, even if each event fits
+    /// within `max_buffer_bytes`. Default: 64 MiB.
     #[serde(default)]
     pub max_accumulated_bytes: Option<usize>,
 

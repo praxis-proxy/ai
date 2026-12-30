@@ -19,7 +19,7 @@ All fields are optional; omitted values fall back to [`SseParserConfig`] default
 | `max_events` | integer | no | Maximum number of SSE events before the parser errors. Default: 100,000. |
 | `timeout_secs` | integer | no | Maximum seconds from the first SSE chunk to stream completion. The parser enforces this absolute deadline when chunks or end-of-stream arrive. Before the first chunk, cluster `read_timeout_ms` applies; `timeout_secs` does not start until the first SSE chunk. Each later chunk calls [`praxis_filter::HttpFilterContext::cap_stream_deadline`] with the absolute cutoff so downstream backpressure cannot restart a relative per-read timer past the deadline. A tighter cluster `read_timeout_ms` is left in place. Default: 300 (5 minutes). |
 | `max_tool_call_argument_bytes` | integer | no | Maximum bytes accepted per function-call argument string from `function_call_arguments.delta` or `function_call_arguments.done` events. Default: 1 MiB. |
-| `max_accumulated_bytes` | integer | no | Maximum aggregate bytes accumulated across streaming output items and function-call argument buffers before the stream fails closed. Bounds total process memory even when every individual event is within `max_buffer_bytes`. Default: 64 MiB. |
+| `max_accumulated_bytes` | integer | no | Maximum aggregate bytes accumulated from streaming output items, function-call arguments, and file-search text and part closeouts, including citation expansion. The stream fails closed when this limit is exceeded, even if each event fits within `max_buffer_bytes`. Default: 64 MiB. |
 | `max_output_items` | integer | no | Maximum number of streaming output items accumulated before the stream fails closed. Default: 100,000. |
 
 ## Example
