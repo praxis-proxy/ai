@@ -6393,6 +6393,116 @@ async fn terminal_reconciles_moved_and_merged_citation_messages() {
     }
 }
 
+#[tokio::test]
+async fn renamed_terminal_does_not_spend_the_live_citation_allowance_again() {
+    for (count, terminal_id) in [(1025, "msg_live"), (1025, "msg_terminal"), (2048, "msg_terminal")] {
+        let (filter, mut ctx) = citation_stream_context(make_filter());
+        let text = "A <|file-a|>".repeat(count);
+        let part = json!({"type":"output_text","text":text,"annotations":[]});
+        let item = json!({"type":"message","role":"assistant","id":"msg_live","content":[part]});
+        let mut live = Some(citation_input(&[
+            make_sse_chunk(
+                "response.output_text.done",
+                &json!({"output_index":0,"content_index":0,"item_id":"msg_live","text":text}),
+            ),
+            make_sse_chunk(
+                "response.content_part.done",
+                &json!({"output_index":0,"content_index":0,"item_id":"msg_live","part":part}),
+            ),
+            make_sse_chunk("response.output_item.done", &json!({"output_index":0,"item":item})),
+        ]));
+        filter.on_response_body(&mut ctx, &mut live, false).await.unwrap();
+        let live_events = citation_wire_events(live.as_ref().unwrap());
+        assert_eq!(
+            live_events
+                .iter()
+                .filter(|event| event["type"] == "response.output_text.annotation.added")
+                .count(),
+            count
+        );
+        let live_part = &live_events.last().unwrap()["item"]["content"][0];
+
+        let mut terminal_item = item;
+        terminal_item["id"] = json!(terminal_id);
+        let mut terminal = Some(make_sse_chunk(
+            "response.completed",
+            &json!({"response":{"id":"resp_1","status":"completed","output":[terminal_item]}}),
+        ));
+        filter.on_response_body(&mut ctx, &mut terminal, true).await.unwrap();
+        let events = citation_wire_events(terminal.as_ref().unwrap());
+        assert_eq!(events.len(), 1, "the terminal must not emit the citations again");
+        assert_eq!(
+            events[0]["type"], "response.completed",
+            "{count} citations, {terminal_id}"
+        );
+        let terminal_item = &events[0]["response"]["output"][0];
+        assert_eq!(terminal_item["id"], terminal_id);
+        assert_eq!(&terminal_item["content"][0], live_part);
+    }
+}
+
+#[tokio::test]
+async fn regenerated_terminal_reconciles_a_citation_from_the_later_message() {
+    for merged in [true, false] {
+        let (filter, mut ctx) = citation_stream_context(make_filter());
+        let message = |id, text| {
+            json!({"type":"message","id":id,"role":"assistant","content":[
+                {"type":"output_text","text":text,"annotations":[]}
+            ]})
+        };
+        let tool = json!({"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{}"});
+        let mut frames = Vec::new();
+        for (index, id, text) in [(0, "msg_first", "Looking."), (2, "msg_later", " Two <|file-a|>.")] {
+            if index == 2 {
+                frames.push(make_sse_chunk(
+                    "response.output_item.done",
+                    &json!({"output_index":1,"item":tool}),
+                ));
+            }
+            let item = message(id, text);
+            frames.extend([
+                make_sse_chunk(
+                    "response.output_text.done",
+                    &json!({"output_index":index,"content_index":0,"item_id":id,"text":text}),
+                ),
+                make_sse_chunk(
+                    "response.content_part.done",
+                    &json!({"output_index":index,"content_index":0,"item_id":id,"part":item["content"][0]}),
+                ),
+                make_sse_chunk("response.output_item.done", &json!({"output_index":index,"item":item})),
+            ]);
+        }
+        let mut live = Some(citation_input(&frames));
+        filter.on_response_body(&mut ctx, &mut live, false).await.unwrap();
+        let live_events = citation_wire_events(live.as_ref().unwrap());
+        let citations: Vec<_> = live_events
+            .iter()
+            .filter(|event| event["type"] == "response.output_text.annotation.added")
+            .collect();
+        assert_eq!(citations.len(), 1);
+        assert_eq!(citations[0]["item_id"], "msg_later");
+
+        let (text, expected) = if merged {
+            ("Looking. Two <|file-a|>.", "Looking. Two.")
+        } else {
+            (" Two <|file-a|>.", " Two.")
+        };
+        let mut terminal = Some(make_sse_chunk(
+            "response.completed",
+            &json!({"response":{"id":"resp_1","status":"completed","output":[message("msg_terminal", text),tool]}}),
+        ));
+        filter.on_response_body(&mut ctx, &mut terminal, true).await.unwrap();
+        let events = citation_wire_events(terminal.as_ref().unwrap());
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["type"], "response.completed", "{events:?}");
+        let part = &events[0]["response"]["output"][0]["content"][0];
+        assert_eq!(part["text"], expected);
+        assert_eq!(part["annotations"].as_array().unwrap().len(), 1);
+        assert_eq!(part["annotations"][0]["file_id"], "file-a");
+        assert_eq!(part["annotations"][0]["index"], expected.len() - 1);
+    }
+}
+
 #[test]
 fn native_citation_overflow_discards_all_projections_in_the_chunk() {
     use crate::openai::responses::file_search_dispatch::citations::MAX_CITATION_ANNOTATIONS;

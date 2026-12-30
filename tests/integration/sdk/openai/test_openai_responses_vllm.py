@@ -12577,8 +12577,10 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
     interrupted = incomplete or error_after_text or citation_case == "interrupted-url-citation"
     snapshot_only = citation_case in ("incomplete-snapshot-citation", "item-snapshot-citation")
     marker_only_citation = snapshot_only or citation_case in ("incomplete-marker-citation", "item-marker-citation")
-    terminal_merges_messages = citation_case == "citations-terminal-merged-message"
-    terminal_id_changes = citation_case == "citations-terminal-id-changes" or terminal_merges_messages
+    later_citation = citation_case == "citations-terminal-later-citation"
+    many_citations = citation_case == "citations-terminal-many-citations"
+    terminal_merges_messages = citation_case == "citations-terminal-merged-message" or later_citation
+    terminal_id_changes = citation_case == "citations-terminal-id-changes" or terminal_merges_messages or many_citations
     structured_citations = citation_case == "citations" or terminal_id_changes
 
     class Backend(BaseHTTPRequestHandler):
@@ -12629,6 +12631,10 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
                             "type": "url_citation", "start_index": start_index, "end_index": end_index,
                             "url": "https://example.test/forecast", "title": "Forecast",
                         }]
+                    elif later_citation:
+                        part["text"] = "Looking."
+                    elif many_citations:
+                        part["text"] = "A <|file-42|>" * 1025
                     elif structured_citations:
                         marker = "<|file-42|>"
                         part["text"] = marker + "AB"
@@ -12710,7 +12716,8 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
                     if terminal_id_changes and round_number == 2:
                         terminal_item = {**item, "id": "msg_terminal"}
                         if terminal_merges_messages:
-                            tail = {**part, "text": " Two.", "annotations": []}
+                            tail_text = " Two <|file-42|>." if later_citation else " Two."
+                            tail = {**part, "text": tail_text, "annotations": []}
                             tail_item = {**item, "id": "msg_tail", "content": [tail]}
                             events.extend([
                                 {"type": "response.output_item.added", "output_index": 1,
@@ -12871,6 +12878,38 @@ def test_file_search_drops_url_citations_whose_text_was_removed(file_search_filt
                 item_done.item.id, item_done.output_index, part_done.content_index,
             )
             assert event.sequence_number < part_done.sequence_number
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize("stream", [True])
+@pytest.mark.parametrize("native_call", [False])
+@pytest.mark.parametrize(
+    ("file_search_filters_env", "expected_text", "citation_count", "live_item_id"),
+    [("citations-terminal-later-citation", "Looking. Two.", 1, "msg_tail"),
+     ("citations-terminal-many-citations", "A" * 1025, 1025, "msg_filters")],
+    indirect=["file_search_filters_env"],
+)
+def test_file_search_reuses_citation_allowance_when_terminal_messages_change(
+    file_search_filters_env, expected_text, citation_count, live_item_id,
+):
+    client, _, _ = file_search_filters_env
+    with client.responses.create(
+        model="gpt-4.1", input="Search for rain",
+        tools=[{"type": "file_search", "vector_store_ids": ["vs_a"]}],
+        store=False, stream=True,
+    ) as stream:
+        events = list(stream)
+
+    terminal, = (event.response for event in events if event.type == "response.completed")
+    message, = (item for item in terminal.output if item.type == "message")
+    assert message.id == "msg_terminal"
+    part, = message.content
+    assert part.text == expected_text
+    assert len(part.annotations) == citation_count
+    assert all(annotation.file_id == "file-42" for annotation in part.annotations)
+    added = [event for event in events if event.type == "response.output_text.annotation.added"]
+    assert len(added) == citation_count
+    assert {event.item_id for event in added} == {live_item_id}
 
 
 @qualification_profile("supporting")

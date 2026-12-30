@@ -313,7 +313,7 @@ fn staging_bytes<'a>(
 }
 
 /// Borrow the content of an assistant message eligible for citation rewriting.
-fn assistant_content(item: &Value) -> &[Value] {
+pub(in crate::openai::responses) fn assistant_content(item: &Value) -> &[Value] {
     if item.get("type").and_then(Value::as_str) != Some("message")
         || item.get("role").and_then(Value::as_str) != Some("assistant")
     {
@@ -323,11 +323,20 @@ fn assistant_content(item: &Value) -> &[Value] {
 }
 
 /// Response-wide allocation and work budget for citation rewriting.
+#[derive(Clone, Copy)]
 pub(crate) struct CitationBudget {
     /// Existing and generated annotations still allowed.
     annotations_remaining: usize,
     /// Marker candidates still allowed.
     markers_remaining: usize,
+}
+
+/// Citation allowance consumed by one structured text part.
+pub(crate) struct CitationUsage {
+    /// Existing and generated annotations counted by the rewrite.
+    annotations: usize,
+    /// Marker candidates scanned by the rewrite.
+    markers: usize,
 }
 
 impl Default for CitationBudget {
@@ -340,6 +349,26 @@ impl Default for CitationBudget {
 }
 
 impl CitationBudget {
+    /// Capture how much allowance a successful rewrite used.
+    pub(crate) fn used_since(self, before: Self) -> CitationUsage {
+        CitationUsage {
+            annotations: before.annotations_remaining.saturating_sub(self.annotations_remaining),
+            markers: before.markers_remaining.saturating_sub(self.markers_remaining),
+        }
+    }
+
+    /// Let a terminal snapshot spend the allowance of the live part it replaces.
+    pub(crate) fn reuse(&mut self, usage: &CitationUsage) {
+        self.annotations_remaining = (self.annotations_remaining + usage.annotations).min(MAX_CITATION_ANNOTATIONS);
+        self.markers_remaining = (self.markers_remaining + usage.markers).min(MAX_CITATION_MARKERS);
+    }
+
+    /// Keep the larger usage of the live output and its terminal replacement.
+    pub(crate) fn keep_stricter(&mut self, other: Self) {
+        self.annotations_remaining = self.annotations_remaining.min(other.annotations_remaining);
+        self.markers_remaining = self.markers_remaining.min(other.markers_remaining);
+    }
+
     /// Consume one entry from a named budget.
     fn consume(remaining: &mut usize, budget: &'static str, limit: usize) -> Result<(), CitationRewriteError> {
         *remaining = remaining.checked_sub(1).ok_or(CitationRewriteError { budget, limit })?;

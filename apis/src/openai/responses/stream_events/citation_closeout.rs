@@ -3,7 +3,10 @@
 
 //! Prepare file-search citation projections before committing a stream chunk.
 
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    hash::{Hash as _, Hasher as _},
+};
 
 use praxis_filter::HttpFilterContext;
 use serde_json::Value;
@@ -12,8 +15,8 @@ use crate::openai::{
     responses::{
         bounded_json_size,
         file_search_dispatch::citations::{
-            CitationBudget, CitationOffsets, OUTPUT_TEXT_ANNOTATION_ADDED, annotate_text_done, annotate_text_part,
-            annotation_event_payload, text_staging_bytes,
+            CitationBudget, CitationOffsets, CitationUsage, OUTPUT_TEXT_ANNOTATION_ADDED, annotate_text_done,
+            annotate_text_part, annotation_event_payload, assistant_content, text_staging_bytes,
         },
         state::ResponsesState,
         value_node_count,
@@ -106,6 +109,8 @@ struct CanonicalPart {
     wire_bytes: usize,
     /// Admission for a separate owner of the citation fields.
     copy_charge: Option<usize>,
+    /// Count allowance that can be reapplied if the terminal replaces this part.
+    usage: CitationUsage,
 }
 
 /// State of an output-text part from preflight through publication.
@@ -163,6 +168,25 @@ struct SnapshotPlan<'a> {
     retained_copies: usize,
     /// Envelope admission for the enclosing snapshot if it enters staging.
     staging_charge: usize,
+    /// Citations already emitted by live parts that the terminal reshaped or removed.
+    published: HashMap<u64, usize>,
+}
+
+impl SnapshotPlan<'_> {
+    /// Add only citations that still need an event in this snapshot.
+    fn add_annotations(
+        &mut self,
+        state: &mut ResponsesState,
+        id: &str,
+        index: PartIndex,
+        part: &Value,
+    ) -> Result<(), SseParseError> {
+        let annotations = part_annotations(part)
+            .iter()
+            .enumerate()
+            .filter(|(_, annotation)| !take_published(&mut self.published, annotation));
+        insert_annotations(state, id, index, annotations, self.events)
+    }
 }
 
 /// One event and its publication decision, from parsing through staging.
@@ -419,7 +443,13 @@ impl CitationCloseout {
             && rewritten
             && let (Some(item_id), Some(index)) = (item_id, index)
         {
-            insert_annotations(state, item_id, index, &part, prepared)?;
+            insert_annotations(
+                state,
+                item_id,
+                index,
+                part_annotations(&part).iter().enumerate(),
+                prepared,
+            )?;
         }
         if let Some(payload) = payload.as_object_mut() {
             payload.insert(key, part);
@@ -439,6 +469,7 @@ impl CitationCloseout {
             rewritten: Vec::new(),
             retained_copies: 2,
             staging_charge: 0,
+            published: HashMap::new(),
         };
         let output = output_index(payload).or_else(|| {
             let id = payload.pointer("/item/id")?.as_str()?;
@@ -465,6 +496,7 @@ impl CitationCloseout {
             rewritten: Vec::new(),
             retained_copies: 0,
             staging_charge: 0,
+            published: HashMap::new(),
         };
         let response = if payload.get("response").is_some() {
             payload.get_mut("response")
@@ -472,19 +504,76 @@ impl CitationCloseout {
             Some(payload)
         };
         if let Some(output) = response.and_then(|r| r.get_mut("output")).and_then(Value::as_array_mut) {
-            let live_positions = self.terminal_live_positions(output);
-            for ((index, item), live_index) in output.iter_mut().enumerate().zip(live_positions) {
-                if !item
+            self.project_terminal_output(state, output, &mut plan)?;
+        }
+        state.stream_citation_budgets.terminal_prepared = true;
+        Ok(Publication::Snapshot(plan.rewritten))
+    }
+
+    /// Reconcile a terminal replacement against the live round's citation allowance.
+    fn project_terminal_output(
+        &mut self,
+        state: &mut ResponsesState,
+        output: &mut [Value],
+        plan: &mut SnapshotPlan<'_>,
+    ) -> Result<(), SseParseError> {
+        let live_positions = self.terminal_live_positions(output);
+        let live_budget = state.stream_citation_budgets.parts;
+        self.reuse_replaced_parts(state, output, &live_positions, &mut plan.published);
+        let result = output
+            .iter_mut()
+            .enumerate()
+            .zip(live_positions)
+            .try_for_each(|((index, item), live_index)| {
+                if item
                     .get("id")
                     .and_then(Value::as_str)
                     .is_some_and(|id| state.streamed_file_citation_rewrites.contains(id))
                 {
-                    self.project_item(state, (Some(index), live_index), item, &mut plan)?;
+                    return Ok(());
+                }
+                self.project_item(state, (Some(index), live_index), item, plan)
+            });
+        // The next round inherits the stricter of the two views of this output.
+        state.stream_citation_budgets.parts.keep_stricter(live_budget);
+        result
+    }
+
+    /// Transfer the allowance of live parts absent from the terminal. Keep a count
+    /// of their citations so a merged or moved message can publish only new sources.
+    fn reuse_replaced_parts(
+        &self,
+        state: &mut ResponsesState,
+        output: &[Value],
+        live_positions: &[Option<usize>],
+        published: &mut HashMap<u64, usize>,
+    ) {
+        let mut retained = HashSet::new();
+        for (item, live) in output.iter().zip(live_positions) {
+            if let Some(live) = self.cache_position(*live, item.get("id").and_then(Value::as_str), true) {
+                retained.extend(assistant_content(item).iter().enumerate().filter_map(|(index, part)| {
+                    (part.get("type").and_then(Value::as_str) == Some("output_text")).then_some((live, index))
+                }));
+            }
+        }
+        for (&item, closeout) in &self.items {
+            for (&content, part) in &closeout.parts {
+                if !retained.contains(&(item, content))
+                    && let Some(canonical) = &part.canonical
+                {
+                    state.stream_citation_budgets.parts.reuse(&canonical.usage);
+                    for source in canonical
+                        .annotations
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(annotation_source)
+                    {
+                        *published.entry(source).or_default() += 1;
+                    }
                 }
             }
         }
-        state.stream_citation_budgets.terminal_prepared = true;
-        Ok(Publication::Snapshot(plan.rewritten))
     }
 
     /// Match stable IDs first. A regenerated ID can refer to an unclaimed position,
@@ -554,14 +643,14 @@ impl CitationCloseout {
             let cached_output = self.cache_position(live_output, id, plan.retained_copies == 0);
             for (content_index, part) in parts.iter_mut().enumerate() {
                 let cached_index = cached_output.map(|output| (output, content_index));
-                let first = self.is_first_projection(live_output.map(|output| (output, content_index)));
+                let first = self.is_first_projection(cached_index);
                 let (rewritten, staging_charge) =
                     self.project_part(state, part, (cached_index, id), plan.retained_copies)?;
                 plan.staging_charge = plan.staging_charge.saturating_add(staging_charge);
                 if rewritten {
                     plan.rewritten.extend(cached_index);
                     if first && let (Some(id), Some(output)) = (id, output) {
-                        insert_annotations(state, id, (output, content_index), part, plan.events)?;
+                        plan.add_annotations(state, id, (output, content_index), part)?;
                     }
                 }
             }
@@ -641,13 +730,15 @@ impl CitationCloseout {
         } else {
             0
         };
+        let before = state.stream_citation_budgets.parts;
         let rewritten = staging.is_some()
             && annotate_text_part(part, &state.citation_files, &mut state.stream_citation_budgets.parts)
                 .map_err(|_error| SseParseError::RetainedPayloadLimitExceeded)?;
-        if projection
-            .as_ref()
-            .and_then(|p| p.text_done)
-            .is_some_and(|text| text != rewritten)
+        if retained_copies > 0
+            && projection
+                .as_ref()
+                .and_then(|p| p.text_done)
+                .is_some_and(|text| text != rewritten)
         {
             return Err(SseParseError::InconsistentCitationCloseout);
         }
@@ -700,6 +791,7 @@ impl CitationCloseout {
                     annotations: annotations.clone(),
                     wire_bytes,
                     copy_charge: charge,
+                    usage: state.stream_citation_budgets.parts.used_since(before),
                 });
             }
         }
@@ -738,24 +830,60 @@ fn in_arrival_order(pending: impl Iterator<Item = (usize, ResponsesEvent)>) -> V
     pending.into_iter().map(|(_, event)| event).collect()
 }
 
+/// Borrow the annotation list of a structured text part.
+fn part_annotations(part: &Value) -> &[Value] {
+    part.get("annotations")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Identify the source independently of its text offsets, which shift on a merge.
+fn annotation_source(annotation: &Value) -> Option<u64> {
+    let kind = annotation.get("type")?.as_str()?;
+    let field = |name| annotation.get(name).and_then(Value::as_str);
+    let (source, detail, container) = match kind {
+        "file_citation" => (field("file_id")?, field("filename"), None),
+        "url_citation" => (field("url")?, field("title"), None),
+        "container_file_citation" => (field("file_id")?, field("filename"), field("container_id")),
+        _ => return None,
+    };
+    let mut hasher = DefaultHasher::new();
+    (kind, source, detail, container).hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// Consume one previously published occurrence of this source.
+fn take_published(published: &mut HashMap<u64, usize>, annotation: &Value) -> bool {
+    if published.is_empty() {
+        return false;
+    }
+    let Some(count) = annotation_source(annotation).and_then(|source| published.get_mut(&source)) else {
+        return false;
+    };
+    if *count == 0 {
+        return false;
+    }
+    *count -= 1;
+    true
+}
+
 /// Admit the canonical annotations before copying them into SSE envelopes.
 /// The part rewrite budget already bounds their count across the response.
-fn insert_annotations(
+#[expect(single_use_lifetimes, reason = "iterator item references require a named lifetime")]
+fn insert_annotations<'a>(
     state: &mut ResponsesState,
     item_id: &str,
     (output_index, content_index): PartIndex,
-    part: &Value,
+    annotations: impl Iterator<Item = (usize, &'a Value)>,
     prepared: &mut Vec<DeliveryEvent>,
 ) -> Result<(), SseParseError> {
-    let Some(annotations) = part.get("annotations").and_then(Value::as_array) else {
-        return Ok(());
-    };
-    let envelope = if state.simple_budget.is_some() && !annotations.is_empty() {
+    let mut annotations = annotations.peekable();
+    let envelope = if state.simple_budget.is_some() && annotations.peek().is_some() {
         Some(json_size(item_id)?.saturating_add(320))
     } else {
         None
     };
-    for (annotation_index, annotation) in annotations.iter().enumerate() {
+    for (annotation_index, annotation) in annotations {
         let staging_charge = if let Some(envelope) = envelope {
             // Distribute the JSON array brackets and commas across its annotations.
             let delimiters = 1 + usize::from(annotation_index == 0);
