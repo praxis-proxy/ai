@@ -1727,7 +1727,8 @@ fn build_input_items_ok(id: &str, page: &InputItemPage) -> FilterAction {
 /// `application/x-www-form-urlencoded`) before matching so that encoded
 /// forms like `limit=%32%30` resolve to `20` and both spellings of the
 /// array-valued `include` parameter (`include[]` and `include%5B%5D`)
-/// resolve to the same name.
+/// resolve to the same name. Clients that embed a literal `+` in cursor
+/// values must send it as `%2B`.
 pub(super) fn parse_query_params(query: Option<&str>) -> Result<ListParams, String> {
     let Some(qs) = query else {
         return Ok(ListParams::default());

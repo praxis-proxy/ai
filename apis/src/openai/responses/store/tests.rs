@@ -5925,9 +5925,13 @@ fn parse_query_params_decodes_percent_encoded_order() {
 
 #[test]
 fn parse_query_params_decodes_all_percent_encoded_values() {
-    let params = super::filter::parse_query_params(Some("limit=%32&order=%64esc&after=item%5F1")).unwrap();
+    let params = super::filter::parse_query_params(Some("limit=%32&order=asc&order=%64esc&after=item%5F1")).unwrap();
     assert_eq!(params.limit, 2, "percent-encoded limit should decode");
-    assert_eq!(params.order, Order::Descending, "percent-encoded order should decode");
+    assert_eq!(
+        params.order,
+        Order::Descending,
+        "percent-encoded order=%64esc should override earlier order=asc"
+    );
     assert_eq!(
         params.cursor.as_deref(),
         Some("item_1"),
