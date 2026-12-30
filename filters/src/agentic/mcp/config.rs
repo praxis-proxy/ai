@@ -66,9 +66,10 @@ pub(crate) struct HeaderValidation {
 
 /// Promoted header names for MCP metadata.
 ///
-/// Transport, credential, API-key, and other internal `x-praxis-*` names
-/// are rejected. Each field may use its dedicated `x-praxis-mcp-*` default
-/// or a custom non-`x-praxis-*` header.
+/// Transport, credential, API-key, and reserved internal names
+/// (`x-praxis-*`, `x-a2a-*`, `x-ext-*`) are rejected. Each field
+/// may use its dedicated `x-praxis-mcp-*` default, a custom
+/// `x-mcp-*` header, or a custom header outside reserved prefixes.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct McpHeaders {
@@ -161,8 +162,9 @@ pub(crate) struct McpConfig {
     /// Header names for MCP metadata promotion.
     ///
     /// Must not be hop-by-hop, framing, Host, credential, API-key, or
-    /// other internal `x-praxis-*` names. Dedicated `x-praxis-mcp-*`
-    /// defaults remain allowed.
+    /// reserved internal names (`x-praxis-*`, `x-a2a-*`, `x-ext-*`).
+    /// Dedicated `x-praxis-mcp-*` defaults and custom `x-mcp-*`
+    /// headers remain allowed.
     #[serde(default)]
     pub headers: McpHeaders,
 

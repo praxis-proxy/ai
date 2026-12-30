@@ -16,16 +16,18 @@ use serde::Deserialize;
 
 /// Configurable header names for promoted classification facts.
 ///
-/// Transport, credential, API-key, and other internal `x-praxis-*` names
-/// are rejected. Each field may use its dedicated default or a custom
-/// non-`x-praxis-*` header.
+/// Transport, credential, API-key, and reserved internal names
+/// (`x-praxis-*`, `x-mcp-*`, `x-a2a-*`, `x-ext-*`) are rejected.
+/// Each field may use its dedicated default or a custom header
+/// outside those prefixes.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ResponsesClassificationHeaders {
     /// Header name for the detected format (e.g. `openai_responses`, `openai_chat_completions`).
     ///
     /// Must not be a hop-by-hop, framing, Host, credential, API-key, or
-    /// other internal `x-praxis-*` header. Dedicated default
+    /// reserved internal header (`x-praxis-*`, `x-mcp-*`, `x-a2a-*`,
+    /// `x-ext-*`). Dedicated default
     /// `x-praxis-ai-format` remains allowed.
     #[serde(default = "default_format_header")]
     pub format: Option<String>,
@@ -33,7 +35,8 @@ pub(crate) struct ResponsesClassificationHeaders {
     /// Header name for the extracted model value.
     ///
     /// Must not be a hop-by-hop, framing, Host, credential, API-key, or
-    /// other internal `x-praxis-*` header. Dedicated default
+    /// reserved internal header (`x-praxis-*`, `x-mcp-*`, `x-a2a-*`,
+    /// `x-ext-*`). Dedicated default
     /// `x-praxis-ai-model` remains allowed. Must not overwrite other
     /// classification facts such as `x-praxis-ai-format`.
     #[serde(default = "default_model_header")]
@@ -42,7 +45,8 @@ pub(crate) struct ResponsesClassificationHeaders {
     /// Header name for the extracted stream flag.
     ///
     /// Must not be a hop-by-hop, framing, Host, credential, API-key, or
-    /// other internal `x-praxis-*` header. Dedicated default
+    /// reserved internal header (`x-praxis-*`, `x-mcp-*`, `x-a2a-*`,
+    /// `x-ext-*`). Dedicated default
     /// `x-praxis-ai-stream` remains allowed.
     #[serde(default = "default_stream_header")]
     pub stream: Option<String>,
@@ -50,7 +54,8 @@ pub(crate) struct ResponsesClassificationHeaders {
     /// Header name for the computed mode (`stateless` or `stateful`).
     ///
     /// Must not be a hop-by-hop, framing, Host, credential, API-key, or
-    /// other internal `x-praxis-*` header. Dedicated default
+    /// reserved internal header (`x-praxis-*`, `x-mcp-*`, `x-a2a-*`,
+    /// `x-ext-*`). Dedicated default
     /// `x-praxis-responses-mode` remains allowed.
     #[serde(default = "default_mode_header")]
     pub mode: Option<String>,
@@ -122,7 +127,8 @@ pub(crate) struct ResponsesClassificationConfig {
     /// Header names for promoted classification facts.
     ///
     /// Must not be hop-by-hop, framing, Host, credential, API-key, or
-    /// other internal `x-praxis-*` names. Dedicated defaults remain allowed.
+    /// reserved internal names (`x-praxis-*`, `x-mcp-*`, `x-a2a-*`,
+    /// `x-ext-*`). Dedicated defaults remain allowed.
     #[serde(default)]
     pub headers: ResponsesClassificationHeaders,
 }

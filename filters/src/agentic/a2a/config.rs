@@ -194,9 +194,10 @@ fn default_max_response_body_bytes() -> usize {
 
 /// Promoted header names for A2A metadata.
 ///
-/// Transport, credential, API-key, and other internal `x-praxis-*` names
-/// are rejected. Each field may use its dedicated `x-praxis-a2a-*` default
-/// or a custom non-`x-praxis-*` header.
+/// Transport, credential, API-key, and reserved internal names
+/// (`x-praxis-*`, `x-mcp-*`, `x-ext-*`) are rejected. Each field
+/// may use its dedicated `x-praxis-a2a-*` default, a custom
+/// `x-a2a-*` header, or a custom header outside reserved prefixes.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct A2aHeaders {
@@ -317,8 +318,9 @@ pub(crate) struct A2aConfig {
     /// Header names for A2A metadata promotion.
     ///
     /// Must not be hop-by-hop, framing, Host, credential, API-key, or
-    /// other internal `x-praxis-*` names. Dedicated `x-praxis-a2a-*`
-    /// defaults remain allowed.
+    /// reserved internal names (`x-praxis-*`, `x-mcp-*`, `x-ext-*`).
+    /// Dedicated `x-praxis-a2a-*` defaults and custom `x-a2a-*`
+    /// headers remain allowed.
     #[serde(default)]
     pub headers: A2aHeaders,
 
