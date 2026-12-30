@@ -1723,9 +1723,11 @@ fn build_input_items_ok(id: &str, page: &InputItemPage) -> FilterAction {
 /// contains a malformed value, an out-of-range limit, an unknown order,
 /// or an unsupported parameter.
 ///
-/// Keys are percent-decoded before matching so both spellings of the
-/// array-valued `include` parameter (`include[]` and its encoded
-/// `include%5B%5D` form) resolve to the same name.
+/// Both keys and values are percent-decoded (with `+`-as-space per
+/// `application/x-www-form-urlencoded`) before matching so that encoded
+/// forms like `limit=%32%30` resolve to `20` and both spellings of the
+/// array-valued `include` parameter (`include[]` and `include%5B%5D`)
+/// resolve to the same name.
 pub(super) fn parse_query_params(query: Option<&str>) -> Result<ListParams, String> {
     let Some(qs) = query else {
         return Ok(ListParams::default());
@@ -1743,8 +1745,7 @@ pub(super) fn parse_query_params(query: Option<&str>) -> Result<ListParams, Stri
             continue;
         };
         let key = decode_query_component_strict(raw_key)?;
-        let decoded_value = percent_encoding::percent_decode_str(value)
-            .decode_utf8()
+        let decoded_value = decode_query_component_strict(value)
             .map_err(|_err| format!("Invalid UTF-8 in query value for '{key}'."))?;
         apply_query_param(&mut params, &key, &decoded_value)?;
     }
