@@ -215,5 +215,5 @@ pub(crate) fn build_config(cfg: McpConfig) -> Result<McpConfig, FilterError> {
 
 /// Validate an MCP body-derived promotion header.
 fn validate_mcp_promotion_header(field: &str, name: Option<&str>, dedicated: &str) -> Result<(), FilterError> {
-    praxis_ai_apis::promotion::validate_dedicated_promotion_header("mcp", field, name, &[dedicated])
+    praxis_ai_apis::promotion::validate_owned_promotion_header("mcp", field, name, &[dedicated], &["x-mcp-"])
 }

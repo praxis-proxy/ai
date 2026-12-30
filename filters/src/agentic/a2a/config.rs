@@ -383,7 +383,7 @@ fn validate_a2a_headers(headers: &A2aHeaders) -> Result<(), FilterError> {
         ("streaming", headers.streaming.as_deref(), "x-praxis-a2a-streaming"),
         ("version", headers.version.as_deref(), "x-praxis-a2a-version"),
     ] {
-        praxis_ai_apis::promotion::validate_dedicated_promotion_header("a2a", field, name, &[dedicated])?;
+        praxis_ai_apis::promotion::validate_owned_promotion_header("a2a", field, name, &[dedicated], &["x-a2a-"])?;
     }
     praxis_ai_apis::promotion::reject_duplicate_promotion_fields(
         "a2a",

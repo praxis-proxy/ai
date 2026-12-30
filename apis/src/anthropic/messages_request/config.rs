@@ -385,6 +385,44 @@ extra: true
         );
     }
 
+    // -- reserved protocol prefixes ------------------------------------------
+
+    #[test]
+    fn build_config_rejects_mcp_promotion_target() {
+        let cfg = AnthropicMessagesRequestConfig {
+            on_invalid: OnInvalidBehavior::default_continue(),
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            headers: AnthropicMessagesRequestHeaders {
+                format: default_format_header(),
+                model: Some("x-mcp-method".into()),
+                stream: default_stream_header(),
+            },
+        };
+        let err = build_config(cfg).unwrap_err();
+        assert!(
+            err.to_string().contains("x-mcp-method"),
+            "x-mcp-* promotion target should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn build_config_rejects_a2a_promotion_target() {
+        let cfg = AnthropicMessagesRequestConfig {
+            on_invalid: OnInvalidBehavior::default_continue(),
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            headers: AnthropicMessagesRequestHeaders {
+                format: Some("x-a2a-family".into()),
+                model: default_model_header(),
+                stream: default_stream_header(),
+            },
+        };
+        let err = build_config(cfg).unwrap_err();
+        assert!(
+            err.to_string().contains("x-a2a-family"),
+            "x-a2a-* promotion target should be rejected: {err}"
+        );
+    }
+
     // -- null header disables promotion ---------------------------------------
 
     #[test]
