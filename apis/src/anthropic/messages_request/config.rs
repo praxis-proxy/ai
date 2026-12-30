@@ -32,7 +32,7 @@ const DEFAULT_MAX_BODY_BYTES: usize = 1_048_576; // 1 MiB
 /// Configurable header names for promoted routing facts.
 ///
 /// Transport, credential, API-key, and reserved internal names
-/// (`x-praxis-*`, `x-mcp-*`, `x-a2a-*`, `x-ext-*`) are rejected.
+/// (`x-praxis-*`, `x-ext-protocol-*`, `x-ext-agent-*`, `x-mcp-*`, `x-a2a-*`) are rejected.
 /// Each field may use its dedicated default or a custom header
 /// outside those prefixes.
 #[derive(Debug, Clone, Deserialize)]
@@ -41,8 +41,8 @@ pub(crate) struct AnthropicMessagesRequestHeaders {
     /// Header name for the detected format.
     ///
     /// Must not be a hop-by-hop, framing, Host, credential, API-key, or
-    /// reserved internal header (`x-praxis-*`, `x-mcp-*`, `x-a2a-*`,
-    /// `x-ext-*`). Dedicated default
+    /// reserved internal header (`x-praxis-*`, `x-ext-protocol-*`,
+    /// `x-ext-agent-*`, `x-mcp-*`, `x-a2a-*`). Dedicated default
     /// `x-praxis-ai-format` remains allowed.
     #[serde(default = "default_format_header")]
     pub format: Option<String>,
@@ -50,8 +50,8 @@ pub(crate) struct AnthropicMessagesRequestHeaders {
     /// Header name for the extracted model value.
     ///
     /// Must not be a hop-by-hop, framing, Host, credential, API-key, or
-    /// reserved internal header (`x-praxis-*`, `x-mcp-*`, `x-a2a-*`,
-    /// `x-ext-*`). Dedicated default
+    /// reserved internal header (`x-praxis-*`, `x-ext-protocol-*`,
+    /// `x-ext-agent-*`, `x-mcp-*`, `x-a2a-*`). Dedicated default
     /// `x-praxis-ai-model` remains allowed. Must not overwrite other
     /// classification facts such as `x-praxis-ai-format`.
     #[serde(default = "default_model_header")]
@@ -60,8 +60,8 @@ pub(crate) struct AnthropicMessagesRequestHeaders {
     /// Header name for the extracted stream flag.
     ///
     /// Must not be a hop-by-hop, framing, Host, credential, API-key, or
-    /// reserved internal header (`x-praxis-*`, `x-mcp-*`, `x-a2a-*`,
-    /// `x-ext-*`). Dedicated default
+    /// reserved internal header (`x-praxis-*`, `x-ext-protocol-*`,
+    /// `x-ext-agent-*`, `x-mcp-*`, `x-a2a-*`). Dedicated default
     /// `x-praxis-ai-stream` remains allowed.
     #[serde(default = "default_stream_header")]
     pub stream: Option<String>,
@@ -125,8 +125,9 @@ pub(crate) struct AnthropicMessagesRequestConfig {
     /// Header names for promoted classification facts.
     ///
     /// Must not be hop-by-hop, framing, Host, credential, API-key, or
-    /// reserved internal names (`x-praxis-*`, `x-mcp-*`, `x-a2a-*`,
-    /// `x-ext-*`). Dedicated defaults remain allowed.
+    /// reserved internal names (`x-praxis-*`, `x-ext-protocol-*`,
+    /// `x-ext-agent-*`, `x-mcp-*`, `x-a2a-*`). Dedicated defaults
+    /// remain allowed.
     #[serde(default)]
     pub headers: AnthropicMessagesRequestHeaders,
 }

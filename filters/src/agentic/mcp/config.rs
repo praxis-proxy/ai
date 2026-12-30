@@ -66,10 +66,11 @@ pub(crate) struct HeaderValidation {
 
 /// Promoted header names for MCP metadata.
 ///
-/// Transport, credential, API-key, and reserved internal names
-/// (`x-praxis-*`, `x-a2a-*`, `x-ext-*`) are rejected. Each field
-/// may use its dedicated `x-praxis-mcp-*` default, a custom
-/// `x-mcp-*` header, or a custom header outside reserved prefixes.
+/// Transport, credential, API-key, core reserved (`x-praxis-*`,
+/// `x-ext-protocol-*`, `x-ext-agent-*`), and AI-specific reserved
+/// (`x-a2a-*`) names are rejected. Each field may use its dedicated
+/// `x-praxis-mcp-*` default, its legacy `x-mcp-*` name, or a custom
+/// header outside reserved prefixes.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct McpHeaders {
@@ -162,9 +163,10 @@ pub(crate) struct McpConfig {
     /// Header names for MCP metadata promotion.
     ///
     /// Must not be hop-by-hop, framing, Host, credential, API-key, or
-    /// reserved internal names (`x-praxis-*`, `x-a2a-*`, `x-ext-*`).
-    /// Dedicated `x-praxis-mcp-*` defaults and custom `x-mcp-*`
-    /// headers remain allowed.
+    /// reserved internal names (`x-praxis-*`, `x-ext-protocol-*`,
+    /// `x-ext-agent-*`, `x-a2a-*`). Each field's dedicated
+    /// `x-praxis-mcp-*` default and its legacy `x-mcp-*` name remain
+    /// allowed.
     #[serde(default)]
     pub headers: McpHeaders,
 
@@ -189,19 +191,7 @@ fn default_max_body_bytes() -> usize {
 /// Validate and build the final configuration.
 pub(crate) fn build_config(cfg: McpConfig) -> Result<McpConfig, FilterError> {
     validate_max_body_bytes("mcp", cfg.max_body_bytes)?;
-    validate_mcp_promotion_header("method", cfg.headers.method.as_deref(), "x-praxis-mcp-method")?;
-    validate_mcp_promotion_header("name", cfg.headers.name.as_deref(), "x-praxis-mcp-name")?;
-    validate_mcp_promotion_header("kind", cfg.headers.kind.as_deref(), "x-praxis-mcp-kind")?;
-    validate_mcp_promotion_header(
-        "protocol_version",
-        cfg.headers.protocol_version.as_deref(),
-        "x-praxis-mcp-protocol-version",
-    )?;
-    validate_mcp_promotion_header(
-        "session_present",
-        cfg.headers.session_present.as_deref(),
-        "x-praxis-mcp-session-present",
-    )?;
+    validate_mcp_field_headers(&cfg.headers)?;
     praxis_ai_apis::promotion::reject_duplicate_promotion_fields(
         "mcp",
         &[
@@ -215,7 +205,27 @@ pub(crate) fn build_config(cfg: McpConfig) -> Result<McpConfig, FilterError> {
     Ok(cfg)
 }
 
-/// Validate an MCP body-derived promotion header.
-fn validate_mcp_promotion_header(field: &str, name: Option<&str>, dedicated: &str) -> Result<(), FilterError> {
-    praxis_ai_apis::promotion::validate_owned_promotion_header("mcp", field, name, &[dedicated], &["x-mcp-"])
+/// Validate each MCP promotion header against its dedicated and legacy names.
+fn validate_mcp_field_headers(h: &McpHeaders) -> Result<(), FilterError> {
+    let v = praxis_ai_apis::promotion::validate_dedicated_promotion_header;
+    v(
+        "mcp",
+        "method",
+        h.method.as_deref(),
+        &["x-praxis-mcp-method", "x-mcp-method"],
+    )?;
+    v("mcp", "name", h.name.as_deref(), &["x-praxis-mcp-name", "x-mcp-name"])?;
+    v("mcp", "kind", h.kind.as_deref(), &["x-praxis-mcp-kind", "x-mcp-kind"])?;
+    v(
+        "mcp",
+        "protocol_version",
+        h.protocol_version.as_deref(),
+        &["x-praxis-mcp-protocol-version"],
+    )?;
+    v(
+        "mcp",
+        "session_present",
+        h.session_present.as_deref(),
+        &["x-praxis-mcp-session-present", "x-mcp-session"],
+    )
 }

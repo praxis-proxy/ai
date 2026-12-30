@@ -13,7 +13,7 @@ When `task_routing.enabled` is true, the filter captures task and context owners
 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
-| `headers` | object | no | Header names for A2A metadata promotion. Must not be hop-by-hop, framing, Host, credential, API-key, or reserved internal names (`x-praxis-*`, `x-mcp-*`, `x-ext-*`). Dedicated `x-praxis-a2a-*` defaults and custom `x-a2a-*` headers remain allowed. |
+| `headers` | object | no | Header names for A2A metadata promotion. Must not be hop-by-hop, framing, Host, credential, API-key, or reserved internal names (`x-praxis-*`, `x-ext-protocol-*`, `x-ext-agent-*`, `x-mcp-*`). Each field's dedicated `x-praxis-a2a-*` default and its legacy `x-a2a-*` name remain allowed. |
 | `headers.context_id` | string | no | Header name for the extracted context ID (e.g. `x-praxis-a2a-context-id`). |
 | `headers.family` | string | no | Header name for the A2A family (e.g. `x-praxis-a2a-family`). |
 | `headers.kind` | string | no | Header name for the JSON-RPC kind (e.g. `x-praxis-a2a-kind`). |
