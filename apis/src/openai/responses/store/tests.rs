@@ -5907,6 +5907,34 @@ fn parse_query_params_key_only_unknown_ignored() {
     );
 }
 
+#[test]
+fn parse_query_params_decodes_percent_encoded_limit() {
+    let params = super::filter::parse_query_params(Some("limit=%32")).unwrap();
+    assert_eq!(params.limit, 2, "percent-encoded limit=%32 should decode to 2");
+}
+
+#[test]
+fn parse_query_params_decodes_percent_encoded_order() {
+    let params = super::filter::parse_query_params(Some("order=%61sc")).unwrap();
+    assert_eq!(
+        params.order,
+        Order::Ascending,
+        "percent-encoded order=%61sc should decode to asc"
+    );
+}
+
+#[test]
+fn parse_query_params_decodes_all_percent_encoded_values() {
+    let params = super::filter::parse_query_params(Some("limit=%32&order=%64esc&after=item%5F1")).unwrap();
+    assert_eq!(params.limit, 2, "percent-encoded limit should decode");
+    assert_eq!(params.order, Order::Descending, "percent-encoded order should decode");
+    assert_eq!(
+        params.cursor.as_deref(),
+        Some("item_1"),
+        "percent-encoded cursor should decode"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // parse_get_response_query
 // -----------------------------------------------------------------------------

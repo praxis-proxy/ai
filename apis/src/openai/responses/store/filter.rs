@@ -1743,7 +1743,10 @@ pub(super) fn parse_query_params(query: Option<&str>) -> Result<ListParams, Stri
             continue;
         };
         let key = decode_query_component_strict(raw_key)?;
-        apply_query_param(&mut params, &key, value)?;
+        let decoded_value = percent_encoding::percent_decode_str(value)
+            .decode_utf8()
+            .map_err(|_err| format!("Invalid UTF-8 in query value for '{key}'."))?;
+        apply_query_param(&mut params, &key, &decoded_value)?;
     }
 
     Ok(params)
@@ -1756,11 +1759,7 @@ fn apply_query_param(params: &mut ListParams, key: &str, value: &str) -> Result<
             if value.is_empty() {
                 return Err("Invalid value for 'after': cursor must not be empty.".to_owned());
             }
-            params.cursor = Some(
-                percent_encoding::percent_decode_str(value)
-                    .decode_utf8_lossy()
-                    .into_owned(),
-            );
+            params.cursor = Some(value.to_owned());
         },
         "limit" => params.limit = parse_limit(value)?,
         "order" => params.order = parse_order(value)?,
