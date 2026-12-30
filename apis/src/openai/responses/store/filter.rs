@@ -1723,12 +1723,13 @@ fn build_input_items_ok(id: &str, page: &InputItemPage) -> FilterAction {
 /// contains a malformed value, an out-of-range limit, an unknown order,
 /// or an unsupported parameter.
 ///
-/// Both keys and values are percent-decoded (with `+`-as-space per
-/// `application/x-www-form-urlencoded`) before matching so that encoded
+/// Keys and known-enum/integer values are percent-decoded with
+/// `+`-as-space per `application/x-www-form-urlencoded`, so encoded
 /// forms like `limit=%32%30` resolve to `20` and both spellings of the
 /// array-valued `include` parameter (`include[]` and `include%5B%5D`)
-/// resolve to the same name. Clients that embed a literal `+` in cursor
-/// values must send it as `%2B`.
+/// resolve to the same name. The `after` cursor is decoded with plain
+/// percent-decoding (no `+`-as-space) so that provider-minted IDs
+/// containing `+` round-trip unchanged.
 pub(super) fn parse_query_params(query: Option<&str>) -> Result<ListParams, String> {
     let Some(qs) = query else {
         return Ok(ListParams::default());
@@ -1746,25 +1747,40 @@ pub(super) fn parse_query_params(query: Option<&str>) -> Result<ListParams, Stri
             continue;
         };
         let key = decode_query_component_strict(raw_key)?;
-        let decoded_value = decode_query_component_strict(value)
-            .map_err(|_err| format!("Invalid UTF-8 in query value for '{key}'."))?;
-        apply_query_param(&mut params, &key, &decoded_value)?;
+        apply_query_param(&mut params, &key, value)?;
     }
 
     Ok(params)
 }
 
 /// Apply a single query-string key/value pair to [`ListParams`].
-fn apply_query_param(params: &mut ListParams, key: &str, value: &str) -> Result<(), String> {
+///
+/// `raw_value` is the still-encoded query value. Each branch decodes it
+/// with the strategy that fits the field: opaque cursors use
+/// [`percent_decode_str`] so that a raw `+` round-trips unchanged, while
+/// known enum/integer fields use [`decode_query_component_strict`] which
+/// treats `+` as a space per `application/x-www-form-urlencoded`.
+fn apply_query_param(params: &mut ListParams, key: &str, raw_value: &str) -> Result<(), String> {
     match key {
         "after" => {
-            if value.is_empty() {
+            let cursor = percent_encoding::percent_decode_str(raw_value)
+                .decode_utf8()
+                .map_err(|_err| "Invalid UTF-8 in query value for 'after'.")?;
+            if cursor.is_empty() {
                 return Err("Invalid value for 'after': cursor must not be empty.".to_owned());
             }
-            params.cursor = Some(value.to_owned());
+            params.cursor = Some(cursor.into_owned());
         },
-        "limit" => params.limit = parse_limit(value)?,
-        "order" => params.order = parse_order(value)?,
+        "limit" => {
+            let value = decode_query_component_strict(raw_value)
+                .map_err(|_err| format!("Invalid UTF-8 in query value for '{key}'."))?;
+            params.limit = parse_limit(&value)?;
+        },
+        "order" => {
+            let value = decode_query_component_strict(raw_value)
+                .map_err(|_err| format!("Invalid UTF-8 in query value for '{key}'."))?;
+            params.order = parse_order(&value)?;
+        },
         // Include values are parsed and validated by `parse_include`.
         "include" | "include[]" => {},
         _ => return Err(format!("Unknown query parameter: '{key}'.")),

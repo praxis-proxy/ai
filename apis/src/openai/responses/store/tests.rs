@@ -5939,6 +5939,16 @@ fn parse_query_params_decodes_all_percent_encoded_values() {
     );
 }
 
+#[test]
+fn parse_query_params_cursor_preserves_raw_plus() {
+    let params = super::filter::parse_query_params(Some("after=abc+def")).unwrap();
+    assert_eq!(
+        params.cursor.as_deref(),
+        Some("abc+def"),
+        "raw + in cursor must round-trip unchanged (not decoded as space)"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // parse_get_response_query
 // -----------------------------------------------------------------------------
