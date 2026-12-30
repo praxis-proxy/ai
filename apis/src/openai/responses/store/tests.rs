@@ -5949,6 +5949,16 @@ fn parse_query_params_cursor_preserves_raw_plus() {
     );
 }
 
+#[test]
+fn parse_query_params_cursor_decodes_encoded_plus() {
+    let params = super::filter::parse_query_params(Some("after=abc%2Bdef")).unwrap();
+    assert_eq!(
+        params.cursor.as_deref(),
+        Some("abc+def"),
+        "percent-encoded %2B in cursor should decode to +"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // parse_get_response_query
 // -----------------------------------------------------------------------------
