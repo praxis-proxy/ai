@@ -539,13 +539,8 @@ mod tests {
 
     #[test]
     fn validate_dedicated_header_rejects_ext_target() {
-        let err = validate_dedicated_promotion_header(
-            "test",
-            "header",
-            Some("x-ext-route"),
-            &["x-praxis-ai-model"],
-        )
-        .unwrap_err();
+        let err = validate_dedicated_promotion_header("test", "header", Some("x-ext-route"), &["x-praxis-ai-model"])
+            .unwrap_err();
         assert!(
             err.to_string().contains("x-ext-route"),
             "x-ext-* target should be rejected: {err}"
