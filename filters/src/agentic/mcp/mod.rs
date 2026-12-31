@@ -278,8 +278,7 @@ impl HttpFilter for McpFilter {
         // Skip informational responses (1xx except 101 Switching Protocols)
         // so the audit and metrics record only the final HTTP outcome.
         if ctx.response_header.as_ref().is_some_and(|header| {
-            header.status.is_informational()
-                && header.status != http::StatusCode::SWITCHING_PROTOCOLS
+            header.status.is_informational() && header.status != http::StatusCode::SWITCHING_PROTOCOLS
         }) {
             return Ok(FilterAction::Continue);
         }
