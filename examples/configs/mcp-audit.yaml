@@ -1,0 +1,49 @@
+# MCP Audit Logging
+#
+# Records who called which MCP tool, and how the call ended, as structured
+# `INFO` events on the `praxis_ai::mcp_audit` log target.
+#
+# `state_owner` runs before `mcp` and supplies the event's `tenant` from
+# identity headers set by a trusted authenticator. Block those headers from
+# untrusted clients. Without `state_owner`, `tenant` is omitted.
+#
+# Usage:
+#   cargo run -p praxis-ai-proxy -- -c examples/configs/mcp-audit.yaml
+#   curl http://localhost:8080/ \
+#     -H "content-type: application/json" \
+#     -H "x-auth-tenant: tenant-a" \
+#     -H "x-auth-user: alice" \
+#     -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_weather"}}'
+
+listeners:
+  - name: mcp
+    address: "127.0.0.1:8080"
+    filter_chains: [mcp-audit]
+
+filter_chains:
+  - name: mcp-audit
+    filters:
+      - filter: state_owner
+        mode: trusted_headers
+        tenant:
+          header: x-auth-tenant
+        issuer:
+          static: urn:example:authenticator
+        subject:
+          header: x-auth-user
+
+      - filter: mcp
+
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: mcp-server
+
+      - filter: load_balancer
+        clusters:
+          - name: mcp-server
+            endpoints:
+              - "127.0.0.1:3000"
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to a local backend

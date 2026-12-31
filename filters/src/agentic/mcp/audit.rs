@@ -22,6 +22,19 @@
 //! 2. **Response phase** — [`emit_completed`] fires after the upstream responds to a `tools/call`, recording outcome,
 //!    HTTP status, latency, and cluster identity in a single complete record.
 //!
+//! 3. **Request completion** — a `tools/call` whose upstream response never reached this filter (connection failure, or
+//!    a later filter that denied the response) is settled with `mcp_gateway_status`, the status the client received, in
+//!    place of `mcp_upstream_status` and `mcp_duration_ms`.
+//!
+//! Only the classifier filter emits these events. The static catalog broker (`servers:` configuration) has its own
+//! dispatch and response path, and emits neither audit events nor tool-call metrics.
+//!
+//! # Session correlation
+//!
+//! An MCP session ID is issued by the server, and holding one is enough to join the session, so it is never logged.
+//! `mcp_session_fingerprint` is a keyed hash that correlates records from one filter instance. The key is random, so
+//! fingerprints change on restart or config reload and differ between replicas.
+//!
 //! # Cross-phase state
 //!
 //! Uses [`AuditState`] stored via `ctx.insert_filter_state()` /
@@ -41,7 +54,7 @@
 //!     "log_type":            "mcp_audit",
 //!     "mcp_method":          "tools/call",
 //!     "mcp_name":            "query_database",
-//!     "mcp_session_id":      "sess_abc123",
+//!     "mcp_session_fingerprint":"9f86d081884c7d659a2feaa0c55ad015",
 //!     "mcp_protocol_version":"2026-11-05",
 //!     "mcp_outcome":         "rejected",
 //!     "mcp_rejection_reason":"invalid_params",
@@ -62,7 +75,7 @@
 //!     "log_type":            "mcp_audit",
 //!     "mcp_method":          "tools/call",
 //!     "mcp_name":            "query_database",
-//!     "mcp_session_id":      "sess_abc123",
+//!     "mcp_session_fingerprint":"9f86d081884c7d659a2feaa0c55ad015",
 //!     "mcp_protocol_version":"2026-11-05",
 //!     "mcp_outcome":         "ok",
 //!     "mcp_upstream_status": 200,
@@ -73,9 +86,44 @@
 //! }
 //! ```
 
+use praxis_ai_apis::hash::{HmacSha256, SHA256_LEN, hex, private_random_bytes};
+use praxis_filter::FilterError;
 use tracing::info;
+use zeroize::Zeroizing;
 
 use super::envelope::McpEnvelope;
+
+// -----------------------------------------------------------------------------
+// Session fingerprint
+// -----------------------------------------------------------------------------
+
+/// Bytes of the HMAC tag kept in a session fingerprint.
+const FINGERPRINT_LEN: usize = 16;
+
+/// Derives loggable fingerprints from MCP session IDs.
+pub(crate) struct SessionFingerprinter {
+    /// HMAC key, zeroed on drop.
+    key: Zeroizing<[u8; SHA256_LEN]>,
+}
+
+impl SessionFingerprinter {
+    /// Draw a fresh key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] if OpenSSL's generator cannot supply the key.
+    pub(crate) fn new() -> Result<Self, FilterError> {
+        let mut key = Zeroizing::new([0; SHA256_LEN]);
+        private_random_bytes(key.as_mut()).map_err(|e| format!("mcp: session fingerprint key: {e}"))?;
+        Ok(Self { key })
+    }
+
+    /// Fingerprint `session_id`, or `None` if it is absent or cannot be hashed.
+    pub(crate) fn fingerprint(&self, session_id: Option<&str>) -> Option<String> {
+        let tag = HmacSha256::mac(self.key.as_ref(), session_id?.as_bytes()).ok()?;
+        tag.get(..FINGERPRINT_LEN).map(hex)
+    }
+}
 
 // -----------------------------------------------------------------------------
 // Per-request audit state for cross-phase carry-over
@@ -93,10 +141,11 @@ pub(crate) struct AuditState {
     /// Uses [`std::time::Instant`] so system-clock adjustments never produce
     /// negative or inflated duration values.
     pub start: std::time::Instant,
-    /// Tool name from `params.name`.
+    /// Tool name from `params.name`, bounded by [`bound_tool_name`]. Empty
+    /// when `on_invalid: continue` accepted a call without one.
     pub tool_name: String,
-    /// MCP session ID from the `Mcp-Session-Id` header, if present.
-    pub session_id: Option<String>,
+    /// Fingerprint of the `Mcp-Session-Id` header, if present.
+    pub session_fingerprint: Option<String>,
     /// MCP protocol version from the body, if present.
     pub protocol_version: Option<String>,
     /// Tenant identifier from [`StateOwner`](praxis_ai_apis::StateOwner),
@@ -105,9 +154,23 @@ pub(crate) struct AuditState {
     pub tenant: Option<String>,
 }
 
-// -----------------------------------------------------------------------------
-// Outcome vocabulary (closed set — log collectors can filter on these)
-// -----------------------------------------------------------------------------
+/// How an accepted `tools/call` ended.
+#[derive(Clone, Copy)]
+pub(crate) enum CallEnd {
+    /// The upstream answered with this status.
+    Upstream(u16),
+    /// The filter saw no upstream response; the client received this status,
+    /// or `0` if none was written.
+    Gateway(u16),
+}
+
+impl CallEnd {
+    /// Whether the call failed at the HTTP level.
+    pub(crate) fn is_error(self) -> bool {
+        let (Self::Upstream(status) | Self::Gateway(status)) = self;
+        status == 0 || status >= 400
+    }
+}
 
 // -----------------------------------------------------------------------------
 // Field-length bounds (AGENTS.md § Key Patterns: "bounded classification
@@ -122,8 +185,23 @@ pub(crate) struct AuditState {
 /// inflating audit records.
 const MAX_AUDIT_NAME_LEN: usize = 128;
 
-/// Maximum byte length for `mcp_session_id` and `mcp_protocol_version`.
+/// Maximum byte length for `mcp_protocol_version`.
 const MAX_AUDIT_FIELD_LEN: usize = 128;
+
+/// Maximum bytes of a tool name held until the response.
+///
+/// Holds the 64 characters a metric label keeps even when each takes four
+/// bytes, so the bound never merges labels that would otherwise differ.
+const MAX_STORED_NAME_LEN: usize = 256;
+
+/// Bound a tool name for storage in [`AuditState`].
+pub(crate) fn bound_tool_name(mut name: String) -> String {
+    if name.len() > MAX_STORED_NAME_LEN {
+        name.truncate(name.floor_char_boundary(MAX_STORED_NAME_LEN));
+        name.shrink_to_fit();
+    }
+    name
+}
 
 /// Truncate `s` to at most `max_len` bytes at a UTF-8 character boundary.
 /// Returns `None` if the input is `None`.
@@ -141,10 +219,10 @@ const OUTCOME_REJECTED: &str = "rejected";
 /// Non-tool MCP request (tools/list, initialize, ping …) passed the filter.
 const OUTCOME_INITIATED: &str = "initiated";
 
-/// tools/call upstream responded with a 2xx status code.
+/// tools/call ended with a status below 400.
 const OUTCOME_OK: &str = "ok";
 
-/// tools/call upstream responded with a 4xx/5xx status code.
+/// tools/call ended with a 4xx/5xx status code, or with none.
 const OUTCOME_ERROR: &str = "error";
 
 // -----------------------------------------------------------------------------
@@ -158,7 +236,12 @@ const OUTCOME_ERROR: &str = "error";
 ///
 /// Resource URIs may carry credentials, so `mcp_name` is omitted for
 /// methods whose name is a URI.
-pub(crate) fn emit_rejected(mcp: &McpEnvelope, tenant: Option<&str>, rejection_reason: &str) {
+pub(crate) fn emit_rejected(
+    mcp: &McpEnvelope,
+    session_fingerprint: Option<&str>,
+    tenant: Option<&str>,
+    rejection_reason: &str,
+) {
     let name = if mcp.method.requires_uri() {
         None
     } else {
@@ -169,7 +252,7 @@ pub(crate) fn emit_rejected(mcp: &McpEnvelope, tenant: Option<&str>, rejection_r
         log_type             = "mcp_audit",
         mcp_method           = super::metrics::sanitize_method(mcp.method.as_str()),
         mcp_name             = truncate(name, MAX_AUDIT_NAME_LEN),
-        mcp_session_id       = truncate(mcp.session_id.as_deref(), MAX_AUDIT_FIELD_LEN),
+        mcp_session_fingerprint = session_fingerprint,
         mcp_protocol_version = truncate(mcp.protocol_version.as_deref(), MAX_AUDIT_FIELD_LEN),
         mcp_outcome          = OUTCOME_REJECTED,
         mcp_rejection_reason = rejection_reason,
@@ -190,7 +273,7 @@ pub(crate) fn emit_rejected(mcp: &McpEnvelope, tenant: Option<&str>, rejection_r
 /// phase follow-up. The entire audit record is emitted here.
 pub(crate) fn emit_non_tool(
     method: &str,
-    session_id: Option<&str>,
+    session_fingerprint: Option<&str>,
     protocol_version: Option<&str>,
     tenant: Option<&str>,
 ) {
@@ -198,7 +281,7 @@ pub(crate) fn emit_non_tool(
         target: "praxis_ai::mcp_audit",
         log_type             = "mcp_audit",
         mcp_method           = super::metrics::sanitize_method(method),
-        mcp_session_id       = truncate(session_id, MAX_AUDIT_FIELD_LEN),
+        mcp_session_fingerprint = session_fingerprint,
         mcp_protocol_version = truncate(protocol_version, MAX_AUDIT_FIELD_LEN),
         mcp_outcome          = OUTCOME_INITIATED,
         tenant               = tenant,
@@ -210,35 +293,36 @@ pub(crate) fn emit_non_tool(
 // Response-phase: completed tool call
 // -----------------------------------------------------------------------------
 
-/// Emit a completed audit event for a `tools/call` upstream response.
+/// Emit the terminal audit event for an accepted `tools/call`.
 ///
-/// Called from `on_response` after retrieving the [`AuditState`] stored
-/// during the request phase. Computes latency from the stored `Instant`.
-pub(crate) fn emit_completed(state: &AuditState, cluster: &str, upstream_status: u16) {
-    let outcome = if upstream_status == 0 || upstream_status >= 400 {
-        OUTCOME_ERROR
-    } else {
-        OUTCOME_OK
+/// Upstream status and latency are recorded only when an upstream response
+/// was observed.
+pub(crate) fn emit_completed(state: &AuditState, cluster: &str, end: CallEnd) {
+    let (upstream_status, gateway_status) = match end {
+        CallEnd::Upstream(status) => (Some(status), None),
+        CallEnd::Gateway(status) => (None, Some(status)),
     };
-
     // Compute latency in milliseconds without u128→u64 truncation cast
     // (cast_possible_truncation is deny). `as_secs()` returns u64;
     // `subsec_millis()` returns u32 — both fit u64 natively.
-    let elapsed = state.start.elapsed();
-    let duration_ms = elapsed
-        .as_secs()
-        .saturating_mul(1000)
-        .saturating_add(u64::from(elapsed.subsec_millis()));
+    let duration_ms = upstream_status.map(|_| {
+        let elapsed = state.start.elapsed();
+        elapsed
+            .as_secs()
+            .saturating_mul(1000)
+            .saturating_add(u64::from(elapsed.subsec_millis()))
+    });
 
     info!(
         target: "praxis_ai::mcp_audit",
         log_type             = "mcp_audit",
         mcp_method           = "tools/call",
         mcp_name             = truncate(Some(state.tool_name.as_str()), MAX_AUDIT_NAME_LEN),
-        mcp_session_id       = truncate(state.session_id.as_deref(), MAX_AUDIT_FIELD_LEN),
+        mcp_session_fingerprint = state.session_fingerprint.as_deref(),
         mcp_protocol_version = truncate(state.protocol_version.as_deref(), MAX_AUDIT_FIELD_LEN),
-        mcp_outcome          = outcome,
+        mcp_outcome          = if end.is_error() { OUTCOME_ERROR } else { OUTCOME_OK },
         mcp_upstream_status  = upstream_status,
+        mcp_gateway_status   = gateway_status,
         mcp_duration_ms      = duration_ms,
         mcp_cluster          = cluster,
         tenant               = state.tenant.as_deref(),
@@ -259,7 +343,7 @@ pub(crate) fn emit_completed(state: &AuditState, cluster: &str, upstream_status:
     clippy::panic,
     reason = "tests"
 )]
-mod tests {
+pub(super) mod tests {
     use std::{
         sync::{Arc, Mutex},
         time::Instant,
@@ -329,22 +413,65 @@ mod tests {
         }
     }
 
-    /// Run `f` under a thread-local scoped subscriber that captures the
-    /// full textual output (target + all field key=value pairs) of every
-    /// tracing event.  Returns the concatenated output as a single `String`.
-    ///
-    /// Mirrors the `test_utils::capture_log_output` pattern used elsewhere
-    /// in the codebase for content-leak regression tests.
+    /// Captures the target and every field of each tracing event emitted on
+    /// this thread, from [`LogCapture::start`] until [`LogCapture::finish`].
+    pub(in crate::agentic::mcp) struct LogCapture {
+        output: Arc<Mutex<String>>,
+        _guard: tracing::subscriber::DefaultGuard,
+    }
+
+    impl LogCapture {
+        pub(in crate::agentic::mcp) fn start() -> Self {
+            let output = Arc::new(Mutex::new(String::new()));
+            let subscriber = tracing_subscriber::registry().with(FieldCapture(Arc::clone(&output)));
+            Self {
+                output,
+                _guard: tracing::subscriber::set_default(subscriber),
+            }
+        }
+
+        pub(in crate::agentic::mcp) fn finish(self) -> String {
+            self.output.lock().expect("field capture lock").clone()
+        }
+    }
+
     fn capture_log_output<F: FnOnce()>(f: F) -> String {
-        let output = Arc::new(Mutex::new(String::new()));
-        let subscriber = tracing_subscriber::registry().with(FieldCapture(Arc::clone(&output)));
-        let guard = tracing::subscriber::set_default(subscriber);
+        let capture = LogCapture::start();
         f();
-        drop(guard);
-        Arc::try_unwrap(output)
-            .expect("only one reference remains")
-            .into_inner()
-            .unwrap()
+        capture.finish()
+    }
+
+    #[test]
+    fn session_fingerprint_is_stable_and_keyed() {
+        let (one, other) = (
+            SessionFingerprinter::new().unwrap(),
+            SessionFingerprinter::new().unwrap(),
+        );
+        let first = one.fingerprint(Some("sess_abc")).unwrap();
+        assert_eq!(first.len(), FINGERPRINT_LEN * 2, "fingerprint is fixed-length hex");
+        assert_eq!(
+            Some(&first),
+            one.fingerprint(Some("sess_abc")).as_ref(),
+            "same session correlates"
+        );
+        assert_ne!(
+            Some(&first),
+            one.fingerprint(Some("sess_xyz")).as_ref(),
+            "sessions differ"
+        );
+        assert_ne!(
+            Some(&first),
+            other.fingerprint(Some("sess_abc")).as_ref(),
+            "the key matters"
+        );
+        assert_eq!(one.fingerprint(None), None, "no session, no fingerprint");
+    }
+
+    #[test]
+    fn stored_name_bound_keeps_multibyte_metric_labels_distinct() {
+        let name = |last: char| format!("{}{last}", "\u{1F527}".repeat(63));
+        assert_ne!(bound_tool_name(name('a')), bound_tool_name(name('b')));
+        assert_eq!(bound_tool_name("\u{1F527}".repeat(100)).chars().count(), 64);
     }
 
     fn envelope(method: &str, name: Option<&str>, session_id: &str) -> McpEnvelope {
@@ -361,6 +488,7 @@ mod tests {
         let targets = with_captured_events(|| {
             emit_rejected(
                 &envelope("tools/call", Some("query_database"), "sess_abc"),
+                None,
                 Some("acme-corp"),
                 "invalid_params",
             );
@@ -390,11 +518,11 @@ mod tests {
             let state = AuditState {
                 start: Instant::now(),
                 tool_name: "query_database".to_owned(),
-                session_id: Some("sess_abc".to_owned()),
+                session_fingerprint: Some("0123abcd".to_owned()),
                 protocol_version: Some("2026-11-05".to_owned()),
                 tenant: Some("acme-corp".to_owned()),
             };
-            emit_completed(&state, "analytics-mcp", 200);
+            emit_completed(&state, "analytics-mcp", CallEnd::Upstream(200));
         });
         assert!(!targets.is_empty(), "expected at least one tracing event, got none");
         assert!(
@@ -409,11 +537,11 @@ mod tests {
             let state = AuditState {
                 start: Instant::now(),
                 tool_name: "query_database".to_owned(),
-                session_id: None,
+                session_fingerprint: None,
                 protocol_version: None,
                 tenant: None,
             };
-            emit_completed(&state, "analytics-mcp", 500);
+            emit_completed(&state, "analytics-mcp", CallEnd::Upstream(500));
         });
         assert!(!targets.is_empty(), "expected at least one tracing event, got none");
         assert!(
@@ -427,12 +555,12 @@ mod tests {
         let state = AuditState {
             start: Instant::now(),
             tool_name: "tool".to_owned(),
-            session_id: None,
+            session_fingerprint: None,
             protocol_version: None,
             tenant: None,
         };
         // No panic / overflow expected
-        emit_completed(&state, "cluster", 200);
+        emit_completed(&state, "cluster", CallEnd::Upstream(200));
     }
 
     // ── Field-length bounding tests ───────────────────────────────────
@@ -445,6 +573,7 @@ mod tests {
         let output = capture_log_output(|| {
             emit_rejected(
                 &envelope("tools/call", Some(&long_name), "sess"),
+                None,
                 Some("acme"),
                 "invalid_params",
             );
@@ -466,7 +595,12 @@ mod tests {
     fn normal_tool_name_is_not_truncated() {
         let name = "query_database";
         let output = capture_log_output(|| {
-            emit_rejected(&envelope("tools/call", Some(name), "sess"), None, "invalid_params");
+            emit_rejected(
+                &envelope("tools/call", Some(name), "sess"),
+                None,
+                None,
+                "invalid_params",
+            );
         });
         assert!(output.contains(name), "normal-length tool name must appear in full");
     }
@@ -489,6 +623,7 @@ mod tests {
         let output = capture_log_output(|| {
             emit_rejected(
                 &envelope("resources/read", Some(&uri_with_creds), "sess_resource"),
+                None,
                 Some("acme-corp"),
                 "missing_header",
             );
@@ -519,6 +654,7 @@ mod tests {
         let output = capture_log_output(|| {
             emit_rejected(
                 &envelope("tools/call", Some(tool_name), "sess_tool"),
+                None,
                 Some("acme-corp"),
                 "invalid_params",
             );

@@ -83,6 +83,7 @@ mod lakera_guard;
 #[cfg(feature = "llmd-ext-proc")]
 mod llmd_ext_proc;
 mod llmisvc_model_provider_resolver;
+mod mcp_audit;
 mod mcp_broker;
 #[cfg(all(feature = "openai-agentic-loop", feature = "openai-mcp-tools"))]
 mod mcp_kuadrant_gateway;

@@ -8,6 +8,7 @@ use praxis_filter::{FilterAction, HttpFilter as _, builtins::http::payload_proce
 
 use super::{
     McpFilter,
+    audit::tests::LogCapture,
     config::{McpConfig, build_config},
 };
 
@@ -1275,6 +1276,121 @@ async fn null_protocol_version_header_skips_header_promotion() {
 }
 
 // -----------------------------------------------------------------------------
+// Audit Tests
+// -----------------------------------------------------------------------------
+
+const TOOLS_CALL: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_weather"}}"#;
+
+/// Send `body`, then a response head per entry of `responses`, then complete
+/// the request with `client_status`. Returns the audit events.
+async fn audited(
+    filter: &McpFilter,
+    headers: &[(&str, &str)],
+    body: &str,
+    responses: &[u16],
+    client_status: u16,
+) -> Vec<String> {
+    let capture = LogCapture::start();
+    let req = make_mcp_request(headers);
+    let mut responses: Vec<_> = responses
+        .iter()
+        .map(|status| {
+            let mut response = crate::test_utils::make_response();
+            response.status = http::StatusCode::from_u16(*status).unwrap();
+            response
+        })
+        .collect();
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.current_filter_id = Some(0);
+    let mut body = Some(Bytes::from(body.to_owned()));
+    drop(filter.on_request_body(&mut ctx, &mut body, true).await.unwrap());
+    for response in &mut responses {
+        ctx.response_header = Some(response);
+        drop(filter.on_response(&mut ctx).await.unwrap());
+        ctx.response_header = None;
+    }
+    assert!(filter.observes_request_completion());
+    filter.on_request_complete(&mut ctx, client_status);
+    capture
+        .finish()
+        .lines()
+        .filter(|line| line.starts_with("praxis_ai::mcp_audit"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn audit_omits_resource_uri_when_header_is_missing() {
+    let filter = make_filter("header_validation:\n  missing: reject");
+    let body =
+        r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"https://svc/r?token=AUDIT_SECRET"}}"#;
+    let events = audited(&filter, &[], body, &[], 400).await;
+    assert_eq!(events.len(), 1, "one rejection: {events:?}");
+    assert!(events[0].contains("mcp.call.rejected") && events[0].contains("missing_header"));
+    assert!(!events[0].contains("AUDIT_SECRET"), "URI leaked: {events:?}");
+
+    let events = audited(&filter, &[], TOOLS_CALL, &[], 400).await;
+    assert!(events[0].contains("get_weather"), "tool names stay visible: {events:?}");
+}
+
+#[tokio::test]
+async fn audit_fingerprints_session_id() {
+    let filter = make_default_filter();
+    let session = [("mcp-session-id", "SESSION_SECRET")];
+    let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let missing_name = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#;
+    let expected = filter.fingerprinter.fingerprint(Some("SESSION_SECRET")).unwrap();
+    for body in [TOOLS_CALL, list, missing_name] {
+        let events = audited(&filter, &session, body, &[200], 200).await;
+        assert_eq!(events.len(), 1, "one event: {events:?}");
+        assert!(events[0].contains(&expected), "fingerprint missing: {events:?}");
+        assert!(!events[0].contains("SESSION_SECRET"), "session ID leaked: {events:?}");
+    }
+}
+
+/// RFC 8297 section 2 allows repeated 103 responses before the final one, and
+/// RFC 9110 section 15.2 defines every 1xx as interim.
+#[tokio::test]
+async fn audit_skips_interim_responses() {
+    let events = audited(&make_default_filter(), &[], TOOLS_CALL, &[103, 103, 500], 500).await;
+    assert_eq!(events.len(), 1, "only the final response counts: {events:?}");
+    assert!(events[0].contains("mcp_upstream_status=500") && events[0].contains("mcp_outcome=\"error\""));
+}
+
+/// RFC 9110 section 15.2.2: 101 ends the HTTP exchange, so it is final.
+#[tokio::test]
+async fn audit_records_switching_protocols() {
+    let events = audited(&make_default_filter(), &[], TOOLS_CALL, &[101], 101).await;
+    assert_eq!(events.len(), 1, "one event: {events:?}");
+    assert!(events[0].contains("mcp_upstream_status=101"), "{events:?}");
+}
+
+#[tokio::test]
+async fn audit_settles_call_without_observed_response() {
+    let events = audited(&make_default_filter(), &[], TOOLS_CALL, &[], 502).await;
+    assert_eq!(events.len(), 1, "one terminal event: {events:?}");
+    assert!(events[0].contains("mcp_gateway_status=502") && events[0].contains("mcp_outcome=\"error\""));
+    assert!(
+        !events[0].contains("mcp_upstream_status") && !events[0].contains("mcp_duration_ms"),
+        "no upstream response was observed: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn audit_records_accepted_requests_without_selector() {
+    let filter = make_filter("on_invalid: continue");
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#;
+    let events = audited(&filter, &[], call, &[200], 200).await;
+    assert_eq!(events.len(), 1, "one event: {events:?}");
+    assert!(events[0].contains("mcp.call.completed"), "{events:?}");
+
+    let prompt = r#"{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{}}"#;
+    let events = audited(&filter, &[], prompt, &[200], 200).await;
+    assert_eq!(events.len(), 1, "one event: {events:?}");
+    assert!(events[0].contains("mcp.call.initiated"), "{events:?}");
+}
+
+// -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
 
@@ -1416,6 +1532,7 @@ fn make_filter(yaml: &str) -> McpFilter {
         config: validated_config,
         json_rpc_config,
         max_body_bytes,
+        fingerprinter: super::SessionFingerprinter::new().unwrap(),
     }
 }
 

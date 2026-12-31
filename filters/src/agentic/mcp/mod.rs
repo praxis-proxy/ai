@@ -38,7 +38,7 @@ use tracing::{trace, warn};
 
 pub use self::broker::McpBrokerBackendSelectorFilter;
 use self::{
-    audit::{AuditState, emit_completed, emit_non_tool, emit_rejected},
+    audit::{AuditState, CallEnd, SessionFingerprinter, bound_tool_name, emit_completed, emit_non_tool, emit_rejected},
     config::{McpConfig, MismatchBehavior, MissingHeaderBehavior, build_config},
     envelope::{McpEnvelope, McpMethod, extract_mcp_envelope},
     metrics::{record_filter_rejection, record_mcp_request, record_tool_call_completed},
@@ -63,6 +63,12 @@ use self::{
 ///
 /// Writes `mcp.*` and `json_rpc.*` entries to the filter result set
 /// for branch chain conditions.
+///
+/// Emits one `INFO` audit event per request on the `praxis_ai::mcp_audit`
+/// target. Place `state_owner` before this filter to record a verified
+/// `tenant`; without it the field is omitted. Session IDs are recorded only as
+/// a keyed fingerprint, stable until restart or config reload. The static
+/// catalog broker (`servers:`) emits no audit events or tool-call metrics.
 ///
 /// # YAML
 ///
@@ -93,6 +99,8 @@ pub struct McpFilter {
     json_rpc_config: JsonRpcConfig,
     /// Maximum body bytes for `StreamBuffer`.
     max_body_bytes: usize,
+    /// Derives the session fingerprint for audit events.
+    fingerprinter: SessionFingerprinter,
 }
 
 impl McpFilter {
@@ -137,7 +145,39 @@ impl McpFilter {
             config: validated_config,
             json_rpc_config,
             max_body_bytes,
+            fingerprinter: SessionFingerprinter::new()?,
         }))
+    }
+
+    /// Emit the audit event for a request this filter rejected.
+    fn audit_rejection(&self, ctx: &HttpFilterContext<'_>, mcp: &McpEnvelope, reason: &str) {
+        let session = self.fingerprinter.fingerprint(mcp.session_id.as_deref());
+        emit_rejected(mcp, session.as_deref(), verified_tenant(ctx), reason);
+    }
+
+    /// Audit a request this filter accepted.
+    ///
+    /// A `tools/call` stores [`AuditState`], recorded once the call ends.
+    /// Every other method is recorded now.
+    fn audit_accepted(&self, ctx: &mut HttpFilterContext<'_>, mcp: McpEnvelope) {
+        let session_fingerprint = self.fingerprinter.fingerprint(mcp.session_id.as_deref());
+        if !matches!(mcp.method, McpMethod::ToolsCall) {
+            emit_non_tool(
+                mcp.method.as_str(),
+                session_fingerprint.as_deref(),
+                mcp.protocol_version.as_deref(),
+                verified_tenant(ctx),
+            );
+            return;
+        }
+        let tenant = verified_tenant(ctx).map(str::to_owned);
+        ctx.insert_filter_state(AuditState {
+            start: Instant::now(),
+            tool_name: bound_tool_name(mcp.name.unwrap_or_default()),
+            session_fingerprint,
+            protocol_version: mcp.protocol_version,
+            tenant,
+        });
     }
 }
 
@@ -198,22 +238,16 @@ impl HttpFilter for McpFilter {
 
         if let Some(action) = reject_missing_required_selector(&mcp_envelope, &parsed.envelope, &self.config) {
             if matches!(&action, FilterAction::Reject(_)) {
-                let tenant = ctx
-                    .extensions
-                    .get::<praxis_ai_apis::StateOwner>()
-                    .map(praxis_ai_apis::StateOwner::tenant_id);
-                emit_rejected(&mcp_envelope, tenant, "invalid_params");
+                self.audit_rejection(ctx, &mcp_envelope, "invalid_params");
+            } else {
+                self.audit_accepted(ctx, mcp_envelope);
             }
             return Ok(action);
         }
 
         if let Err((action, reason)) = validate_mcp_headers(ctx, &mcp_envelope, &parsed.envelope, &self.config) {
             record_filter_rejection(mcp_envelope.method.as_str(), reason);
-            let tenant = ctx
-                .extensions
-                .get::<praxis_ai_apis::StateOwner>()
-                .map(praxis_ai_apis::StateOwner::tenant_id);
-            emit_rejected(&mcp_envelope, tenant, reason);
+            self.audit_rejection(ctx, &mcp_envelope, reason);
             return Ok(action);
         }
 
@@ -233,85 +267,59 @@ impl HttpFilter for McpFilter {
             "extracted MCP envelope metadata"
         );
 
-        // ── MCP audit + metrics (request phase) ──────────────────────────
-        // For tools/call: store AuditState in filter_state for response-phase
-        //   metrics recording AND audit event emit.
-        // AuditState replaces McpMetricsState — it carries start time and
-        //   tool_name (for metrics) plus session, tenant (for audit).
-        // For all other methods: emit the audit event now (no response follows).
-        if matches!(mcp_envelope.method, McpMethod::ToolsCall) {
-            let tenant = ctx
-                .extensions
-                .get::<praxis_ai_apis::StateOwner>()
-                .map(|o| o.tenant_id().to_owned());
-            ctx.insert_filter_state(AuditState {
-                start: Instant::now(),
-                tool_name: {
-                    let raw = mcp_envelope.name.unwrap_or_default();
-                    if raw.len() > 128 {
-                        raw.split_at(raw.floor_char_boundary(128)).0.to_owned()
-                    } else {
-                        raw
-                    }
-                },
-                session_id: mcp_envelope.session_id,
-                protocol_version: mcp_envelope.protocol_version,
-                tenant,
-            });
-        } else {
-            let tenant = ctx
-                .extensions
-                .get::<praxis_ai_apis::StateOwner>()
-                .map(praxis_ai_apis::StateOwner::tenant_id);
-            emit_non_tool(
-                mcp_envelope.method.as_str(),
-                mcp_envelope.session_id.as_deref(),
-                mcp_envelope.protocol_version.as_deref(),
-                tenant,
-            );
-        }
-
+        self.audit_accepted(ctx, mcp_envelope);
         Ok(FilterAction::Release)
     }
 
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        // Skip informational responses (1xx except 101 Switching Protocols)
-        // so the audit and metrics record only the final HTTP outcome.
-        if ctx.response_header.as_ref().is_some_and(|header| {
-            header.status.is_informational() && header.status != http::StatusCode::SWITCHING_PROTOCOLS
-        }) {
+        // Core also runs this hook without headers after an upstream failure;
+        // `on_request_complete` settles that call with the client's status.
+        let Some(status) = ctx.response_header.as_ref().map(|header| header.status) else {
+            return Ok(FilterAction::Continue);
+        };
+        // Interim responses (1xx except 101 Switching Protocols) precede the
+        // final outcome.
+        if status.is_informational() && status != http::StatusCode::SWITCHING_PROTOCOLS {
             return Ok(FilterAction::Continue);
         }
-
-        // ── MCP metrics + audit (response phase) ──────────────────────────
-        // AuditState replaced McpMetricsState in the request phase.
-        // It carries start time + tool_name (for metrics) plus
-        // session, protocol_version, tenant (for audit).
-        // We record Prometheus metrics AND emit the audit event from it.
-        if let Some(audit) = ctx.get_filter_state::<AuditState>() {
-            let cluster = ctx.cluster_name().unwrap_or("unknown");
-            let upstream_status = ctx.response_header.as_ref().map_or(0_u16, |r| r.status.as_u16());
-
-            // Prometheus metrics (from PR #2030)
-            let duration_seconds = audit.start.elapsed().as_secs_f64();
-            // No response header (status 0) means connection failure → error.
-            let transport_status = if upstream_status == 0 || upstream_status >= 400 {
-                "error"
-            } else {
-                "ok"
-            };
-            record_tool_call_completed(&audit.tool_name, cluster, transport_status, duration_seconds);
-
-            // Structured audit log event
-            emit_completed(audit, cluster, upstream_status);
-        }
+        record_call_end(ctx, CallEnd::Upstream(status.as_u16()));
         Ok(FilterAction::Continue)
+    }
+
+    fn observes_request_completion(&self) -> bool {
+        true
+    }
+
+    fn on_request_complete(&self, ctx: &mut HttpFilterContext<'_>, status: u16) {
+        // Still pending only if `on_response` saw no upstream response: the
+        // upstream failed, or a later filter denied its response.
+        record_call_end(ctx, CallEnd::Gateway(status));
     }
 }
 
 // -----------------------------------------------------------------------------
 // Private Utilities
 // -----------------------------------------------------------------------------
+
+/// Tenant established by the `state_owner` filter, if it ran.
+fn verified_tenant<'a>(ctx: &'a HttpFilterContext<'_>) -> Option<&'a str> {
+    ctx.extensions
+        .get::<praxis_ai_apis::StateOwner>()
+        .map(praxis_ai_apis::StateOwner::tenant_id)
+}
+
+/// Record the metrics and audit event of a pending `tools/call`, consuming its
+/// [`AuditState`] so each call is recorded once.
+fn record_call_end(ctx: &mut HttpFilterContext<'_>, end: CallEnd) {
+    let Some(audit) = ctx.remove_filter_state::<AuditState>() else {
+        return;
+    };
+    let cluster = ctx.cluster_name().unwrap_or("unknown");
+    let transport_status = if end.is_error() { "error" } else { "ok" };
+    let duration = matches!(end, CallEnd::Upstream(_)).then(|| audit.start.elapsed().as_secs_f64());
+    record_tool_call_completed(&audit.tool_name, cluster, transport_status, duration);
+    emit_completed(&audit, cluster, end);
+}
 
 /// Build a [`JsonRpcConfig`] for the shared parser with MCP-appropriate defaults.
 ///

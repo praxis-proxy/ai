@@ -274,8 +274,9 @@ pub fn record_mcp_request(method: &str, protocol_version: &str) {
 /// This reflects **transport-level** success only; a JSON-RPC
 /// application error inside an HTTP 200 is recorded as `"ok"`.
 /// `duration_seconds` is wall-clock time from routing decision to
-/// response headers.
-pub fn record_tool_call_completed(tool: &str, cluster: &str, transport_status: &str, duration_seconds: f64) {
+/// response headers, or `None` when no upstream response was observed, in
+/// which case the call is counted without a duration sample.
+pub fn record_tool_call_completed(tool: &str, cluster: &str, transport_status: &str, duration_seconds: Option<f64>) {
     ensure_described();
     let tool = tool_label(tool);
     let cluster = cluster.to_owned();
@@ -288,12 +289,14 @@ pub fn record_tool_call_completed(tool: &str, cluster: &str, transport_status: &
     )
     .increment(1);
 
-    histogram!(
-        METRIC_MCP_TOOL_CALL_DURATION,
-        "tool" => tool,
-        "cluster" => cluster
-    )
-    .record(duration_seconds);
+    if let Some(duration_seconds) = duration_seconds {
+        histogram!(
+            METRIC_MCP_TOOL_CALL_DURATION,
+            "tool" => tool,
+            "cluster" => cluster
+        )
+        .record(duration_seconds);
+    }
 }
 
 /// Recognized rejection reasons. Anything else is mapped to `"other"`.
@@ -405,8 +408,8 @@ mod tests {
         let snapshotter = recorder.snapshotter();
 
         metrics::with_local_recorder(&recorder, || {
-            record_tool_call_completed("weather_lookup", "mcp-weather", "ok", 0.042);
-            record_tool_call_completed("weather_lookup", "mcp-weather", "error", 1.5);
+            record_tool_call_completed("weather_lookup", "mcp-weather", "ok", Some(0.042));
+            record_tool_call_completed("weather_lookup", "mcp-weather", "error", Some(1.5));
         });
 
         let snap = snapshotter.snapshot().into_vec();
