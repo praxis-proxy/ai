@@ -28,6 +28,7 @@ jobs:
     # only burns a runner on an entry nothing is waiting for.
     timeout-minutes: ${{ github.event_name == 'merge_group' && 85 || 180 }}
     permissions:
+      actions: read
       checks: read
       pull-requests: read
     steps:
@@ -46,6 +47,8 @@ jobs:
             const excludedChecks = new Set([
               'ci-status',
             ]);
+            // Opt in only workflows whose newer runs replace the whole earlier run.
+            const replaceableWorkflows = new Set(['.github/workflows/tests.yaml']);
 
             const terminalStatuses = new Set(['completed']);
             const successConclusions = new Set(['success', 'skipped', 'neutral']);
@@ -56,34 +59,86 @@ jobs:
 
             const retryDelaysMs = [1000, 2000, 4000];
             const retryableStatuses = new Set([500, 502, 503, 504]);
-            let fetchRetries = 0;
+            const paginateWithRetries = async (endpoint, parameters) => {
+              for (let attempt = 0; ; attempt += 1) {
+                try {
+                  return await github.paginate(endpoint, parameters);
+                } catch (error) {
+                  // Discard an incomplete paginated snapshot and retry transient API failures.
+                  const socketClosed = error.cause?.code === 'UND_ERR_SOCKET';
+                  if ((!socketClosed && !retryableStatuses.has(error.status)) || attempt >= retryDelaysMs.length) {
+                    throw error;
+                  }
+                  const delayMs = retryDelaysMs[attempt];
+                  const reason = error.cause?.code ?? `HTTP ${error.status}`;
+                  core.warning(`GitHub API request failed (${reason}). Retrying in ${delayMs / 1000}s.`);
+                  await new Promise(resolve => setTimeout(resolve, delayMs));
+                }
+              }
+            };
+
             while (true) {
-              let checkRuns;
-              try {
-                checkRuns = await github.paginate(github.rest.checks.listForRef, {
+              const checkRuns = await paginateWithRetries(github.rest.checks.listForRef, {
+                owner,
+                repo,
+                ref: sha,
+                per_page: 100,
+              });
+              const workflowRuns = await paginateWithRetries(
+                github.rest.actions.listWorkflowRunsForRepo,
+                {
                   owner,
                   repo,
-                  ref: sha,
+                  head_sha: sha,
                   per_page: 100,
-                });
-                fetchRetries = 0;
-              } catch (error) {
-                // Discard an incomplete paginated snapshot and retry transient API failures.
-                const socketClosed = error.cause?.code === 'UND_ERR_SOCKET';
-                if ((!socketClosed && !retryableStatuses.has(error.status)) || fetchRetries >= retryDelaysMs.length) {
-                  throw error;
                 }
-                const delayMs = retryDelaysMs[fetchRetries++];
-                const reason = error.cause?.code ?? `HTTP ${error.status}`;
-                core.warning(`Checks API request failed (${reason}). Retrying in ${delayMs / 1000}s.`);
-                await new Promise(resolve => setTimeout(resolve, delayMs));
-                continue;
+              );
+
+              const latestRunByWorkflowAndEvent = new Map();
+              for (const workflowRun of workflowRuns) {
+                const key = `${workflowRun.workflow_id}:${workflowRun.event}`;
+                const latest = latestRunByWorkflowAndEvent.get(key);
+                const runTime = new Date(
+                  workflowRun.run_started_at ?? workflowRun.created_at
+                ).getTime();
+                const latestTime = latest
+                  ? new Date(latest.run_started_at ?? latest.created_at).getTime()
+                  : -Infinity;
+                if (
+                  !latest || runTime > latestTime
+                  || (runTime === latestTime && workflowRun.id > latest.id)
+                ) {
+                  latestRunByWorkflowAndEvent.set(key, workflowRun);
+                }
+              }
+
+              const actionChecks = checkRuns.filter(checkRun =>
+                !excludedChecks.has(checkRun.name) && checkRun.app?.slug === 'github-actions'
+              );
+              const supersededSuites = new Set();
+              const replacementRuns = new Set();
+              for (const workflowRun of workflowRuns) {
+                if (!replaceableWorkflows.has(workflowRun.path)) continue;
+
+                const key = `${workflowRun.workflow_id}:${workflowRun.event}`;
+                const replacement = latestRunByWorkflowAndEvent.get(key);
+                if (
+                  replacement.id !== workflowRun.id &&
+                  workflowRun.check_suite_id &&
+                  replacement.check_suite_id &&
+                  workflowRun.check_suite_id !== replacement.check_suite_id
+                ) {
+                  supersededSuites.add(workflowRun.check_suite_id);
+                  replacementRuns.add(replacement);
+                }
               }
 
               // Only include GitHub Actions checks, excluding ourselves
-              const filtered = checkRuns.filter(cr => {
-                if (excludedChecks.has(cr.name)) return false;
-                if (!cr.app || cr.app.slug !== 'github-actions') return false;
+              const filtered = actionChecks.filter(cr => {
+                if (cr.conclusion === 'cancelled' && supersededSuites.has(cr.check_suite?.id)) {
+                  core.info(`Ignoring cancelled check from superseded workflow run: ${cr.name}`);
+                  return false;
+                }
                 return true;
               });
 
@@ -98,7 +153,8 @@ jobs:
                   latestByName.set(cr.name, cr);
                 }
               }
-              const relevant = [...latestByName.values()];
+              // Gate on replacement runs even before all their checks are visible.
+              const relevant = [...latestByName.values(), ...replacementRuns];
 
               if (relevant.length === 0) {
                 core.info('No other CI checks found yet, waiting...');
@@ -106,14 +162,14 @@ jobs:
                 continue;
               }
 
-              // A check is done when its status is "completed", OR when the API
-              // reports a conclusion despite the status still being "in_progress"
-              // (a known GitHub glitch where status never flips).
-              const isDone = cr => terminalStatuses.has(cr.status) || cr.conclusion != null;
+              // Checks may report a conclusion before status updates; replacement
+              // workflows must report a conclusion before they count as done.
+              const isDone = cr => cr.conclusion != null
+                || (!replacementRuns.has(cr) && terminalStatuses.has(cr.status));
               const pending = relevant.filter(cr => !isDone(cr));
               const completed = relevant.filter(cr => isDone(cr));
 
-              core.info(`Checks: ${completed.length} completed, ${pending.length} pending out of ${relevant.length} total`);
+              core.info(`CI results: ${completed.length} completed, ${pending.length} pending out of ${relevant.length} total`);
 
               for (const cr of completed) {
                 core.info(`  ✓ ${cr.name}: ${cr.conclusion}`);
@@ -158,6 +214,6 @@ jobs:
               }
 
               const succeeded = completed.filter(cr => successConclusions.has(cr.conclusion));
-              core.info(`All ${succeeded.length} CI checks passed.`);
+              core.info(`All ${succeeded.length} CI results passed.`);
               return;
             }

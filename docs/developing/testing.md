@@ -28,6 +28,29 @@ its `paths:` filter or its `changes` job.
 | FIPS image | The FIPS image builds and passes its compliance report and scan; manual qualification also binds the report/runtime binary digests | `make fips-check`, `make container-fips`, `make fips-scan`; manual `make fips-image-compare` | `fips.yaml` | PR, push, merge queue, weekly |
 | FIPS host | The unit, integration and schema suites preserve the selected `FIPS_FEATURES` inside the RHEL 9 FIPS host container; runtime probes use the same feature selection and locked dependencies | `make test-fips-host`, `make fips-runtime-probe` | `fips.yaml` | PR when the `run-fips-host` label is added, release tags, weekly, manual |
 
+### Workflow replacement
+
+`ci-status` opts the `Tests` workflow file, `.github/workflows/tests.yaml`,
+into `replaceableWorkflows` in `ci-status.yaml`. The path, rather than the
+workflow display name, remains stable when the workflow configures `run-name`.
+For the same SHA, workflow ID and event, the newest execution replaces older
+cancelled checks regardless of job names. `ci-status` uses `run_started_at`
+(falling back to `created_at`) and the run ID to order executions. Its workflow
+result also gates CI: a pending
+replacement keeps CI pending, and a failed or cancelled replacement blocks it.
+Other checks retain the existing exact-name handling.
+
+Adding or renaming a matrix job within `Tests` needs no registration. Add another
+workflow only when its newer runs replace the whole earlier run, and extend
+`tests/qualification/test_ci_status.py`. Revisit that policy when triggers or
+concurrency groups change. Do not opt in workflows with independent runs for
+the same SHA/event, such as FIPS label runs, or a workflow that waits on
+`ci-status` itself: gating on its completion would deadlock.
+
+A dynamic matrix alone is not enough to opt in a workflow. For example, a
+manually dispatched vLLM workflow can select only some images, so it does not
+necessarily replace every check from an earlier run.
+
 ## Scoped pull request lanes
 
 | Lane | Checks | Make target | Workflow | Runs on |
