@@ -255,6 +255,8 @@ mod tests {
         // Allow the initial probe configuration to be installed first. With two
         // failures required, a reset would report healthy after the first probe.
         gateway.wait_for(|| gateway.log().contains("config file watcher started") && gateway.ready() == Some(503));
+        #[cfg(feature = "_store-backend")]
+        gateway.wait_for(|| status(gateway.store, "/ready") == Some(503));
         gateway.reload(&config(202));
         gateway.wait_for(|| status(gateway.ingress, "/") == Some(202) && gateway.ready() == Some(503));
 

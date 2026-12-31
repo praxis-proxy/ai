@@ -33,9 +33,11 @@ Responses and Conversations share one pool when their effective backend
 configuration matches. The provisioner then promotes the two filter configs to
 one combined table set: Responses supplies the responses table, Conversations
 supplies the items table, and both must select the same conversations table.
-SQLite compares `conversations_table` without ASCII case, as SQLite resolves
-identifiers; other backends compare it exactly. When one filter has an
-exactly spelled partner, a case-only match does not pair it.
+SQLite compares `conversations_table` without ASCII case when pairing filters,
+and compares `responses_table`, `conversations_table`, and `items_table`
+without ASCII case when deciding whether a reload keeps a live private pool;
+other backends compare table names exactly. When one filter has an exactly
+spelled partner, a case-only match does not pair it.
 Both registry names resolve the same backend lease and SQL pool.
 
 `praxis_ai_apis::store::plan` exposes offline discovery, config normalization,
@@ -94,7 +96,18 @@ Responses and Conversations topology requires a restart when its database is
 private to the pool (an in-memory URL, an empty path, or a `vfs=memdb` name
 that SQLite does not share across connections), because a replacement pool
 would be a different transient database and the active store state would be
-lost.
+lost. While a listener stays omitted, its live pipeline slot remains bound and
+its private pool lease can still be seen by the reload guard (including when
+SQLite paired the filters through a case-only `conversations_table` match), so
+restoring that omitted listener into a combined topology requires a restart.
+Restoring an omitted combined listener as Responses-only or Conversations-only
+reuses the still-leased private pool. Restoring the listener with a non-store
+pipeline can swap the slot and let an earlier drain release the pool without a
+restart. If only one of Responses or Conversations is dropped while the other
+remains, the active private pool is kept. If the listener stays in the config
+and its store is removed, a combined store can be added on a later reload
+without a restart, but it starts empty; the old pool is retired once in-flight
+requests drain.
 
 ## Store provisioning
 
@@ -393,7 +406,8 @@ a longer retention (or a store with no `ttl`) still needs, provisioning
 validates physical-table ownership. Within one database, no two stores may
 assign different policies to the same physical table, including TTL-enabled
 versus TTL-disabled; such a configuration is rejected before serving starts.
-The same policy on a shared table is allowed. The same check also applies when one
+On reload, the check also includes omitted listeners whose live pipelines
+remain bound. The same policy on a shared table is allowed. The same check also applies when one
 listener repeats the same store declaration (same registry name) more than once: every
 declaration must agree on `ttl` / `sweep_interval` / `sweep_batch_size`, including whether
 `ttl` is set at all, before duplicate refs collapse. For independent retention
