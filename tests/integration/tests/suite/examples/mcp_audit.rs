@@ -22,7 +22,7 @@ fn mcp_audit_example_records_every_outcome_with_the_verified_tenant() {
     let backend = start_backend_with_shutdown("ok");
     let identity = "x-auth-tenant: tenant-a\r\nx-auth-user: alice\r\nx-tenant-id: spoofed\r\n";
     let (statuses, events) = run(
-        |yaml| yaml,
+        str::to_owned,
         backend.port(),
         &[(identity, TOOLS_CALL), (identity, TOOLS_LIST), (identity, MISSING_NAME)],
     );
@@ -59,7 +59,7 @@ fn mcp_audit_records_response_denied_by_a_later_filter() {
     // Response hooks run in reverse, so `timeout` turns the backend's 200 into
     // a 504 before `mcp` sees it.
     let backend = start_slow_backend("ok", Duration::from_millis(300));
-    let deny = |yaml: String| {
+    let deny = |yaml: &str| {
         without_state_owner(yaml).replacen(
             "      - filter: router\n",
             "      - filter: timeout\n        timeout_ms: 50\n\n      - filter: router\n",
@@ -86,20 +86,22 @@ fn assert_gateway_failure(status: u16, events: &[String]) {
 }
 
 /// Remove the `state_owner` entry from the example.
-fn without_state_owner(yaml: String) -> String {
-    let start = yaml.find("      - filter: state_owner").expect("state_owner entry");
-    let end = yaml.find("      - filter: mcp\n").expect("mcp entry");
-    format!("{}{}", &yaml[..start], &yaml[end..])
+fn without_state_owner(yaml: &str) -> String {
+    let (before, entry) = yaml
+        .split_once("      - filter: state_owner\n")
+        .expect("state_owner entry");
+    let (_, after) = entry.split_once("      - filter: mcp\n").expect("mcp entry");
+    format!("{before}      - filter: mcp\n{after}")
 }
 
 /// Run the example, edited by `edit`, against `backend`. Sends each
 /// `(headers, body)` in turn and returns the statuses and audit log lines.
-fn run(edit: impl FnOnce(String) -> String, backend: u16, requests: &[(&str, &str)]) -> (Vec<u16>, Vec<String>) {
+fn run(edit: impl FnOnce(&str) -> String, backend: u16, requests: &[(&str, &str)]) -> (Vec<u16>, Vec<String>) {
     let port = free_port();
     let yaml = std::fs::read_to_string(example_config_path("mcp-audit.yaml")).expect("read example");
     let yaml = patch_yaml(&yaml, port, &HashMap::from([("127.0.0.1:3000", backend)]));
     let addr = format!("127.0.0.1:{port}");
-    let mut proxy = PraxisProcess::spawn(&edit(allow_loopback_endpoints(&yaml)), &addr);
+    let mut proxy = PraxisProcess::spawn(&edit(&allow_loopback_endpoints(&yaml)), &addr);
     let statuses = requests
         .iter()
         .map(|(headers, body)| {
