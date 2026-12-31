@@ -47,9 +47,17 @@ FROM registry.access.redhat.com/ubi9/ubi@${UBI9_DIGEST} AS toolchain
 # Everything comes from Red Hat's UBI repositories (GPG-checked by dnf):
 #   rust-toolset   Red Hat's rustc and cargo
 #   openssl-devel  headers so openssl-sys links the system libcrypto
+#
+# rust-toolset is pinned because the base digest does not pin the packages dnf
+# installs: a cached copy of this layer keeps whichever compiler was current
+# when it was built. Changing the pin invalidates that layer. Raise it when
+# the dependency graph needs a newer compiler.
+ARG RUST_TOOLSET_VERSION=1.97.1
 RUN dnf install -y --setopt=install_weak_deps=False \
-        rust-toolset openssl-devel gcc gcc-c++ cmake make \
-    && dnf clean all
+        "rust-toolset-${RUST_TOOLSET_VERSION}" openssl-devel gcc gcc-c++ cmake make \
+    && dnf clean all \
+    && rustc --version | grep -q "^rustc ${RUST_TOOLSET_VERSION} " \
+    || { echo "rustc is not ${RUST_TOOLSET_VERSION}: $(rustc --version 2>&1)"; exit 1; }
 
 # Never vendor OpenSSL; the system library is the validated module.
 ENV OPENSSL_NO_VENDOR=1 \
@@ -70,7 +78,7 @@ RUN --mount=type=cache,id=praxis-ai-fips-registry,target=/cargo/registry \
     cargo install cargo-auditable --version "${CARGO_AUDITABLE_VERSION}" --locked
 
 # Keep this pin in sync with FIPS_CHECK_REV in the Makefile.
-ARG CARGO_FIPS_CHECK_REV=a8dae23f90eb77e6890cc86df5ec6cf6da4e2e79
+ARG CARGO_FIPS_CHECK_REV=a920bbcb76ca8b8d3fb5867d7e52343a1d8d387c
 RUN --mount=type=cache,id=praxis-ai-fips-registry,target=/cargo/registry \
     --mount=type=cache,id=praxis-ai-fips-git,target=/cargo/git \
     cargo install --locked --git https://github.com/praxis-proxy/cargo-fips-check \
@@ -94,6 +102,8 @@ COPY store-backends store-backends
 COPY apis apis
 COPY filters filters
 COPY server server
+COPY examples/configs examples/configs
+COPY docs/conformance/specs/openai-openapi.yaml docs/conformance/specs/openai-openapi.yaml
 COPY integrations integrations
 COPY tests tests
 COPY xtask xtask
@@ -151,7 +161,10 @@ ARG CARGO_ARGS
 # The rest of the unit tests run in the standard CI (`make test-fips`).
 RUN --mount=type=cache,id=praxis-ai-fips-registry,target=/cargo/registry \
     --mount=type=cache,id=praxis-ai-fips-target,target=/src/target \
-    { features="praxis-ai-proxy/$(printf '%s' "${CARGO_FEATURES}" | sed 's#,#,praxis-ai-proxy/#g')"; \
+    { features=""; \
+      if [ -n "${CARGO_FEATURES}" ]; then \
+        features="praxis-ai-proxy/$(printf '%s' "${CARGO_FEATURES}" | sed 's#,#,praxis-ai-proxy/#g')"; \
+      fi; \
       PRAXIS_TEST_FIPS_PROVIDER=1 cargo test --release --locked --lib \
         -p praxis-ai-proxy -p praxis-ai-filters -p praxis-ai-apis \
         --no-default-features --features "${features}" ${CARGO_ARGS} \
@@ -161,12 +174,13 @@ RUN --mount=type=cache,id=praxis-ai-fips-registry,target=/cargo/registry \
     ; true
 
 RUN --mount=type=cache,id=praxis-ai-fips-registry,target=/cargo/registry \
+    sha256sum /fips/praxis-ai > /fips/binary.sha256 && \
     cargo fips-check report /fips/praxis-ai --features "${CARGO_FEATURES}" --offline --out /fips/report.txt; \
     status=$?; \
     [ -s /fips/report.txt ] || exit 1; \
     echo "$status" > /fips/status
 
-CMD ["sh", "-c", "cat /fips/tests.txt /fips/report.txt; test \"$(cat /fips/tests-status)\" -eq 0 && exit $(cat /fips/status); echo 'crypto unit tests on the FIPS provider failed (see above)'; exit 1"]
+CMD ["sh", "-c", "cat /fips/binary.sha256 /fips/tests.txt /fips/report.txt; test \"$(cat /fips/tests-status)\" -eq 0 && exit $(cat /fips/status); echo 'crypto unit tests on the FIPS provider failed (see above)'; exit 1"]
 
 # ------------------------------------------------------------------------------
 # Stage 4: runtime
@@ -200,6 +214,9 @@ COPY --from=builder --chown=root:root --chmod=0444 /src/integrations/llmd/ext-pr
 
 COPY --from=builder --chown=root:root --chmod=0555 \
     /fips/praxis-ai /usr/local/bin/praxis-ai
+
+# Alias so tooling that invokes `praxis` can run this image.
+RUN ln -s praxis-ai /usr/local/bin/praxis
 
 USER 1001:1001
 

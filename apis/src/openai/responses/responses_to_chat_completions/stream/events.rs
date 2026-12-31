@@ -172,6 +172,30 @@ pub(super) fn output_text_done(
     )
 }
 
+/// `response.output_text.annotation.added` attaching a citation to streamed text.
+pub(super) fn output_text_annotation_added(
+    item_id: &str,
+    output_index: usize,
+    content_index: usize,
+    annotation_index: usize,
+    annotation: &Value,
+) -> StreamEvent {
+    use crate::openai::responses::file_search_dispatch::citations::{
+        OUTPUT_TEXT_ANNOTATION_ADDED, annotation_event_payload,
+    };
+
+    StreamEvent::new(
+        OUTPUT_TEXT_ANNOTATION_ADDED,
+        Value::Object(annotation_event_payload(
+            item_id,
+            output_index,
+            content_index,
+            annotation_index,
+            annotation,
+        )),
+    )
+}
+
 /// `response.reasoning_text.delta` carrying raw reasoning, never a safe summary.
 pub(super) fn reasoning_text_delta(item_id: &str, output_index: usize, delta: &str) -> StreamEvent {
     StreamEvent::new(

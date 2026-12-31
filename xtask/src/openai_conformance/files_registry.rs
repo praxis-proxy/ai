@@ -14,8 +14,6 @@
 //! Parameters, bodies, and response schemas are compared separately by
 //! `cargo xtask openai-conformance` (oasdiff).
 
-#[cfg(feature = "openai-all")]
-use super::HTTP_METHODS;
 use super::{
     area::{FILES_SCOPE, OPENAI_REFERENCE_MANIFEST, OPENAI_REFERENCE_SPEC},
     registry_check::{OperationIds, compare_three_way},
@@ -69,7 +67,7 @@ fn generated_operations() -> Result<OperationIds, String> {
     {
         let json = praxis_ai_apis::openai::files_openapi_json()
             .map_err(|e| format!("failed to generate Files implementation OpenAPI spec: {e}"))?;
-        parse_operations(&json)
+        super::registry_check::parse_operations("Files", &json)
     }
     #[cfg(not(feature = "openai-all"))]
     {
@@ -78,27 +76,4 @@ fn generated_operations() -> Result<OperationIds, String> {
                 .to_owned(),
         )
     }
-}
-
-/// Extract `(METHOD, path) -> operationId` from a generated `OpenAPI` document.
-#[cfg(feature = "openai-all")]
-fn parse_operations(json: &str) -> Result<OperationIds, String> {
-    let document: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| format!("generated Files OpenAPI is not valid JSON: {e}"))?;
-    let paths = document
-        .get("paths")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| "generated Files OpenAPI has no paths object".to_owned())?;
-    let mut operations = OperationIds::new();
-    for (path, item) in paths {
-        for method in HTTP_METHODS {
-            let Some(operation) = item.get(*method) else { continue };
-            let id = operation
-                .get("operationId")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| format!("generated {method} {path} has no operationId"))?;
-            operations.insert((method.to_uppercase(), path.clone()), id.to_owned());
-        }
-    }
-    Ok(operations)
 }

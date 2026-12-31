@@ -7,6 +7,10 @@ listeners:
     address: "127.0.0.1:8080"
     filter_chains: [acceptance]
 
+clusters:
+  - name: chat-backend
+    endpoints: ["127.0.0.1:3001"]
+
 filter_chains:
   - name: acceptance
     filters:
@@ -45,8 +49,7 @@ filter_chains:
         conversations_table: openai_conversations
       - filter: openai_responses_compact
         allow_pre_security_callout: true
-        inference_url: "http://127.0.0.1:3001/v1/chat/completions"
-        allow_private_inference_url: true
+        cluster: chat-backend
         default_model: acceptance-model
         timeout_ms: 60000
         on_failure: closed
@@ -71,7 +74,6 @@ filter_chains:
               - filter: load_balancer
                 clusters:
                   - name: chat-backend
-                    endpoints: ["127.0.0.1:3001"]
             on_result:
               - default: true
                 done: true

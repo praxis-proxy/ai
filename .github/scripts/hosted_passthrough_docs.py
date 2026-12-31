@@ -56,8 +56,10 @@ over TLS to OpenAI. It uses OpenAI Python `{sdk}` and model
 `{model}`. It checks completions and token usage, streaming,
 tool result continuation, and the upstream error for an unknown model.
 It also checks embedding batch indices, requested vector dimensions, and usage
-for `{embedding_model}`. Responses passthrough checks completed text, usage,
+for `{embedding_model}`. The [vLLM embeddings qualification](vllm-qualification.md#cpu-embeddings)
+covers the same endpoint against a local model. Responses passthrough checks completed text, usage,
 streaming text events, and stateless tool-result continuation with `store: false` on `{model}`.
+A buffered Responses request for an unknown model returns HTTP 404 with `model_not_found`.
 
 To reproduce locally, build with `cargo build --locked -p praxis-ai-proxy`,
 start `target/debug/praxis-ai -c {CONFIG}` from the
@@ -75,8 +77,16 @@ qualification records this lane when it finds a run for the exact release
 commit. A release with no matching run shows `not_run`. Update the pinned
 model snapshot in the SDK suite when OpenAI retires it.
 
-The OpenAI tests forward the caller's provider key. Gateway authorization,
-tenant isolation, credential injection, and retries are outside the OpenAI suite.
+The live Chat Completions route forwards the caller's bearer key and request body
+to OpenAI. OpenAI validates request parameters. The suite exercises
+`max_completion_tokens`, `stream_options.include_usage`, `tools`, and `tool_choice`.
+An unknown model reaches the SDK as HTTP 404 with code `model_not_found`.
+SDK retries are disabled and the gateway fixture has no retry policy.
+
+The [tenant access test](../../tests/integration/tests/suite/examples/credential_injection.rs)
+uses two listeners and a controlled upstream. Each listener returns HTTP 401 for
+missing, invalid, or other-tenant credentials. For an admitted request, the
+upstream receives only that tenant's bearer credential in `Authorization`.
 
 ## Bedrock Runtime
 
@@ -95,7 +105,14 @@ through the [Bedrock translation fixture](../../tests/integration/fixtures/bedro
 Praxis translates it to Chat Completions and signs the final request body
 for Bedrock Runtime.
 The check requires a completed Responses resource with output text.
-Tenant isolation and retries remain unqualified by this job. The separate [direct connectivity probe](../../.github/workflows/bedrock-runtime-smoke.yaml)
+The [controlled tenant test](../../tests/integration/sdk/openai/test_cloud_gateway_access.py)
+uses two listeners with distinct test credentials. Missing, invalid and cross-tenant
+credentials receive HTTP 401 before forwarding. For each admitted request, the
+test verifies the destination, request body, session token and SigV4 signature
+using the tenant's signing secret. The live SDK fixture disables client retries
+and configures no gateway retry policy.
+
+The separate [direct connectivity probe](../../.github/workflows/bedrock-runtime-smoke.yaml)
 exercises AWS credentials and inference independently of the gateway.
 
 ## Anthropic Messages passthrough
@@ -104,7 +121,8 @@ The Anthropic job runs on Mondays at cron `{anthropic_cron}` (UTC) and
 on manual dispatch. It uses the `ANTHROPIC_API_KEY` Actions secret and the
 [local gateway fixture](../../tests/integration/fixtures/anthropic/messages-live.yaml).
 The [SDK case](../../tests/integration/sdk/anthropic/test_official_anthropic_live.py)
-uses `claude-haiku-4-5-20251001` and API version `2023-06-01`. It makes at most two
+uses `claude-haiku-4-5-20251001`; requests carry the SDK's default
+`anthropic-version` (`2023-06-01`). It makes at most two
 inference requests with a 64-token output cap per request and SDK retries
 disabled. It checks tool arguments, streamed tool-result continuation,
 completion, and usage. JUnit results are in `hosted-anthropic-passthrough-results`.

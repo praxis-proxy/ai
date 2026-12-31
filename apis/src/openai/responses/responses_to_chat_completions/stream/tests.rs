@@ -51,6 +51,8 @@ fn push(conv: &mut StreamConverter, body: &Value, chunk: &[u8], raw: &mut Vec<u8
         request_body: body,
         tools: tools_of(body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv.push(chunk, &inputs).unwrap() {
@@ -64,6 +66,8 @@ fn finish(conv: &mut StreamConverter, body: &Value, raw: &mut Vec<u8>) {
         request_body: body,
         tools: tools_of(body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv.finish(&inputs).unwrap() {
@@ -184,6 +188,434 @@ fn text_path_emits_canonical_sequence() {
         "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
     });
     assert_eq!(events[9].1["response"], finite_resource(&full));
+}
+
+#[test]
+fn streaming_chat_citations_appear_in_annotation_events_and_terminal_item() {
+    let events = run_stream(
+        &[
+            r#"{"id":"chatcmpl_citation","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#,
+            r#"{"id":"chatcmpl_citation","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"Source"}}]}"#,
+            r#"{"id":"chatcmpl_citation","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"annotations":[{"type":"url_citation","url_citation":{"start_index":0,"end_index":5,"url":"https://example.com","title":"Example"}}]},"finish_reason":"stop"}]}"#,
+        ],
+        wide_limits(),
+    );
+
+    let annotation_events: Vec<_> = events
+        .iter()
+        .filter(|(name, _)| name == "response.output_text.annotation.added")
+        .collect();
+    assert_eq!(annotation_events.len(), 1);
+    assert_eq!(annotation_events[0].1["annotation_index"], 0);
+    assert_eq!(annotation_events[0].1["annotation"]["url"], "https://example.com");
+
+    let expected = json!([{
+        "type": "url_citation",
+        "url": "https://example.com",
+        "start_index": 0,
+        "end_index": 5,
+        "title": "Example"
+    }]);
+    let content_part_done = events
+        .iter()
+        .find(|(name, _)| name == "response.content_part.done")
+        .expect("stream should complete the text content part");
+    assert_eq!(content_part_done.1["part"]["annotations"], expected);
+
+    let terminal = events
+        .iter()
+        .find(|(name, _)| name == "response.completed")
+        .expect("stream should complete");
+    assert_eq!(
+        terminal.1["response"]["output"][0]["content"][0]["annotations"],
+        expected
+    );
+}
+
+#[test]
+fn streaming_chat_citations_survive_split_annotation_frames_and_closeout() {
+    let body = request_body();
+    let mut conv = converter(wide_limits());
+    let mut raw = Vec::new();
+    let content_frame = format!(
+        "data: {}\n\n",
+        r#"{"id":"chatcmpl_citation_split","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"Source"}}]}"#
+    );
+    push(&mut conv, &body, content_frame.as_bytes(), &mut raw);
+    let before_annotation = parse_events(&raw);
+    assert!(
+        before_annotation
+            .iter()
+            .any(|(name, _)| name == "response.output_text.delta"),
+        "text must be delivered before the provider stream ends"
+    );
+    assert!(
+        before_annotation
+            .iter()
+            .all(|(name, _)| name != "response.output_text.annotation.added")
+    );
+
+    let annotation_frame = format!(
+        "data: {}\n\n",
+        r#"{"id":"chatcmpl_citation_split","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"annotations":[{"type":"url_citation","url_citation":{"start_index":0,"end_index":6,"url":"https://example.com","title":"Example"}}]},"finish_reason":"stop"}]}"#
+    );
+    let split_at = annotation_frame.find("end_index").unwrap();
+    push(&mut conv, &body, &annotation_frame.as_bytes()[..split_at], &mut raw);
+    let after_partial_frame = parse_events(&raw);
+    assert!(
+        after_partial_frame
+            .iter()
+            .all(|(name, _)| name != "response.output_text.annotation.added"),
+        "an incomplete provider frame must not emit a citation"
+    );
+    push(&mut conv, &body, &annotation_frame.as_bytes()[split_at..], &mut raw);
+    let after_complete_frame = parse_events(&raw);
+    assert!(
+        after_complete_frame
+            .iter()
+            .all(|(name, _)| name != "response.output_text.annotation.added"),
+        "closeout annotations stay deferred until clean provider termination"
+    );
+
+    push(&mut conv, &body, b"data: [DONE]\n\n", &mut raw);
+    let events = parse_events(&raw);
+    let closeout = &events[after_complete_frame.len()..];
+    assert_eq!(
+        types(closeout),
+        [
+            "response.output_text.annotation.added",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.completed"
+        ]
+    );
+    assert_eq!(closeout[0].1["annotation"]["end_index"], 6);
+    assert_eq!(
+        closeout[0].1["annotation"],
+        closeout[4].1["response"]["output"][0]["content"][0]["annotations"][0]
+    );
+    finish(&mut conv, &body, &mut raw);
+    assert_eq!(parse_events(&raw).len(), events.len());
+}
+
+#[test]
+fn streamed_url_citation_matches_cleaned_file_search_closeout() {
+    let body = request_body();
+    let files = std::collections::HashMap::from([("file-q4".to_owned(), "q4.txt".to_owned())]);
+    let wire = provider_stream(&[
+        r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"<|file-"}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"content":"q4|>Source","annotations":[{"type":"url_citation","url_citation":{"start_index":11,"end_index":17,"url":"https://example.com","title":"Source"}}]},"finish_reason":"stop"}]}"#,
+    ]);
+    for (limit, expected_terminal) in [
+        (None, "response.completed"),
+        (Some(0), "response.failed"),
+        (Some(65_536), "response.completed"),
+    ] {
+        let mut conv = converter(wide_limits());
+        let inputs = SnapshotInputs {
+            request_body: &body,
+            tools: &[],
+            original_tool_choice: None,
+            citation_files: Some(&files),
+            citation_staging_limit: limit,
+            now: NOW,
+        };
+        let raw = conv.push(&wire, &inputs).unwrap().unwrap();
+        let events = parse_events(&raw);
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal.0, expected_terminal);
+        if expected_terminal == "response.failed" {
+            assert!(conv.take_file_citation_rewrite_id().is_none());
+            assert!(!types(&events).contains(&"response.output_text.annotation.added"));
+            continue;
+        }
+        let part = &terminal.1["response"]["output"][0]["content"][0];
+        assert_eq!(part["text"], "Source");
+        assert_eq!(part["annotations"][0]["start_index"], 0);
+        assert_eq!(part["annotations"][0]["end_index"], 6);
+        assert_eq!(part["annotations"][1]["type"], "file_citation");
+        for (index, (_, event)) in events
+            .iter()
+            .filter(|(name, _)| name == "response.output_text.annotation.added")
+            .enumerate()
+        {
+            assert_eq!(event["annotation_index"], index);
+            assert_eq!(event["annotation"], part["annotations"][index]);
+        }
+        let matching = |kind: &str| events.iter().find(|(name, _)| name == kind).unwrap();
+        assert_eq!(matching("response.output_text.done").1["text"], part["text"]);
+        assert_eq!(matching("response.content_part.done").1["part"], *part);
+        assert_eq!(
+            matching("response.output_item.done").1["item"],
+            terminal.1["response"]["output"][0]
+        );
+        assert_eq!(
+            conv.take_file_citation_rewrite_id().as_deref(),
+            Some("msg_resp_test_c1")
+        );
+    }
+}
+
+#[test]
+fn discarded_annotations_do_not_open_empty_message_text() {
+    let refusal = run_stream(
+        &[
+            r#"{"id":"chatcmpl_refusal_annotation","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"refusal":"No","annotations":[null]},"finish_reason":"stop"}]}"#,
+        ],
+        wide_limits(),
+    );
+    assert!(
+        refusal
+            .iter()
+            .all(|(name, _)| name != "response.output_text.annotation.added")
+    );
+    let refusal_terminal = &refusal.last().unwrap().1["response"]["output"];
+    assert_eq!(refusal_terminal.as_array().unwrap().len(), 1);
+    assert_eq!(refusal_terminal[0]["content"].as_array().unwrap().len(), 1);
+    assert_eq!(refusal_terminal[0]["content"][0]["type"], "refusal");
+    let refusal_done = refusal
+        .iter()
+        .find(|(name, _)| name == "response.output_item.done")
+        .unwrap();
+    assert_eq!(refusal_done.1["item"], refusal_terminal[0]);
+
+    let tool_only = run_stream(
+        &[
+            r#"{"id":"chatcmpl_tool_annotation","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"annotations":[null],"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ],
+        wide_limits(),
+    );
+    assert!(
+        tool_only
+            .iter()
+            .all(|(name, _)| name != "response.output_text.annotation.added")
+    );
+    let tool_terminal = &tool_only.last().unwrap().1["response"]["output"];
+    assert_eq!(tool_terminal.as_array().unwrap().len(), 1);
+    assert_eq!(tool_terminal[0]["type"], "function_call");
+    assert!(
+        tool_only
+            .iter()
+            .all(|(name, event)| name != "response.output_item.added" || event["item"]["type"] != "message")
+    );
+    let tool_done = tool_only
+        .iter()
+        .find(|(name, _)| name == "response.output_item.done")
+        .unwrap();
+    assert_eq!(tool_done.1["item"], tool_terminal[0]);
+}
+
+#[test]
+fn annotations_before_text_are_retained_until_output_text_arrives() {
+    let citation = json!({
+        "type": "url_citation",
+        "url_citation": {
+            "start_index": 0,
+            "end_index": 0,
+            "url": "https://example.com",
+            "title": "Example"
+        }
+    });
+    let citation_chunk = json!({
+        "id": "chatcmpl_annotation_before_text",
+        "object": "chat.completion.chunk",
+        "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "delta": {"annotations": [citation]}}]
+    })
+    .to_string();
+    let before_text = run_stream(
+        &[
+            citation_chunk.as_str(),
+            r#"{"id":"chatcmpl_annotation_before_text","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"x"}}]}"#,
+            r#"{"id":"chatcmpl_annotation_before_text","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        ],
+        wide_limits(),
+    );
+    assert_eq!(
+        before_text.last().unwrap().1["response"]["output"][0]["content"][0]["annotations"][0]["url"],
+        "https://example.com"
+    );
+}
+
+#[test]
+fn citation_events_are_budgeted_before_stream_closeout() {
+    let body = request_body();
+    let citation = json!({
+        "type": "url_citation",
+        "url_citation": {
+            "start_index": 0, "end_index": 2, "title": "Source", "url": "https://example.com"
+        }
+    });
+    let text = json!({
+        "id": format!("chatcmpl_{}", "é".repeat(512)),
+        "object": "chat.completion.chunk",
+        "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "delta": {"content": "Hi"}}]
+    });
+    let citations = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"annotations": vec![citation; 8]},
+            "finish_reason": "stop"
+        }]
+    });
+    let text = format!("data: {text}\n\n");
+    let citations = format!("data: {citations}\n\n");
+
+    for split_closeout in [false, true] {
+        for (remaining, expected_terminal, expected_citations) in
+            [(8_192, "response.failed", 0), (65_536, "response.completed", 8)]
+        {
+            let mut conv = converter(wide_limits());
+            let mut raw = Vec::new();
+            push(&mut conv, &body, text.as_bytes(), &mut raw);
+            let inputs = SnapshotInputs {
+                request_body: &body,
+                tools: tools_of(&body),
+                original_tool_choice: None,
+                citation_files: None,
+                citation_staging_limit: Some(remaining),
+                now: NOW,
+            };
+            let mut final_chunk = String::new();
+            if split_closeout {
+                assert!(conv.push(citations.as_bytes(), &inputs).unwrap().is_none());
+                assert!(conv.budget_closeout_growth_charge().unwrap() > 24 * "Hi".len());
+            } else {
+                final_chunk.push_str(&citations);
+            }
+            final_chunk.push_str("data: [DONE]\n\n");
+            let closeout = conv.push(final_chunk.as_bytes(), &inputs).unwrap().unwrap();
+            let events = parse_events(&closeout);
+            assert_eq!(events.last().unwrap().0, expected_terminal);
+            assert_eq!(
+                types(&events)
+                    .iter()
+                    .filter(|&&event| event == "response.output_text.annotation.added")
+                    .count(),
+                expected_citations
+            );
+            if expected_citations == 0 {
+                assert_eq!(types(&events), ["response.failed"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_annotations_are_discarded_before_retained_body_budget() {
+    let body = request_body();
+    let mut conv = converter(StreamLimits {
+        max_body_bytes: 4096,
+        ..wide_limits()
+    });
+    let mut raw = Vec::new();
+    let large_invalid = json!({
+        "id": "chatcmpl_invalid_annotations",
+        "object": "chat.completion.chunk",
+        "model": "gpt-4.1-mini",
+        "choices": [{
+            "index": 0,
+            "delta": {"annotations": [{"type": "unsupported", "metadata": "x".repeat(16_384)}]}
+        }]
+    })
+    .to_string();
+    push(
+        &mut conv,
+        &body,
+        format!("data: {large_invalid}\n\n").as_bytes(),
+        &mut raw,
+    );
+    assert!(raw.is_empty());
+
+    assert_eq!(conv.accumulated_bytes, 0);
+    assert!(conv.annotations.is_empty());
+    assert!(conv.message.is_none());
+    push(
+        &mut conv,
+        &body,
+        &provider_stream(&[r#"{"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#]),
+        &mut raw,
+    );
+    assert_eq!(parse_events(&raw).last().unwrap().0, "response.completed");
+}
+
+#[test]
+fn streaming_translation_follows_six_case_usage_contract() {
+    let cases = [
+        ("absent usage", None, 0, 0, 0),
+        ("input only", Some(json!({"prompt_tokens": 10})), 10, 0, 10),
+        ("output only", Some(json!({"completion_tokens": 8})), 0, 8, 8),
+        (
+            "components without total",
+            Some(json!({"prompt_tokens": 10, "completion_tokens": 8})),
+            10,
+            8,
+            18,
+        ),
+        (
+            "explicit conflicting total",
+            Some(json!({"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 99})),
+            10,
+            8,
+            99,
+        ),
+        (
+            "cache and reasoning breakdowns",
+            Some(json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "prompt_tokens_details": {"cached_tokens": 70, "cache_write_tokens": 10},
+                "completion_tokens_details": {"reasoning_tokens": 6}
+            })),
+            100,
+            20,
+            120,
+        ),
+    ];
+
+    for (label, usage, input, output, total) in cases {
+        let content_chunk = json!({
+            "id": "chatcmpl_usage_matrix",
+            "object": "chat.completion.chunk",
+            "model": "gpt-4.1-mini",
+            "choices": [{"index": 0, "delta": {"content": "ok"}}]
+        })
+        .to_string();
+        let finish_chunk = json!({
+            "id": "chatcmpl_usage_matrix",
+            "object": "chat.completion.chunk",
+            "model": "gpt-4.1-mini",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        })
+        .to_string();
+        let usage_chunk = usage.map(|usage| {
+            json!({
+                "id": "chatcmpl_usage_matrix",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4.1-mini",
+                "choices": [],
+                "usage": usage
+            })
+            .to_string()
+        });
+        let mut chunks = vec![content_chunk.as_str(), finish_chunk.as_str()];
+        if let Some(usage_chunk) = usage_chunk.as_deref() {
+            chunks.push(usage_chunk);
+        }
+
+        let events = run_stream(&chunks, wide_limits());
+        let resource = &events.last().expect("stream should emit a terminal event").1["response"];
+        assert_eq!(resource["usage"]["input_tokens"], input, "{label}");
+        assert_eq!(resource["usage"]["output_tokens"], output, "{label}");
+        assert_eq!(resource["usage"]["total_tokens"], total, "{label}");
+        if label == "cache and reasoning breakdowns" {
+            assert_eq!(resource["usage"]["input_tokens_details"]["cached_tokens"], 70);
+            assert_eq!(resource["usage"]["input_tokens_details"]["cache_write_tokens"], 10);
+            assert_eq!(resource["usage"]["output_tokens_details"]["reasoning_tokens"], 6);
+        }
+    }
 }
 
 #[test]
@@ -572,6 +1004,8 @@ fn streaming_file_search_echo_uses_hosted_tools_after_backend_lowering() {
         request_body: &lowered_request_body,
         tools: &hosted_tools,
         original_tool_choice: Some(&hosted_tool_choice),
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
 
@@ -651,6 +1085,88 @@ fn incomplete_hosted_web_search_uses_a_valid_item_status() {
     assert_eq!(terminal.0, "response.incomplete");
     assert_eq!(terminal.1["response"]["status"], "incomplete");
     assert_eq!(terminal.1["response"]["output"][0]["status"], "failed");
+}
+
+#[test]
+fn interrupted_hosted_web_search_closes_without_parsing_partial_arguments() {
+    for tool_type in ["web_search", "web_search_preview"] {
+        let body = json!({"model": "m", "input": "Search", "stream": true, "tools": [{"type": tool_type}]});
+        for (reason, detail) in [("length", "max_output_tokens"), ("content_filter", "content_filter")] {
+            for arguments in ["", "{\"queries\":[\"par", "{\"queries\":[\"complete\"]}"] {
+                let mut conv = converter(wide_limits());
+                let mut raw = Vec::new();
+                let start = json!({"id": "c1", "object": "chat.completion.chunk", "model": "m", "choices": [{"index": 0, "delta": {
+                    "role": "assistant", "content": "Before search",
+                    "tool_calls": [{"index": 0, "id": "call_search", "type": "function",
+                        "function": {"name": "web_search", "arguments": arguments}}]
+                }}]})
+                .to_string();
+                let wire = format!("data: {start}\n\n");
+                for chunk in wire.as_bytes().chunks(7) {
+                    push(&mut conv, &body, chunk, &mut raw);
+                }
+                let before = parse_events(&raw);
+                assert!(before.iter().any(|(name, _)| name == "response.output_text.delta"));
+                assert!(!before.iter().any(|(name, _)| name == "response.output_item.done"));
+                let terminal = json!({"id": "c1", "object": "chat.completion.chunk", "model": "m", "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}).to_string();
+                push(&mut conv, &body, &provider_stream(&[&terminal]), &mut raw);
+                finish(&mut conv, &body, &mut raw);
+                let events = parse_events(&raw);
+                assert_eq!(events.last().unwrap().0, "response.incomplete");
+                let response = &events.last().unwrap().1["response"];
+                assert_eq!(response["incomplete_details"], json!({"reason": detail}));
+                let done: Vec<&Value> = events
+                    .iter()
+                    .filter(|(name, _)| name == "response.output_item.done")
+                    .map(|(_, data)| &data["item"])
+                    .collect();
+                assert_eq!(done, response["output"].as_array().unwrap().iter().collect::<Vec<_>>());
+                assert_eq!(
+                    done[1],
+                    &json!({"id": "call_search", "type": "web_search_call", "status": "failed"})
+                );
+                let added = events
+                    .iter()
+                    .find(|(name, data)| name == "response.output_item.added" && data["output_index"] == 1)
+                    .unwrap();
+                assert_eq!(
+                    added.1["item"],
+                    json!({"id": "call_search", "type": "web_search_call", "status": "in_progress"})
+                );
+                assert_eq!(
+                    events.iter().filter(|(name, _)| name == "response.incomplete").count(),
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fragmented_function_name_can_outgrow_hosted_search_name() {
+    let body = json!({"model": "m", "input": "hi", "stream": true, "tools": [
+        {"type": "web_search"},
+        {"type": "function", "name": "web_search_custom", "parameters": {"type": "object"}}
+    ]});
+    let events = run_stream_with_body(
+        &[
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_custom","type":"function","function":{"name":"web_search"}}]}}]}"#,
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"_custom"}}]}}]}"#,
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}"#,
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ],
+        &body,
+        wide_limits(),
+    );
+    let item = &events.last().unwrap().1["response"]["output"][0];
+    assert_eq!(item["type"], "function_call");
+    assert_eq!(item["name"], "web_search_custom");
+    assert_eq!(item["arguments"], "{}");
+    assert!(
+        events
+            .iter()
+            .any(|(name, data)| { name == "response.function_call_arguments.delta" && data["delta"] == "{}" })
+    );
 }
 
 #[test]
@@ -866,6 +1382,8 @@ fn partial_frame_after_terminal_fails_at_eof() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     // A partial trailing frame (no blank line) buffers but yields no complete
@@ -880,6 +1398,281 @@ fn partial_frame_after_terminal_fails_at_eof() {
 }
 
 #[test]
+fn unrepresentable_logprob_bytes_fail_before_the_offending_delta() -> Result<(), Box<dyn std::error::Error>> {
+    let body = request_body();
+    for (token_bytes, alternative_bytes) in [
+        (Value::Null, json!([72, 105])),
+        (json!([72, 105]), Value::Null),
+        (Value::Null, Value::Null),
+        (json!([72, "x"]), json!([72, 105])),
+        (json!([72, 105]), json!([72, 1.5])),
+    ] {
+        let bad = json!({"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4.1-mini",
+            "choices": [{"index": 0, "delta": {"content": "private-token-marker"},
+                "logprobs": {"content": [{"token": "private-token-marker", "logprob": -0.1,
+                    "bytes": token_bytes,
+                    "top_logprobs": [{"token": "Hi", "logprob": -0.2, "bytes": alternative_bytes}]}]}}]});
+        let frame = format!("data: {bad}\n\n");
+        for chunk_size in [1, 7, 64] {
+            for emit_prefix in [false, true] {
+                let mut conv = converter(wide_limits());
+                let mut raw = Vec::new();
+                if emit_prefix {
+                    let prefix = b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"safe\"}}]}\n\n";
+                    push(&mut conv, &body, prefix, &mut raw);
+                    assert!(
+                        parse_events(&raw)
+                            .iter()
+                            .any(|(name, value)| { name == "response.output_text.delta" && value["delta"] == "safe" }),
+                        "valid text must be delivered before the next provider chunk"
+                    );
+                }
+                for chunk in frame.as_bytes().chunks(chunk_size) {
+                    push(&mut conv, &body, chunk, &mut raw);
+                }
+                finish(&mut conv, &body, &mut raw);
+                push(&mut conv, &body, b"data: [DONE]\n\n", &mut raw);
+                let events = parse_events(&raw);
+                assert_eq!(events.iter().filter(|(name, _)| name == "response.failed").count(), 1);
+                assert!(!events.iter().any(|(name, _)| name == "response.completed"));
+                let failed = &events.last().ok_or("missing failed event")?.1["response"];
+                assert_eq!(failed["status"], "failed");
+                assert_eq!(failed["output"], json!([]));
+                assert_eq!(failed["error"]["message"], LOGPROB_BYTES_ERROR);
+                assert!(
+                    !std::str::from_utf8(&raw)?.contains("private-token-marker"),
+                    "unsupported token data must never reach a delta or terminal event"
+                );
+                assert_eq!(conv.phase, Phase::Failed);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn detached_unrepresentable_logprob_bytes_fail_before_any_text_event() -> Result<(), Box<dyn std::error::Error>> {
+    let body = request_body();
+    for (token_bytes, alternative_bytes) in [(Value::Null, json!([72, 105])), (json!([72, 105]), Value::Null)] {
+        let logprobs = json!([{
+            "token": "private-token-marker",
+            "logprob": -0.1,
+            "bytes": token_bytes,
+            "top_logprobs": [{"token": "Hi", "logprob": -0.2, "bytes": alternative_bytes}]
+        }]);
+        let detached = json!({
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "model": "gpt-4.1-mini",
+            "choices": [{"index": 0, "delta": {}, "logprobs": {"content": logprobs}}]
+        });
+        let frame = format!("data: {detached}\n\n");
+        for chunk_size in [1, 7, 64] {
+            let mut conv = converter(wide_limits());
+            let mut raw = Vec::new();
+            for chunk in frame.as_bytes().chunks(chunk_size) {
+                push(&mut conv, &body, chunk, &mut raw);
+            }
+
+            assert!(raw.is_empty(), "detached logprobs must wait for text before failing");
+            push(
+                &mut conv,
+                &body,
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                &mut raw,
+            );
+
+            let events = parse_events(&raw);
+            assert_eq!(events.last().map(|(name, _)| name.as_str()), Some("response.failed"));
+            assert_eq!(
+                events
+                    .last()
+                    .map(|(_, event)| event["response"]["error"]["message"].as_str()),
+                Some(Some(LOGPROB_BYTES_ERROR)),
+                "detached token and alternative bytes fail with the actionable error"
+            );
+            assert!(
+                !types(&events).iter().any(|name| matches!(
+                    *name,
+                    "response.output_item.added"
+                        | "response.content_part.added"
+                        | "response.output_text.delta"
+                        | "response.output_text.done"
+                )),
+                "invalid detached logprobs must fail before opening a text item"
+            );
+            assert!(
+                !std::str::from_utf8(&raw)?.contains("private-token-marker"),
+                "invalid detached token data must not reach client events"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn integer_logprob_bytes_survive_delta_done_and_terminal_events() -> Result<(), Box<dyn std::error::Error>> {
+    let logprobs = json!([{"token": "Hi", "logprob": -0.1, "bytes": [72, 105],
+        "top_logprobs": [{"token": "Hi", "logprob": -0.2, "bytes": []}]}]);
+    let logprobs_chunk = json!({"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "delta": {}, "logprobs": {"content": logprobs}}]});
+    let text_chunk = r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"Hi"}}]}"#;
+    let mut conv = converter(wide_limits());
+    let body = request_body();
+    let mut raw = Vec::new();
+    let logprobs_frame = format!("data: {logprobs_chunk}\n\n");
+    push(&mut conv, &body, logprobs_frame.as_bytes(), &mut raw);
+    let before_text = parse_events(&raw);
+    assert!(
+        types(&before_text).iter().all(|name| !matches!(
+            *name,
+            "response.output_item.added" | "response.content_part.added" | "response.output_text.delta"
+        )),
+        "detached logprobs must wait for text before opening a message or content part"
+    );
+
+    push(&mut conv, &body, format!("data: {text_chunk}\n\n").as_bytes(), &mut raw);
+    let after_text = parse_events(&raw);
+    let text_delta = after_text
+        .iter()
+        .find(|(name, _)| name == "response.output_text.delta")
+        .ok_or("missing text delta")?;
+    assert_eq!(
+        text_delta.1["logprobs"], logprobs,
+        "deferred probabilities accompany the text they describe"
+    );
+    push(
+        &mut conv,
+        &body,
+        &provider_stream(&[
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        ]),
+        &mut raw,
+    );
+    finish(&mut conv, &body, &mut raw);
+    let events = parse_events(&raw);
+    for name in ["response.output_text.delta", "response.output_text.done"] {
+        let event = &events
+            .iter()
+            .find(|(kind, _)| kind == name)
+            .ok_or("missing text event")?
+            .1;
+        assert_eq!(event["logprobs"], logprobs, "{name}");
+    }
+    let terminal = &events.last().ok_or("missing terminal event")?.1["response"];
+    assert_eq!(terminal["status"], "completed");
+    assert_eq!(terminal["output"][0]["content"][0]["logprobs"], logprobs);
+    Ok(())
+}
+
+#[test]
+fn trailing_detached_logprobs_reach_done_and_terminal_events() {
+    let events = run_stream(
+        &[
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"Hi"},"logprobs":{"content":[{"token":"H","bytes":[72],"logprob":-0.1,"top_logprobs":[]}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"logprobs":{"content":[{"token":"i","bytes":[105],"logprob":-0.2,"top_logprobs":[]}]},"finish_reason":"stop"}]}"#,
+        ],
+        wide_limits(),
+    );
+
+    let expected = json!([
+        {"token":"H","bytes":[72],"logprob":-0.1,"top_logprobs":[]},
+        {"token":"i","bytes":[105],"logprob":-0.2,"top_logprobs":[]},
+    ]);
+    let done = events
+        .iter()
+        .find(|(name, _)| name == "response.output_text.done")
+        .unwrap();
+    let terminal = events.last().unwrap();
+    assert_eq!(done.1["logprobs"], expected);
+    assert_eq!(terminal.0, "response.completed");
+    assert_eq!(terminal.1["response"]["output"][0]["content"][0]["logprobs"], expected);
+}
+
+#[test]
+fn non_text_logprobs_after_text_are_neither_validated_nor_appended() {
+    let text = r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"Hi","reasoning":"","reasoning_content":null,"refusal":"","tool_calls":[]},"logprobs":{"content":[{"token":"Hi","bytes":[72,105],"logprob":-0.1,"top_logprobs":[]}]}}]}"#;
+    for (delta, finish) in [
+        (json!({"reasoning": "think"}), "stop"),
+        (json!({"refusal": "No"}), "stop"),
+        (json!({"audio": {"data": "YQ=="}}), "stop"),
+        (
+            json!({"tool_calls":[{"index":0,"id":"call_1","type":"function",
+                "function":{"name":"lookup","arguments":"{}"}}]}),
+            "tool_calls",
+        ),
+    ] {
+        let non_text = json!({"choices":[{"index":0,"delta":delta,
+            "logprobs":{"content":[{"token":"unrelated","bytes":null,"logprob":-0.2,"top_logprobs":[]}]}}]});
+        let trailing = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish,
+            "logprobs":{"content":[{"token":"<eos>","bytes":[],"logprob":-0.2,"top_logprobs":[]}]}}]});
+        let events = run_stream(&[text, &non_text.to_string(), &trailing.to_string()], wide_limits());
+        let expected = json!([{"token":"Hi","bytes":[72,105],"logprob":-0.1,"top_logprobs":[]}]);
+        let (_, done) = events
+            .iter()
+            .find(|(name, _)| name == "response.output_text.done")
+            .unwrap();
+        let (terminal, event) = events.last().unwrap();
+        assert_eq!(terminal, "response.completed", "{delta}");
+        assert_eq!(done["logprobs"], expected, "{delta}");
+        assert_eq!(
+            event["response"]["output"][0]["content"][0]["logprobs"], expected,
+            "{delta}"
+        );
+    }
+}
+
+#[test]
+fn tool_only_stream_ignores_detached_unrepresentable_logprobs() {
+    let events = run_stream(
+        &[
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"logprobs":{"content":[{"token":"unused","bytes":null,"logprob":-0.1,"top_logprobs":[]}]},"finish_reason":"tool_calls"}]}"#,
+        ],
+        wide_limits(),
+    );
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal.0, "response.completed");
+    let output = terminal.1["response"]["output"].as_array().unwrap();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0]["type"], "function_call");
+    assert!(
+        events
+            .iter()
+            .all(|(name, _)| !name.starts_with("response.output_text."))
+    );
+}
+
+#[test]
+fn detached_logprobs_without_text_do_not_open_a_text_part() {
+    let logprobs = json!([{"token": "Hi", "logprob": -0.1, "bytes": [72, 105], "top_logprobs": []}]);
+    let detached = json!({"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "delta": {}, "logprobs": {"content": logprobs}}]});
+    let events = run_stream(
+        &[
+            &detached.to_string(),
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#,
+        ],
+        wide_limits(),
+    );
+
+    assert!(
+        types(&events).iter().all(|name| !matches!(
+            *name,
+            "response.output_item.added"
+                | "response.content_part.added"
+                | "response.output_text.delta"
+                | "response.output_text.done"
+                | "response.content_part.done"
+                | "response.output_item.done"
+        )),
+        "logprobs without text must not announce an item absent from the terminal resource"
+    );
+    let terminal = events.last().expect("incomplete response terminal event");
+    assert_eq!(terminal.0, "response.incomplete");
+    assert_eq!(terminal.1["response"]["output"], json!([]));
+}
+
+#[test]
 fn large_retained_logprobs_trip_the_body_byte_limit() {
     // Each frame carries a single-byte text delta but a large logprobs payload
     // that is cloned into retained message state. Charging only the text delta
@@ -890,7 +1683,7 @@ fn large_retained_logprobs_trip_the_body_byte_limit() {
     };
     let big_token = "a".repeat(120);
     let chunk = format!(
-        r#"{{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{{"index":0,"delta":{{"content":"a"}},"logprobs":{{"content":[{{"token":"a","logprob":-0.1,"top_logprobs":[{{"token":"{big_token}","logprob":-1.0}}]}}]}}}}]}}"#,
+        r#"{{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{{"index":0,"delta":{{"content":"a"}},"logprobs":{{"content":[{{"token":"a","logprob":-0.1,"bytes":[97],"top_logprobs":[{{"token":"{big_token}","logprob":-1.0,"bytes":[]}}]}}]}}}}]}}"#,
     );
     // A trailing finish makes the only difference the logprobs accounting: the
     // one-byte text delta alone (charged) never trips the ceiling, so without
@@ -1359,6 +2152,8 @@ fn trailing_frame_after_terminal_in_later_callback_fails() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     let result = conv.push(
@@ -1381,6 +2176,8 @@ fn trailing_frame_after_terminal_in_same_callback_fails() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     let mut chunk = provider_stream(&[
@@ -1415,6 +2212,8 @@ fn empty_callback_after_terminal_is_tolerated() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     let result = conv
@@ -1508,6 +2307,8 @@ fn empty_stream_with_tiny_event_budget_still_emits_failed() {
             request_body: &body,
             tools: tools_of(&body),
             original_tool_choice: None,
+            citation_files: None,
+            citation_staging_limit: None,
             now: NOW,
         };
         let raw = conv
@@ -1616,6 +2417,8 @@ fn timeout_emits_failed() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: 100,
     };
     if let Some(bytes) = conv
@@ -1632,6 +2435,8 @@ fn timeout_emits_failed() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: 200,
     };
     if let Some(bytes) = conv
@@ -1753,6 +2558,8 @@ fn failed_terminal_does_not_echo_unbounded_request_fields() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     // Tiny output passes the incremental charge, but echoing the large request
@@ -1835,6 +2642,8 @@ fn failed_terminal_fallback_is_schema_complete() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -1906,6 +2715,8 @@ fn failed_terminal_fallback_is_bounded_by_request_fields() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -1963,6 +2774,8 @@ fn bounded_failure_has_null_completed_at() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -2011,6 +2824,8 @@ fn finish_after_timeout_emits_failed() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: 100,
     };
     if let Some(bytes) = conv
@@ -2027,6 +2842,8 @@ fn finish_after_timeout_emits_failed() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: 200,
     };
     if let Some(bytes) = conv.finish(&elapsed).unwrap() {
@@ -2230,6 +3047,8 @@ fn large_lifecycle_frame_needs_accumulator_headroom() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -2337,6 +3156,8 @@ fn lifecycle_frame_overflow_rolls_back_the_pair() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     let first_frame = b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"service_tier\":\"scale\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
@@ -2486,6 +3307,8 @@ fn terminal_over_byte_limit_fails_without_committed_items() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -2547,6 +3370,8 @@ fn oversized_lifecycle_frame_fails_closed_with_minimal_snapshot() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -2636,6 +3461,8 @@ fn minimal_failed_frame_persists_under_default_accumulator() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv
@@ -2810,6 +3637,8 @@ fn minimal_terminal_fits_at_floor_ceiling() {
         request_body: &body,
         tools: tools_of(&body),
         original_tool_choice: None,
+        citation_files: None,
+        citation_staging_limit: None,
         now: NOW,
     };
     if let Some(bytes) = conv

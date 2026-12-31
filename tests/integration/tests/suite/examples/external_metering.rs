@@ -71,7 +71,7 @@ fn external_metering_rejects_when_fail_closed_and_metering_down() {
     let backend_port = backend_guard.port();
     let proxy_port = free_port();
 
-    // Point metering_url at a port with nothing listening
+    // Point the metering cluster at a port with nothing listening
     let metering_port = free_port();
 
     let path = praxis_test_utils::example_config_path("external-metering.yaml");
@@ -236,7 +236,7 @@ pub(super) fn wait_for_usage_event(metering: &StatefulCapturingGuard) -> String 
         if let Some(req) = metering
             .requests()
             .into_iter()
-            .find(|r| r.method == "POST" && r.uri.starts_with("/api/v1/events"))
+            .find(|r| r.method == "POST" && r.uri.ends_with("/api/v1/events"))
         {
             return req.body;
         }
@@ -302,8 +302,16 @@ filter_chains:
   - name: main
     filters:
       - filter: external_metering
-        metering_url: "http://127.0.0.1:{metering_port}"
-        allow_private_endpoint: true
+        cluster: metering
+        path: /billing/
+        outbound_chain:
+          name: billing-outbound
+          filters:
+            - filter: credential_injection
+              clusters:
+                - name: metering
+                  header: x-billing-auth
+                  value: example-key
         feature_key: "inference-tokens"
         source: "ai-gateway"
         provider: "vertex"
@@ -320,6 +328,10 @@ filter_chains:
           - name: backend
             endpoints:
               - "127.0.0.1:{backend_port}"
+clusters:
+  - name: metering
+    endpoints: ["127.0.0.1:{metering_port}"]
+
 insecure_options:
   allow_private_endpoints: true
 "#,
@@ -357,9 +369,122 @@ insecure_options:
         balance.uri
     );
     let event = wait_for_usage_event(&metering);
+    let calls = metering.requests();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0].uri,
+        "/billing/api/v1/customers/alice/entitlements/inference-tokens/value?model=claude-sonnet-4-5"
+    );
+    assert_eq!(calls[1].uri, "/billing/api/v1/events");
+    assert!(calls.iter().all(|request| {
+        request
+            .headers
+            .to_ascii_lowercase()
+            .contains("x-billing-auth: example-key")
+    }));
     let json: serde_json::Value = serde_json::from_str(&event).expect("usage event body should be valid JSON");
     assert_eq!(
         json["data"]["model"], "claude-sonnet-4-5",
         "usage should be reported against the client model"
     );
+}
+
+/// Make one metered request. A negative balance returns 429 and an
+/// unavailable verdict returns 503, so neither outcome needs an inference backend.
+fn probe_billing(clusters: &str, outbound: &str, insecure: &str) -> u16 {
+    let port = free_port();
+    let yaml = format!(
+        r#"
+listeners:
+  - name: main
+    address: "127.0.0.1:{port}"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: external_metering
+        cluster: billing
+        default_username: alice
+        fail_open: false
+{outbound}
+clusters:
+{clusters}
+insecure_options: {insecure}
+"#
+    );
+    let config = praxis_core::config::Config::from_yaml(&yaml).unwrap();
+    let proxy = praxis_test_utils::start_proxy(&config);
+    let response = http_send(
+        proxy.addr(),
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    parse_status(&response)
+}
+
+#[test]
+fn external_metering_requires_cluster_client_certificate() {
+    let certificates = praxis_test_utils::TestCertificates::generate();
+    let client = certificates.generate_client_cert();
+    let metering = praxis_test_utils::start_mtls_backend(&certificates, r#"{"hasAccess":false}"#);
+    let credential = format!(
+        "\n      client_cert:\n        cert_path: {}\n        key_path: {}",
+        client.cert_path.display(),
+        client.key_path.display()
+    );
+    for (client_certificate, expected) in [(credential.as_str(), 429), ("", 503)] {
+        let clusters = format!(
+            r#"  - name: billing
+    endpoints: ["127.0.0.1:{metering}"]
+    tls:
+      sni: localhost
+      ca:
+        ca_path: {}{client_certificate}"#,
+            certificates.ca_cert_path.display()
+        );
+        assert_eq!(
+            probe_billing(&clusters, "", "{allow_private_endpoints: true}"),
+            expected
+        );
+    }
+}
+
+#[test]
+fn external_metering_private_hostname_follows_cluster_policy() {
+    let metering = Backend::status(200, r#"{"hasAccess":false}"#).start();
+    let clusters = format!("  - name: billing\n    endpoints: ['localhost:{metering}']");
+    assert_eq!(probe_billing(&clusters, "", "{allow_private_endpoints: true}"), 503);
+    assert_eq!(
+        probe_billing(
+            &clusters,
+            "",
+            "{allow_private_endpoints: true, allow_private_upstreams: true}"
+        ),
+        429
+    );
+}
+
+#[test]
+fn external_metering_outbound_chain_cannot_switch_clusters() {
+    let billing = StatefulCapturingBackend::new(vec![(200, r#"{"hasAccess":false}"#.to_owned())]).start_with_shutdown();
+    let other = StatefulCapturingBackend::new(vec![(200, r#"{"hasAccess":true}"#.to_owned())]).start_with_shutdown();
+    let clusters = format!(
+        r#"  - name: billing
+    endpoints: ["127.0.0.1:{}"]
+  - name: other
+    endpoints: ["127.0.0.1:{}"]"#,
+        billing.port(),
+        other.port()
+    );
+    let outbound = r#"        outbound_chain:
+          name: billing-outbound
+          filters:
+            - filter: router
+              routes:
+                - path_prefix: /
+                  cluster: other"#;
+    assert_eq!(
+        probe_billing(&clusters, outbound, "{allow_private_endpoints: true}"),
+        503
+    );
+    assert!(other.requests().is_empty());
 }

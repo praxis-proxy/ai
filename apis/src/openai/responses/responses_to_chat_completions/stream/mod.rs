@@ -42,12 +42,17 @@ use self::{
     reasoning::ReasoningState,
 };
 use crate::openai::{
-    responses::state::ResponsesState,
+    responses::{
+        file_search_dispatch::citations::{annotate_response, annotation_staging_bytes},
+        state::ResponsesState,
+    },
     translation::{
         chat_completions::{
-            ResponseContext, chat_response_to_response_resource, context_has_web_search,
-            function_call_output_item_from_parts, in_progress_response_resource_with_service_tier, message_item_id,
-            message_output_item, output_text_item, refusal_item, web_search_call_output_item_from_parts,
+            LOGPROB_BYTES_ERROR, ResponseContext, chat_logprobs_content, chat_response_to_response_resource,
+            chat_stream_to_response_resource, function_call_output_item_from_parts,
+            in_progress_response_resource_with_service_tier, is_well_formed_chat_url_citation, message_item_id,
+            message_output_item, output_text_item, tools_have_web_search, validate_logprob_bytes,
+            web_search_call_output_item_from_parts,
         },
         reasoning::{ReasoningOptions, reasoning_item_id},
     },
@@ -89,6 +94,10 @@ pub(super) struct SnapshotInputs<'a> {
     pub(super) tools: &'a [Value],
     /// Client-visible tool choice preserved across internal agentic rounds.
     pub(super) original_tool_choice: Option<&'a Value>,
+    /// File names resolved by earlier hosted file-search rounds.
+    pub(super) citation_files: Option<&'a std::collections::HashMap<String, String>>,
+    /// Remaining request budget available for citation rewriting and closeout framing.
+    pub(super) citation_staging_limit: Option<usize>,
     /// Current wall-clock time in seconds.
     pub(super) now: u64,
 }
@@ -105,6 +114,15 @@ enum Phase {
     /// Translation failed; a `response.failed` was emitted and no further
     /// provider input is processed.
     Failed,
+}
+
+/// The last output segment determines how to handle detached logprobs.
+#[derive(Debug)]
+enum LogprobSegment {
+    /// Text output or the start of a stream, where logprobs may precede text.
+    Text,
+    /// Non-text output that could still be followed by its token probabilities.
+    NonText,
 }
 
 /// Monotonic event sequencing state.
@@ -133,6 +151,8 @@ enum ConvertError {
     MalformedJson,
     /// Accumulated stream state could not form a valid terminal response.
     InvalidTerminalResource,
+    /// Token bytes cannot satisfy the Responses logprob contract.
+    UnsupportedLogprobBytes,
     /// The upstream response contained more than one choice.
     MultipleChoices,
     /// The single choice used an index other than zero.
@@ -383,9 +403,17 @@ pub(super) struct StreamConverter {
     reasoning: Option<ReasoningState>,
     /// Assistant message state, if any content appeared.
     message: Option<MessageState>,
+    /// Structurally valid citations held until closeout can validate their offsets.
+    annotations: Vec<Value>,
+    /// Whether this round already rewrote its message's file markers at closeout.
+    file_citation_rewrite_id: Option<String>,
+    /// Logprobs received before their corresponding text delta.
+    pending_text_logprobs: Vec<Value>,
+    /// Output segment that can own a later chunk without output fields.
+    logprob_segment: LogprobSegment,
     /// Tool-call states in first-appearance order.
     tool_calls: Vec<ToolCallState>,
-    /// Total accumulated semantic bytes.
+    /// Total accumulated semantic bytes, including retained citation JSON.
     accumulated_bytes: usize,
     /// Portion of the shared request ledger held for live converter state.
     pub(super) budget_retained_charge: usize,
@@ -441,6 +469,10 @@ impl StreamConverter {
             reasoning_options,
             reasoning: None,
             message: None,
+            annotations: Vec::new(),
+            file_citation_rewrite_id: None,
+            pending_text_logprobs: Vec::new(),
+            logprob_segment: LogprobSegment::Text,
             tool_calls: Vec::new(),
             accumulated_bytes: 0,
             budget_retained_charge: 0,
@@ -460,6 +492,11 @@ impl StreamConverter {
         if matches!(self.echoed_input, EchoedInput::Pending) {
             self.echoed_input = EchoedInput::Ready(crate::openai::responses::request_input::input_echo_value(state));
         }
+    }
+
+    /// Move the rewritten item's id to the shared finalizer after closeout.
+    pub(super) fn take_file_citation_rewrite_id(&mut self) -> Option<String> {
+        self.file_citation_rewrite_id.take()
     }
 
     /// Take the late reasoning position for this completed Chat turn. Earlier
@@ -502,7 +539,7 @@ impl StreamConverter {
     }
 
     /// A completed frame can close the entire response, repeating retained
-    /// text, logprobs, and arguments in item-done and terminal SSE snapshots.
+    /// text, logprobs, citations, and arguments in item-done and terminal SSE snapshots.
     /// Reserve this projection before parsing the frame, then release whatever
     /// was not retained at the end of the callback.
     pub(super) fn budget_closeout_growth_charge(&self) -> Option<usize> {
@@ -779,32 +816,65 @@ impl StreamConverter {
         inputs: &SnapshotInputs<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), ConvertError> {
-        if let Some(delta) = &choice.delta {
-            if delta.role.as_deref().is_some_and(|role| role != "assistant") {
-                return Err(ConvertError::UnexpectedRole);
-            }
-            if delta.function_call.is_some() {
-                // Legacy singular function calling is not translated; failing
-                // closed avoids silently completing the stream with empty output.
-                return Err(ConvertError::LegacyFunctionCall);
-            }
-            self.process_reasoning(delta, out)?;
-            if let Some(content) = delta.content.as_deref()
-                && !content.is_empty()
-            {
-                self.process_text_delta(content, choice.logprobs.as_ref(), inputs, out)?;
-            }
-            if let Some(refusal) = delta.refusal.as_deref()
-                && !refusal.is_empty()
-            {
-                self.process_refusal_delta(refusal, inputs, out)?;
-            }
-            for fragment in &delta.tool_calls {
-                self.process_tool_call_fragment(fragment, inputs, out)?;
-            }
+        let delta = choice.delta.as_ref();
+        let has_non_text = delta.is_some_and(chat::ChatDelta::has_non_text_output);
+        let has_text = delta
+            .and_then(|delta| delta.content.as_deref())
+            .is_some_and(|content| !content.is_empty());
+        // A detached chunk following non-text output can still contain that
+        // output's tokens. A text-only delta establishes attribution again.
+        if has_non_text {
+            self.logprob_segment = LogprobSegment::NonText;
+            self.pending_text_logprobs.clear();
+        } else if has_text {
+            self.logprob_segment = LogprobSegment::Text;
+        }
+        let logprobs = choice
+            .logprobs
+            .as_ref()
+            .filter(|_| matches!(self.logprob_segment, LogprobSegment::Text));
+        if let Some(delta) = delta {
+            self.process_choice_delta(delta, logprobs, inputs, out)?;
+            self.process_annotations(delta.annotations.as_ref())?;
+        }
+        if !has_text {
+            self.process_text_logprobs(logprobs)?;
         }
         if let Some(finish) = choice.finish_reason.as_deref() {
             self.process_finish_reason(finish)?;
+        }
+        Ok(())
+    }
+
+    /// Translate the fields carried inside a Chat choice delta.
+    fn process_choice_delta(
+        &mut self,
+        delta: &chat::ChatDelta<'_>,
+        logprobs: Option<&Value>,
+        inputs: &SnapshotInputs<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ConvertError> {
+        if delta.role.as_deref().is_some_and(|role| role != "assistant") {
+            return Err(ConvertError::UnexpectedRole);
+        }
+        if delta.function_call.is_some() {
+            // Legacy singular function calling is not translated; failing
+            // closed avoids silently completing the stream with empty output.
+            return Err(ConvertError::LegacyFunctionCall);
+        }
+        self.process_reasoning(delta, out)?;
+        if let Some(content) = delta.content.as_deref()
+            && !content.is_empty()
+        {
+            self.process_text_delta(content, logprobs, inputs, out)?;
+        }
+        if let Some(refusal) = delta.refusal.as_deref()
+            && !refusal.is_empty()
+        {
+            self.process_refusal_delta(refusal, inputs, out)?;
+        }
+        for fragment in &delta.tool_calls {
+            self.process_tool_call_fragment(fragment, inputs, out)?;
         }
         Ok(())
     }
@@ -939,18 +1009,22 @@ impl StreamConverter {
         inputs: &SnapshotInputs<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), ConvertError> {
+        validate_logprob_bytes(&self.pending_text_logprobs)
+            .and_then(|()| validate_logprob_bytes(chat_logprobs_content(logprobs)))
+            .map_err(|_error| ConvertError::UnsupportedLogprobBytes)?;
         self.charge_bytes(delta.len())?;
-        self.ensure_message_item(inputs, out)?;
-        self.ensure_text_part(out)?;
-        let delta_logprobs = chat::logprobs_content(logprobs);
+        let current_logprobs = chat::logprobs_content(logprobs);
         // Retained logprobs are cloned into message state and re-serialized in
         // the terminal snapshot, so their bytes must count against the aggregate
         // ceiling; otherwise a stream of tiny text deltas carrying large
         // logprobs could accumulate unbounded retained data past max_body_bytes.
-        let logprob_cost = logprobs_byte_cost(&delta_logprobs);
+        let logprob_cost = logprobs_byte_cost(&current_logprobs);
         if logprob_cost > 0 {
             self.charge_bytes(logprob_cost)?;
         }
+        self.ensure_message_item(inputs, out)?;
+        self.ensure_text_part(out)?;
+        let delta_logprobs = self.merge_pending_text_logprobs(current_logprobs);
         if let (Some(message), Value::Array(items)) = (self.message.as_mut(), &delta_logprobs) {
             message.text.push_str(delta);
             message.logprobs.extend(items.iter().cloned());
@@ -969,6 +1043,67 @@ impl StreamConverter {
             ),
             out,
         )
+    }
+
+    /// Retain citations until the complete message text makes their offsets verifiable.
+    fn process_annotations(&mut self, annotations: Option<&Value>) -> Result<(), ConvertError> {
+        let Some(annotations) = annotations.and_then(Value::as_array).filter(|items| !items.is_empty()) else {
+            return Ok(());
+        };
+        let mut valid_count = 0_usize;
+        let mut byte_cost = 1_usize;
+        for annotation in annotations {
+            if is_well_formed_chat_url_citation(annotation) {
+                valid_count = valid_count.saturating_add(1);
+                byte_cost = byte_cost.saturating_add(serialized_json_len(annotation)?);
+            }
+        }
+        if valid_count == 0 {
+            return Ok(());
+        }
+        byte_cost = byte_cost.saturating_add(valid_count);
+        self.charge_bytes(byte_cost)?;
+        self.annotations.extend(
+            annotations
+                .iter()
+                .filter(|item| is_well_formed_chat_url_citation(item))
+                .cloned(),
+        );
+        Ok(())
+    }
+
+    /// Attach earlier probabilities to the first subsequent text delta.
+    fn merge_pending_text_logprobs(&mut self, current: Value) -> Value {
+        let mut merged = std::mem::take(&mut self.pending_text_logprobs);
+        if let Value::Array(current) = current {
+            merged.extend(current);
+        }
+        Value::Array(merged)
+    }
+
+    /// Retain text token probabilities from a chunk that carries no text.
+    ///
+    /// Once text exists, retain detached entries in its completed logprob list.
+    /// Before text arrives, retain them without validating bytes. A tool-only
+    /// or refusal-only response never exposes them, matching finite translation.
+    fn process_text_logprobs(&mut self, logprobs: Option<&Value>) -> Result<(), ConvertError> {
+        let Some(content @ Value::Array(items)) = logprobs.and_then(|logprobs| logprobs.get("content")) else {
+            return Ok(());
+        };
+        if items.is_empty() {
+            return Ok(());
+        }
+        let has_text = self.message.as_ref().is_some_and(|message| message.text_part_open);
+        if has_text {
+            validate_logprob_bytes(items).map_err(|_error| ConvertError::UnsupportedLogprobBytes)?;
+        }
+        self.charge_bytes(logprobs_byte_cost(content))?;
+        if let Some(message) = self.message.as_mut().filter(|message| message.text_part_open) {
+            message.logprobs.extend_from_slice(items);
+        } else {
+            self.pending_text_logprobs.extend_from_slice(items);
+        }
+        Ok(())
     }
 
     /// Translate one assistant refusal delta.
@@ -1134,13 +1269,13 @@ impl StreamConverter {
             }
             self.charge_bytes(name.len())?;
             self.tool_calls[position].name.push_str(name);
+            self.tool_calls[position].is_web_search =
+                self.tool_calls[position].name == "web_search" && tools_have_web_search(inputs.tools);
         }
+        let is_web_search = self.tool_calls[position].is_web_search;
         if let Some(arguments) = function.arguments.as_deref()
             && !arguments.is_empty()
         {
-            let context = self.response_context(inputs, None);
-            let is_web_search = self.tool_calls[position].name == "web_search" && context_has_web_search(&context);
-            self.tool_calls[position].is_web_search = is_web_search;
             if is_web_search {
                 // The private Chat function's arguments are not a public
                 // Responses function call. Accumulate them until the query is
@@ -1237,12 +1372,7 @@ impl StreamConverter {
     /// Called from [`emit_terminal`](Self::emit_terminal) — not when the finish
     /// reason arrives — so an item's `response.output_item.done` is committed to
     /// the client atomically with the terminal event.
-    fn close_open_items(
-        &mut self,
-        resource: &Value,
-        inputs: &SnapshotInputs<'_>,
-        out: &mut Vec<u8>,
-    ) -> Result<(), ConvertError> {
+    fn close_open_items(&mut self, resource: &Value, out: &mut Vec<u8>) -> Result<(), ConvertError> {
         // Validate every started tool call's identity before emitting any done
         // events. `close_message` below streams the message's
         // `response.output_item.done`; if a later tool call is missing its id or
@@ -1259,14 +1389,14 @@ impl StreamConverter {
         // closeout atomic: either every closeout event *and* the terminal fit, or
         // none is emitted. The trailing `+ 1` reserves the terminal slot, matching
         // `emit_event`'s reservation.
-        let needed = self.closeout_event_budget();
+        let needed = self.closeout_event_budget(resource);
         if self.emit.events_emitted.saturating_add(needed).saturating_add(1) > self.limits.max_stream_events {
             return Err(ConvertError::EventLimit);
         }
         if let Some(state) = &self.reasoning {
             state.close(resource, &mut self.emit, &self.limits, out)?;
         }
-        self.close_message(inputs, out)?;
+        self.close_message(resource, out)?;
         self.close_tool_calls(out)
     }
 
@@ -1278,7 +1408,7 @@ impl StreamConverter {
     /// [`close_open_items`](Self::close_open_items) neither over- nor
     /// under-reserves the event budget. Keep the arithmetic here in lockstep with
     /// those closeout functions.
-    fn closeout_event_budget(&self) -> usize {
+    fn closeout_event_budget(&self, resource: &Value) -> usize {
         // Reasoning closes its text, content part, and output item.
         let mut needed = if self.reasoning.is_some() { 3 } else { 0 };
         // Message close: `output_text`/`refusal` done + their `content_part.done`,
@@ -1290,6 +1420,10 @@ impl StreamConverter {
         {
             if message.text_part_open {
                 needed += 2;
+                needed += message
+                    .text_content_index
+                    .and_then(|index| Self::message_part(resource, message, index).ok())
+                    .map_or(0, |part| Self::text_annotations(part).len());
             }
             if message.refusal_part_open {
                 needed += 2;
@@ -1348,95 +1482,72 @@ impl StreamConverter {
         self.next_output_index = next_output_index;
     }
 
-    /// Close the assistant message item.
+    /// Borrow the canonical closeout item by the already announced position.
+    fn resource_message<'a>(resource: &'a Value, message: &MessageState) -> Result<&'a Value, ConvertError> {
+        resource
+            .get("output")
+            .and_then(|output| output.get(message.output_index))
+            .filter(|item| item.get("id").and_then(Value::as_str) == Some(message.item_id.as_str()))
+            .ok_or(ConvertError::InvalidTerminalResource)
+    }
+
+    /// Borrow a content part using its announced index.
+    fn message_part<'a>(resource: &'a Value, message: &MessageState, index: usize) -> Result<&'a Value, ConvertError> {
+        Self::resource_message(resource, message)?
+            .get("content")
+            .and_then(|content| content.get(index))
+            .ok_or(ConvertError::InvalidTerminalResource)
+    }
+
+    /// Borrow annotations without rebuilding their flattened JSON objects.
+    fn text_annotations(part: &Value) -> &[Value] {
+        part.get("annotations")
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Close the assistant message item using the same parts as the terminal response.
     #[expect(
         clippy::too_many_lines,
-        reason = "single cohesive message-close sequence (text done, refusal done, item done) that reads clearer as one function"
+        reason = "atomic closeout of the message and each open content part"
     )]
-    #[expect(
-        clippy::expect_used,
-        reason = "the guard above returns early unless the message item was added, so message is present and its open parts have their content indices set; their absence is an unreachable invariant"
-    )]
-    fn close_message(&mut self, inputs: &SnapshotInputs<'_>, out: &mut Vec<u8>) -> Result<(), ConvertError> {
-        if self
+    fn close_message(&mut self, resource: &Value, out: &mut Vec<u8>) -> Result<(), ConvertError> {
+        let Some(message) = self
             .message
-            .as_ref()
-            .is_none_or(|message| !message.item_added || message.closed)
-        {
+            .as_mut()
+            .filter(|message| message.item_added && !message.closed)
+        else {
             return Ok(());
-        }
-        let status = self.terminal_item_status();
-        if self.message.as_ref().expect("present").text_part_open {
-            let message = self.message.as_ref().expect("present");
-            let logprobs = Value::Array(message.logprobs.clone());
-            let content_index = message.text_content_index.expect("text index");
-            emit_event(
-                &mut self.emit,
-                &self.limits,
-                true,
-                events::output_text_done(
-                    &message.item_id,
-                    message.output_index,
-                    content_index,
-                    &message.text,
-                    &logprobs,
-                ),
-                out,
-            )?;
-            let message = self.message.as_ref().expect("present");
-            emit_event(
-                &mut self.emit,
-                &self.limits,
-                true,
-                events::content_part_done(
-                    &message.item_id,
-                    message.output_index,
-                    content_index,
-                    &output_text_item(&message.text, &message.logprobs),
-                ),
-                out,
-            )?;
-        }
-        if self.message.as_ref().expect("present").refusal_part_open {
-            let message = self.message.as_ref().expect("present");
-            let content_index = message.refusal_content_index.expect("refusal index");
-            emit_event(
-                &mut self.emit,
-                &self.limits,
-                true,
-                events::refusal_done(&message.item_id, message.output_index, content_index, &message.refusal),
-                out,
-            )?;
-            let message = self.message.as_ref().expect("present");
-            emit_event(
-                &mut self.emit,
-                &self.limits,
-                true,
-                events::content_part_done(
-                    &message.item_id,
-                    message.output_index,
-                    content_index,
-                    &refusal_item(&message.refusal),
-                ),
-                out,
-            )?;
-        }
-        let content_items = self.build_message_content_items();
-        let output_index = self.message.as_ref().expect("present").output_index;
-        // Build the item (which borrows the echoed input via the context) before
-        // mutating `self.emit`, so the context's `&self` borrow is released first.
-        let item = {
-            let context = self.response_context(inputs, None);
-            message_output_item(&context, status, content_items, self.chat_id.as_deref())
         };
+        if let Some(index) = message.text_content_index {
+            let part = Self::message_part(resource, message, index)?;
+            emit_completed_text(&mut self.emit, &self.limits, message, part, out)?;
+        }
+        if let Some(index) = message.refusal_content_index {
+            let part = Self::message_part(resource, message, index)?;
+            emit_event(
+                &mut self.emit,
+                &self.limits,
+                true,
+                events::refusal_done(&message.item_id, message.output_index, index, &message.refusal),
+                out,
+            )?;
+            emit_event(
+                &mut self.emit,
+                &self.limits,
+                true,
+                events::content_part_done(&message.item_id, message.output_index, index, part),
+                out,
+            )?;
+        }
         emit_event(
             &mut self.emit,
             &self.limits,
             true,
-            events::output_item_done(output_index, &item),
+            events::output_item_done(message.output_index, Self::resource_message(resource, message)?),
             out,
         )?;
-        self.message.as_mut().expect("present").closed = true;
+        message.closed = true;
         Ok(())
     }
 
@@ -1476,10 +1587,13 @@ impl StreamConverter {
                 let name = self.tool_calls[position].name.clone();
                 let arguments = self.tool_calls[position].arguments.clone();
                 let item = if self.tool_calls[position].is_web_search {
-                    web_search_call_output_item_from_parts(&call_id, &arguments, "in_progress").map_err(|error| {
-                        tracing::trace!(%error, "web-search call could not form a canonical output item");
-                        ConvertError::InvalidTerminalResource
-                    })?
+                    let mut item =
+                        web_search_call_output_item_from_parts(&call_id, &arguments, status).map_err(|error| {
+                            tracing::trace!(%error, "web-search call could not form a canonical output item");
+                            ConvertError::InvalidTerminalResource
+                        })?;
+                    item["status"] = json!("in_progress");
+                    item
                 } else {
                     function_call_output_item_from_parts(&call_id, &name, "", "in_progress")
                 };
@@ -1529,18 +1643,8 @@ impl StreamConverter {
     /// Emit the terminal `response.completed` or `response.incomplete` event.
     fn emit_terminal(&mut self, inputs: &SnapshotInputs<'_>, out: &mut Vec<u8>) -> Result<(), ConvertError> {
         let finish = self.finish_reason.clone().unwrap_or_default();
-        let mut synthetic = self.synthetic_completion(&finish);
-        // Finish mutating `self` (reasoning move) before taking the context's `&self`
-        // borrow, which the echoed input now ties to `self` (#1618).
-        self.move_reasoning_to_completion(&mut synthetic)?;
-        let context = self.response_context(inputs, Some(inputs.now));
-        let mut resource = chat_response_to_response_resource(&synthetic, &context).map_err(|error| {
-            tracing::trace!(%error, "accumulated stream state could not form a valid terminal response");
-            ConvertError::InvalidTerminalResource
-        })?;
-        self.prepare_closeout_tool_items();
-        self.order_output_by_stream_index(&mut resource);
-        self.order_message_content_by_stream_index(&mut resource);
+        let mut resource = self.build_terminal_resource(&finish, inputs)?;
+        let rewrote_citations = self.prepare_closeout_resource(&mut resource, inputs)?;
         // The finite path rejects a serialized response exceeding `max_body_bytes`
         // before sending it; bound the streamed terminal resource the same way so
         // both paths enforce an identical response-size ceiling. This runs *before*
@@ -1570,11 +1674,12 @@ impl StreamConverter {
         // immediately afterward and never emits from that state again.
         let out_checkpoint = out.len();
         let emit_checkpoint = self.emit;
-        if let Err(error) = self.commit_terminal(&finish, &resource, inputs, out) {
+        if let Err(error) = self.commit_terminal(&finish, &resource, out) {
             out.truncate(out_checkpoint);
             self.emit = emit_checkpoint;
             return Err(error);
         }
+        self.remember_citation_rewrite(rewrote_citations);
         self.phase = Phase::EmittedTerminal;
         self.replay_reasoning_index = self
             .reasoning
@@ -1582,6 +1687,48 @@ impl StreamConverter {
             .map(|reasoning| reasoning.output_index)
             .filter(|&index| index > 0);
         Ok(())
+    }
+
+    /// Align the terminal resource with emitted indices and budget its citations.
+    fn prepare_closeout_resource(
+        &mut self,
+        resource: &mut Value,
+        inputs: &SnapshotInputs<'_>,
+    ) -> Result<bool, ConvertError> {
+        self.prepare_closeout_tool_items();
+        self.order_output_by_stream_index(resource);
+        self.order_message_content_by_stream_index(resource);
+        let mut citation_budget = inputs.citation_staging_limit;
+        let rewrote_citations = Self::rewrite_closeout_citations(
+            self.message.as_ref(),
+            resource,
+            inputs.citation_files,
+            &mut citation_budget,
+        )?;
+        self.validate_citation_event_budget(resource, citation_budget)?;
+        Ok(rewrote_citations)
+    }
+
+    /// Transfer the completed message id to the logical stream finalizer.
+    fn remember_citation_rewrite(&mut self, rewritten: bool) {
+        if rewritten && let Some(message) = self.message.as_mut() {
+            self.file_citation_rewrite_id = Some(std::mem::take(&mut message.item_id));
+        }
+    }
+
+    /// Build the terminal using probabilities already attributed to text deltas.
+    fn build_terminal_resource(&mut self, finish: &str, inputs: &SnapshotInputs<'_>) -> Result<Value, ConvertError> {
+        let mut synthetic = self.synthetic_completion(finish);
+        self.move_reasoning_to_completion(&mut synthetic)?;
+        let context = self.response_context(inputs, Some(inputs.now));
+        let text_logprobs = self
+            .message
+            .as_ref()
+            .map_or(&[][..], |message| message.logprobs.as_slice());
+        chat_stream_to_response_resource(&synthetic, &context, text_logprobs).map_err(|error| {
+            tracing::trace!(%error, "accumulated stream state could not form a valid terminal response");
+            ConvertError::InvalidTerminalResource
+        })
     }
 
     /// Transfer the completed reasoning buffer to the finite translation boundary.
@@ -1607,14 +1754,8 @@ impl StreamConverter {
     /// and roll back the output buffer and sequence counters around the whole
     /// closeout: this either emits every `output_item.done` *and* the terminal, or
     /// (on any error, including a per-frame size trip) leaves nothing on the wire.
-    fn commit_terminal(
-        &mut self,
-        finish: &str,
-        resource: &Value,
-        inputs: &SnapshotInputs<'_>,
-        out: &mut Vec<u8>,
-    ) -> Result<(), ConvertError> {
-        self.close_open_items(resource, inputs, out)?;
+    fn commit_terminal(&mut self, finish: &str, resource: &Value, out: &mut Vec<u8>) -> Result<(), ConvertError> {
+        self.close_open_items(resource, out)?;
         let event = match finish {
             "length" | "content_filter" => events::response_incomplete(resource),
             _ => events::response_completed(resource),
@@ -1757,17 +1898,14 @@ impl StreamConverter {
         if !tool_calls.is_empty() {
             message.insert("tool_calls".to_owned(), Value::Array(tool_calls));
         }
+        if !text.is_empty() && !self.annotations.is_empty() {
+            message.insert("annotations".to_owned(), Value::Array(self.annotations.clone()));
+        }
 
         let mut choice = Map::new();
         choice.insert("index".to_owned(), json!(0));
         choice.insert("message".to_owned(), Value::Object(message));
         choice.insert("finish_reason".to_owned(), Value::String(finish_reason.to_owned()));
-        if let Some(state) = &self.message
-            && !state.logprobs.is_empty()
-        {
-            choice.insert("logprobs".to_owned(), json!({"content": state.logprobs.clone()}));
-        }
-
         let mut completion = Map::new();
         if let Some(id) = &self.chat_id {
             completion.insert("id".to_owned(), Value::String(id.clone()));
@@ -1866,20 +2004,68 @@ impl StreamConverter {
             .unwrap_or(usize::MAX)
     }
 
-    /// Build the message content items in content-index order.
-    fn build_message_content_items(&self) -> Vec<Value> {
-        let Some(message) = self.message.as_ref() else {
-            return Vec::new();
+    /// The semantic reserve covers citation payloads. Check the additional
+    /// framing against the remaining shared budget before emitting any events.
+    /// The canonical part includes citations from this callback and file rewrites.
+    fn validate_citation_event_budget(&self, resource: &Value, remaining: Option<usize>) -> Result<(), ConvertError> {
+        let (Some(remaining), Some(message)) = (remaining, self.message.as_ref()) else {
+            return Ok(());
         };
-        let mut parts: Vec<(usize, Value)> = Vec::new();
-        if let Some(index) = message.text_content_index {
-            parts.push((index, output_text_item(&message.text, &message.logprobs)));
+        let Some(index) = message.text_content_index else {
+            return Ok(());
+        };
+        let part = Self::message_part(resource, message, index)?;
+        let count = Self::text_annotations(part).len();
+        if count == 0 {
+            return Ok(());
         }
-        if let Some(index) = message.refusal_content_index {
-            parts.push((index, refusal_item(&message.refusal)));
+        // Each event repeats the JSON-escaped item id. Allow 320 bytes for
+        // the fixed fields, indices and SSE framing, and room for both the
+        // converter and its caller to grow their output buffers.
+        let item_id_bytes = serialized_json_len(&message.item_id)?;
+        let charge = item_id_bytes
+            .checked_add(320)
+            .and_then(|bytes| bytes.checked_mul(count))
+            .and_then(|bytes| bytes.checked_mul(4))
+            .ok_or(ConvertError::ByteLimit)?;
+        if charge > remaining {
+            return Err(ConvertError::ByteLimit);
         }
-        parts.sort_by_key(|(index, _)| *index);
-        parts.into_iter().map(|(_, part)| part).collect()
+        Ok(())
+    }
+
+    /// Resolve file markers before publishing any closeout citation offsets.
+    fn rewrite_closeout_citations(
+        message: Option<&MessageState>,
+        resource: &mut Value,
+        files: Option<&std::collections::HashMap<String, String>>,
+        citation_budget: &mut Option<usize>,
+    ) -> Result<bool, ConvertError> {
+        let Some(files) = files.filter(|files| !files.is_empty()) else {
+            return Ok(false);
+        };
+        let Some(message) = message else {
+            return Ok(false);
+        };
+        let Some(index) = message.text_content_index else {
+            return Ok(false);
+        };
+        let part = Self::message_part(resource, message, index)?;
+        if Self::text_annotations(part).is_empty() || !message.text.contains("<|file-") {
+            return Ok(false);
+        }
+        if let Some(remaining) = citation_budget {
+            let output = resource
+                .get("output")
+                .and_then(Value::as_array)
+                .ok_or(ConvertError::InvalidTerminalResource)?;
+            let staging = annotation_staging_bytes(output, files).map_err(|_error| ConvertError::ByteLimit)?;
+            // Allow max escaping and repeated annotation bytes in closeout frames.
+            *remaining = remaining
+                .checked_sub(staging.checked_mul(32).ok_or(ConvertError::ByteLimit)?)
+                .ok_or(ConvertError::ByteLimit)?;
+        }
+        annotate_response(resource, files).map_err(|_error| ConvertError::ByteLimit)
     }
 
     /// Build a response context borrowing the request body.
@@ -1998,6 +2184,57 @@ fn is_done_sentinel(frame: &framing::Frame) -> bool {
     frame.data.as_slice().trim_ascii() == b"[DONE]"
 }
 
+/// Emit completed text details from the canonical part in protocol order.
+#[expect(
+    clippy::too_many_lines,
+    reason = "write annotations and the two text completion events in one place"
+)]
+fn emit_completed_text(
+    emit: &mut EmitState,
+    limits: &StreamLimits,
+    message: &MessageState,
+    part: &Value,
+    out: &mut Vec<u8>,
+) -> Result<(), ConvertError> {
+    let index = message
+        .text_content_index
+        .ok_or(ConvertError::InvalidTerminalResource)?;
+    let text = part
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or(ConvertError::InvalidTerminalResource)?;
+    let logprobs = part.get("logprobs").ok_or(ConvertError::InvalidTerminalResource)?;
+    for (annotation_index, annotation) in StreamConverter::text_annotations(part).iter().enumerate() {
+        emit_event(
+            emit,
+            limits,
+            true,
+            events::output_text_annotation_added(
+                &message.item_id,
+                message.output_index,
+                index,
+                annotation_index,
+                annotation,
+            ),
+            out,
+        )?;
+    }
+    emit_event(
+        emit,
+        limits,
+        true,
+        events::output_text_done(&message.item_id, message.output_index, index, text, logprobs),
+        out,
+    )?;
+    emit_event(
+        emit,
+        limits,
+        true,
+        events::content_part_done(&message.item_id, message.output_index, index, part),
+        out,
+    )
+}
+
 /// Serialized byte cost of retained logprobs, used for aggregate accounting.
 ///
 /// Returns the JSON-serialized length of the logprobs `content` array so its
@@ -2092,7 +2329,7 @@ fn mark_failed(resource: &mut Value, message: &str) {
 /// The terminal resource is measured for parity with the finite response-size
 /// ceiling; counting into a sink avoids buffering a second full copy alongside
 /// the one `emit_event` serializes.
-fn serialized_json_len(value: &Value) -> Result<usize, ConvertError> {
+fn serialized_json_len<T: serde::Serialize + ?Sized>(value: &T) -> Result<usize, ConvertError> {
     crate::json_body::serialized_len(value).map_err(ConvertError::Serialize)
 }
 
@@ -2117,6 +2354,7 @@ fn failure_message(error: &ConvertError) -> &'static str {
     match error {
         ConvertError::MalformedJson => "upstream returned a malformed streaming chunk",
         ConvertError::InvalidTerminalResource => "upstream stream could not form a valid terminal response",
+        ConvertError::UnsupportedLogprobBytes => LOGPROB_BYTES_ERROR,
         ConvertError::MultipleChoices | ConvertError::InvalidChoiceIndex => {
             "upstream returned an unsupported multi-choice stream"
         },

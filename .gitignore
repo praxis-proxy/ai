@@ -60,3 +60,7 @@ docs/**/
 
 # macOS
 .DS_Store
+
+# code harness conig
+opencode.json
+opencode.jsonc

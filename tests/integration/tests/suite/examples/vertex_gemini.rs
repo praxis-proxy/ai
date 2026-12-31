@@ -70,6 +70,24 @@ fn translate_non_streaming(response_body: &str) -> serde_json::Value {
     serde_json::from_str(&parse_body(&raw)).expect("response should be valid JSON")
 }
 
+fn forward_request_and_capture(request: &serde_json::Value) -> serde_json::Value {
+    let backend =
+        start_capturing_backend(r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#);
+    let proxy_port = free_port();
+    let config = load_example_config(
+        "vertex/chat-completions-to-gemini.yaml",
+        proxy_port,
+        HashMap::from([("127.0.0.1:3000", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", &request.to_string()));
+
+    assert_eq!(parse_status(&raw), 200, "request should reach the capturing backend");
+    let forwarded = serde_json::from_str(&backend.body()).expect("captured backend body should be JSON");
+    drop(proxy);
+    forwarded
+}
+
 // -----------------------------------------------------------------------------
 // Non-streaming
 // -----------------------------------------------------------------------------
@@ -128,6 +146,73 @@ fn vertex_gemini_non_streaming_translates_response() {
     );
 
     drop(proxy);
+}
+
+#[test]
+fn vertex_gemini_structured_output_schema_uses_json_schema_wire_field() {
+    let request = serde_json::json!({
+        "model": "gemini-2.0-flash",
+        "messages": [{"role": "user", "content": "Return a result."}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": ["string", "null"]},
+                        "values": {"type": "array", "items": {"type": ["integer", "null"]}},
+                        "choice": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+                    }
+                }
+            }
+        }
+    });
+    let forwarded = forward_request_and_capture(&request);
+
+    assert_eq!(forwarded["generationConfig"]["responseMimeType"], "application/json");
+    assert_eq!(
+        forwarded["generationConfig"]["responseJsonSchema"]["properties"]["label"]["type"],
+        serde_json::json!(["string", "null"])
+    );
+    assert_eq!(
+        forwarded["generationConfig"]["responseJsonSchema"]["properties"]["choice"]["anyOf"],
+        serde_json::json!([{"type": "string"}, {"type": "integer"}])
+    );
+}
+
+#[test]
+fn vertex_gemini_tool_schema_uses_json_schema_wire_field() {
+    let request = serde_json::json!({
+        "model": "gemini-2.0-flash",
+        "messages": [{"role": "user", "content": "Look up the value."}],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "value": {"type": ["string", "null"]},
+                        "choice": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+                    }
+                }
+            }
+        }]
+    });
+    let forwarded = forward_request_and_capture(&request);
+
+    assert_eq!(
+        forwarded["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["type"],
+        "object"
+    );
+    assert_eq!(
+        forwarded["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["properties"]["value"]["type"],
+        serde_json::json!(["string", "null"])
+    );
+    assert_eq!(
+        forwarded["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["properties"]["choice"]["anyOf"],
+        serde_json::json!([{"type": "string"}, {"type": "integer"}])
+    );
 }
 
 #[test]
@@ -232,6 +317,57 @@ fn vertex_gemini_streaming_translates_sse_frames() {
         "translated stream should preserve the content text"
     );
     assert!(body.contains("[DONE]"), "stream should end with [DONE]");
+}
+
+#[test]
+fn vertex_gemini_streaming_finalizes_no_argument_tool_call() {
+    let response_body = concat!(
+        "data: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc-time\"}}]}}]}\n\n",
+        "data: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc-time\",\"name\":\"get_time\"}}]},\"finishReason\":\"STOP\"}]}\n\n",
+    );
+    let backend = Backend::fixed(response_body)
+        .header("content-type", "text/event-stream")
+        .start_with_shutdown();
+    let proxy_port = free_port();
+    let config = load_example_config(
+        "vertex/chat-completions-to-gemini.yaml",
+        proxy_port,
+        HashMap::from([("127.0.0.1:3000", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+    let request = serde_json::json!({
+        "model": "gemini-2.0-flash",
+        "messages": [{"role": "user", "content": "What time is it?"}],
+        "tools": [{"type": "function", "function": {"name": "get_time"}}],
+        "stream": true,
+    });
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", &request.to_string()));
+    let body = parse_body(&raw);
+
+    assert_eq!(parse_status(&raw), 200, "streaming translation should return 200");
+    assert!(body.contains("[DONE]"), "stream should end with [DONE]");
+    let chunks = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str::<serde_json::Value>(data).expect("chunk should be valid JSON"))
+        .collect::<Vec<_>>();
+    let first_call = &chunks[0]["choices"][0]["delta"]["tool_calls"][0];
+    assert_eq!(first_call["id"], "fc-time");
+    assert!(first_call.get("function").is_none());
+
+    let terminal = chunks
+        .iter()
+        .find(|chunk| chunk["choices"][0]["finish_reason"] == "tool_calls")
+        .expect("stream should finish with tool_calls");
+    let final_call = &terminal["choices"][0]["delta"]["tool_calls"][0];
+    assert_eq!(final_call["index"], 0);
+    assert_eq!(final_call["function"]["name"], "get_time");
+    assert!(
+        final_call.get("id").is_none(),
+        "continuation must not repeat the tool-call id"
+    );
+    assert_eq!(final_call["function"]["arguments"], "{}");
 }
 
 // -----------------------------------------------------------------------------

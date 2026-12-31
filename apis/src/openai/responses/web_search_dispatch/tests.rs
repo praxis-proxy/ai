@@ -412,8 +412,8 @@ fn parse_search_request_enforces_configured_lower_bound() {
 // Response ownership
 // -----------------------------------------------------------------------------
 
-#[test]
-fn response_hook_is_execution_only_noop() {
+#[tokio::test]
+async fn response_hook_is_execution_only_noop() {
     let yaml = make_filter_yaml("brave", "test-key");
     let filter = WebSearchDispatchFilter::from_config(&yaml).unwrap();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
@@ -433,7 +433,7 @@ fn response_hook_is_execution_only_noop() {
         state
     });
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
 
     assert!(
         matches!(action, FilterAction::Continue),
@@ -1430,7 +1430,7 @@ async fn web_search_continuation_serializes_backend_valid_input() {
         }]
     });
     let mut resp = Some(Bytes::from(serde_json::to_vec(&response_body).unwrap()));
-    let action = agentic_loop.on_response_body(&mut ctx, &mut resp, true).unwrap();
+    let action = agentic_loop.on_response_body(&mut ctx, &mut resp, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "agentic_loop should signal loop"

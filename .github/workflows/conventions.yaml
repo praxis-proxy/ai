@@ -20,13 +20,11 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    uses: praxis-proxy/conventions/.github/workflows/pr-conventions.yaml@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+    uses: praxis-proxy/conventions/.github/workflows/pr-conventions.yaml@fa1891ab2ca358a3461345df6405fea451517ef5 # conventions PR #84
     with:
       context-only: true
-      description-team-bypass: false
       max-open-prs: 3
       count-draft-prs: false
-      conventions-doc: https://github.com/praxis-proxy/conventions/blob/main/docs/conventions.md#pull-request-conventions
     secrets:
       PRAXIS_BOT_APP_ID: ${{ secrets.PRAXIS_BOT_APP_ID }}
       PRAXIS_BOT_APP_PRIVATE_KEY: ${{ secrets.PRAXIS_BOT_APP_PRIVATE_KEY }}

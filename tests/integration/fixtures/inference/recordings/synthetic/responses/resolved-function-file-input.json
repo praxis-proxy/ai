@@ -1,0 +1,140 @@
+{
+  "version": 1,
+  "scenario_id": "responses/resolved-function-file-input",
+  "protocol": "openai_responses",
+  "provenance": {
+    "kind": "synthetic",
+    "provider": "synthetic",
+    "model": "synthetic-doc-model",
+    "source_id": "responses/resolved-function-file-input"
+  },
+  "normalization": {
+    "version": 1,
+    "linked_ids": {
+      "call_file": "call_recorded_0001",
+      "resp_document": "resp_recorded_0002"
+    }
+  },
+  "turns": [
+    {
+      "name": "resolved-function-file",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/responses",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "model": "synthetic-doc-model",
+              "input": [
+                {
+                  "type": "function_call",
+                  "call_id": "call_recorded_0001",
+                  "name": "retrieve",
+                  "arguments": "{}"
+                },
+                {
+                  "type": "function_call_output",
+                  "call_id": "call_recorded_0001",
+                  "output": [
+                    {
+                      "type": "input_file",
+                      "filename": "notes.txt",
+                      "file_data": "SGVsbG8sIHdvcmxkIQ==",
+                      "prompt_cache_breakpoint": {
+                        "mode": "explicit",
+                        "ttl": "30m"
+                      }
+                    }
+                  ]
+                }
+              ],
+              "store": false,
+              "stream": false
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "id": "resp_recorded_0002",
+              "object": "response",
+              "status": "completed",
+              "output": []
+            }
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/responses",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "model": "synthetic-doc-model",
+              "input": [
+                {
+                  "type": "function_call",
+                  "call_id": "call_recorded_0001",
+                  "name": "retrieve",
+                  "arguments": "{}"
+                },
+                {
+                  "type": "function_call_output",
+                  "call_id": "call_recorded_0001",
+                  "output": [
+                    {
+                      "type": "input_text",
+                      "text": "[Source: notes.txt]\nHello, world!",
+                      "prompt_cache_breakpoint": {
+                        "mode": "explicit",
+                        "ttl": "30m"
+                      }
+                    }
+                  ]
+                }
+              ],
+              "store": false,
+              "stream": false
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "id": "resp_recorded_0002",
+              "object": "response",
+              "status": "completed",
+              "output": []
+            }
+          }
+        }
+      }
+    }
+  ]
+}

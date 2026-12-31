@@ -1,0 +1,35 @@
+version: 1
+id: vertex/no-argument-tool-call
+description: Emit an empty JSON argument object after the function name when a completed Vertex Gemini tool call omits args.
+protocol: openai_chat_completions
+example_config: vertex/chat-completions-to-gemini.yaml
+upstream_authority: 127.0.0.1:3000
+features:
+  - vertex.gemini.streaming.no_argument_tool_call
+turns:
+  - name: omitted-arguments-with-late-function-name
+    request:
+      method: POST
+      path: /v1/chat/completions
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          messages:
+            - role: user
+              content: What time is it?
+          tools:
+            - type: function
+              function:
+                name: get_time
+          stream: true
+    expect:
+      client_status: 200
+      client_body_kind: sse
+      upstream_path: /v1/projects/my-gcp-project/locations/us-central1/publishers/google/models/synthetic-vertex-model:streamGenerateContent?alt=sse
+      upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []

@@ -1,0 +1,43 @@
+version: 1
+id: responses/resolved-function-file-input
+
+description: Controlled function-result file after metadata resolution is extracted to source-labeled text with its cache breakpoint.
+protocol: openai_responses
+example_config: openai/responses/doc-extract-inline.yaml
+upstream_authority: 127.0.0.1:3001
+features:
+  - responses.request.resolved_function_file_input
+turns:
+  - name: resolved-function-file
+    request:
+      method: POST
+      path: /v1/responses
+      headers:
+        content-type: [application/json]
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          input:
+            - type: function_call
+              call_id: call_recorded_0001
+              name: retrieve
+              arguments: '{}'
+            - type: function_call_output
+              call_id: call_recorded_0001
+              output:
+                - type: input_file
+                  filename: notes.txt
+                  file_data: SGVsbG8sIHdvcmxkIQ==
+                  prompt_cache_breakpoint:
+                    mode: explicit
+                    ttl: 30m
+          store: false
+          stream: false
+    expect:
+      client_status: 200
+      client_body_kind: json
+      upstream_path: /v1/responses
+      upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []

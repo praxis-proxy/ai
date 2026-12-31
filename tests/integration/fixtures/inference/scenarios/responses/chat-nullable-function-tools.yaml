@@ -1,0 +1,69 @@
+version: 1
+id: responses/chat-nullable-function-tools
+
+description: Nullable Responses function fields are omitted from Chat tools without changing supplied schemas.
+protocol: openai_responses
+example_config: openai/responses/responses-to-chat-completions.yaml
+upstream_authority: 127.0.0.1:3001
+features:
+  - responses.chat.tools.nullable_fields
+turns:
+  - name: nullable-function-tools
+    request:
+      method: POST
+      path: /v1/responses
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          input: Hello
+          store: false
+          stream: false
+          tool_choice: auto
+          tools:
+            - type: function
+              name: omitted
+            - type: function
+              name: null_description
+              description: null
+            - type: function
+              name: null_parameters
+              parameters: null
+            - type: function
+              name: both_null
+              description: null
+              parameters: null
+              strict: null
+            - type: function
+              name: keep_parameters
+              description: null
+              parameters: {}
+            - type: function
+              name: keep_description
+              description: Look up a value
+              parameters: null
+            - type: function
+              name: empty_values
+              description: ""
+              parameters: {}
+              strict: false
+            - type: function
+              name: supplied_values
+              description: Look up a value
+              parameters:
+                type: object
+                properties:
+                  value:
+                    type: [string, "null"]
+                    default: null
+              strict: true
+    expect:
+      client_status: 200
+      client_body_kind: json
+      upstream_path: /v1/chat/completions
+      upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []

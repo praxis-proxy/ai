@@ -122,7 +122,7 @@ backend:
 | `GET /v1/responses/{id}?stream=true` | SSE replay of the stored event log, for completed and persisted responses only, with a `starting_after` cursor. Not live mid-generation resumption. | Praxis-owned. |
 | `GET /v1/responses/{id}/input_items` | Served from the store. | Praxis-owned. |
 | `DELETE /v1/responses/{id}` | Deleted from the store locally. | Praxis-owned. |
-| `POST /v1/responses/{id}/cancel` | Route registered with `mode=Passthrough`; the store filter does not handle it, so it goes to the backend. Inert while `background` is unsupported. | Backend. |
+| `POST /v1/responses/{id}/cancel` | With the store filter, cancellation requires an owner-scoped record. Provider-owned background records continue through configured upstream routing. Gateway-owned background records use an atomic store transition. | Backend for provider jobs, store for gateway jobs. |
 | `POST /v1/responses/input_tokens` | Body is parsed and classified like a create, so a history selector gets the same rejection and rehydration handling. Token counting is the backend's. Not forwarded unread. | Backend (count); Praxis (selector handling). |
 | `POST /v1/responses/compact` | OpenAI-spec endpoint (`/responses/compact`), handled locally (`handle_explicit_compact`) only when the optional `openai_responses_compact` filter (feature `openai-compact`) is configured; otherwise forwarded. Separate from reactive `context_management` compaction. Only `model` is required (`input`/`previous_response_id` are optional and nullable per the spec), so an empty conversation is compacted as a no-op: no summarization callout, `output: []`, zero usage, and an empty history persisted under the returned id (#1139). | Praxis-owned when the compact filter is configured. |
 

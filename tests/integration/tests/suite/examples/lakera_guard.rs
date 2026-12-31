@@ -19,7 +19,7 @@ fn lakera_guard_rejects_flagged() {
     let backend_guard = start_backend_with_shutdown("upstream ok");
     let proxy_port = free_port();
 
-    let config = load_lakera_config(proxy_port, mock_lakera_port, backend_guard.port());
+    let config = load_lakera_config(proxy_port, mock_lakera_port, backend_guard.port(), "");
     let proxy = start_proxy(&config);
 
     let payload = r#"{"model":"test","messages":[{"role":"user","content":"bad"}]}"#;
@@ -45,7 +45,7 @@ fn lakera_guard_passes_clean() {
     let backend_guard = start_backend_with_shutdown("upstream ok");
     let proxy_port = free_port();
 
-    let config = load_lakera_config(proxy_port, mock_lakera_port, backend_guard.port());
+    let config = load_lakera_config(proxy_port, mock_lakera_port, backend_guard.port(), "");
     let proxy = start_proxy(&config);
 
     let payload = r#"{"model":"test","messages":[{"role":"user","content":"hello"}]}"#;
@@ -77,7 +77,7 @@ fn lakera_guard_get_bypasses_callout() {
     let backend_guard = start_backend_with_shutdown("upstream ok");
     let proxy_port = free_port();
 
-    let config = load_lakera_config(proxy_port, mock_lakera_port, backend_guard.port());
+    let config = load_lakera_config(proxy_port, mock_lakera_port, backend_guard.port(), "");
     let proxy = start_proxy(&config);
 
     let raw = http_send(
@@ -95,30 +95,96 @@ fn lakera_guard_get_bypasses_callout() {
     assert!(raw.contains("upstream ok"), "GET should receive the upstream body");
 }
 
+#[test]
+fn lakera_guard_cluster_presents_client_certificate() {
+    use praxis_test_utils::{TestCertificates, start_mtls_backend};
+
+    let certificates = TestCertificates::generate();
+    let client = certificates.generate_client_cert();
+    let policy = start_mtls_backend(&certificates, r#"{"flagged":false}"#);
+    let backend = start_backend_with_shutdown("upstream ok");
+    let tls = format!(
+        "    tls:\n      sni: localhost\n      ca: {{ ca_path: '{}' }}",
+        certificates.ca_cert_path.display()
+    );
+    let authenticated = format!(
+        "{tls}\n      client_cert: {{ cert_path: '{}', key_path: '{}' }}",
+        client.cert_path.display(),
+        client.key_path.display()
+    );
+    for (settings, expected) in [(&tls, 403), (&authenticated, 200)] {
+        let config = load_lakera_config(free_port(), policy, backend.port(), settings);
+        let proxy = start_proxy(&config);
+        let response = http_send(
+            proxy.addr(),
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"messages\":[]}",
+        );
+        assert_eq!(parse_status(&response), expected, "{response}");
+    }
+}
+
+#[test]
+fn lakera_guard_uses_cluster_address_policy() {
+    let (port, _guard) = start_mock_lakera(false);
+    for (host, allow_literals, allow_hostnames, trusted, expected) in [
+        ("127.0.0.1", false, false, "[]", None),
+        ("localhost", true, false, "[]", Some(403)),
+        ("localhost", true, true, "[]", Some(200)),
+        // Scoped trust permits RFC 1918 and ULA addresses. Loopback still requires the global opt-in.
+        ("localhost", true, false, "[localhost]", Some(403)),
+    ] {
+        let proxy_port = free_port();
+        let yaml = format!(
+            r#"
+insecure_options:
+  allow_private_endpoints: {allow_literals}
+  allow_private_upstreams: {allow_hostnames}
+listeners:
+  - name: web
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [check]
+clusters:
+  - name: policy
+    endpoints: ["{host}:{port}"]
+    trusted_private_endpoints: {trusted}
+filter_chains:
+  - name: check
+    filters:
+      - filter: http_callout
+        target: {{ cluster: policy }}
+        request: {{ phase: request_headers }}
+      - filter: static_response
+        status: 200
+        body: passed
+"#
+        );
+        let config = praxis_core::config::Config::from_yaml(&yaml);
+        if let Some(expected) = expected {
+            let proxy = start_proxy(&config.expect("valid cluster configuration"));
+            let raw = http_send(
+                proxy.addr(),
+                "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+            assert_eq!(parse_status(&raw), expected, "address policy case for {host}");
+        } else {
+            assert!(config.unwrap_err().to_string().contains("allow_private_endpoints"));
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
 
 /// Load and patch the Lakera Guard example config.
-fn load_lakera_config(proxy_port: u16, lakera_port: u16, backend_port: u16) -> praxis_core::config::Config {
+fn load_lakera_config(proxy_port: u16, lakera_port: u16, backend_port: u16, tls: &str) -> praxis_core::config::Config {
     let path = example_config_path("lakera-guard.yaml");
     let yaml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
 
-    // Replace the real public API with the trusted loopback mock, explicitly
-    // opt into that private target, and remove the real credential header.
     let yaml = yaml
-        .replace(
-            "          url: \"https://api.lakera.ai/v2/guard\"",
-            &format!("          url: \"http://127.0.0.1:{lakera_port}/v2/guard\""),
-        )
-        .replace(
-            "          allow_private_addresses: false",
-            "          allow_private_addresses: true",
-        )
-        .replace(
-            "            - name: \"Authorization\"\n              value: \"Bearer ${LAKERA_API_KEY}\"\n",
-            "",
-        );
+        .replace("api.lakera.ai:443", &format!("127.0.0.1:{lakera_port}"))
+        .replace("    tls: { sni: api.lakera.ai }", tls)
+        .replace("env_var: LAKERA_API_KEY", "value: test-key");
 
     let patched = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3000", backend_port)]));
     praxis_core::config::Config::from_yaml(&patched).unwrap_or_else(|e| panic!("parse lakera-guard.yaml: {e}"))

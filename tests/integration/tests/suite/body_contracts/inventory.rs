@@ -41,6 +41,10 @@ const NON_REQUEST_MUTATORS: &[(&str, &str)] = &[
     ("ai_format", "classifies body format without rewriting it"),
     ("state_owner", "establishes trusted state ownership"),
     ("model_to_header", "reads the model into a routing header"),
+    (
+        "semantic_classifier",
+        "reads messages and publishes complexity evidence without rewriting request bytes",
+    ),
     ("intelligent_route", "chooses a route from policy and metadata"),
     ("credential_injection", "injects upstream authentication headers"),
     ("anthropic_messages_request", "classifies Messages requests"),
@@ -82,12 +86,8 @@ const NON_REQUEST_MUTATORS: &[(&str, &str)] = &[
         "serves a local resource API rather than forwarding a mutated request",
     ),
     (
-        "openai_mcp_streaming_selector",
-        "selects response transport from canonical state",
-    ),
-    (
-        "mcp_broker_backend",
-        "selects the staged cluster for broker handshake subrequests",
+        "model_catalog",
+        "serves a local Models API; does not rewrite the forwarded request body",
     ),
     (
         "openai_responses_compact",
@@ -188,6 +188,7 @@ fn unclassified_filters(registry: &FilterRegistry, covered: &BTreeSet<String>) -
 
 /// Audited request/body and canonical-outbound-state mutators.
 const REQUEST_MUTATORS: &[&str] = &[
+    "model_selection",
     "stream_usage_inject",
     "model_to_provider",
     "llmisvc_model_provider_resolver",
@@ -257,6 +258,8 @@ fn every_request_mutator_has_an_active_witness() {
 ))]
 fn active_witnesses() -> BTreeSet<String> {
     let mut names = BTreeSet::new();
+    let _ = super::model_selection_changes_only_the_effective_model;
+    names.insert("model_selection".to_owned());
     let _ = super::same_format_mutations_change_only_owned_fields;
     for case in super::mutation_cases() {
         let before: serde_json::Value = serde_json::from_str(&case.body).unwrap();

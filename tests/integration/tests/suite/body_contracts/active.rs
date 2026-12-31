@@ -49,6 +49,15 @@ fn request(input: &str, tools: &str) -> String {
 }
 
 /// Classify and mutate a complete Responses request before native forwarding.
+/// `openai_mcp_connector` accepting request-named servers, whose calls run an
+/// `outbound_chain` holding `policy`.
+#[cfg(feature = "openai-mcp-tools")]
+fn request_named_mcp_connector() -> String {
+    praxis_test_utils::resolve_example_config_paths(
+        "- filter: openai_mcp_connector\n  require_connector: false\n  outbound_chain:\n    name: mcp-egress\n    filters:\n      - filter: policy\n        config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml\n        body_access: read_only",
+    )
+}
+
 fn chain(filter: &str) -> String {
     format!("- filter: ai_operation\n- filter: openai_responses_request\n- filter: {filter}")
 }
@@ -94,14 +103,24 @@ async fn file_resolution_changes_only_reference_fields() {
             (200, "Hello from file!".to_owned()),
         ])
         .start_with_shutdown();
-        let filters = chain(&format!(
-            "openai_file_resolve\n  allow_pre_security_callout: true\n  files_api_url: http://127.0.0.1:{}",
-            files.port()
-        ));
-        let forwarded = super::forward(&filters, "/v1/responses", body.as_bytes(), chunked).await;
+        let filters = chain("openai_file_resolve\n  allow_pre_security_callout: true\n  cluster: files-api");
+        let inference = StatefulCapturingBackend::new(vec![(200, "{}".to_owned())]).start_with_shutdown();
+        let mut config = super::capture_config(&filters, inference.port());
+        let files_cluster =
+            serde_yaml::from_str(&format!("name: files-api\nendpoints: ['127.0.0.1:{}']", files.port())).unwrap();
+        config.clusters.push(files_cluster);
+        let proxy = praxis_test_utils::start_proxy(&config);
+        let response = super::send_raw(proxy.addr(), "/v1/responses", body.as_bytes(), chunked, &[]).await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        let requests = inference.requests();
+        let forwarded = requests[0].body.as_bytes();
         let actual = changed(
             &body,
-            &forwarded,
+            forwarded,
             &[
                 "/input/0/content/0/file_id",
                 "/input/0/content/0/file_data",
@@ -139,7 +158,10 @@ async fn mcp_discovery_replaces_only_tools_and_retains_original_tool_order() {
         "\"store\": false",
         "\"tool_choice\":{\"type\":\"mcp\",\"server_label\":\"server\",\"name\":\"inspect\"},\n \"store\": false",
     );
-    let filters = chain("openai_tool_parse\n- filter: openai_mcp_connector\n- filter: openai_responses_proxy");
+    let filters = chain(&format!(
+        "openai_tool_parse\n{}\n- filter: openai_responses_proxy",
+        request_named_mcp_connector()
+    ));
     for chunked in [false, true] {
         let forwarded = super::forward(&filters, "/v1/responses", body.as_bytes(), chunked).await;
         let actual = changed(&body, &forwarded, &["/tools", "/tool_choice"]);
@@ -311,7 +333,7 @@ async fn mcp_dispatch_appends_results_without_reordering_request_fields_or_tools
             mcp.endpoint()
         );
         let body = request(INPUT, &tools);
-        let filters = loop_chain("- filter: openai_mcp_connector", "");
+        let filters = loop_chain(&request_named_mcp_connector(), "");
         let rounds = super::capture_sequence(&filters, "/v1/responses", body.as_bytes(), chunked, &[], "/v1/responses", vec![
             round(&json!([{"type":"function_call","id":"fc_contract","call_id":"call_contract","name":"server__inspect","arguments":"{\"z\":1,\"a\":2}","status":"completed"}])),
             final_round(),

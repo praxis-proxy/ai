@@ -1,0 +1,77 @@
+version: 1
+id: bedrock/cached-usage
+description: Map Bedrock Converse cache read and write counters to OpenAI usage on finite responses and trailing stream usage.
+protocol: openai_chat_completions
+example_config: bedrock/chat-completions-to-converse.yaml
+upstream_authority: 127.0.0.1:3000
+features:
+  - bedrock.converse.response.cached_usage
+turns:
+  - name: finite-cached-usage
+    request:
+      method: POST
+      path: /v1/chat/completions
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          messages:
+            - role: user
+              content: Hi
+          stream: false
+    expect:
+      client_status: 200
+      client_body_kind: json
+      upstream_path: /model/synthetic-bedrock-model/converse
+      upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []
+  - name: finite-uncached-usage
+    request:
+      method: POST
+      path: /v1/chat/completions
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          messages:
+            - role: user
+              content: Hi again
+          stream: false
+    expect:
+      client_status: 200
+      client_body_kind: json
+      upstream_path: /model/synthetic-bedrock-model/converse
+      upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []
+  - name: streaming-cached-usage
+    request:
+      method: POST
+      path: /v1/chat/completions
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          messages:
+            - role: user
+              content: Hi
+          stream: true
+          stream_options:
+            include_usage: true
+    expect:
+      client_status: 200
+      client_body_kind: sse
+      upstream_path: /model/synthetic-bedrock-model/converse-stream
+      upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []

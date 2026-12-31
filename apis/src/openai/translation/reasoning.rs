@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::chat_completions::{TranslationError, json_type_name};
+use crate::lossy_translation::require_opt_in;
 
 /// Maximum size limit for raw reasoning.
 const DEFAULT_MAX_REASONING_BYTES: usize = 65_536;
@@ -42,6 +43,16 @@ pub(crate) enum ReasoningDialect {
     None,
     /// Supports `reasoning` on messages and deltas, falling back to the deprecated `reasoning_content`.
     Vllm,
+}
+
+/// Reasoning controls the Responses-to-Chat adapter may explicitly discard.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReasoningLossyFeature {
+    /// Drops an explicitly requested non-default `reasoning.mode` value.
+    ReasoningMode,
+    /// Drops a replay policy the configured dialect cannot honor.
+    ReasoningContext,
 }
 
 impl ReasoningDialect {
@@ -86,6 +97,33 @@ impl Default for ReasoningOptions {
             dialect: ReasoningDialect::None,
             max_reasoning_bytes: DEFAULT_MAX_REASONING_BYTES,
         }
+    }
+}
+
+/// Reasoning behavior and explicit exceptions used while translating a request.
+#[derive(Clone, Copy)]
+pub(crate) struct ReasoningTranslationOptions<'a> {
+    /// Backend dialect and raw reasoning limits.
+    pub(crate) reasoning: &'a ReasoningOptions,
+    /// Named reasoning losses the operator explicitly permits.
+    pub(crate) allow_lossy_features: &'a [ReasoningLossyFeature],
+}
+
+impl<'a> ReasoningTranslationOptions<'a> {
+    /// Build request translation options with the configured loss exceptions.
+    pub(crate) const fn new(
+        reasoning: &'a ReasoningOptions,
+        allow_lossy_features: &'a [ReasoningLossyFeature],
+    ) -> Self {
+        Self {
+            reasoning,
+            allow_lossy_features,
+        }
+    }
+
+    /// Build request translation options that reject every lossy control.
+    pub(crate) const fn strict(reasoning: &'a ReasoningOptions) -> Self {
+        Self::new(reasoning, &[])
     }
 }
 
@@ -188,7 +226,7 @@ fn summary_control<'a>(
 /// contract is rejected so the capability gap stays loud.
 pub(crate) fn validate_requested_reasoning(
     request: &Map<String, Value>,
-    options: &ReasoningOptions,
+    options: ReasoningTranslationOptions<'_>,
 ) -> Result<(), TranslationError> {
     let reasoning = match request.get("reasoning") {
         None | Some(Value::Null) => return Ok(()),
@@ -202,12 +240,81 @@ pub(crate) fn validate_requested_reasoning(
 
     if let Some(summary) = requested_summary(reasoning)?
         && summary != "auto"
-        && !options.dialect.supports_safe_summary()
+        && !options.reasoning.dialect.supports_safe_summary()
     {
         return Err(TranslationError::UnsupportedReasoningSummary);
     }
 
+    validate_reasoning_mode(reasoning, options.allow_lossy_features)?;
+    validate_reasoning_context(reasoning, options.reasoning, options.allow_lossy_features)?;
+
     Ok(())
+}
+
+/// Reject or explicitly allow dropping an execution mode the adapter cannot set.
+fn validate_reasoning_mode(
+    reasoning: &Map<String, Value>,
+    allow_lossy_features: &[ReasoningLossyFeature],
+) -> Result<(), TranslationError> {
+    match reasoning.get("mode") {
+        None | Some(Value::Null) => Ok(()),
+        // Treat the standard control as a request for ordinary backend behavior.
+        // Chat does not confirm an effective mode, so neither response path echoes it.
+        Some(Value::String(mode)) if mode == "standard" => Ok(()),
+        Some(Value::String(mode)) => require_opt_in(
+            allow_lossy_features,
+            &ReasoningLossyFeature::ReasoningMode,
+            "Omit the mode or ask your platform administrator to route the request to a backend that supports it.",
+        )
+        .map_err(|guidance| {
+            let (preview, rest) = mode.split_at(mode.floor_char_boundary(128));
+            let suffix = if rest.is_empty() { "" } else { "…" };
+            TranslationError::UnsupportedReasoningMode(format!(
+                "This endpoint cannot honor an explicit `reasoning.mode` {preview:?}{suffix}. {guidance}"
+            ))
+        }),
+        Some(other) => Err(TranslationError::MalformedReasoningControl {
+            field: "mode",
+            actual: json_type_name(other).to_owned(),
+        }),
+    }
+}
+
+/// Reject or explicitly allow dropping a reasoning replay policy.
+fn validate_reasoning_context(
+    reasoning: &Map<String, Value>,
+    options: &ReasoningOptions,
+    allow_lossy_features: &[ReasoningLossyFeature],
+) -> Result<(), TranslationError> {
+    match reasoning.get("context") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(context)) if context == "auto" => Ok(()),
+        Some(Value::String(context)) if context == "all_turns" && options.dialect.is_enabled() => Ok(()),
+        Some(Value::String(context)) if matches!(context.as_str(), "current_turn" | "all_turns") => {
+            require_opt_in(
+                allow_lossy_features,
+                &ReasoningLossyFeature::ReasoningContext,
+                "This endpoint cannot honor the requested Responses reasoning replay policy. Omit the context control or ask your platform administrator to route the request to a backend that supports it.",
+            )
+            .map_err(TranslationError::UnsupportedReasoningContext)
+        },
+        Some(Value::String(_)) => Err(TranslationError::InvalidReasoningContext),
+        Some(other) => Err(TranslationError::MalformedReasoningControl {
+            field: "context",
+            actual: json_type_name(other).to_owned(),
+        }),
+    }
+}
+
+/// Report the adapter's replay policy when the caller asked about context.
+pub(crate) fn effective_reasoning_context(
+    reasoning: &Map<String, Value>,
+    dialect: ReasoningDialect,
+) -> Option<&'static str> {
+    match (dialect, reasoning.get("context").and_then(Value::as_str)) {
+        (ReasoningDialect::Vllm, Some("auto" | "all_turns" | "current_turn")) => Some("all_turns"),
+        _ => None,
+    }
 }
 
 /// Build a reasoning output item id that stays unique across agentic rounds.

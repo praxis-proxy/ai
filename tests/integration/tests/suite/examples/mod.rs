@@ -3,6 +3,10 @@
 
 //! Integration tests for example configurations.
 
+#[cfg(feature = "complexity-policy")]
+mod complexity_policy;
+#[cfg(feature = "llmd-semantic-classifier")]
+mod embedded_classifier;
 mod operation_classifier;
 mod test_utils;
 #[expect(unreachable_pub)]
@@ -11,8 +15,12 @@ pub use test_utils::load_example_config;
 mod agentic_routing;
 mod anthropic_full_flow_agentic;
 mod anthropic_full_flow_agentic_chat;
+#[cfg(all(feature = "anthropic-mcp-connector-filter", feature = "policy-engine"))]
+mod anthropic_mcp_broker_chain;
 #[cfg(feature = "anthropic-mcp-connector-filter")]
 mod anthropic_mcp_connector;
+#[cfg(all(feature = "anthropic-mcp-connector-filter", feature = "policy-engine"))]
+mod anthropic_mcp_request_named_servers;
 #[cfg(feature = "openai-responses")]
 mod anthropic_messages;
 mod anthropic_messages_native_vllm;
@@ -35,6 +43,7 @@ mod client_tool_compat_chat_completions;
 mod compact;
 mod credential_injection;
 mod decisions;
+mod error_envelope_conformance;
 mod external_metering;
 mod external_metering_file_key;
 mod external_metering_model_policy;
@@ -68,6 +77,7 @@ mod guardrails_service_account;
 mod identity_header_guard;
 #[cfg(feature = "openai-responses")]
 mod inference_fallback;
+#[cfg(feature = "policy-engine")]
 mod inference_fallback_provider;
 #[cfg(feature = "inflight-tracker-filter")]
 mod inflight_tracking;
@@ -85,8 +95,13 @@ mod llmd_ext_proc;
 mod llmisvc_model_provider_resolver;
 mod mcp_audit;
 mod mcp_broker;
+#[cfg(feature = "policy-engine")]
+mod mcp_broker_human_approval;
 #[cfg(all(feature = "openai-agentic-loop", feature = "openai-mcp-tools"))]
 mod mcp_kuadrant_gateway;
+#[cfg(all(feature = "model-catalog-filter", feature = "basic-auth-filter"))]
+mod model_catalog;
+pub(super) mod model_selection;
 mod model_to_header;
 mod model_to_header_body_limits;
 mod model_to_header_trust_existing;
@@ -117,10 +132,22 @@ mod openai_file_resolve;
     feature = "store-sqlite"
 ))]
 mod openai_mcp_approval_floor;
+#[cfg(all(
+    feature = "openai-agentic-loop",
+    feature = "openai-mcp-tools",
+    feature = "policy-engine"
+))]
+mod openai_mcp_broker_chain;
 #[cfg(feature = "openai-mcp-tools")]
 mod openai_mcp_dispatch;
 #[cfg(feature = "openai-mcp-tools")]
 mod openai_mcp_outbound_chain;
+#[cfg(all(
+    feature = "openai-agentic-loop",
+    feature = "openai-mcp-tools",
+    feature = "policy-engine"
+))]
+mod openai_mcp_request_named_servers;
 #[cfg(all(feature = "openai-agentic-loop", feature = "openai-mcp-tools"))]
 #[cfg(feature = "store-sqlite")]
 mod openai_mcp_streaming;
@@ -171,8 +198,11 @@ mod openai_tool_parse;
 #[cfg(feature = "openai-agentic-loop")]
 #[cfg(feature = "store-sqlite")]
 mod openshell_sandboxed_coding_clients;
+#[cfg(feature = "policy-engine")]
+mod policy_model_authorization;
 mod project_state_owner_headers;
 mod prompt_enrichment;
+#[cfg(feature = "policy-engine")]
 mod provider_route;
 #[cfg(feature = "store-sqlite")]
 mod rehydrate;
@@ -216,3 +246,18 @@ mod web_search_chat_completions;
 mod web_search_file_key;
 #[cfg(feature = "openai-agentic-loop")]
 mod web_search_scoped_credentials;
+
+/// Point an example at a copy of the fixture credential policy, written to
+/// `dir`, that finds its dummy key from any working directory.
+#[cfg(feature = "policy-engine")]
+fn with_fixture_credential_policy(yaml: &str, dir: &std::path::Path) -> String {
+    let keys = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/inference/credentials");
+    let copy = praxis_test_utils::copy_example_policy("openai-selected-provider-fixture.ppe.yaml", &keys, dir)
+        .expect("copy the fixture credential policy");
+    let name = "examples/configs/openai-selected-provider-fixture.ppe.yaml";
+    assert!(
+        yaml.contains(name),
+        "the example must use the fixture credential policy"
+    );
+    yaml.replace(name, copy.to_str().expect("UTF-8 policy path"))
+}

@@ -14,6 +14,10 @@
 //! `application_provider` other than `anthropic`: only Anthropic executes
 //! the connector, so forwarding it elsewhere cannot succeed. The fact comes
 //! from `anthropic_messages_request`, so this filter still reads no body.
+//!
+//! Refuses Anthropic's server-side classifier review (`safeguards` and its
+//! `dangerous-tool-use-*` beta value) on the same condition, because only
+//! Anthropic returns the `safeguard_results` the client waits for.
 
 mod config;
 
@@ -26,14 +30,15 @@ use std::borrow::Cow;
 
 use async_trait::async_trait;
 use praxis_filter::{
-    BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, IterationState, parse_filter_config,
+    BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, IterationState, Rejection,
+    parse_filter_config,
 };
 use tracing::debug;
 
 use self::config::{AnthropicMessagesProtocolConfig, build_config};
 use super::{
-    messages_request::{MCP_CONNECTOR_METADATA_KEY, MCP_CONNECTOR_RESOLVED},
-    wire,
+    messages_request::{AnthropicMessagesState, MCP_CONNECTOR_METADATA_KEY, MCP_CONNECTOR_RESOLVED},
+    safeguards, wire,
 };
 
 // -----------------------------------------------------------------------------
@@ -78,6 +83,16 @@ const MCP_CONNECTOR_UNSUPPORTED: &str =
 /// `application_provider` other than `anthropic`. Place this filter after
 /// `load_balancer` for the check to see the selected cluster; an untagged
 /// cluster, or a placement before selection, forwards the request unchanged.
+///
+/// A request for Anthropic's server-side classifier review — a `safeguards`
+/// body field, as published by `anthropic_messages_request`, or a
+/// `dangerous-tool-use-*` `anthropic-beta` value — is rejected on the same
+/// condition, with a message that names both and carries a
+/// `capability_rejected: beta_header:` token so Claude Code retries without the
+/// pair. This filter reads no body: without `anthropic_messages_request`
+/// earlier in the chain, only the beta value is detected. Inside an
+/// `iterative_request_router` step without its own `anthropic-beta` header,
+/// the caller's original value counts, because this filter restores it.
 ///
 /// # YAML
 ///
@@ -124,14 +139,8 @@ impl HttpFilter for AnthropicMessagesProtocolFilter {
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        if let Some(provider) = ctx.selected_application_provider()
-            && provider != ANTHROPIC_PROVIDER
-            && ctx.filter_metadata.get(MCP_CONNECTOR_METADATA_KEY) == Some("true")
-        {
-            debug!(provider, "rejecting MCP connector for a non-Anthropic provider");
-            return Ok(FilterAction::Reject(wire::invalid_request_rejection(
-                MCP_CONNECTOR_UNSUPPORTED,
-            )));
+        if let Some(rejection) = unsupported_feature_rejection(ctx) {
+            return Ok(FilterAction::Reject(rejection));
         }
 
         // A translated route may already own the version through a queued set.
@@ -165,6 +174,36 @@ impl HttpFilter for AnthropicMessagesProtocolFilter {
     async fn on_response(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         Ok(FilterAction::Continue)
     }
+}
+
+/// Refusal for an Anthropic-only feature the selected backend cannot serve.
+///
+/// Applies only once a cluster with an `application_provider` other than
+/// `anthropic` is selected: the MCP connector, which only Anthropic executes,
+/// and the server-side classifier review, whose `safeguard_results` only
+/// Anthropic returns.
+fn unsupported_feature_rejection(ctx: &HttpFilterContext<'_>) -> Option<Rejection> {
+    let provider = ctx.selected_application_provider()?;
+    if provider == ANTHROPIC_PROVIDER {
+        return None;
+    }
+    if ctx.filter_metadata.get(MCP_CONNECTOR_METADATA_KEY) == Some("true") {
+        debug!(provider, "rejecting MCP connector for a non-Anthropic provider");
+        return Some(wire::invalid_request_rejection(MCP_CONNECTOR_UNSUPPORTED));
+    }
+    let beta = safeguards::requested_beta(ctx);
+    let body_requests_review = ctx
+        .extensions
+        .get::<AnthropicMessagesState>()
+        .is_some_and(|state| state.requests_safeguard_review);
+    if beta.is_some() || body_requests_review {
+        debug!(
+            provider,
+            "rejecting server-side classifier review for a non-Anthropic provider"
+        );
+        return Some(wire::invalid_request_rejection(&safeguards::rejection_message(beta)));
+    }
+    None
 }
 
 /// Restore the caller's `anthropic-beta` header on an iterative request.

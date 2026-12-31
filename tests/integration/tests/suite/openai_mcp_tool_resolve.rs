@@ -29,7 +29,7 @@ fn request_without_mcp_tools_passes_through() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"test","tools":[{"type":"function","name":"calc"}]}"#;
@@ -49,7 +49,7 @@ fn request_without_tools_passes_through() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"Hello"}"#;
@@ -73,7 +73,7 @@ fn mcp_loopback_permitted_when_private_upstreams_allowed() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml_loopback(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     // Loopback is no longer blocked by a per-filter opt-in: the MCP callout's
@@ -105,7 +105,7 @@ fn mcp_metadata_url_rejected_as_ssrf() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"test","tools":[{"type":"mcp","server_label":"meta","server_url":"http://169.254.169.254/latest/meta-data/","allowed_tools":["x"]}]}"#;
@@ -125,7 +125,7 @@ fn mcp_localhost_url_rejected_as_ssrf() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"test","tools":[{"type":"mcp","server_label":"local","server_url":"http://localhost/mcp","allowed_tools":["x"]}]}"#;
@@ -145,7 +145,7 @@ fn mcp_unreachable_server_returns_502() {
     let dead_port = free_port();
 
     let yaml = with_private_upstreams(resolve_yaml_with_timeout(proxy_port, backend_guard.port(), 500));
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = format!(
@@ -163,7 +163,7 @@ fn streaming_mcp_unreachable_server_emits_failed_event() {
     let dead_port = free_port();
 
     let yaml = with_private_upstreams(resolve_yaml_with_timeout(proxy_port, backend_guard.port(), 500));
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = format!(
@@ -302,7 +302,7 @@ fn run_streaming_mcp_failure_with_yaml(
     let db = TempSqlite::new(test_name);
 
     let yaml = with_private_upstreams(build_yaml(proxy_port, backend.port(), db.url(), 500));
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = format!(
@@ -601,7 +601,7 @@ async fn streaming_local_policy_failure_retains_http_error() {
     // runtime one (a permitted-but-unreachable target would instead surface as the runtime
     // discovery lifecycle).
     let yaml = resolve_yaml_full_flow_store(proxy_port, backend.port(), db.url(), 500);
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"test","stream":true,"tools":[{"type":"mcp","server_label":"evil","server_url":"http://169.254.169.254/mcp","allowed_tools":["x"]}]}"#;
@@ -633,7 +633,7 @@ fn mcp_read_only_filter_accepted() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"test","tools":[{"type":"mcp","server_label":"srv","server_url":"http://10.0.0.1/mcp","allowed_tools":{"read_only":true}}]}"#;
@@ -653,7 +653,7 @@ fn non_responses_path_passes_through() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"test","tools":[{"type":"mcp","server_label":"s","server_url":"http://127.0.0.1/mcp"}]}"#;
@@ -681,7 +681,7 @@ fn body_preserved_through_openai_responses_proxy_with_function_tools() {
     let proxy_port = free_port();
 
     let yaml = resolve_with_openai_responses_proxy_yaml(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"test","tools":[{"type":"function","name":"calc"}]}"#;
@@ -701,7 +701,7 @@ fn body_preserved_through_openai_responses_proxy_without_tools() {
     let proxy_port = free_port();
 
     let yaml = resolve_with_openai_responses_proxy_yaml(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"Hello, world!"}"#;
@@ -724,7 +724,7 @@ fn authorization_does_not_bypass_ssrf_check() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     // Link-local metadata (169.254.0.0/16) is blocked unconditionally, even when
@@ -749,7 +749,7 @@ fn authorization_with_unreachable_server_returns_502() {
     let dead_port = free_port();
 
     let yaml = with_private_upstreams(resolve_yaml_with_timeout(proxy_port, backend_guard.port(), 500));
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = format!(
@@ -775,7 +775,7 @@ fn mcp_tool_names_filter_object_accepted() {
     let dead_port = free_port();
 
     let yaml = with_private_upstreams(resolve_yaml_with_timeout(proxy_port, backend_guard.port(), 500));
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = format!(
@@ -808,7 +808,7 @@ fn mcp_tools_list_succeeds_against_mock_server() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml_loopback(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp_server.port());
@@ -844,7 +844,7 @@ fn same_direct_url_reuses_persisted_listing() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml_store_stream_events_after_resolve(proxy_port, backend.port(), db.url(), 500);
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
     let first_body = format!(
         r#"{{"model":"gpt-4.1","input":"first","tools":[{{"type":"mcp","server_label":"weather","server_url":"{mcp_url}","allowed_tools":["shared_tool"]}}]}}"#
@@ -910,7 +910,7 @@ fn changed_direct_url_does_not_reuse_unbound_cached_tools() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml_store_stream_events_after_resolve(proxy_port, backend.port(), db.url(), 500);
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let old_url = format!("http://127.0.0.1:{}/mcp", old_mcp.port());
@@ -979,7 +979,7 @@ fn protected_mode_rejects_a_restored_cached_direct_listing() {
     // prove the previous_response_id path actually reuses that stored listing.
     let proxy_port = free_port();
     let yaml = resolve_yaml_store_stream_events_after_resolve(proxy_port, backend.port(), db.url(), 500);
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let mut proxy = start_proxy(&config);
     let first_body = format!(
         r#"{{"model":"gpt-4.1","input":"first","tools":[{{"type":"mcp","server_label":"docs","server_url":"{mcp_url}","allowed_tools":["delete_docs"]}}]}}"#
@@ -1040,7 +1040,8 @@ fn protected_mode_rejects_a_restored_cached_direct_listing() {
             "      - filter: openai_mcp_connector\n        tool_admission:\n          mode: protected\n",
             1,
         );
-    let protected_config = Config::from_yaml(&protected_yaml).unwrap();
+    let protected_config =
+        Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&protected_yaml)).unwrap();
     let protected_proxy = start_proxy(&protected_config);
     let protected_continuation = http_send(protected_proxy.addr(), &json_post("/v1/responses", &continuation_body));
     assert_eq!(
@@ -1074,7 +1075,7 @@ fn mcp_too_many_tools_rejected() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml_loopback_with_max_tools(proxy_port, backend_guard.port(), 2);
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp_server.port());
@@ -1102,7 +1103,7 @@ fn mcp_mock_server_echoes_resolved_body() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml_loopback_with_proxy(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp_server.port());
@@ -1148,7 +1149,7 @@ fn mcp_tools_rewritten_to_function_type() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml_loopback_with_proxy(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp_server.port());
@@ -1189,7 +1190,7 @@ fn mcp_invalid_authorization_rejected() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml_loopback(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp_server.port());
@@ -1225,7 +1226,7 @@ fn duplicate_server_label_rejected_before_callout() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml_loopback(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp_server.port());
@@ -1270,7 +1271,7 @@ fn connector_resolves_to_mock_mcp_server() {
     let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp_server.port());
     let connectors = format!("        connectors:\n          - id: corp_drive\n            server_url: {mcp_url}");
     let yaml = resolve_yaml_loopback_with_connectors_and_proxy(proxy_port, backend_guard.port(), &connectors);
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"test","tools":[{"type":"mcp","server_label":"drive","connector_id":"corp_drive","allowed_tools":["search"]}]}"#;
@@ -1327,7 +1328,7 @@ fn protected_read_only_connector_admits_only_read_only_tools() {
         "        tool_admission:\n          mode: protected\n        connectors:\n          - id: gw\n            server_url: {mcp_url}\n            tool_policy: read_only"
     );
     let yaml = resolve_yaml_loopback_with_connectors_and_proxy(proxy_port, backend_guard.port(), &connectors);
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body =
@@ -1372,7 +1373,7 @@ fn protected_deny_excludes_connector_without_contact() {
         "        tool_admission:\n          mode: protected\n        connectors:\n          - id: gw\n            server_url: {mcp_url}\n            tool_policy: deny"
     );
     let yaml = resolve_yaml_loopback_with_connectors_and_proxy(proxy_port, backend_guard.port(), &connectors);
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body =
@@ -1413,7 +1414,7 @@ fn protected_mode_excludes_untrusted_direct_server_tools() {
     let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp_server.port());
     let admission = "        tool_admission:\n          mode: protected";
     let yaml = resolve_yaml_loopback_with_connectors_and_proxy(proxy_port, backend_guard.port(), admission);
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = format!(
@@ -1456,7 +1457,7 @@ fn protected_mode_excludes_untrusted_deferred_direct_target() {
     let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp_server.port());
     let admission = "        tool_admission:\n          mode: protected";
     let yaml = resolve_yaml_loopback_with_connectors_and_proxy(proxy_port, backend_guard.port(), admission);
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = format!(
@@ -1496,7 +1497,7 @@ fn unknown_connector_rejected_before_callout() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml_loopback(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"test","tools":[{"type":"mcp","server_label":"s","connector_id":"nonexistent"}]}"#;
@@ -1529,7 +1530,7 @@ fn connector_with_authorization_forwarded() {
     let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp_server.port());
     let connectors = format!("        connectors:\n          - id: authed\n            server_url: {mcp_url}");
     let yaml = resolve_yaml_loopback_with_connectors_and_proxy(proxy_port, backend_guard.port(), &connectors);
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"test","tools":[{"type":"mcp","server_label":"s","connector_id":"authed","authorization":"Bearer tok_test","allowed_tools":["tool_a"]}]}"#;
@@ -1568,7 +1569,7 @@ fn configured_request_headers_are_forwarded_to_mcp_discovery() {
         "      - filter: openai_mcp_connector\n        forward_headers: [x-tenant-id]\n",
         1,
     );
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"test","tools":[{"type":"mcp","server_label":"s","connector_id":"trusted","headers":{"x-tenant-id":"spoofed"},"allowed_tools":["tool_a"]}]}"#;
@@ -1603,7 +1604,7 @@ fn configured_request_headers_are_not_forwarded_to_direct_mcp_urls() {
         "      - filter: openai_mcp_connector\n        forward_headers: [x-tenant-id]\n",
         1,
     );
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = format!(
@@ -1639,7 +1640,7 @@ fn deferred_connector_skips_eager_tools_list_and_strips_internal_fields() {
     let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp_server.port());
     let connectors = format!("        connectors:\n          - id: corp_drive\n            server_url: {mcp_url}");
     let yaml = resolve_yaml_loopback_with_connectors_and_proxy(proxy_port, backend_guard.port(), &connectors);
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"test","tools":[{"type":"tool_search"},{"type":"mcp","server_label":"drive","connector_id":"corp_drive","defer_loading":true,"authorization":"Bearer secret","allowed_tools":["search"]}]}"#;
@@ -1682,7 +1683,7 @@ fn deferred_unknown_connector_rejected_before_callout() {
     let proxy_port = free_port();
 
     let yaml = resolve_yaml_loopback(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"test","tools":[{"type":"tool_search"},{"type":"mcp","server_label":"s","connector_id":"nonexistent","defer_loading":true}]}"#;
@@ -1708,7 +1709,7 @@ fn deferred_connector_and_server_url_rejected_before_callout() {
         backend_guard.port(),
         &format!("        connectors:\n          - id: corp_drive\n            server_url: {mcp_url}"),
     );
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = format!(
@@ -1735,7 +1736,7 @@ fn deferred_connector_without_tool_search_rejected() {
         backend_guard.port(),
         "        connectors:\n          - id: corp_drive\n            server_url: https://drive.example.com/mcp",
     );
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"test","tools":[{"type":"mcp","server_label":"drive","connector_id":"corp_drive","defer_loading":true}]}"#;
@@ -1754,7 +1755,7 @@ fn deferred_connector_without_tool_search_rejected() {
 }
 
 #[test]
-fn require_connector_rejects_direct_url_before_any_callout() {
+fn direct_url_is_rejected_by_default_before_any_callout() {
     let connector_config = McpMockConfig {
         tools: vec![McpToolFixture::new("tool_a")],
         ..McpMockConfig::default()
@@ -1769,11 +1770,11 @@ fn require_connector_rejects_direct_url_before_any_callout() {
     let proxy_port = free_port();
 
     let connector_url = format!("http://127.0.0.1:{}/mcp", connector_server.port());
-    let connectors = format!(
-        "        require_connector: true\n        connectors:\n          - id: trusted\n            server_url: {connector_url}"
-    );
-    let yaml = resolve_yaml_loopback_with_connectors_and_proxy(proxy_port, backend_guard.port(), &connectors);
-    let config = Config::from_yaml(&yaml).unwrap();
+    let connectors = format!("        connectors:\n          - id: trusted\n            server_url: {connector_url}");
+    let yaml = resolve_yaml_loopback_with_connectors_and_proxy(proxy_port, backend_guard.port(), &connectors)
+        // Request-named servers are rejected by default.
+        .replacen("        require_connector: false\n", "", 1);
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let direct_url = format!("http://127.0.0.1:{}/mcp", direct_server.port());
@@ -1810,11 +1811,11 @@ fn require_connector_still_resolves_configured_connector() {
     let proxy_port = free_port();
 
     let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp_server.port());
-    let connectors = format!(
-        "        require_connector: true\n        connectors:\n          - id: trusted\n            server_url: {mcp_url}"
-    );
-    let yaml = resolve_yaml_loopback_with_connectors_and_proxy(proxy_port, backend_guard.port(), &connectors);
-    let config = Config::from_yaml(&yaml).unwrap();
+    let connectors = format!("        connectors:\n          - id: trusted\n            server_url: {mcp_url}");
+    let yaml = resolve_yaml_loopback_with_connectors_and_proxy(proxy_port, backend_guard.port(), &connectors)
+        // Request-named servers are rejected by default.
+        .replacen("        require_connector: false\n", "", 1);
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let body = r#"{"model":"gpt-4.1","input":"test","tools":[{"type":"mcp","server_label":"s","connector_id":"trusted","allowed_tools":["tool_a"]}]}"#;
@@ -1851,7 +1852,7 @@ fn direct_url_alongside_connector_both_resolved() {
     let mcp_url_a = format!("http://127.0.0.1:{}/mcp", mcp_server_a.port());
     let connectors = format!("        connectors:\n          - id: c1\n            server_url: {mcp_url_a}");
     let yaml = resolve_yaml_loopback_with_connectors_and_proxy(proxy_port, backend_guard.port(), &connectors);
-    let config = Config::from_yaml(&yaml).unwrap();
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml)).unwrap();
     let proxy = start_proxy(&config);
 
     let mcp_url_b = format!("http://127.0.0.1:{}/mcp", mcp_server_b.port());
@@ -1936,6 +1937,13 @@ filter_chains:
         responses_table: openai_responses
         conversations_table: openai_conversations
       - filter: openai_mcp_connector
+        require_connector: false
+        outbound_chain:
+          name: mcp-egress
+          filters:
+            - filter: policy
+              config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+              body_access: read_only
         discovery_timeout_ms: {timeout_ms}
       - filter: router
         routes:
@@ -2000,6 +2008,13 @@ filter_chains:
         conversations_table: openai_conversations
       - filter: openai_responses_rehydrate
       - filter: openai_mcp_connector
+        require_connector: false
+        outbound_chain:
+          name: mcp-egress
+          filters:
+            - filter: policy
+              config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+              body_access: read_only
         discovery_timeout_ms: {timeout_ms}
       - filter: openai_stream_events
       - filter: router
@@ -2059,6 +2074,13 @@ filter_chains:
         responses_table: openai_responses
         conversations_table: openai_conversations
       - filter: openai_mcp_connector
+        require_connector: false
+        outbound_chain:
+          name: mcp-egress
+          filters:
+            - filter: policy
+              config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+              body_access: read_only
         discovery_timeout_ms: {timeout_ms}
       - filter: router
         routes:
@@ -2091,6 +2113,13 @@ filter_chains:
         on_invalid: continue
       - filter: openai_tool_parse
       - filter: openai_mcp_connector
+        require_connector: false
+        outbound_chain:
+          name: mcp-egress
+          filters:
+            - filter: policy
+              config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+              body_access: read_only
         discovery_timeout_ms: {timeout_ms}
       - filter: router
         routes:
@@ -2123,6 +2152,13 @@ filter_chains:
         on_invalid: continue
       - filter: openai_tool_parse
       - filter: openai_mcp_connector
+        require_connector: false
+        outbound_chain:
+          name: mcp-egress
+          filters:
+            - filter: policy
+              config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+              body_access: read_only
       - filter: openai_responses_proxy
         name: inference
       - filter: router
@@ -2156,6 +2192,13 @@ filter_chains:
         on_invalid: continue
       - filter: openai_tool_parse
       - filter: openai_mcp_connector
+        require_connector: false
+        outbound_chain:
+          name: mcp-egress
+          filters:
+            - filter: policy
+              config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+              body_access: read_only
       - filter: router
         routes:
           - path_prefix: "/"
@@ -2188,6 +2231,13 @@ filter_chains:
         on_invalid: continue
       - filter: openai_tool_parse
       - filter: openai_mcp_connector
+        require_connector: false
+        outbound_chain:
+          name: mcp-egress
+          filters:
+            - filter: policy
+              config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+              body_access: read_only
         max_tools: {max_tools}
       - filter: router
         routes:
@@ -2221,6 +2271,13 @@ filter_chains:
         on_invalid: continue
       - filter: openai_tool_parse
       - filter: openai_mcp_connector
+        require_connector: false
+        outbound_chain:
+          name: mcp-egress
+          filters:
+            - filter: policy
+              config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+              body_access: read_only
       - filter: openai_responses_proxy
         name: inference
       - filter: router
@@ -2259,6 +2316,13 @@ filter_chains:
         on_invalid: continue
       - filter: openai_tool_parse
       - filter: openai_mcp_connector
+        require_connector: false
+        outbound_chain:
+          name: mcp-egress
+          filters:
+            - filter: policy
+              config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+              body_access: read_only
 {connectors_yaml}
       - filter: openai_responses_proxy
         name: inference

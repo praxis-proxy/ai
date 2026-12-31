@@ -34,6 +34,9 @@ pub(crate) const CODEX: &str = "tests/integration/fixtures/codex-cli/pin.toml";
 /// Model-baked vLLM image manifest, relative to the repository root.
 pub(crate) const IMAGES: &str = "vllm/images.json";
 
+/// Baked-model CPU image manifest, relative to the repository root.
+pub(crate) const IMAGES_CPU: &str = "vllm/images-cpu.json";
+
 /// Directory vllm/Containerfile bakes weights under, as `<dir>/<model>`.
 pub(crate) const BAKED_MODEL_DIR: &str = "/opt/vllm/models";
 
@@ -397,6 +400,9 @@ pub(crate) struct Manifests {
 
     /// Model-baked vLLM images.
     pub(crate) images: BakedImages,
+
+    /// Model-baked vLLM CPU images (and their base image pin).
+    pub(crate) images_cpu: BakedImages,
 }
 
 impl Manifests {
@@ -409,6 +415,7 @@ impl Manifests {
             pi: parse(repo, PI)?,
             codex: parse(repo, CODEX)?,
             images: serde_json::from_str(&repo.read(IMAGES)?).map_err(|e| format!("{IMAGES}: {e}"))?,
+            images_cpu: serde_json::from_str(&repo.read(IMAGES_CPU)?).map_err(|e| format!("{IMAGES_CPU}: {e}"))?,
         })
     }
 
@@ -427,9 +434,17 @@ impl Manifests {
 // Baked Images
 // -----------------------------------------------------------------------------
 
-/// `vllm/images.json`.
+/// `vllm/images.json` and `vllm/images-cpu.json`.
+///
+/// The CPU manifest additionally carries `base_image`, the digest-pinned
+/// upstream CPU image its Containerfile builds FROM; the GPU base image lives
+/// in the client manifests' `[vllm].base_image` instead.
 #[derive(Debug, Deserialize)]
 pub(crate) struct BakedImages {
+    /// Digest-pinned upstream CPU image, absent from the GPU manifest.
+    #[serde(default)]
+    pub(crate) base_image: Option<String>,
+
     /// Image entries keyed by name.
     pub(crate) images: BTreeMap<String, BakedImage>,
 }

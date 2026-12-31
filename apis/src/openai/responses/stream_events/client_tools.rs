@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::openai::{
     responses::{
         openai_client_tool_compat::{
-            custom_input::CustomInputFormat, custom_public_item_id, decoded_input, restore_custom_like,
+            LossyRestore, custom_input::CustomInputFormat, custom_public_item_id, decoded_input, restore_custom_like,
             restore_shell_call, restore_snapshot, restore_snapshot_tools, restore_tool_search_call,
         },
         state::{ClientToolEcho, ClientToolRestore, LoweredClientTool},
@@ -169,11 +169,12 @@ pub(super) struct PlannedRestore {
 /// per-item lifecycle advance in `next_items`. Fail closed (`Err`) on any
 /// lifecycle-order violation, missing artifact, or lossy restore. Native
 /// passthrough (empty `reverse`) returns an empty plan with zero work.
-pub(super) fn plan_client_tool_restore(
+#[expect(single_use_lifetimes, reason = "iterator item references require a named lifetime")]
+pub(super) fn plan_client_tool_restore<'a>(
     reverse: &HashMap<String, LoweredClientTool>,
     echo: Option<&ClientToolEcho>,
     committed: &[ClientToolStreamItem],
-    events: &[ResponsesEvent],
+    events: impl IntoIterator<Item = &'a ResponsesEvent>,
     completions: &[ClientToolCompletion],
 ) -> Result<PlannedRestore, SseParseError> {
     let mut plan = PlannedRestore {
@@ -206,10 +207,10 @@ fn plan_one_event(
     {
         let mut response = response_object.clone();
         restore_snapshot_tools(&mut response, echo);
-        restore_snapshot(&mut response, reverse).map_err(|item_type| {
+        restore_snapshot(&mut response, reverse).map_err(|failure: LossyRestore<'_>| {
             client_tool_restore_error(
                 "response-snapshot",
-                &format!("response snapshot contains a lossy lowered {item_type}"),
+                &format!("response snapshot contains a lossy lowered {}", failure.item_type),
             )
         })?;
         return Ok(ClientToolDisposition::RestoreSnapshot { response });

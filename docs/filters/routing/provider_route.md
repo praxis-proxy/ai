@@ -11,6 +11,8 @@ The provider listener requires downstream mTLS and must run `peer_identity_trust
 
 These names are AI-owned rather than Praxis-reserved because Praxis intentionally strips `x-praxis-*` headers before upstream requests. Praxis AI startup validation rejects optional/plaintext client certificate modes, a provider chain that does not begin with `peer_identity_trust`, conditional/fail-open boundary filters, and branch-conditional provider consumers.
 
+A matching request publishes a route decision with the backend cluster, the candidate and the credential it needs. Every route's `cluster` must be served by the downstream `load_balancer`.
+
 ## Configuration
 
 | Field | Type | Required | Description |

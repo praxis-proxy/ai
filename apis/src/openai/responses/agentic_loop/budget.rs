@@ -161,6 +161,20 @@ impl SimpleBudget {
         true
     }
 
+    /// Release citation preflight scratch and hand retained stream owners to the round ledger.
+    /// The actual output is measured again when the round moves into the response accumulator.
+    #[cfg(feature = "openai-responses")]
+    pub(crate) fn settle_stream_citations(&mut self, reserved: usize, retained: usize) -> bool {
+        let Some(round_local) = self.round_local_charge.checked_add(retained) else {
+            return false;
+        };
+        if retained > reserved || !self.settle_additional_input(reserved, 0) {
+            return false;
+        }
+        self.round_local_charge = round_local;
+        true
+    }
+
     /// Reserve the live item clones, event envelopes, and encoded SSE bytes
     /// before a local tool lifecycle is synthesized. One item can appear in
     /// opening, progress, done, and Store event-log owners at the same time.

@@ -41,6 +41,7 @@ COPY apis/benches ./apis/benches
 COPY apis/tests/s3_file_store.rs ./apis/tests/s3_file_store.rs
 COPY filters/Cargo.toml ./filters/Cargo.toml
 COPY server/Cargo.toml ./server/Cargo.toml
+COPY server/examples/verify_modelcar.rs ./server/examples/verify_modelcar.rs
 COPY server/build_support/Cargo.toml ./server/build_support/Cargo.toml
 
 # The server crate has a build.rs that discovers external filter
@@ -113,7 +114,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Stage 2: Runtime
 # ------------------------------------------------------------------------------
 
-FROM alpine:3.24
+FROM alpine:3.25
 
 LABEL org.opencontainers.image.source="https://github.com/praxis-proxy/ai" \
     org.opencontainers.image.description="Praxis AI proxy server" \
@@ -146,6 +147,9 @@ COPY --chown=root:root --chmod=0444 integrations/llmd/ext-proc/NOTICE \
 
 COPY --from=builder --chown=root:root --chmod=0555 \
     /usr/local/bin/praxis-ai /usr/local/bin/praxis-ai
+
+# Alias so tooling that invokes `praxis` can run this image.
+RUN ln -s praxis-ai /usr/local/bin/praxis
 
 USER praxis:praxis
 

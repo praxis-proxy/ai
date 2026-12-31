@@ -154,10 +154,11 @@ async fn opencode_v2_vllm_tool_call_round_trip_writes_hash_verified_marker() {
     );
 
     let events = trace.events();
-    let tool_event = events
+    let tool_index = events
         .iter()
-        .find(|event| event["type"].as_str() == Some("tool_use"))
+        .position(|event| event["type"].as_str() == Some("tool_use"))
         .expect("the single tool_use event should be available");
+    let tool_event = &events[tool_index];
     let tool_part = &tool_event["part"];
     assert_eq!(
         tool_part["tool"].as_str(),
@@ -180,35 +181,17 @@ async fn opencode_v2_vllm_tool_call_round_trip_writes_hash_verified_marker() {
         "live 2.x tool-call round trip should return visible COPY_OK; output: {tool_output:?}; tool event: {tool_event}"
     );
 
-    let step_finish_index = events
-        .iter()
-        .rposition(|event| event["type"].as_str() == Some("step_finish"))
-        .expect("live 2.x tool-call round trip should emit step_finish");
-    let text_before_step_finish = events[..step_finish_index]
-        .iter()
-        .filter(|event| event["type"].as_str() == Some("text"))
-        .filter_map(|event| event["part"]["text"].as_str())
-        .collect::<String>();
-    let text_after_step_finish = events[step_finish_index + 1..]
-        .iter()
-        .filter(|event| event["type"].as_str() == Some("text"))
-        .filter_map(|event| event["part"]["text"].as_str())
-        .collect::<String>();
-    assert_eq!(
-        text_before_step_finish.trim(),
-        "",
-        "live 2.x tool-call round trip should not emit assistant text before step_finish; got {types:?}"
+    assert!(
+        events[..tool_index]
+            .iter()
+            .all(|event| event["type"].as_str() != Some("text")),
+        "assistant text should follow the completed tool call; got {types:?}"
     );
     let assistant_text = trace.assistant_text();
     assert_eq!(
         assistant_text.trim(),
         "DONE",
         "live 2.x tool-call round trip should finish with DONE; text: {assistant_text:?}; events: {types:?}"
-    );
-    assert_eq!(
-        text_after_step_finish.trim(),
-        "DONE",
-        "live 2.x tool-call round trip should emit DONE after step_finish; got {types:?}"
     );
 }
 

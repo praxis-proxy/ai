@@ -41,6 +41,33 @@ def weather_result(arguments: dict) -> str:
     return f"The weather in {arguments.get('city', 'unknown')} is sunny and 22C."
 
 
+def two_server_broker_config(config: str, weather_port: int, clock_port: int) -> str:
+    """Put the real weather and clock servers behind the ``mcp-broker-chain.yaml`` broker."""
+    before, servers = config.split("                      servers:\n")
+    end = "                    - filter: load_balancer\n"
+    _, after = servers.split(end)
+    config = before + "                      servers:\n"
+    for name in ("weather", "clock"):
+        config += (
+            f"                        - name: {name}\n"
+            f"                          cluster: {name}-mcp\n"
+            "                          path: /mcp\n"
+            f'                          tool_prefix: "{name}_"\n'
+            "                          discover: true\n"
+        )
+    config += end + after
+    for old, new in [
+        ('    endpoints: ["127.0.0.1:8001"]\n',
+         f'    endpoints: ["127.0.0.1:{weather_port}"]\n'
+         f'  - name: clock-mcp\n    endpoints: ["127.0.0.1:{clock_port}"]\n'),
+        ("                        - name: weather-mcp\n",
+         "                        - name: weather-mcp\n                        - name: clock-mcp\n"),
+    ]:
+        assert config.count(old) == 1, f"example drift: {old!r}"
+        config = config.replace(old, new)
+    return config
+
+
 def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -50,13 +77,17 @@ def _free_port() -> int:
 class McpStub:
     """A threaded MCP server exposing ``get_weather`` and ``delete_city``."""
 
-    def __init__(self, tools: list[dict] | None = None):
+    def __init__(self, tools: list[dict] | None = None, *, fail_discovery: bool = False):
         self.port = _free_port()
         self.requests: list[dict] = []
         self.headers: list[dict] = []
+        self.deletes: list[dict] = []
         tools = WEATHER_TOOLS if tools is None else tools
         captured = self.requests
         captured_headers = self.headers
+        captured_deletes = self.deletes
+        # Keeps each request at the same index in ``requests`` and ``headers``.
+        record = threading.Lock()
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -77,13 +108,15 @@ class McpStub:
                 self._reply(405, None)
 
             def do_DELETE(self):  # noqa: N802 (http.server API)
+                captured_deletes.append({key.lower(): value for key, value in self.headers.items()})
                 self._reply(200, None)
 
             def do_POST(self):  # noqa: N802 (http.server API)
                 length = int(self.headers.get("Content-Length", "0"))
                 message = json.loads(self.rfile.read(length) or b"{}")
-                captured.append(message)
-                captured_headers.append({key.lower(): value for key, value in self.headers.items()})
+                with record:
+                    captured.append(message)
+                    captured_headers.append({key.lower(): value for key, value in self.headers.items()})
                 method = message.get("method")
                 if "id" not in message:
                     self._reply(202, None)
@@ -96,7 +129,12 @@ class McpStub:
                     }
                     self._reply(200, {"jsonrpc": "2.0", "id": message["id"], "result": result}, session=True)
                 elif method == "tools/list":
-                    self._reply(200, {"jsonrpc": "2.0", "id": message["id"], "result": {"tools": tools}})
+                    reply = {"jsonrpc": "2.0", "id": message["id"]}
+                    if fail_discovery:
+                        reply["error"] = {"code": -32603, "message": "stub discovery failed"}
+                    else:
+                        reply["result"] = {"tools": tools}
+                    self._reply(200, reply)
                 elif method == "tools/call":
                     params = message.get("params", {})
                     text = weather_result(params.get("arguments") or {})

@@ -33,7 +33,6 @@ mod tests;
 
 use std::sync::Arc;
 
-use praxis_ai_store::StoreRegistry;
 // The persistence contracts moved to praxis-ai-store; re-exported at their old
 // paths so existing `crate::store::*` references keep compiling. OwnerScopedStore
 // keeps its former name here.
@@ -46,6 +45,7 @@ pub use praxis_ai_store::{
 // TLS mode and compression config live in the SQL-free contract crate,
 // re-exported here at their old paths.
 pub use praxis_ai_store::{CompressionAlgorithm, SslMode, StoreCompressionConfig};
+use praxis_ai_store::{FileCatalog, StoreRegistry};
 #[cfg(feature = "store-sqlite")]
 pub use praxis_ai_store_backends::SqliteResponseStore;
 #[cfg(any(feature = "store-sqlite", feature = "_store-postgres"))]
@@ -90,6 +90,12 @@ impl ResponseStoreRegistry {
     /// already registered.
     pub fn register(&self, name: &Arc<str>, store: Arc<dyn PersistedStateBackend>) -> Result<(), StoreError> {
         self.inner.register(name, store)
+    }
+
+    /// Look up a file catalog by name.
+    #[must_use]
+    pub fn file_catalog(&self, name: &str) -> Option<Arc<dyn FileCatalog>> {
+        self.inner.file_catalog(name)
     }
 
     /// Look up a backend by name and bind all request-driven access to `owner`.
@@ -142,6 +148,13 @@ impl From<StoreRegistry> for ResponseStoreRegistry {
 /// Registry name of the process-default response store.
 #[cfg(feature = "openai-conversations")]
 pub use crate::openai::conversations::{CONVERSATIONS_STORE_NAME, store_ref_config as conversations_store_ref_config};
+/// Registry name of the files backend, and the helper that builds its store
+/// ref config from a filter entry.
+#[cfg(feature = "openai-files")]
+pub use crate::openai::files::{
+    FILE_CATALOG_NAME, FILES_FILTER_NAME, catalog_backend_id as files_catalog_backend_id,
+    store_ref_config as files_store_ref_config,
+};
 pub use crate::openai::responses::DEFAULT_STORE_NAME;
 
 /// Filter type that configures the response store. The serving runtime scans

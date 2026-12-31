@@ -93,6 +93,7 @@ jobs:
     outputs:
       label: ${{ steps.start.outputs.label }}
       ec2-instance-id: ${{ steps.start.outputs.ec2-instance-id }}
+      ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -100,11 +101,8 @@ jobs:
         id: start
         uses: ./.github/actions/start-ec2-runner
         with:
-          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
+          launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
-          ami-id: ${{ vars.AWS_GPU_AMI_ID }}
-          subnet-id: ${{ vars.AWS_SUBNET_ID || vars.US_EAST_2A_SUBNET_ID }}
-          security-group-id: ${{ vars.AWS_SECURITY_GROUP_ID || vars.US_EAST_2_SG_ID }}
           instance-type: ${{ inputs.instance_type }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
 
@@ -142,7 +140,7 @@ jobs:
           ENABLE_THINKING: ${{ inputs.enable_thinking }}
           # The cu129 variant resolves a CUDA 13 torchcodec wheel but lacks
           # libnvrtc.so.13; use the matching CUDA 13 default image instead.
-          VLLM_GPU_IMAGE: docker.io/vllm/vllm-openai:v0.32.0@sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34
+          VLLM_GPU_IMAGE: docker.io/vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
         run: |
           # Background the image pull + container launch so the multi-GB CUDA
           # image download and model weight load proceed while the tunnel binary
@@ -330,9 +328,14 @@ jobs:
   stop-runner:
     name: Stop ephemeral EC2 GPU runner
     needs: [start-runner, serve]
-    # Always tear down the instance -- on success, failure, or cancellation --
-    # but skip if the runner was never started.
-    if: always() && needs.start-runner.result != 'skipped'
+    # Always tear down the instance -- on success, failure, or cancellation.
+    # A failed launch with no runner identifiers has nothing to stop; keep
+    # partial outputs visible as cleanup errors.
+    if: >-
+      always() &&
+      (needs.start-runner.result == 'success' ||
+       needs.start-runner.outputs.ec2-instance-id != '' ||
+       needs.start-runner.outputs.label != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -344,7 +347,7 @@ jobs:
       - name: Stop EC2 GPU runner
         uses: ./.github/actions/stop-ec2-runner
         with:
-          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
+          aws-region: ${{ needs.start-runner.outputs.ec2-instance-region }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
           label: ${{ needs.start-runner.outputs.label }}

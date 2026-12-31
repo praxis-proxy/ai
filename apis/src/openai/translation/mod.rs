@@ -19,7 +19,7 @@ pub(crate) mod reasoning;
 mod tests {
     use serde_json::{Value, json};
 
-    use super::reasoning::ReasoningOptions;
+    use super::reasoning::{ReasoningLossyFeature, ReasoningOptions, ReasoningTranslationOptions};
 
     fn map(request: &Value) -> Value {
         super::chat_completions::responses_request_to_chat_request(request, &ReasoningOptions::default()).unwrap()
@@ -1287,6 +1287,34 @@ mod tests {
     }
 
     #[test]
+    fn responses_include_logprobs_enables_chat_logprobs_without_top_logprobs() {
+        let mapped = map(&json!({
+            "model": "gpt-4o-mini",
+            "input": "hello",
+            "include": ["message.output_text.logprobs"]
+        }));
+
+        assert_eq!(
+            mapped["logprobs"], true,
+            "Responses include requests chosen-token probabilities from Chat"
+        );
+        assert!(
+            mapped.get("top_logprobs").is_none(),
+            "include does not specify an alternatives count"
+        );
+
+        let unrelated_include = map(&json!({
+            "model": "gpt-4o-mini",
+            "input": "hello",
+            "include": ["web_search_call.results"]
+        }));
+        assert!(
+            unrelated_include.get("logprobs").is_none(),
+            "an unrelated include must not enable Chat logprobs"
+        );
+    }
+
+    #[test]
     fn responses_text_format_maps_to_chat_response_format() {
         let json_object = map(&json!({
             "model": "gpt-4o-mini",
@@ -1489,6 +1517,62 @@ mod tests {
     }
 
     #[test]
+    fn chat_response_text_materializes_defaults_and_preserves_explicit_formats() {
+        let default = json!({"format": {"type": "text"}});
+        let explicit_schema = json!({
+            "format": {
+                "type": "json_schema",
+                "name": "answer",
+                "description": "An answer",
+                "strict": true,
+                "schema": {"type": "object", "properties": {"answer": {"type": "string"}}}
+            },
+            "verbosity": "high"
+        });
+        let cases = [
+            (None, default.clone()),
+            (Some(Value::Null), default.clone()),
+            (Some(json!({})), default.clone()),
+            (Some(json!({"format": null})), default),
+            (
+                Some(json!({"verbosity": "low"})),
+                json!({"format": {"type": "text"}, "verbosity": "low"}),
+            ),
+            (
+                Some(json!({"format": null, "verbosity": "medium"})),
+                json!({"format": {"type": "text"}, "verbosity": "medium"}),
+            ),
+            (
+                Some(json!({"format": {"type": "text"}, "verbosity": "high"})),
+                json!({"format": {"type": "text"}, "verbosity": "high"}),
+            ),
+            (
+                Some(json!({"format": {"type": "json_object"}, "verbosity": "low"})),
+                json!({"format": {"type": "json_object"}, "verbosity": "low"}),
+            ),
+            (Some(explicit_schema.clone()), explicit_schema),
+        ];
+        let fixture = chat_completion_response_fixture();
+        let completion = &fixture["response"];
+        for (text, expected) in cases {
+            let mut request = json!({"model": "gpt-4o-mini", "input": "hello"});
+            if let Some(text) = text {
+                request["text"] = text;
+            }
+            let context =
+                super::chat_completions::ResponseContext::from_responses_request(&request, "resp_text".to_owned(), 7);
+            let finite = super::chat_completions::chat_response_to_response_resource(completion, &context).unwrap();
+            let in_progress = super::chat_completions::in_progress_response_resource(&context).unwrap();
+
+            assert_eq!(finite["text"], expected, "finite response for {request}");
+            assert_eq!(
+                in_progress["text"], expected,
+                "streaming lifecycle response for {request}"
+            );
+        }
+    }
+
+    #[test]
     fn chat_tool_calls_and_content_filter_map_to_responses_items() {
         let tool_response = json!({
             "id": "chatcmpl-tool",
@@ -1572,6 +1656,37 @@ mod tests {
             })
         );
         assert_eq!(mapped["tools"], request["tools"]);
+    }
+
+    #[test]
+    fn interrupted_private_web_search_preserves_incomplete_without_an_action() {
+        for tool_type in ["web_search", "web_search_preview"] {
+            let request = json!({"model": "m", "tools": [{"type": tool_type}]});
+            let context =
+                super::chat_completions::ResponseContext::from_responses_request(&request, "resp_ws".to_owned(), 0);
+            for (finish_reason, reason) in [("length", "max_output_tokens"), ("content_filter", "content_filter")] {
+                for arguments in ["", "{\"queries\":[\"par", "{\"queries\":[\"complete\"]}"] {
+                    let response = json!({"id": "c1", "object": "chat.completion", "model": "m", "choices": [{
+                        "finish_reason": finish_reason,
+                        "message": {"role": "assistant", "content": "Before search", "tool_calls": [{
+                            "id": "call_ws", "type": "function",
+                            "function": {"name": "web_search", "arguments": arguments}
+                        }]}
+                    }]});
+                    let mapped =
+                        super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+                    assert_eq!(mapped["status"], "incomplete");
+                    assert_eq!(mapped["incomplete_details"], json!({"reason": reason}));
+                    assert_eq!(mapped["output"][0]["content"][0]["text"], "Before search");
+                    assert_eq!(
+                        mapped["output"][1],
+                        json!({
+                            "id": "call_ws", "type": "web_search_call", "status": "failed"
+                        })
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1668,6 +1783,149 @@ mod tests {
             mapped["output"][0]["content"],
             json!([{"type": "refusal", "refusal": "I can't help with that."}])
         );
+    }
+
+    #[test]
+    fn logprob_byte_validation_borrows_existing_payloads() -> Result<(), super::chat_completions::TranslationError> {
+        let logprobs = [json!({"bytes": [240, 159], "top_logprobs": [
+            {"bytes": []}, {"bytes": [128, 128]}
+        ]})];
+        let mut result = Ok(());
+        let allocations = allocation_counter::measure(|| {
+            result = super::chat_completions::validate_logprob_bytes(&logprobs);
+        });
+        result?;
+        assert_eq!(allocations.bytes_total, 0, "byte validation must borrow token payloads");
+        for logprob in [json!({}), json!({"bytes": [], "top_logprobs": [{}]})] {
+            assert!(matches!(
+                super::chat_completions::validate_logprob_bytes(std::slice::from_ref(&logprob)),
+                Err(super::chat_completions::TranslationError::UnsupportedLogprobBytes)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_output_does_not_validate_unused_text_logprobs() -> Result<(), super::chat_completions::TranslationError>
+    {
+        let request = json!({"model": "m", "input": "hi"});
+        let context =
+            super::chat_completions::ResponseContext::from_responses_request(&request, "resp_bytes".to_owned(), 0);
+        let response = json!({"model": "m", "choices": [{"index": 0, "finish_reason": "stop",
+            "message": {"role": "assistant", "content": null, "refusal": "No"},
+            "logprobs": {"content": [{"bytes": null}]}
+        }]});
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context)?;
+        assert_eq!(
+            mapped["output"][0]["content"],
+            json!([{"type": "refusal", "refusal": "No"}])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chat_response_omits_logprobs_for_mixed_message_output() {
+        use super::chat_completions::{ResponseContext, chat_response_to_response_resource};
+
+        let request = json!({"model": "m", "input": "hi", "include": ["message.output_text.logprobs"]});
+        let cases = [
+            json!({"reasoning": "Think."}),
+            json!({"reasoning_content": "Think."}),
+            json!({"refusal": "No."}),
+            json!({"audio": {"id": "audio_1"}}),
+            json!({"tool_calls": [{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}),
+        ];
+        for options in [ReasoningOptions::default(), vllm_options()] {
+            let context = ResponseContext::from_responses_request(&request, "resp_mixed".to_owned(), 0)
+                .with_reasoning_options(options);
+            for extra in &cases {
+                let mut message = json!({"role": "assistant", "content": "Hi"});
+                message
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let response = json!({"choices":[{"finish_reason":"stop","message":message,
+                "logprobs":{"content":[
+                    {"token":"Hi","bytes":[72,105],"logprob":-0.1,"top_logprobs":[]},
+                    {"token":"unattributed","bytes":null,"logprob":-0.2,"top_logprobs":[]}
+                ]}}]});
+                let mapped = chat_response_to_response_resource(&response, &context).unwrap();
+                let item = mapped["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["type"] == "message")
+                    .unwrap();
+                assert_eq!(item["content"][0]["text"], "Hi", "{extra}");
+                assert_eq!(item["content"][0]["logprobs"], json!([]), "{extra}");
+            }
+        }
+    }
+
+    #[test]
+    fn chat_response_rejects_unrepresentable_logprob_bytes() {
+        let request = json!({"model": "m", "input": "hi", "top_logprobs": 2});
+        let context =
+            super::chat_completions::ResponseContext::from_responses_request(&request, "resp_bytes".to_owned(), 0);
+        for (case, token_bytes, alternative_bytes) in [
+            ("main token", Value::Null, json!([72, 105])),
+            ("later alternative", json!([72, 105]), Value::Null),
+            ("both", Value::Null, Value::Null),
+            ("non-array main token", json!(false), json!([72, 105])),
+            ("non-array alternative", json!([72, 105]), json!("Hi")),
+            ("string main byte", json!([72, "x"]), json!([72, 105])),
+            ("fractional main byte", json!([72, 1.5]), json!([72, 105])),
+            ("boolean main byte", json!([true]), json!([72, 105])),
+            ("string alternative byte", json!([72, 105]), json!([72, "x"])),
+            ("fractional alternative byte", json!([72, 105]), json!([72, 1.5])),
+        ] {
+            let response = json!({
+                "id": "chatcmpl-bytes", "model": "m", "choices": [{
+                    "index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "HiHi"},
+                    "logprobs": {"content": [
+                        {"token": "Hi", "logprob": -0.1, "bytes": [72, 105], "top_logprobs": []}, {
+                        "token": "Hi", "logprob": -0.1, "bytes": token_bytes,
+                        "top_logprobs": [
+                            {"token": "Hi", "logprob": -0.1, "bytes": [72, 105]},
+                            {"token": "Hi", "logprob": -0.2, "bytes": alternative_bytes}
+                        ]
+                    }]}
+                }]
+            });
+            let result = super::chat_completions::chat_response_to_response_resource(&response, &context);
+            assert!(
+                matches!(
+                    result,
+                    Err(super::chat_completions::TranslationError::UnsupportedLogprobBytes)
+                ),
+                "{case}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_response_preserves_partial_utf8_and_empty_logprob_bytes()
+    -> Result<(), super::chat_completions::TranslationError> {
+        let request = json!({"model": "m", "input": "hi"});
+        let context =
+            super::chat_completions::ResponseContext::from_responses_request(&request, "resp_bytes".to_owned(), 0);
+        let response = json!({
+            "id": "chatcmpl-bytes", "model": "m", "choices": [{
+                "index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "\u{fffd}"},
+                "logprobs": {"content": [{
+                    "token": "\u{fffd}", "logprob": -0.1, "bytes": [240, 159],
+                    "top_logprobs": [{"token": "", "logprob": -0.2, "bytes": []}]
+                }]}
+            }]
+        });
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context)?;
+        assert_eq!(
+            mapped["output"][0]["content"][0]["logprobs"], response["choices"][0]["logprobs"]["content"],
+            "integer arrays must survive without re-encoding the displayed token"
+        );
+        Ok(())
     }
 
     #[test]
@@ -2027,6 +2285,85 @@ mod tests {
     }
 
     #[test]
+    fn function_call_output_cache_breakpoints_preserve_part_boundaries() {
+        for (first, last) in [(true, false), (false, true), (true, true)] {
+            let mut parts = vec![
+                json!({"type": "input_text", "text": "first "}),
+                json!({"type": "input_text", "text": "result"}),
+            ];
+            if first {
+                parts[0]["prompt_cache_breakpoint"] = json!({"mode": "explicit", "ttl": "30m"});
+            }
+            if last {
+                parts[1]["prompt_cache_breakpoint"] = json!({"mode": "explicit", "ttl": "12h"});
+            }
+            let input = vec![
+                json!({"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"}),
+                json!({"type": "function_call_output", "call_id": "c1", "output": parts}),
+            ];
+            let request = json!({
+                "model": "m", "input": input,
+                "prompt_cache_options": {"mode": "explicit", "ttl": "30m"}
+            });
+            let expected: Vec<Value> = parts
+                .into_iter()
+                .map(|mut part| {
+                    part["type"] = json!("text");
+                    part
+                })
+                .collect();
+            for mapped in [map(&request), map_state(&request, &input, &[], &json!("auto"))] {
+                assert_eq!(
+                    mapped["messages"][1],
+                    json!({"role": "tool", "tool_call_id": "c1", "content": expected}),
+                    "both request and canonical-state translation must retain each marked boundary"
+                );
+                assert_eq!(mapped["prompt_cache_options"], request["prompt_cache_options"]);
+            }
+        }
+    }
+
+    #[test]
+    fn function_call_output_null_breakpoints_and_empty_parts_still_collapse() {
+        for (output, expected) in [
+            (json!([]), ""),
+            (
+                json!([
+                    {"type": "input_text", "text": "first ", "prompt_cache_breakpoint": null},
+                    {"type": "input_text", "text": "result"}
+                ]),
+                "first result",
+            ),
+        ] {
+            let mapped = map(&json!({
+                "input": [{"type": "function_call_output", "call_id": "c1", "output": output}]
+            }));
+            assert_eq!(mapped["messages"][0]["content"], expected);
+        }
+    }
+
+    #[test]
+    fn function_call_output_orphan_preserves_empty_marked_part() {
+        for call_id in [None, Some(Value::Null)] {
+            let mut item = json!({"type": "function_call_output", "output": [
+                {"type": "input_text", "text": "", "prompt_cache_breakpoint": {"mode": "explicit"}},
+                {"type": "input_text", "text": "result"}
+            ]});
+            if let Some(call_id) = call_id {
+                item["call_id"] = call_id;
+            }
+            let mapped = map(&json!({"input": [item]}));
+            assert_eq!(
+                mapped["messages"],
+                json!([{"role": "user", "content": [
+                    {"type": "text", "text": "", "prompt_cache_breakpoint": {"mode": "explicit"}},
+                    {"type": "text", "text": "result"}
+                ]}])
+            );
+        }
+    }
+
+    #[test]
     fn function_call_output_unsupported_shapes_fail_closed() {
         for output in [json!(42), json!({"result": 42}), json!(true), Value::Null] {
             let error = map_error(&json!({
@@ -2055,6 +2392,17 @@ mod tests {
             ),
             (json!([{"type": "output_text", "text": "result"}]), "output_text"),
             (json!([null]), "unknown"),
+            (
+                json!([{"type": "input_text", "text": 42, "prompt_cache_breakpoint": {"mode": "explicit"}}]),
+                "input_text requires a string `text` field",
+            ),
+            (
+                json!([
+                    {"type": "input_text", "text": "prefix", "prompt_cache_breakpoint": {"mode": "explicit"}},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA=="}
+                ]),
+                "input_image",
+            ),
         ] {
             let error = map_error(&json!({
                 "model": "m",
@@ -2263,9 +2611,503 @@ mod tests {
         assert_eq!(messages[2]["tool_calls"][0]["id"], "c2");
     }
 
+    #[test]
+    fn parallel_tool_answers_reorder_to_tool_calls_order() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "c1", "name": "f1", "arguments": "{}"},
+                {"type": "function_call", "call_id": "c2", "name": "f2", "arguments": "{}"},
+                {"type": "function_call", "call_id": "c3", "name": "f3", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c3", "output": "third"},
+                {"type": "function_call_output", "call_id": "c2", "output": "second"},
+                {"type": "function_call_output", "call_id": "c1", "output": "first"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "f1", "arguments": "{}"}},
+                        {"id": "c2", "type": "function", "function": {"name": "f2", "arguments": "{}"}},
+                        {"id": "c3", "type": "function", "function": {"name": "f3", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "first"},
+                {"role": "tool", "tool_call_id": "c2", "content": "second"},
+                {"role": "tool", "tool_call_id": "c3", "content": "third"},
+            ]),
+            "answers pulled after a shared block follow tool_calls order, not arrival order"
+        );
+    }
+
+    #[test]
+    fn answer_before_its_block_passes_through_for_backend_rejection() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call_output", "call_id": "call_1", "output": "early result"},
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {"role": "tool", "tool_call_id": "call_1", "content": "early result"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"}
+                    }]
+                },
+            ]),
+            "an answer that precedes its block cannot be repaired by reordering and passes through"
+        );
+    }
+
+    #[test]
+    fn duplicate_call_ids_across_blocks_consume_answers_in_order() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "dup", "name": "first", "arguments": "{}"},
+                {"role": "user", "content": "interlude"},
+                {"type": "function_call", "call_id": "dup", "name": "second", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "dup", "output": "answer one"},
+                {"type": "function_call_output", "call_id": "dup", "output": "answer two"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "dup",
+                        "type": "function",
+                        "function": {"name": "first", "arguments": "{}"}
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "dup", "content": "answer one"},
+                {"role": "user", "content": "interlude"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "dup",
+                        "type": "function",
+                        "function": {"name": "second", "arguments": "{}"}
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "dup", "content": "answer two"},
+            ]),
+            "the first block expecting a duplicated call ID consumes the first answer, the second the next"
+        );
+    }
+
+    #[test]
+    fn duplicate_call_id_within_one_block_pulls_both_answers() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "dup", "name": "f1", "arguments": "{}"},
+                {"type": "function_call", "call_id": "dup", "name": "f2", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "dup", "output": "answer one"},
+                {"type": "function_call_output", "call_id": "dup", "output": "answer two"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "dup", "type": "function", "function": {"name": "f1", "arguments": "{}"}},
+                        {"id": "dup", "type": "function", "function": {"name": "f2", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "dup", "content": "answer one"},
+                {"role": "tool", "tool_call_id": "dup", "content": "answer two"},
+            ]),
+            "a block expecting the same call ID twice pulls one answer per expectation, in order"
+        );
+    }
+
+    #[test]
+    fn large_parallel_tool_history_translates_in_order() {
+        const K: usize = 2000;
+        let mut input = Vec::with_capacity(K * 2);
+        for i in 0..K {
+            input.push(json!({
+                "type": "function_call",
+                "call_id": format!("call_{i}"),
+                "name": format!("fn_{i}"),
+                "arguments": "{}",
+            }));
+        }
+        // Answers arrive in reverse call order: the repair must reorder every
+        // answer behind its block, and the old per-ID scan hit its quadratic
+        // worst case (k(k+1)/2 visits) on exactly this shape.
+        for i in (0..K).rev() {
+            input.push(json!({
+                "type": "function_call_output",
+                "call_id": format!("call_{i}"),
+                "output": format!("result_{i}"),
+            }));
+        }
+        let mapped = map(&json!({"model": "m", "input": input}));
+        let messages = mapped["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), K + 1, "one assistant block plus k tool answers");
+        let tool_calls = messages[0]["tool_calls"].as_array().unwrap();
+        assert_eq!(tool_calls.len(), K, "adjacent calls share one assistant message");
+        for (i, call) in tool_calls.iter().enumerate() {
+            assert_eq!(call["id"], json!(format!("call_{i}")), "tool_calls keep call order");
+        }
+        for (i, message) in messages.iter().enumerate().skip(1) {
+            let call = i - 1;
+            assert_eq!(message["role"], "tool");
+            assert_eq!(message["tool_call_id"], json!(format!("call_{call}")));
+            assert_eq!(message["content"], json!(format!("result_{call}")));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Answer-pull planning: boundaries (issue #1892 QE package)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn empty_input_history_yields_no_messages() {
+        let mapped = map(&json!({"model": "m", "input": []}));
+        assert_eq!(
+            mapped["messages"],
+            json!([]),
+            "empty history must translate to no messages"
+        );
+    }
+
+    #[test]
+    fn single_call_single_answer_is_minimal_pairing() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "solo", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "solo", "output": "only"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "solo", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "solo", "content": "only"},
+            ]),
+            "k=1 is the minimal pairing shape"
+        );
+    }
+
+    #[test]
+    fn trailing_block_with_no_answer_stands_alone() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"role": "user", "content": "hi"},
+                {"type": "function_call", "call_id": "lonely", "name": "f", "arguments": "{}"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "lonely", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+            ]),
+            "a block at the end with nothing after it must not invent or drop messages"
+        );
+    }
+
+    #[test]
+    fn empty_string_call_id_pairs_like_any_other_id() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "", "name": "f", "arguments": "{}"},
+                {"role": "user", "content": "interlude"},
+                {"type": "function_call_output", "call_id": "", "output": "blank id answer"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "", "content": "blank id answer"},
+                {"role": "user", "content": "interlude"},
+            ]),
+            "an empty-string call ID is a valid string and must pair; it is not absence"
+        );
+    }
+
+    #[test]
+    fn unicode_call_id_is_matched_opaquely() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "🦀-ü-𐌾", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "🦀-ü-𐌾", "output": "opaque"},
+                {"type": "function_call_output", "call_id": "🦀-ü", "output": "prefix only"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "🦀-ü-𐌾", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "🦀-ü-𐌾", "content": "opaque"},
+                {"role": "tool", "tool_call_id": "🦀-ü", "content": "prefix only"},
+            ]),
+            "IDs match by full string equality; a prefix-only ID matches nothing and passes through"
+        );
+    }
+
+    #[test]
+    fn numeric_looking_call_ids_stay_opaque_strings() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "18446744073709551615", "name": "f", "arguments": "{}"},
+                {"type": "function_call", "call_id": "0", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "18446744073709551615", "output": "max"},
+                {"type": "function_call_output", "call_id": "0", "output": "zero"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "18446744073709551615", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                        {"id": "0", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "18446744073709551615", "content": "max"},
+                {"role": "tool", "tool_call_id": "0", "content": "zero"},
+            ]),
+            "IDs resembling usize::MAX and 0 must never be parsed as integers or collide"
+        );
+    }
+
+    #[test]
+    fn answer_for_a_later_block_positioned_before_it_stays_in_place() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "one", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "two", "output": "early for block two"},
+                {"type": "function_call", "call_id": "two", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "one", "output": "late for block one"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "one", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "one", "content": "late for block one"},
+                {"role": "tool", "tool_call_id": "two", "content": "early for block two"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "two", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+            ]),
+            "an answer positioned before its own block is ineligible everywhere and stays in place"
+        );
+    }
+
+    #[test]
+    fn partially_answered_block_pulls_only_present_answers() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "answered", "name": "f", "arguments": "{}"},
+                {"type": "function_call", "call_id": "missing", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "answered", "output": "here"},
+                {"role": "user", "content": "turn"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "answered", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                        {"id": "missing", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "answered", "content": "here"},
+                {"role": "user", "content": "turn"},
+            ]),
+            "a missing answer must not be invented and must not block the present one"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Answer-pull planning: determinism and concurrency
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn translation_is_deterministic_across_repeated_calls() {
+        let request = json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "b", "name": "f", "arguments": "{}"},
+                {"role": "user", "content": "mid"},
+                {"type": "function_call", "call_id": "a", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "a", "output": "A"},
+                {"type": "function_call_output", "call_id": "b", "output": "B"},
+            ]
+        });
+        let first = map(&request);
+        for _ in 0..50 {
+            assert_eq!(
+                map(&request),
+                first,
+                "planning output must not depend on HashMap iteration order"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_translations_of_identical_history_agree() {
+        let mut input = Vec::new();
+        for i in 0..200 {
+            input.push(json!({
+                "type": "function_call",
+                "call_id": format!("call_{i}"),
+                "name": "f",
+                "arguments": "{}"
+            }));
+        }
+        for i in (0..200).rev() {
+            input.push(json!({
+                "type": "function_call_output",
+                "call_id": format!("call_{i}"),
+                "output": format!("result_{i}")
+            }));
+        }
+        let request = json!({"model": "m", "input": input});
+        let expected = map(&request);
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let request = request.clone();
+                std::thread::spawn(move || map(&request))
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(
+                handle.join().expect("translation thread must not panic"),
+                expected,
+                "concurrent translations of one history must agree; no shared planning state"
+            );
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Request translation: tool definitions
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn function_tools_omit_only_null_description_and_parameters() {
+        for (fields, expected) in [
+            (json!({}), json!({"name": "lookup"})),
+            (json!({"description": null}), json!({"name": "lookup"})),
+            (json!({"parameters": null}), json!({"name": "lookup"})),
+            (
+                json!({"description": null, "parameters": {}}),
+                json!({"name": "lookup", "parameters": {}}),
+            ),
+            (
+                json!({"description": "Look up a value", "parameters": null}),
+                json!({"name": "lookup", "description": "Look up a value"}),
+            ),
+            (
+                json!({"description": null, "parameters": null, "strict": null}),
+                json!({"name": "lookup", "strict": null}),
+            ),
+            (
+                json!({"description": "", "parameters": {}, "strict": false}),
+                json!({"name": "lookup", "description": "", "parameters": {}, "strict": false}),
+            ),
+            (
+                json!({"description": "Look up a value", "parameters": {
+                    "type": "object", "properties": {"value": {"type": ["string", "null"], "default": null}}
+                }, "strict": true}),
+                json!({"name": "lookup", "description": "Look up a value", "parameters": {
+                    "type": "object", "properties": {"value": {"type": ["string", "null"], "default": null}}
+                }, "strict": true}),
+            ),
+            (
+                json!({"description": false, "parameters": []}),
+                json!({"name": "lookup", "description": false, "parameters": []}),
+            ),
+        ] {
+            let mut tool = fields;
+            tool["type"] = json!("function");
+            tool["name"] = json!("lookup");
+            let request = json!({"model": "m", "input": "hello", "tools": [tool]});
+            let expected = json!([{"type": "function", "function": expected}]);
+            assert_eq!(map(&request)["tools"], expected, "direct translation: {request}");
+            assert_eq!(
+                map_state(
+                    &request,
+                    &[json!({"role": "user", "content": "hello"})],
+                    request["tools"].as_array().unwrap(),
+                    &json!("auto")
+                )["tools"],
+                expected,
+                "canonical state translation: {request}"
+            );
+        }
+    }
 
     #[test]
     fn pre_wrapped_function_tool_passes_through() {
@@ -2487,8 +3329,19 @@ mod tests {
     }
 
     fn validate_reasoning(request: &Value, reasoning: &ReasoningOptions) -> Result<(), String> {
-        super::reasoning::validate_requested_reasoning(request.as_object().unwrap(), reasoning)
-            .map_err(|error| error.to_string())
+        validate_reasoning_with_features(request, reasoning, &[])
+    }
+
+    fn validate_reasoning_with_features(
+        request: &Value,
+        reasoning: &ReasoningOptions,
+        allow_lossy_features: &[ReasoningLossyFeature],
+    ) -> Result<(), String> {
+        super::reasoning::validate_requested_reasoning(
+            request.as_object().unwrap(),
+            ReasoningTranslationOptions::new(reasoning, allow_lossy_features),
+        )
+        .map_err(|error| error.to_string())
     }
 
     fn map_with_reasoning(request: &Value, reasoning: &ReasoningOptions) -> Value {
@@ -2940,6 +3793,112 @@ mod tests {
         .expect("null reasoning block is not a request");
     }
 
+    #[test]
+    fn nondefault_reasoning_mode_requires_the_named_opt_in() {
+        for mode in ["pro", "future"] {
+            let request = json!({"model": "m", "input": "hi", "reasoning": {"mode": mode}});
+            let error = validate_reasoning(&request, &vllm_options()).unwrap_err();
+            assert!(error.contains("cannot honor an explicit"), "{error}");
+            assert!(error.contains(&format!("`reasoning.mode` {mode:?}")), "{error}");
+
+            validate_reasoning_with_features(&request, &vllm_options(), &[ReasoningLossyFeature::ReasoningMode])
+                .expect("the operator explicitly permits dropping the mode");
+        }
+    }
+
+    #[test]
+    fn standard_reasoning_mode_leaves_the_chat_request_unchanged() {
+        let default = json!({"model": "m", "input": "hi", "reasoning": {"effort": "high"}});
+        let mut standard = default.clone();
+        standard["reasoning"]["mode"] = json!("standard");
+        for options in [ReasoningOptions::default(), vllm_options()] {
+            let translate =
+                |request| super::chat_completions::responses_request_to_chat_request(request, &options).unwrap();
+            assert_eq!(translate(&standard), translate(&default));
+        }
+    }
+
+    #[test]
+    fn omitted_and_null_reasoning_controls_remain_accepted() {
+        for reasoning in [
+            json!({"effort": "medium"}),
+            json!({"mode": Value::Null}),
+            json!({"context": Value::Null}),
+            json!({"mode": Value::Null, "context": Value::Null}),
+        ] {
+            for options in [vllm_options(), ReasoningOptions::default()] {
+                validate_reasoning(&json!({"model": "m", "input": "hi", "reasoning": reasoning}), &options)
+                    .expect("omitted and null controls do not request behavior the adapter cannot honor");
+            }
+        }
+    }
+
+    #[test]
+    fn reasoning_mode_opt_in_does_not_allow_malformed_values() {
+        for mode in [json!(true), json!(1), json!([]), json!({})] {
+            let error = validate_reasoning_with_features(
+                &json!({"model": "m", "input": "hi", "reasoning": {"mode": mode}}),
+                &vllm_options(),
+                &[ReasoningLossyFeature::ReasoningMode],
+            )
+            .unwrap_err();
+            assert!(error.contains("reasoning mode must be a string or null"), "{error}");
+        }
+    }
+
+    #[test]
+    fn replay_context_validation_matches_the_configured_dialect() {
+        let vllm = vllm_options();
+        let disabled = ReasoningOptions::default();
+
+        validate_reasoning(
+            &json!({"model": "m", "input": "hi", "reasoning": {"context": "all_turns"}}),
+            &vllm,
+        )
+        .expect("all-turn replay is honored by an enabled reasoning dialect");
+
+        let current_turn = json!({"model": "m", "input": "hi", "reasoning": {"context": "current_turn"}});
+        let error = validate_reasoning(&current_turn, &vllm).unwrap_err();
+        assert!(error.contains("cannot honor the requested"), "{error}");
+
+        validate_reasoning_with_features(&current_turn, &vllm, &[ReasoningLossyFeature::ReasoningContext])
+            .expect("the operator explicitly permits a different replay policy");
+
+        let all_turns = json!({"model": "m", "input": "hi", "reasoning": {"context": "all_turns"}});
+        assert!(validate_reasoning(&all_turns, &disabled).is_err());
+        validate_reasoning_with_features(&all_turns, &disabled, &[ReasoningLossyFeature::ReasoningContext])
+            .expect("the opt-in permits the disabled dialect to ignore all_turns");
+
+        validate_reasoning(
+            &json!({"model": "m", "input": "hi", "reasoning": {"context": "auto"}}),
+            &disabled,
+        )
+        .expect("auto leaves replay selection to the configured backend behavior");
+    }
+
+    #[test]
+    fn reasoning_context_opt_in_does_not_allow_malformed_or_unknown_values() {
+        for context in [json!(true), json!(1), json!([]), json!({})] {
+            let error = validate_reasoning_with_features(
+                &json!({"model": "m", "input": "hi", "reasoning": {"context": context}}),
+                &vllm_options(),
+                &[ReasoningLossyFeature::ReasoningContext],
+            )
+            .unwrap_err();
+            assert!(error.contains("reasoning context must be a string or null"), "{error}");
+        }
+
+        let error = validate_reasoning(
+            &json!({"model": "m", "input": "hi", "reasoning": {"context": "future"}}),
+            &vllm_options(),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("must be `auto`, `current_turn`, `all_turns`, or null"),
+            "{error}"
+        );
+    }
+
     // -------------------------------------------------------------------------
     // Response translation: reasoning extraction
     // -------------------------------------------------------------------------
@@ -3208,6 +4167,31 @@ mod tests {
 
         assert_eq!(mapped["reasoning"]["effort"], "high");
         assert_eq!(mapped["reasoning"]["summary"], Value::Null);
+    }
+
+    #[test]
+    fn response_reasoning_reports_effective_context_without_echoing_mode() {
+        use super::chat_completions::{
+            chat_response_to_response_resource, in_progress_response_resource_with_service_tier,
+        };
+
+        let response = simple_chat_response("stop", "answer");
+        for options in [ReasoningOptions::default(), vllm_options()] {
+            for context in [Value::Null, json!("auto"), json!("all_turns"), json!("current_turn")] {
+                let request = json!({
+                    "model": "m", "input": "hi", "reasoning": {"context": context, "mode": "pro"},
+                });
+                let ctx = make_response_context(&request).with_reasoning_options(options);
+                let expected = (options.dialect.is_enabled() && !context.is_null()).then(|| json!("all_turns"));
+                for resource in [
+                    in_progress_response_resource_with_service_tier(&ctx, None).unwrap(),
+                    chat_response_to_response_resource(&response, &ctx).unwrap(),
+                ] {
+                    assert_eq!(resource["reasoning"].get("context"), expected.as_ref());
+                    assert!(resource["reasoning"].get("mode").is_none());
+                }
+            }
+        }
     }
 
     #[test]
@@ -3933,6 +4917,78 @@ mod tests {
     }
 
     #[test]
+    fn translated_usage_follows_six_case_contract() {
+        let request = json!({"model": "m", "input": "hello"});
+        let context = make_response_context(&request);
+        let cases = [
+            ("absent usage", None, 0, 0, 0),
+            ("input only", Some(json!({"prompt_tokens": 10})), 10, 0, 10),
+            ("output only", Some(json!({"completion_tokens": 8})), 0, 8, 8),
+            (
+                "components without total",
+                Some(json!({"prompt_tokens": 10, "completion_tokens": 8})),
+                10,
+                8,
+                18,
+            ),
+            (
+                "explicit conflicting total",
+                Some(json!({"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 99})),
+                10,
+                8,
+                99,
+            ),
+            (
+                "cache and reasoning breakdowns",
+                Some(json!({
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "prompt_tokens_details": {"cached_tokens": 70, "cache_write_tokens": 10},
+                    "completion_tokens_details": {"reasoning_tokens": 6}
+                })),
+                100,
+                20,
+                120,
+            ),
+        ];
+
+        for (label, usage, input, output, total) in cases {
+            let mut response = json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [{"finish_reason": "stop", "index": 0, "message": {"role": "assistant", "content": "ok"}}]
+            });
+            if let Some(usage) = usage {
+                response["usage"] = usage;
+            }
+            let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+            assert_eq!(mapped["usage"]["input_tokens"], input, "{label}");
+            assert_eq!(mapped["usage"]["output_tokens"], output, "{label}");
+            assert_eq!(mapped["usage"]["total_tokens"], total, "{label}");
+        }
+    }
+
+    #[test]
+    fn translated_usage_total_saturates_on_overflow() {
+        let request = json!({"model": "m", "input": "hello"});
+        let context = make_response_context(&request);
+        let response = json!({
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "m",
+            "choices": [{"finish_reason": "stop", "index": 0, "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": u64::MAX, "completion_tokens": 1}
+        });
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+
+        assert_eq!(mapped["usage"]["total_tokens"], u64::MAX);
+    }
+
+    #[test]
     fn cache_counts_stay_breakdowns_and_are_not_added_to_totals() {
         let request = json!({"model": "m", "input": "hello"});
         let context = make_response_context(&request);
@@ -4388,6 +5444,236 @@ mod tests {
 
         assert_eq!(mapped["output"][0]["content"][0]["annotations"], json!([]));
         assert_eq!(mapped["output"][0]["content"][0]["logprobs"], json!([]));
+    }
+
+    #[test]
+    fn chat_url_citations_map_to_responses_annotations() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "Source and Source");
+        response["choices"][0]["message"]["annotations"] = json!([
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 5,
+                    "url": "https://example.com/a",
+                    "title": "First source",
+                    "provider_metadata": {"source_id": "search-1"}
+                },
+                "provider_extension": "retained"
+            },
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 11,
+                    "end_index": 16,
+                    "url": "https://example.com/b",
+                    "title": "Second source"
+                }
+            }
+        ]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+
+        assert_eq!(
+            mapped["output"][0]["content"][0]["annotations"],
+            json!([
+                {
+                    "type": "url_citation",
+                    "url": "https://example.com/a",
+                    "start_index": 0,
+                    "end_index": 5,
+                    "title": "First source",
+                    "provider_metadata": {"source_id": "search-1"},
+                    "provider_extension": "retained"
+                },
+                {
+                    "type": "url_citation",
+                    "url": "https://example.com/b",
+                    "start_index": 11,
+                    "end_index": 16,
+                    "title": "Second source"
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn chat_url_citation_integral_float_offsets_are_normalized_to_unsigned_integers() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "Source");
+        response["choices"][0]["message"]["annotations"] = json!([{
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": 0.0,
+                "end_index": 5.0,
+                "url": "https://example.com",
+                "title": "Example"
+            }
+        }]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+        let annotation = &mapped["output"][0]["content"][0]["annotations"][0];
+
+        assert_eq!(annotation["start_index"].as_u64(), Some(0));
+        assert_eq!(annotation["end_index"].as_u64(), Some(5));
+    }
+
+    #[test]
+    fn invalid_chat_url_citation_offsets_are_dropped_without_failing_response() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let out_of_range = Value::Number(serde_json::Number::from_f64(f64::from_bits(0x43F0_0000_0000_0000)).unwrap());
+
+        for offset in [json!(-1), json!(1.5), out_of_range] {
+            let mut response = simple_chat_response("stop", "Source");
+            let mut annotation = json!({
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 5,
+                    "url": "https://example.com",
+                    "title": "Example"
+                }
+            });
+            annotation["url_citation"]["start_index"] = offset;
+            response["choices"][0]["message"]["annotations"] = json!([annotation]);
+
+            let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+            assert_eq!(mapped["output"][0]["content"][0]["text"], "Source");
+            assert_eq!(mapped["output"][0]["content"][0]["annotations"], json!([]));
+        }
+    }
+
+    #[test]
+    fn chat_url_citation_offsets_accept_inclusive_and_exclusive_ends() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+
+        for (start_index, end_index, valid) in [(6, 6, false), (5, 4, false), (0, 7, false), (0, 6, true), (2, 2, true)]
+        {
+            let mut response = simple_chat_response("stop", "Source");
+            response["choices"][0]["message"]["annotations"] = json!([{
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": start_index,
+                    "end_index": end_index,
+                    "url": "https://example.com",
+                    "title": "Example"
+                }
+            }]);
+
+            let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+            let annotations = mapped["output"][0]["content"][0]["annotations"].as_array().unwrap();
+            assert_eq!(annotations.len(), usize::from(valid), "{start_index}..{end_index}");
+            if let Some(annotation) = annotations.first() {
+                assert_eq!(annotation["start_index"], start_index);
+                assert_eq!(annotation["end_index"], end_index);
+            }
+        }
+    }
+
+    #[test]
+    fn chat_url_citation_offsets_count_unicode_characters() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "éx");
+        response["choices"][0]["message"]["annotations"] = json!([{
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": 1,
+                "end_index": 1,
+                "url": "https://example.com",
+                "title": "Example"
+            }
+        }]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+        assert_eq!(mapped["output"][0]["content"][0]["annotations"][0]["start_index"], 1);
+        assert_eq!(mapped["output"][0]["content"][0]["annotations"][0]["end_index"], 1);
+    }
+
+    #[test]
+    fn null_chat_annotations_map_to_no_responses_annotations() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "Source");
+        response["choices"][0]["message"]["annotations"] = Value::Null;
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+
+        assert_eq!(mapped["output"][0]["content"][0]["annotations"], json!([]));
+    }
+
+    #[test]
+    fn malformed_and_unknown_chat_annotations_are_dropped_individually() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "Source");
+        response["choices"][0]["message"]["annotations"] = json!([
+            {"type": "other_annotation"},
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 5,
+                    "url": "https://example.com"
+                }
+            },
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 99,
+                    "url": "https://example.com",
+                    "title": "Out of range"
+                }
+            },
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 5,
+                    "url": "https://valid.example",
+                    "title": "Valid"
+                }
+            }
+        ]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+        assert_eq!(mapped["output"][0]["content"][0]["text"], "Source");
+        assert_eq!(
+            mapped["output"][0]["content"][0]["annotations"],
+            json!([{
+                "type": "url_citation",
+                "url": "https://valid.example",
+                "start_index": 0,
+                "end_index": 5,
+                "title": "Valid"
+            }])
+        );
+    }
+
+    #[test]
+    fn chat_url_citations_with_content_parts_are_dropped() {
+        let request = json!({"model": "gpt-5-search-api", "input": "Source"});
+        let context = make_response_context(&request);
+        let mut response = simple_chat_response("stop", "Source");
+        response["choices"][0]["message"]["content"] = json!([{"type": "text", "text": "Source"}]);
+        response["choices"][0]["message"]["annotations"] = json!([{
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": 0,
+                "end_index": 5,
+                "url": "https://example.com",
+                "title": "Example"
+            }
+        }]);
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+        assert_eq!(mapped["output"][0]["content"][0]["annotations"], json!([]));
     }
 
     // -------------------------------------------------------------------------

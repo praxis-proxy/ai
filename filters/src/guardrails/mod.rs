@@ -6,7 +6,10 @@
 
 pub(crate) mod config;
 mod filter;
+mod metrics;
 pub(crate) mod providers;
+
+pub use metrics::seed_guardrail_callout_metrics;
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]

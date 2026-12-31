@@ -3,13 +3,13 @@
 
 //! Serde configuration types for the HTTP callout filter.
 
-use std::{net::IpAddr, time::Duration};
+use std::time::Duration;
 
 use praxis_ai_apis::callout_policy::OnFailure;
-use praxis_core::connectivity::classify_ip;
+use praxis_core::config::ChainRef;
 use praxis_filter::FilterError;
 use serde::Deserialize;
-use tracing::warn;
+
 
 // -----------------------------------------------------------------------------
 // Top-Level Config
@@ -21,6 +21,10 @@ use tracing::warn;
 pub(crate) struct HttpCalloutConfig {
     /// Callout target configuration.
     pub target: TargetConfig,
+
+    /// Filters to run around the request to the target cluster. Defaults to an empty chain.
+    #[serde(default = "default_outbound_chain")]
+    pub outbound_chain: ChainRef,
 
     /// Request phase and body forwarding options.
     #[serde(default)]
@@ -55,24 +59,16 @@ pub(crate) struct HttpCalloutConfig {
 // Target
 // -----------------------------------------------------------------------------
 
-/// Callout target: URL, timeout, headers, and body shaping.
+/// Cluster, request path, timeout, headers, and body shaping.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TargetConfig {
-    /// Absolute HTTP(S) URL to call.
-    pub url: String,
+    /// Name of the top-level cluster supplying endpoints, TLS and address policy.
+    pub cluster: String,
 
-    /// Allow the target to resolve to a private, loopback, or
-    /// link-local address.
-    ///
-    /// Defaults to `false`. Set to `true` explicitly when a trusted
-    /// loopback/sidecar or private service is the intended destination.
-    /// When disabled, the callout is rejected at request time if any
-    /// resolved peer address is private/loopback/link-local. Cloud metadata,
-    /// unspecified, and multicast addresses remain blocked when this option
-    /// is enabled.
-    #[serde(default)]
-    pub allow_private_addresses: bool,
+    /// Request path beginning with `/`, without a query or fragment. Defaults to `/`.
+    #[serde(default = "default_path")]
+    pub path: String,
 
     /// Request timeout (e.g. `"2s"`, `"500ms"`).
     #[serde(default = "default_timeout", deserialize_with = "deserialize_duration")]
@@ -250,53 +246,20 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
 }
 
 // -----------------------------------------------------------------------------
-// SSRF Validation
+// Cluster defaults
 // -----------------------------------------------------------------------------
 
-/// Validate the URL scheme is `http` or `https`.
-fn validate_scheme(parsed: &http::Uri, url: &str) -> Result<(), FilterError> {
-    match parsed.scheme_str() {
-        Some("http" | "https") => Ok(()),
-        Some(scheme) => Err(format!("http_callout: URL scheme must be http or https, got '{scheme}'").into()),
-        None => Err(format!("http_callout: URL must have an http or https scheme: {url}").into()),
-    }
+/// Send to the cluster root when no path is configured.
+fn default_path() -> String {
+    "/".into()
 }
 
-/// Validate that a URL is safe for outbound callouts.
-///
-/// # Errors
-///
-/// Returns [`FilterError`] if the URL:
-/// - Is not absolute
-/// - Uses a scheme other than `http` or `https`
-/// - Has an empty host
-/// - Contains `${...}` template markers
-pub(crate) fn validate_callout_url(url: &str) -> Result<(), FilterError> {
-    if url.contains("${") {
-        return Err(format!("http_callout: URL must not contain template variables: {url}").into());
+/// Stage the destination with no additional filters by default.
+fn default_outbound_chain() -> ChainRef {
+    ChainRef::Inline {
+        name: "http_callout_outbound".into(),
+        filters: Vec::new(),
     }
-
-    let parsed: http::Uri = url
-        .parse()
-        .map_err(|e| -> FilterError { format!("http_callout: invalid URL '{url}': {e}").into() })?;
-
-    validate_scheme(&parsed, url)?;
-
-    let host = parsed
-        .host()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| FilterError::from(format!("http_callout: URL must have a non-empty host: {url}")))?;
-
-    if let Ok(ip) = host.parse::<IpAddr>()
-        && classify_ip(&ip).is_non_public()
-    {
-        warn!(
-            url = %url,
-            "http_callout: callout URL targets a non-public address"
-        );
-    }
-
-    Ok(())
 }
 
 // -----------------------------------------------------------------------------
@@ -366,59 +329,6 @@ mod tests {
     #[test]
     fn parse_duration_invalid_number() {
         assert!(parse_duration("abcs").is_err(), "non-numeric should error");
-    }
-
-    #[test]
-    fn validate_url_accepts_http() {
-        assert!(validate_callout_url("http://example.com/api").is_ok());
-    }
-
-    #[test]
-    fn validate_url_accepts_https() {
-        assert!(validate_callout_url("https://api.example.com/v2/guard").is_ok());
-    }
-
-    #[test]
-    fn validate_url_rejects_no_scheme() {
-        assert!(
-            validate_callout_url("example.com/api").is_err(),
-            "URL without scheme should be rejected"
-        );
-    }
-
-    #[test]
-    fn validate_url_rejects_non_http_scheme() {
-        let err = validate_callout_url("ftp://example.com/file").unwrap_err();
-        assert!(
-            err.to_string().contains("http or https"),
-            "should mention allowed schemes: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_url_rejects_template_in_url() {
-        let err = validate_callout_url("https://${HOST}/api").unwrap_err();
-        assert!(
-            err.to_string().contains("template"),
-            "should mention template variables: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_url_warns_on_private_ip() {
-        // Should succeed (warning only), not error.
-        assert!(
-            validate_callout_url("http://127.0.0.1:8080/api").is_ok(),
-            "private/loopback URLs should succeed with a warning"
-        );
-        assert!(
-            validate_callout_url("http://192.168.1.1:8080/api").is_ok(),
-            "private IPs should succeed with a warning"
-        );
-        assert!(
-            validate_callout_url("http://10.0.0.1:8080/api").is_ok(),
-            "private IPs should succeed with a warning"
-        );
     }
 
     #[test]

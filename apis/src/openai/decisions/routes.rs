@@ -103,7 +103,8 @@ macro_rules! decisions_operations {
                         #[cfg(any(
                             feature = "openai-conversations",
                             feature = "openai-files",
-                            feature = "openai-responses-openapi"
+                            feature = "openai-responses-openapi",
+                            feature = "openai-vector-stores"
                         ))]
                         owned_contract: None,
                     },

@@ -89,6 +89,38 @@ async fn rehydrates_from_conversation_object_form() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rehydrates_across_case_variant_conversations_tables_in_private_memory() {
+    let echo = start_echo_backend();
+    // The first match is the Conversations filter; Responses keeps lowercase.
+    let yaml = pipeline_yaml(free_port(), echo.port(), "sqlite::memory:").replacen(
+        "conversations_table: test_conversations",
+        "conversations_table: TEST_CONVERSATIONS",
+        1,
+    );
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+
+    let conv_id = create_conversation(
+        &proxy,
+        r#"{"metadata":{},"items":[
+            {"id":"item_1","type":"message","role":"user","content":"stored turn"}
+        ]}"#,
+    );
+    let body = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "next turn",
+        "conversation": conv_id,
+    });
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &body.to_string()));
+    assert_eq!(parse_status(&raw), 200, "Responses should find the conversation: {raw}");
+
+    let forwarded: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    let input = forwarded["input"].as_array().expect("input should be an array");
+    assert_eq!(input.len(), 2, "stored item and new message should be forwarded");
+    assert!(input[0].to_string().contains("stored turn"), "got {input:?}");
+    assert!(input[1].to_string().contains("next turn"), "got {input:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejects_conflicting_history_selectors() {
     let (proxy, _backend, _db) = start_test_env();
 
@@ -404,7 +436,15 @@ async fn append_back_persists_items_after_response() {
 
     let body = serde_json::json!({
         "model": "gpt-4.1",
-        "input": "follow-up turn",
+        "input": [{
+            "type": "function_call_output",
+            "call_id": "call_image",
+            "output": [{
+                "type": "input_image",
+                "image_url": "https://example.com/image.png",
+                "prompt_cache_breakpoint": null
+            }]
+        }],
         "conversation": conv_id,
     });
     let raw = http_send(
@@ -417,7 +457,7 @@ async fn append_back_persists_items_after_response() {
         "responses request should succeed for append-back"
     );
 
-    let mut data_len = 0;
+    let mut stored_items = serde_json::Value::Null;
     for _ in 0..40 {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let raw = http_send(
@@ -428,19 +468,29 @@ async fn append_back_persists_items_after_response() {
         );
         if parse_status(&raw) == 200 {
             let items: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
-            if let Some(arr) = items["data"].as_array() {
-                data_len = arr.len();
-                if data_len >= 2 {
-                    break;
-                }
+            if let Some(arr) = items["data"].as_array()
+                && arr.len() >= 3
+            {
+                stored_items = items;
+                break;
             }
         }
     }
 
-    assert!(
-        data_len >= 2,
-        "conversation should have at least seed + appended items, got {data_len}",
+    let items = stored_items["data"]
+        .as_array()
+        .expect("append-back items should be stored");
+    assert_eq!(
+        items.len(),
+        3,
+        "seed, Responses input, and model output should be stored"
     );
+    let image_output = items
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .expect("the Responses input item should be stored");
+    assert_eq!(image_output["output"][0]["detail"], "auto");
+    assert!(image_output["output"][0].get("prompt_cache_breakpoint").is_none());
 }
 
 // -----------------------------------------------------------------------------

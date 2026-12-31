@@ -347,10 +347,10 @@ async fn json_chunked_body_reassembled() {
     let chunk2 = br#""completion_tokens":42,"total_tokens":57}}"#;
 
     let mut body1 = Some(Bytes::from_static(chunk1));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
     let mut body2 = Some(Bytes::from_static(chunk2));
-    drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
     assert_eq!(
         ctx.filter_metadata.get("token.input"),
@@ -382,7 +382,7 @@ async fn json_clears_capture_state() {
     ctx.response_header = None;
 
     let mut body = Some(Bytes::from_static(json));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert!(
         capture_mode(&ctx).is_none(),
@@ -473,9 +473,9 @@ async fn sse_anthropic_counts_from_separate_chunks_are_combined() {
         "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\n",
     ];
     for (index, chunk) in chunks.into_iter().enumerate() {
-        let end_of_stream = index == chunks.len().saturating_sub(1);
+        let eos = index == chunks.len().saturating_sub(1);
         let mut body = Some(Bytes::from_static(chunk.as_bytes()));
-        drop(filter.on_response_body(&mut ctx, &mut body, end_of_stream).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, eos).await.unwrap());
     }
 
     let published = [
@@ -530,7 +530,7 @@ async fn sse_chunks_split_across_calls() {
     let chunk2 = b"kens\":10,\"completion_tokens\":20,\"total_tokens\":30}}\n\n";
 
     let mut body1 = Some(Bytes::from_static(chunk1));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
     assert!(
         ctx.filter_metadata.get("token.input").is_none(),
@@ -538,7 +538,7 @@ async fn sse_chunks_split_across_calls() {
     );
 
     let mut body2 = Some(Bytes::from_static(chunk2));
-    drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
     assert_eq!(
         ctx.filter_metadata.get("token.input"),
@@ -576,7 +576,7 @@ async fn sse_clears_capture_state() {
     ctx.response_header = None;
 
     let mut body = Some(Bytes::copy_from_slice(events));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert_capture_cleared(&ctx);
 }
@@ -666,7 +666,7 @@ async fn sse_oversized_event_recovers_and_captures_terminal_usage() {
     ctx.response_header = None;
 
     let mut body = Some(Bytes::from(events));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert_eq!(
         ctx.filter_metadata.get("token.input"),
@@ -694,12 +694,12 @@ async fn sse_overflow_does_not_finalize_mid_stream() {
 
     let usage_event = b"data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20,\"total_tokens\":30}}\n\n";
     let mut body1 = Some(Bytes::from_static(usage_event));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
     assert!(ctx.filter_metadata.get("token.input").is_none(), "not finalized yet");
 
     let overflow_chunk = vec![b'x'; DEFAULT_MAX_SCRATCH_BYTES + 1];
     let mut body2 = Some(Bytes::from(overflow_chunk));
-    drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
     assert!(
         ctx.filter_metadata.get("token.input").is_none(),
@@ -707,7 +707,7 @@ async fn sse_overflow_does_not_finalize_mid_stream() {
     );
 
     let mut body3 = Some(Bytes::from_static(b"\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut body3, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body3, true).await.unwrap());
 
     assert_eq!(ctx.filter_metadata.get("token.input"), Some("10"));
     assert_eq!(ctx.filter_metadata.get("token.output"), Some("20"));
@@ -733,7 +733,7 @@ async fn sse_overflow_with_no_usage_sets_overflow_status() {
 
     let overflow_chunk = vec![b'x'; DEFAULT_MAX_SCRATCH_BYTES + 1];
     let mut body = Some(Bytes::from(overflow_chunk));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert!(
         ctx.filter_metadata.get("token.input").is_none(),
@@ -766,7 +766,7 @@ async fn sse_partial_then_oversized_terminal_event_sets_overflow_status() {
     events.extend(std::iter::repeat_n(b'x', 257));
     events.extend_from_slice(b"\n\n");
     let mut body = Some(Bytes::from(events));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert_eq!(ctx.filter_metadata.get("token.input"), Some("25"), "partial input kept");
     assert_eq!(
@@ -793,7 +793,7 @@ async fn sse_responses_completed_event_larger_than_64kib_captured_at_default_scr
     ctx.response_header = None;
 
     let mut body = Some(Bytes::from(responses_stream_with_padded_completed_event(65_536 * 3)));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert_eq!(ctx.filter_metadata.get("token.input"), Some("62000"));
     assert_eq!(ctx.filter_metadata.get("token.output"), Some("13000"));
@@ -817,7 +817,7 @@ async fn sse_responses_completed_event_beyond_scratch_marks_overflow() {
     ctx.response_header = None;
 
     let mut body = Some(Bytes::from(responses_stream_with_padded_completed_event(65_536 * 3)));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert!(
         ctx.filter_metadata.get("token.input").is_none(),
@@ -834,14 +834,14 @@ async fn sse_responses_completed_event_beyond_scratch_marks_overflow() {
 // Body Mode Without on_response
 // -----------------------------------------------------------------------------
 
-#[test]
-fn on_response_body_noop_without_mode() {
+#[tokio::test]
+async fn on_response_body_noop_without_mode() {
     let filter = make_filter(ProviderKind::OpenAi);
     let req = crate::test_utils::make_request(http::Method::GET, "/health");
     let mut ctx = make_ctx(&req);
 
     let mut body = Some(Bytes::from_static(b"hello"));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(
         matches!(action, FilterAction::Continue),
@@ -872,7 +872,7 @@ async fn json_overflow_sets_explicit_status_not_zero() {
 
     let huge_body = vec![b'x'; DEFAULT_MAX_BODY_BYTES + 1];
     let mut body = Some(Bytes::from(huge_body));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert!(
         ctx.filter_metadata.get("token.input").is_none(),
@@ -905,7 +905,7 @@ async fn json_valid_usage_beyond_configured_limit_sets_overflow_status() {
         r#"{{"id":"resp-1","padding":"{padding}","usage":{{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}}}"#
     );
     let mut body = Some(Bytes::from(json.into_bytes()));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert!(ctx.filter_metadata.get("token.input").is_none());
     assert_eq!(ctx.filter_metadata.get("token.status"), Some("overflow"));
@@ -1160,14 +1160,14 @@ fn other_providers_response_body_access_is_read_only() {
     );
 }
 
-#[test]
-fn on_response_body_noop_for_bedrock_invoke_model() {
+#[tokio::test]
+async fn on_response_body_noop_for_bedrock_invoke_model() {
     let filter = make_filter(ProviderKind::BedrockInvokeModel);
     let req = crate::test_utils::make_request(http::Method::POST, "/model/amazon.titan/invoke");
     let mut ctx = make_ctx(&req);
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert!(ctx.filter_metadata.get("token.input").is_none());
@@ -1662,10 +1662,10 @@ async fn json_stream_buffer_double_delivery_extracts_once() {
 
     let raw = Bytes::copy_from_slice(json);
     let mut chunk = Some(raw.clone());
-    drop(filter.on_response_body(&mut ctx, &mut chunk, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap());
 
     let mut frozen = Some(raw);
-    drop(filter.on_response_body(&mut ctx, &mut frozen, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut frozen, true).await.unwrap());
 
     assert_eq!(
         ctx.filter_metadata.get("token.input"),
@@ -1697,12 +1697,12 @@ async fn json_stream_buffer_released_falls_back_to_chunks() {
 
     let mid = json.len() / 2;
     let mut first = Some(Bytes::copy_from_slice(&json[..mid]));
-    drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut first, false).await.unwrap());
     let mut second = Some(Bytes::copy_from_slice(&json[mid..]));
-    drop(filter.on_response_body(&mut ctx, &mut second, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut second, false).await.unwrap());
 
     let mut eos: Option<Bytes> = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap());
 
     assert_eq!(
         ctx.filter_metadata.get("token.input"),
@@ -1736,9 +1736,9 @@ async fn json_stream_buffer_released_final_chunk_extracts_usage() {
     let raw = Bytes::from_static(json);
     let mid = json.len() / 2;
     let mut first = Some(raw.slice(..mid));
-    drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut first, false).await.unwrap());
     let mut last = Some(raw.slice(mid..));
-    drop(filter.on_response_body(&mut ctx, &mut last, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut last, true).await.unwrap());
 
     assert_eq!(
         ctx.filter_metadata.get("token.input"),
@@ -1781,9 +1781,9 @@ async fn json_stream_buffer_frozen_body_beyond_limit_sets_overflow_status() {
     let frozen_body = Bytes::from(json.into_bytes());
 
     let mut first = Some(frozen_body.slice(..32));
-    drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut first, false).await.unwrap());
     let mut frozen = Some(frozen_body);
-    drop(filter.on_response_body(&mut ctx, &mut frozen, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut frozen, true).await.unwrap());
 
     assert!(
         ctx.filter_metadata.get("token.input").is_none(),
@@ -1818,11 +1818,11 @@ async fn json_stream_buffer_frozen_body_without_usage_is_not_overflow() {
     let raw = Bytes::from_static(json);
     let mid = json.len() / 2;
     let mut first = Some(raw.slice(..mid));
-    drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut first, false).await.unwrap());
     let mut second = Some(raw.slice(mid..));
-    drop(filter.on_response_body(&mut ctx, &mut second, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut second, false).await.unwrap());
     let mut frozen = Some(raw);
-    drop(filter.on_response_body(&mut ctx, &mut frozen, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut frozen, true).await.unwrap());
 
     assert!(
         ctx.filter_metadata.get("token.input").is_none(),
@@ -1855,9 +1855,9 @@ async fn json_stream_buffer_released_fallback_beyond_limit_sets_overflow_status(
     let raw = Bytes::from_static(json);
     let mid = json.len() / 2;
     let mut first = Some(raw.slice(..mid));
-    drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut first, false).await.unwrap());
     let mut last = Some(raw.slice(mid..));
-    drop(filter.on_response_body(&mut ctx, &mut last, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut last, true).await.unwrap());
 
     assert!(
         ctx.filter_metadata.get("token.input").is_none(),
@@ -1955,7 +1955,7 @@ async fn run_json_extraction(
     ctx.response_header = None;
 
     let mut body = Some(Bytes::copy_from_slice(body_bytes));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     (
         ctx.filter_metadata.get("token.input").map(str::to_owned),
@@ -1981,7 +1981,7 @@ async fn run_cache_extraction(
     ctx.response_header = None;
 
     let mut body = Some(Bytes::copy_from_slice(body_bytes));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     (
         ctx.filter_metadata.get("token.cache_read").map(str::to_owned),
@@ -2002,7 +2002,7 @@ async fn run_reasoning_extraction(provider: ProviderKind, content_type: &str, bo
     ctx.response_header = None;
 
     let mut body = Some(Bytes::copy_from_slice(body_bytes));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     ctx.filter_metadata.get("token.reasoning").map(str::to_owned)
 }
@@ -2022,7 +2022,7 @@ async fn run_sse_extraction(
     ctx.response_header = None;
 
     let mut body = Some(Bytes::copy_from_slice(sse_bytes));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     (
         ctx.filter_metadata.get("token.input").map(str::to_owned),

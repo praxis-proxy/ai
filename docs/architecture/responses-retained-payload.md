@@ -225,9 +225,10 @@ headroom once an intermediate value is released.
 | Compatibility | [`anthropic_web_search`] | Treat the shared provider's new retained-limit outcome as a failed tool result; Anthropic requests do not use this ledger. |
 
 The Store backends support bounded response and conversation reads, bounded
-conversation append, and size-only pending-approval checks. Budgeted MCP calls
-use bounded transport and fresh sessions so a pooled session cannot retain an
-incompatible response limit. The shared web-search provider reports retained
+conversation append, and size-only pending-approval checks. Each budgeted MCP
+call installs its own wire and preparse limits on the session it uses, so a
+session reused from an earlier round never applies that round's limits. The
+shared web-search provider reports retained
 limit exhaustion separately from ordinary provider failure.
 
 ## When the budget is exhausted

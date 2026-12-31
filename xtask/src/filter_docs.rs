@@ -273,6 +273,8 @@ struct EnumInfo {
     tag: Option<String>,
     /// Source shape for each variant.
     variant_shapes: Vec<EnumVariantShape>,
+    /// Doc comment for each variant.
+    variant_docs: Vec<String>,
     /// Named fields from struct-like variants.
     fields: Vec<RawField>,
 }
@@ -724,7 +726,7 @@ fn append_ancestor_support_files(
     }
 }
 
-/// Append direct child `.rs` support files from one directory.
+/// Append sibling support files and their nested modules, excluding filter anchors.
 fn append_direct_support_files(dir: &Path, all_anchors: &[FilterAnchor], out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -736,7 +738,12 @@ fn append_direct_support_files(dir: &Path, all_anchors: &[FilterAnchor], out: &m
             && path.file_name().is_some_and(|n| n != "tests.rs")
             && !all_anchors.iter().any(|anchor| anchor.file == path)
         {
+            let module_dir = path.with_extension("");
             out.push(path);
+            let excluded: HashSet<&Path> = all_anchors.iter().filter_map(|anchor| anchor.file.parent()).collect();
+            if module_dir.is_dir() && !excluded.contains(module_dir.as_path()) {
+                scope_files_recursive(&module_dir, &excluded, out);
+            }
         }
     }
 }
@@ -961,11 +968,62 @@ fn append_nested_fields(
         append_rendered_fields(prefix, &config.fields, items, stack, out);
         stack.pop();
     } else if let Some(info) = items.enums.get(&type_name)
+        && is_keyed_wrapper_enum(info)
+    {
+        append_keyed_variant_fields(prefix, info, items, stack, out);
+    } else if let Some(info) = items.enums.get(&type_name)
         && !info.fields.is_empty()
     {
         stack.push(type_name);
         append_rendered_fields(prefix, &info.fields, items, stack, out);
         stack.pop();
+    }
+}
+
+/// Whether an enum is externally tagged and every variant wraps one type, so
+/// YAML selects a variant by a key named after it (`postgres: { .. }`).
+fn is_keyed_wrapper_enum(info: &EnumInfo) -> bool {
+    !info.untagged
+        && info.tag.is_none()
+        && info.try_from.is_none()
+        && !info.variant_shapes.is_empty()
+        && info
+            .variant_shapes
+            .iter()
+            .all(|shape| matches!(shape, EnumVariantShape::Unnamed(_)))
+}
+
+/// Append one row per variant key of a keyed wrapper enum, followed by the
+/// fields of the wrapped type.
+fn append_keyed_variant_fields(
+    prefix: &str,
+    info: &EnumInfo,
+    items: &ModuleItems,
+    stack: &mut Vec<String>,
+    out: &mut Vec<FieldInfo>,
+) {
+    let required = if info.variants.len() == 1 {
+        RequiredKind::Yes
+    } else {
+        RequiredKind::OneOf
+    };
+    for ((name, shape), doc) in info.variants.iter().zip(&info.variant_shapes).zip(&info.variant_docs) {
+        let EnumVariantShape::Unnamed(ty) = shape else {
+            continue;
+        };
+        let path = field_path(prefix, name);
+        let rendered = render_type(ty, &items.enums);
+        out.push(FieldInfo {
+            name: path.clone(),
+            type_str: if items.structs.contains_key(&rendered) {
+                "object".to_owned()
+            } else {
+                rendered
+            },
+            doc: doc.clone(),
+            required,
+        });
+        append_nested_fields(&path, ty, items, stack, out);
     }
 }
 
@@ -1200,6 +1258,7 @@ fn extract_enum_info(e: &syn::ItemEnum) -> EnumInfo {
         })
         .collect();
     let variant_shapes = e.variants.iter().map(enum_variant_shape).collect();
+    let variant_docs = e.variants.iter().map(|v| extract_doc_comment(&v.attrs)).collect();
     let variant_fields: Vec<Vec<RawField>> = e.variants.iter().map(parse_variant_fields).collect();
     let fields = flatten_variant_fields_marking_one_of(variant_fields);
 
@@ -1209,6 +1268,7 @@ fn extract_enum_info(e: &syn::ItemEnum) -> EnumInfo {
         untagged,
         tag,
         variant_shapes,
+        variant_docs,
         fields,
     }
 }
@@ -1533,7 +1593,7 @@ fn render_type_path(tp: &syn::TypePath, enums: &BTreeMap<String, EnumInfo>) -> S
     let ident = last.ident.to_string();
 
     match ident.as_str() {
-        "Vec" => render_vec_type(last, enums),
+        "Vec" | "BTreeSet" | "HashSet" => render_vec_type(last, enums),
         "Option" | "Zeroizing" => render_inner_or(last, enums, "any"),
         "Arc" => render_arc_type(last, enums),
         "BTreeMap" | "HashMap" => render_map_type(last, enums),
@@ -1571,6 +1631,9 @@ fn render_enum_type(info: &EnumInfo, enums: &BTreeMap<String, EnumInfo>) -> Stri
         .and_then(|name| syn::parse_str::<syn::Type>(name).ok())
     {
         return render_type(&ty, enums);
+    }
+    if is_keyed_wrapper_enum(info) {
+        return "object".to_owned();
     }
     if info.untagged {
         return render_union(
@@ -1920,7 +1983,7 @@ fn doc_category(entry: &FilterEntry) -> &'static str {
     match (entry.crate_kind.as_str(), entry.category.as_str()) {
         ("apis", "anthropic" | "openai") => "apis",
         ("apis", "azure" | "vertex") | ("filters", "aws" | "azure" | "gcp") => "providers",
-        ("filters", "inference" | "routing") => "routing",
+        ("filters", "catalog" | "inference" | "routing") => "routing",
         ("filters", "guardrails" | "identity_guard" | "inflight" | "metering" | "token_rate_limit") => "control",
         ("filters", "agentic") => "agents",
         ("filters", "time_to_first_token" | "token_usage") => "observability",
@@ -2134,6 +2197,44 @@ fn relative_path(root: &Path, path: &Path) -> PathBuf {
 )]
 mod tests {
     use super::*;
+
+    /// Assert that generated filter fields contain the expected configuration paths.
+    fn assert_fields_present(fields: &BTreeMap<&str, &str>, names: &[&str]) {
+        for name in names {
+            assert!(fields.contains_key(name), "missing {name}");
+        }
+    }
+
+    #[test]
+    fn model_selection_includes_nested_policy_support_types() {
+        let category = Path::new(env!("CARGO_MANIFEST_DIR")).join("../filters/src/inference");
+        let anchors = discover_filter_anchors(&category);
+        let anchor = anchors.iter().find(|anchor| anchor.name == "model_selection").unwrap();
+        let files = scope_files_for_anchor(anchor, &category, &anchors);
+        assert!(files.iter().any(|path| path.ends_with("complexity_policy/config.rs")));
+        let mut items = ModuleItems::new();
+        for path in files {
+            let source = fs::read_to_string(path).unwrap();
+            parse_file_items(&syn::parse_file(&source).unwrap(), &mut items);
+        }
+        let filter = build_filter(&items, "model_selection", Some("ModelSelectionConfig"));
+        let fields: BTreeMap<_, _> = filter
+            .fields
+            .iter()
+            .map(|field| (field.name.as_str(), field.type_str.as_str()))
+            .collect();
+        assert_eq!(fields.get("complexity_policy.allowed_sites"), Some(&"string[]"));
+        assert_eq!(fields.get("complexity_policy.on_failure.status"), Some(&"integer"));
+        let on_failure = fields.get("complexity_policy.on_failure").unwrap();
+        assert!(
+            !on_failure.contains("timeout"),
+            "timeouts reuse the unavailable policy and are not configurable failure-table keys: {on_failure}"
+        );
+        assert_fields_present(
+            &fields,
+            &["complexity_policy.revision", "complexity_policy.mappings.model"],
+        );
+    }
 
     #[test]
     fn to_snake_case_basic() {
@@ -2425,6 +2526,55 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fixture source and its row assertions stay together"
+    )]
+    fn keyed_wrapper_enum_documents_variant_key_and_nested_fields() {
+        let source = r#"
+            #[derive(Deserialize)]
+            #[serde(rename_all = "snake_case")]
+            enum Catalog {
+                /// Postgres catalog.
+                Postgres(PgConfig),
+            }
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct PgConfig {
+                /// Connection URL.
+                url: String,
+                /// Optional table.
+                #[serde(default)]
+                table: Option<String>,
+            }
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct MyConfig {
+                /// Catalog settings.
+                catalog: Catalog,
+            }
+        "#;
+        let file: syn::File = syn::parse_str(source).unwrap();
+        let mut items = ModuleItems::new();
+        parse_file_items(&file, &mut items);
+        let filter = build_filter(&items, "test", Some("MyConfig"));
+        let rows: Vec<_> = filter
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.type_str.as_str(), f.required.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("catalog", "object", "yes"),
+                ("catalog.postgres", "object", "yes"),
+                ("catalog.postgres.url", "string", "yes"),
+                ("catalog.postgres.table", "string", "no"),
+            ]
+        );
+    }
+
+    #[test]
     fn try_from_enum_documents_its_yaml_source_type() {
         let source = r#"
             #[derive(Deserialize)]
@@ -2464,7 +2614,7 @@ mod tests {
         let strategy: syn::Type = syn::parse_str("LoadBalancerStrategy").unwrap();
         assert_eq!(
             render_type(&strategy, &items.enums),
-            "`round_robin` \\| `least_connections` \\| `p2c` \\| `consistent_hash`"
+            "`round_robin` \\| `least_connections` \\| `p2c` \\| object"
         );
         let endpoints: syn::Type = syn::parse_str("Vec<Endpoint>").unwrap();
         assert_eq!(render_type(&endpoints, &items.enums), "(string \\| object)[]");

@@ -61,7 +61,10 @@ const CLIENT_NAME: &str = "praxis";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Maximum accepted `Mcp-Session-Id` length.
-const MAX_SESSION_ID_LEN: usize = 256;
+///
+/// MCP requires visible ASCII and sets no length limit. Gateways that issue
+/// signed-token ids send more than 256 bytes, so the bound only caps abuse.
+const MAX_SESSION_ID_LEN: usize = 1024;
 
 /// Maximum accepted negotiated protocol version length.
 const MAX_PROTOCOL_VERSION_LEN: usize = 64;
@@ -259,7 +262,6 @@ impl McpSessionClient {
 
     /// POST `initialize` and read the session id and negotiated version from
     /// the reply, whether it arrives as JSON or on an SSE stream.
-    #[expect(clippy::large_stack_frames, reason = "executor futures are inherently large")]
     #[expect(
         clippy::too_many_arguments,
         reason = "transport, stage, path, callout, version, and issued-session cell describe one exchange"
@@ -366,7 +368,6 @@ impl McpSessionClient {
     }
 
     /// POST `tools/list` and decode the page from the reply.
-    #[expect(clippy::large_stack_frames, reason = "executor futures are inherently large")]
     #[expect(
         clippy::too_many_arguments,
         reason = "transport, stage, path, callout, scope, and cursor describe one exchange"

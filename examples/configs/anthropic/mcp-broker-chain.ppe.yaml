@@ -1,0 +1,8 @@
+# Policy for mcp-broker-chain.yaml: routes match the broker's tool names.
+routes:
+  - tool: weather_get_weather
+    authorization:
+      pre_invocation: ["allow"]
+  - tool: weather_delete_forecast
+    authorization:
+      pre_invocation: ["deny"]

@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
-use super::config::{ValidatedConfig, normalize_server_url};
+use super::config::{ConnectorSelection, ValidatedConfig, normalize_server_url};
 use crate::mcp_core::naming::encode_function_name;
 
 // -----------------------------------------------------------------------------
@@ -326,10 +326,11 @@ fn non_empty_string(value: &Value, path: impl Fn() -> String) -> Result<&str, St
 
 /// Build the tool-map entry for one declared server.
 ///
-/// A server whose URL matches an operator connector resolves to that
-/// connector; its tools run with operator identity and tool policy. Any other
-/// URL is rejected unless `allow_client_servers` is set, in which case it is
-/// dialed directly as an untrusted, client-selected target.
+/// A server whose URL matches an operator connector, or whose name matches a
+/// `broker_path` connector's id, resolves to that connector; its tools run
+/// with operator identity and tool policy. Any other server is rejected
+/// unless `allow_client_servers` is set, in which case its URL is dialed
+/// directly as an untrusted, client-selected target.
 ///
 /// # Errors
 ///
@@ -337,7 +338,12 @@ fn non_empty_string(value: &Value, path: impl Fn() -> String) -> Result<&str, St
 pub(super) fn server_entry(index: usize, server: &ServerDecl, config: &ValidatedConfig) -> Result<Value, String> {
     let mut entry = Map::new();
     entry.insert("server_label".to_owned(), Value::String(server.name.clone()));
-    let connector = normalize_server_url(&server.url).and_then(|key| config.connectors.get(&key));
+    let connector = match config.selection {
+        ConnectorSelection::ByUrl => normalize_server_url(&server.url).and_then(|key| config.connectors.get(&key)),
+        // The entry's `url` is never read: the configured connector is the
+        // whole target, reached through the broker in the outbound chain.
+        ConnectorSelection::ByName => config.connectors.get(&server.name),
+    };
     match connector {
         Some(connector) => {
             entry.insert("server_url".to_owned(), Value::String(connector.server_url.clone()));
@@ -345,6 +351,11 @@ pub(super) fn server_entry(index: usize, server: &ServerDecl, config: &Validated
         },
         None if config.allow_client_servers => {
             entry.insert("server_url".to_owned(), Value::String(server.url.clone()));
+        },
+        None if config.selection == ConnectorSelection::ByName => {
+            return Err(format!(
+                "mcp_servers[{index}].name is not an MCP server configured on this gateway"
+            ));
         },
         None => {
             return Err(format!(

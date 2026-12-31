@@ -107,8 +107,7 @@ is closed.
 
 For streaming, add `"stream":true` to the JSON and `-N` to curl. Request
 screening still runs before forwarding. Keep response screening off here:
-with `phase.response` enabled, streaming Chat requests are rejected with 422
-until incremental output evaluation is supported.
+with `phase.response` enabled, streaming Chat requests are rejected with 422.
 
 ## Cleanup
 

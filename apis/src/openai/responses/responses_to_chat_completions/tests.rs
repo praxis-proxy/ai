@@ -14,14 +14,17 @@ use serde_json::json;
 
 use super::{
     Exchange, FiniteResponse, ResponseTranslation, ResponsesToChatCompletionsFilter, error::normalize_provider_error,
-    recorded_created_at, reject_incompatible_reasoning,
+    recorded_created_at, translate_canonical_state,
 };
 use crate::openai::{
     responses::{
         agentic_loop::{AgenticBudgetPolicy, budget::SimpleBudget},
         state::ResponsesState,
     },
-    translation::reasoning::{ReasoningDialect, ReasoningOptions},
+    translation::{
+        chat_completions::responses_request_to_chat_request,
+        reasoning::{ReasoningDialect, ReasoningOptions},
+    },
 };
 
 /// A filter context with a filter ID, as in a pipeline.
@@ -52,6 +55,57 @@ fn record_created_at(context: &mut HttpFilterContext<'_>, created_at: u64) {
 /// Select a finite response translation for an armed exchange.
 fn respond_finite(context: &mut HttpFilterContext<'_>, finite: FiniteResponse) {
     context.get_filter_state_mut::<Exchange>().unwrap().response = Some(ResponseTranslation::Finite(finite));
+}
+
+#[tokio::test]
+async fn finite_logprob_bytes_errors_include_retry_guidance_and_skip_persistence() {
+    for (token_bytes, alternative_bytes) in [
+        (json!(null), json!([72])),
+        (json!([72]), json!(null)),
+        (json!(null), json!(null)),
+        (json!(["invalid"]), json!([72])),
+        (json!([72]), json!([1.5])),
+    ] {
+        let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+        let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+        let mut context = filter_context(&request);
+        let mut state = ResponsesState::from_request_body(json!({"model":"m", "input":"Hi"}));
+        state.response_id = Some("resp_logprob_bytes".to_owned());
+        state.response_created_at = Some(0);
+        context.extensions.insert(state);
+        arm(&mut context);
+        respond_finite(&mut context, FiniteResponse::Success);
+        let chat = json!({
+            "id":"chatcmpl-logprobs", "object":"chat.completion", "model":"m", "created":0,
+            "choices":[{"index":0, "finish_reason":"stop",
+                "message":{"role":"assistant", "content":"unsafe-token"},
+                "logprobs":{"content":[{"token":"unsafe-token", "logprob":-0.1,
+                    "bytes":token_bytes, "top_logprobs":[{
+                        "token":"unsafe-token", "logprob":-0.2, "bytes":alternative_bytes
+                    }]}]}}]
+        });
+        let mut body = Some(Bytes::from(serde_json::to_vec(&chat).unwrap()));
+        let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
+        let FilterAction::Reject(rejection) = action else {
+            panic!("unrepresentable logprobs must produce a client-visible rejection");
+        };
+        assert_eq!(rejection.status, 500);
+        assert!(
+            rejection
+                .headers
+                .iter()
+                .any(|(name, value)| name == "content-type" && value == "application/json")
+        );
+        let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            error,
+            json!({"error": {
+                "message": super::LOGPROB_BYTES_ERROR, "type":"server_error", "code":"server_error", "param":null
+            }})
+        );
+        assert!(body.is_none(), "the upstream token records must be discarded");
+        assert_eq!(context.filter_metadata.get("responses.skip_persist"), Some("true"));
+    }
 }
 
 #[tokio::test]
@@ -147,8 +201,8 @@ async fn budgeted_chat_request_overflow_rejects_before_dispatch() {
     assert!(context.get_filter_state::<Exchange>().is_none());
 }
 
-#[test]
-fn budgeted_chat_response_overflow_rejects_before_json_parse() {
+#[tokio::test]
+async fn budgeted_chat_response_overflow_rejects_before_json_parse() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
@@ -159,7 +213,7 @@ fn budgeted_chat_response_overflow_rejects_before_json_parse() {
     context.extensions.insert(state);
     let mut body = Some(Bytes::from(vec![b'x'; 5_000]));
 
-    let action = filter.on_response_body(&mut context, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
 
     let FilterAction::Reject(rejection) = action else {
         panic!("response must reject before parsing a body that exceeds its budget");
@@ -176,8 +230,8 @@ fn budgeted_chat_response_overflow_rejects_before_json_parse() {
     assert_eq!(context.filter_metadata.get("responses.skip_persist"), Some("true"));
 }
 
-#[test]
-fn budgeted_finite_echo_reservation_counts_moved_out_input() {
+#[tokio::test]
+async fn budgeted_finite_echo_reservation_counts_moved_out_input() {
     // #1618 moved `input` out of `request_body`; the finite echo reservation must
     // still count it, or a large input echo slips through unreserved. A tiny-param
     // request with a large input and headroom that fits the params echo but not the
@@ -205,7 +259,7 @@ fn budgeted_finite_echo_reservation_counts_moved_out_input() {
         br#"{"id":"c","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
     ));
 
-    let action = filter.on_response_body(&mut context, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
 
     let FilterAction::Reject(rejection) = action else {
         panic!("the finite echo reservation must count the moved-out input and reject");
@@ -254,25 +308,35 @@ async fn budgeted_chat_stream_rejects_partial_frame_before_retaining_it() {
         }
         let mut first_byte = Some(Bytes::from_static(b":"));
         assert!(matches!(
-            filter.on_response_body(&mut context, &mut first_byte, false).unwrap(),
+            filter
+                .on_response_body(&mut context, &mut first_byte, false)
+                .await
+                .unwrap(),
             FilterAction::Continue
         ));
         let mut first_comment_end = Some(Bytes::from_static(b" ping\n\n"));
         assert!(matches!(
             filter
                 .on_response_body(&mut context, &mut first_comment_end, false)
+                .await
                 .unwrap(),
             FilterAction::Continue
         ));
         let frame = b"data: {\"id\":\"chatcmpl_budget\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}";
         let mut split_line = Some(Bytes::copy_from_slice(frame));
         assert!(matches!(
-            filter.on_response_body(&mut context, &mut split_line, false).unwrap(),
+            filter
+                .on_response_body(&mut context, &mut split_line, false)
+                .await
+                .unwrap(),
             FilterAction::Continue
         ));
         let mut frame_end = Some(Bytes::from_static(b"\n\n"));
         assert!(matches!(
-            filter.on_response_body(&mut context, &mut frame_end, false).unwrap(),
+            filter
+                .on_response_body(&mut context, &mut frame_end, false)
+                .await
+                .unwrap(),
             FilterAction::Continue
         ));
         // Comments produce no semantic output. Their transient framing charge
@@ -280,13 +344,16 @@ async fn budgeted_chat_stream_rejects_partial_frame_before_retaining_it() {
         for _ in 0..200 {
             let mut keepalive = Some(Bytes::from_static(b": ping\n\n"));
             assert!(matches!(
-                filter.on_response_body(&mut context, &mut keepalive, false).unwrap(),
+                filter
+                    .on_response_body(&mut context, &mut keepalive, false)
+                    .await
+                    .unwrap(),
                 FilterAction::Continue
             ));
         }
         let mut body = Some(Bytes::from(vec![b'x'; 256 * 1024]));
 
-        let action = filter.on_response_body(&mut context, &mut body, false).unwrap();
+        let action = filter.on_response_body(&mut context, &mut body, false).await.unwrap();
 
         assert!(body.is_none(), "the provider frame must not reach the client");
         assert!(matches!(action, FilterAction::Continue));
@@ -305,7 +372,7 @@ async fn budgeted_chat_stream_rejects_partial_frame_before_retaining_it() {
         );
         let mut later = Some(Bytes::from_static(b"data: [DONE]\n\n"));
         assert!(matches!(
-            filter.on_response_body(&mut context, &mut later, true).unwrap(),
+            filter.on_response_body(&mut context, &mut later, true).await.unwrap(),
             FilterAction::Continue
         ));
         assert!(later.is_none(), "the failed stream must suppress later callbacks");
@@ -348,12 +415,18 @@ async fn budgeted_chat_stream_closes_after_many_small_deltas() {
     // should not reserve 32 times that empty capacity again.
     let mut comment = Some(Bytes::from(format!(":{}\n\n", "x".repeat(12_000))));
     assert!(matches!(
-        filter.on_response_body(&mut context, &mut comment, false).unwrap(),
+        filter
+            .on_response_body(&mut context, &mut comment, false)
+            .await
+            .unwrap(),
         FilterAction::Continue
     ));
     let mut keepalive = Some(Bytes::from_static(b": ping\n\n"));
     assert!(matches!(
-        filter.on_response_body(&mut context, &mut keepalive, false).unwrap(),
+        filter
+            .on_response_body(&mut context, &mut keepalive, false)
+            .await
+            .unwrap(),
         FilterAction::Continue
     ));
     assert_eq!(context.filter_metadata.get("responses.stream_error_code"), None);
@@ -365,7 +438,7 @@ async fn budgeted_chat_stream_closes_after_many_small_deltas() {
     for _ in 0..100 {
         let mut body = Some(Bytes::copy_from_slice(frame.as_bytes()));
         assert!(matches!(
-            filter.on_response_body(&mut context, &mut body, false).unwrap(),
+            filter.on_response_body(&mut context, &mut body, false).await.unwrap(),
             FilterAction::Continue
         ));
         assert_ne!(context.filter_metadata.get("responses.skip_persist"), Some("true"));
@@ -374,12 +447,12 @@ async fn budgeted_chat_stream_closes_after_many_small_deltas() {
         b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
     ));
     assert!(matches!(
-        filter.on_response_body(&mut context, &mut finish, false).unwrap(),
+        filter.on_response_body(&mut context, &mut finish, false).await.unwrap(),
         FilterAction::Continue
     ));
     let mut done = Some(Bytes::from_static(b"data: [DONE]\n\n"));
     assert!(matches!(
-        filter.on_response_body(&mut context, &mut done, false).unwrap(),
+        filter.on_response_body(&mut context, &mut done, false).await.unwrap(),
         FilterAction::Continue
     ));
     let translated = String::from_utf8(done.unwrap().to_vec()).unwrap();
@@ -454,9 +527,9 @@ async fn request_headers_wait_for_successful_classification() {
 }
 
 #[tokio::test]
-async fn non_create_request_continues_without_rewriting_or_arming() {
+async fn non_responses_traffic_continues_without_rewriting_or_arming() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
-    let request = crate::test_utils::make_request(http::Method::GET, "/v1/responses");
+    let request = crate::test_utils::make_request(http::Method::GET, "/v1/models");
     let mut context = filter_context(&request);
     let original = Bytes::from_static(br#"{"model":"gpt-4.1-mini","input":"hello"}"#);
     let mut body = Some(original.clone());
@@ -468,7 +541,7 @@ async fn non_create_request_continues_without_rewriting_or_arming() {
 
     assert!(
         matches!(action, SelectedUpstreamBodyOutcome::Continue),
-        "a non-create request must pass through unchanged"
+        "a non-Responses request must pass through unchanged"
     );
     assert_eq!(body.as_deref(), Some(original.as_ref()));
     assert!(
@@ -479,6 +552,208 @@ async fn non_create_request_continues_without_rewriting_or_arming() {
         recorded_created_at(&context).is_none(),
         "non-create request must not set created_at"
     );
+}
+
+#[tokio::test]
+async fn compact_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses/compact");
+    let mut context = filter_context(&request);
+    let mut body = Some(Bytes::from_static(br#"{"previous_response_id":"resp_abc"}"#));
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("compact on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("compact"),
+        "error must name the operation"
+    );
+    assert!(
+        context.get_filter_state::<Exchange>().is_none(),
+        "rejected request must not arm response processing"
+    );
+}
+
+#[tokio::test]
+async fn count_input_tokens_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses/input_tokens");
+    let mut context = filter_context(&request);
+    let mut body = Some(Bytes::from_static(br#"{"model":"gpt-4.1","input":"hello"}"#));
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("count input tokens on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("count input tokens"),
+        "error must name the operation"
+    );
+}
+
+#[tokio::test]
+async fn cancel_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses/resp_1/cancel");
+    let mut context = filter_context(&request);
+    // Cancel carries no body (registry `RequestBody::None`); the guard must
+    // still fire when the selected-upstream hook runs with `body = None`.
+    let mut body: Option<Bytes> = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("cancel on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("cancel"),
+        "error must name the operation"
+    );
+    assert!(
+        context.get_filter_state::<Exchange>().is_none(),
+        "rejected request must not arm response processing"
+    );
+}
+
+#[tokio::test]
+async fn get_response_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::GET, "/v1/responses/resp_1");
+    let mut context = filter_context(&request);
+    let mut body: Option<Bytes> = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("get response on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("get response"),
+        "error must name the operation"
+    );
+}
+
+#[tokio::test]
+async fn delete_response_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::DELETE, "/v1/responses/resp_1");
+    let mut context = filter_context(&request);
+    let mut body: Option<Bytes> = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("delete response on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("delete response"),
+        "error must name the operation"
+    );
+}
+
+#[tokio::test]
+async fn list_input_items_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::GET, "/v1/responses/resp_1/input_items");
+    let mut context = filter_context(&request);
+    let mut body: Option<Bytes> = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("list input items on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("list input items"),
+        "error must name the operation"
+    );
+}
+
+#[tokio::test]
+async fn plain_get_responses_continues_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    // `GET /v1/responses` (no id) matches only the WebSocket handshake route,
+    // which the guard deliberately ignores by matching under `Transport::Http`.
+    // It must pass through rather than be rejected as an HTTP operation.
+    let request = crate::test_utils::make_request(http::Method::GET, "/v1/responses");
+    let mut context = filter_context(&request);
+    let mut body: Option<Bytes> = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(action, SelectedUpstreamBodyOutcome::Continue),
+        "plain GET /v1/responses must pass through the translator unchanged"
+    );
+    assert!(
+        context.get_filter_state::<Exchange>().is_none(),
+        "passthrough request must not arm response processing"
+    );
+}
+
+#[tokio::test]
+async fn chat_completions_traffic_continues_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+    let mut context = filter_context(&request);
+    let original = Bytes::from_static(br#"{"model":"gpt-4.1","messages":[{"role":"user","content":"hi"}]}"#);
+    let mut body = Some(original.clone());
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(action, SelectedUpstreamBodyOutcome::Continue),
+        "Chat Completions traffic must pass through the translator unchanged"
+    );
+    assert_eq!(body.as_deref(), Some(original.as_ref()));
 }
 
 #[test]
@@ -538,15 +813,20 @@ fn streaming_with_reasoning_dialect_is_allowed() {
         ..ReasoningOptions::default()
     };
 
-    reject_incompatible_reasoning(&request, &vllm).expect("streaming reasoning translation is supported");
+    assert_eq!(
+        responses_request_to_chat_request(&request, &vllm).unwrap()["stream"],
+        true
+    );
 }
 
 #[test]
 fn streaming_without_reasoning_dialect_is_allowed() {
     let request = json!({"model": "m", "input": "hi", "stream": true});
 
-    reject_incompatible_reasoning(&request, &ReasoningOptions::default())
-        .expect("the default dialect performs no reasoning translation and permits streaming");
+    assert_eq!(
+        responses_request_to_chat_request(&request, &ReasoningOptions::default()).unwrap()["stream"],
+        true
+    );
 }
 
 #[test]
@@ -557,7 +837,12 @@ fn non_streaming_with_reasoning_dialect_is_allowed() {
         ..ReasoningOptions::default()
     };
 
-    reject_incompatible_reasoning(&request, &vllm).expect("non-streaming reasoning translation is supported");
+    assert!(
+        responses_request_to_chat_request(&request, &vllm)
+            .unwrap()
+            .get("stream")
+            .is_none()
+    );
 }
 
 #[test]
@@ -1524,6 +1809,31 @@ async fn streaming_translation_error_uses_responses_json_error() {
     );
 }
 
+#[test]
+fn unsupported_reasoning_mode_is_returned_to_client_without_logging_it() {
+    const MODE: &str = "reasoning-mode-log-marker";
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let mut context = filter_context(&request);
+    context.extensions.insert(ResponsesState::from_request_body(json!({
+        "model": "gpt-4.1-mini",
+        "input": "hello",
+        "reasoning": {"mode": MODE}
+    })));
+
+    let logs = crate::test_utils::capture_log_output(|| {
+        let Err(SelectedUpstreamBodyOutcome::Reject(rejection)) =
+            translate_canonical_state(&context, &ReasoningOptions::default(), &[])
+        else {
+            panic!("unsupported reasoning mode must be rejected");
+        };
+        assert_eq!(rejection.status, 400);
+        let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+        assert!(body["error"]["message"].as_str().unwrap().contains(MODE));
+    });
+    assert!(logs.contains("reasoning.mode"), "{logs}");
+    assert!(!logs.contains(MODE), "{logs}");
+}
+
 fn assert_responses_json_translation_error(rejection: &praxis_filter::Rejection) {
     assert_eq!(rejection.status, 400);
     assert_eq!(
@@ -2054,7 +2364,10 @@ async fn non_streaming_chat_response_becomes_response_resource() {
         br#"{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-4.1-mini","choices":[{"index":0,"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(
         matches!(body_action, FilterAction::Continue),
@@ -2124,7 +2437,10 @@ async fn non_streaming_response_echoes_array_input_moved_out_of_request_body() {
         br#"{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-4.1-mini","choices":[{"index":0,"message":{"role":"assistant","content":"4"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(matches!(body_action, FilterAction::Continue));
     let translated: serde_json::Value = serde_json::from_slice(response_body.as_deref().unwrap()).unwrap();
@@ -2174,7 +2490,10 @@ async fn chat_file_search_function_call_becomes_responses_function_call() {
         br#"{"id":"chatcmpl_search","object":"chat.completion","model":"chat-only-model","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_search","type":"function","function":{"name":"file_search","arguments":"{\"query\":\"Q4 revenue\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(matches!(body_action, FilterAction::Continue));
     let translated: serde_json::Value = serde_json::from_slice(response_body.as_deref().unwrap()).unwrap();
@@ -2243,7 +2562,10 @@ async fn buffered_file_search_echo_uses_hosted_tools_after_backend_lowering() {
         br#"{"id":"chatcmpl_search","object":"chat.completion","model":"chat-only-model","choices":[{"index":0,"message":{"role":"assistant","content":"Revenue was strong."},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(matches!(body_action, FilterAction::Continue));
     let translated: serde_json::Value = serde_json::from_slice(response_body.as_deref().unwrap()).unwrap();
@@ -2292,7 +2614,10 @@ async fn malformed_success_aborts_after_headers_are_sent() {
     context.response_header = None;
     let mut body = Some(Bytes::from_static(b"not-json"));
 
-    let error = filter.on_response_body(&mut context, &mut body, true).unwrap_err();
+    let error = filter
+        .on_response_body(&mut context, &mut body, true)
+        .await
+        .unwrap_err();
 
     assert!(
         error.to_string().contains("invalid Chat Completions response"),
@@ -2331,7 +2656,10 @@ async fn malformed_success_shape_aborts_after_headers_are_sent() {
     let original = Bytes::from_static(b"{}");
     let mut body = Some(original.clone());
 
-    let error = filter.on_response_body(&mut context, &mut body, true).unwrap_err();
+    let error = filter
+        .on_response_body(&mut context, &mut body, true)
+        .await
+        .unwrap_err();
 
     assert!(error.to_string().contains("choices must be an array"));
     assert_eq!(body.as_deref(), Some(original.as_ref()));
@@ -2371,7 +2699,10 @@ async fn multiple_choice_success_aborts_after_headers_are_sent() {
     );
     let mut body = Some(original.clone());
 
-    let error = filter.on_response_body(&mut context, &mut body, true).unwrap_err();
+    let error = filter
+        .on_response_body(&mut context, &mut body, true)
+        .await
+        .unwrap_err();
 
     assert!(
         error.to_string().contains("choices must contain exactly one choice"),
@@ -2428,7 +2759,7 @@ async fn finite_provider_error_uses_captured_status_without_mutable_headers() {
         br#"{"error":{"code":"rate_limit_exceeded","message":"slow down"}}"#,
     ));
 
-    let action = filter.on_response_body(&mut context, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
 
     assert!(
         matches!(action, FilterAction::Continue),
@@ -2464,7 +2795,7 @@ async fn finite_provider_error_without_a_code_takes_it_from_the_captured_status(
     context.response_header = None;
     let mut body = Some(Bytes::from_static(br#"{"error":{"message":"slow down"}}"#));
 
-    let action = filter.on_response_body(&mut context, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     let parsed: serde_json::Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
@@ -2506,7 +2837,7 @@ async fn expanded_provider_error_falls_back_within_configured_limit() {
     );
     let mut body = Some(Bytes::from(provider_body));
 
-    let action = filter.on_response_body(&mut context, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
 
     assert!(
         matches!(action, FilterAction::Continue),
@@ -2559,7 +2890,10 @@ async fn oversized_translated_success_aborts_after_headers_are_sent() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&provider_body).unwrap()));
 
-    let error = filter.on_response_body(&mut context, &mut body, true).unwrap_err();
+    let error = filter
+        .on_response_body(&mut context, &mut body, true)
+        .await
+        .unwrap_err();
 
     assert!(
         error.to_string().contains("translated response exceeds maximum size"),
@@ -2591,6 +2925,7 @@ async fn successful_sse_chunks_translate_to_responses_events() {
         "stream": true,
         "tool_choice": "auto"
     }));
+    state.citation_files.insert("file-q4".to_owned(), "q4.txt".to_owned());
     state.original_tool_choice = Some(json!({"type": "web_search"}));
     state.simple_budget = SimpleBudget::new_with_store(8_388_608, 2_000, false);
     context.extensions.insert(state);
@@ -2624,11 +2959,11 @@ async fn successful_sse_chunks_translate_to_responses_events() {
 
     let chunks: [(&[u8], bool); 3] = [
         (
-            b"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+            b"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<|file-q4|>Hello\"}}]}\n\n",
             false,
         ),
         (
-            b"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            b"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"start_index\":11,\"end_index\":16,\"url\":\"https://example.com\",\"title\":\"Example\"}}]},\"finish_reason\":\"stop\"}]}\n\n",
             false,
         ),
         (b"data: [DONE]\n\n", true),
@@ -2636,7 +2971,10 @@ async fn successful_sse_chunks_translate_to_responses_events() {
     let mut emitted = Vec::new();
     for (chunk, end_of_stream) in chunks {
         let mut body = Some(Bytes::copy_from_slice(chunk));
-        let action = filter.on_response_body(&mut context, &mut body, end_of_stream).unwrap();
+        let action = filter
+            .on_response_body(&mut context, &mut body, end_of_stream)
+            .await
+            .unwrap();
         assert!(
             matches!(action, FilterAction::Continue),
             "each translated stream chunk should continue"
@@ -2682,7 +3020,23 @@ async fn successful_sse_chunks_translate_to_responses_events() {
     let data = completed.lines().nth(1).unwrap().strip_prefix("data: ").unwrap();
     let parsed: serde_json::Value = serde_json::from_str(data).unwrap();
     assert_eq!(parsed["response"]["status"], "completed");
-    assert_eq!(parsed["response"]["output"][0]["content"][0]["text"], "Hello");
+    let part = &parsed["response"]["output"][0]["content"][0];
+    assert_eq!(part["text"], "Hello");
+    let citation_event = text
+        .split("\n\n")
+        .find(|frame| frame.starts_with("event: response.output_text.annotation.added\n"))
+        .unwrap();
+    let data = citation_event.lines().nth(1).unwrap().strip_prefix("data: ").unwrap();
+    let citation: serde_json::Value = serde_json::from_str(data).unwrap();
+    assert_eq!(citation["annotation"], part["annotations"][0]);
+    assert_eq!(citation["annotation"]["start_index"], 0);
+    assert_eq!(citation["annotation"]["end_index"], 5);
+    let state = context.extensions.get::<ResponsesState>().unwrap();
+    assert!(
+        state
+            .streamed_file_citation_rewrites
+            .contains("msg_resp_stream_chatcmpl_1")
+    );
     assert_eq!(
         parsed["response"]["tool_choice"],
         json!({"type": "web_search"}),
@@ -2902,7 +3256,10 @@ async fn vllm_reasoning_content_is_extracted_end_to_end() {
         br#"{"id":"chatcmpl_1","object":"chat.completion","model":"deepseek-r1","choices":[{"index":0,"message":{"role":"assistant","content":"The answer is 4.","reasoning":"2 plus 2 is 4.","reasoning_content":null},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":8,"total_tokens":18,"completion_tokens_details":{"reasoning_tokens":5}}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(matches!(body_action, FilterAction::Continue));
     let translated: serde_json::Value = serde_json::from_slice(response_body.as_deref().unwrap()).unwrap();
@@ -2950,7 +3307,10 @@ async fn default_dialect_leaves_reasoning_content_unextracted() {
         br#"{"id":"chatcmpl_1","object":"chat.completion","model":"deepseek-r1","choices":[{"index":0,"message":{"role":"assistant","content":"answer","reasoning_content":"hidden"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(matches!(body_action, FilterAction::Continue));
     let translated: serde_json::Value = serde_json::from_slice(response_body.as_deref().unwrap()).unwrap();

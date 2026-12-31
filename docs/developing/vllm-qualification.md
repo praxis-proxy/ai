@@ -98,12 +98,12 @@ with its reason. A new path the plugin cannot attribute is reported as
 
 The native suite, translation suite, supporting checks, credentialed tools,
 simulator, and optional Claude/Codex acceptance are separate entries. Optional
-acceptance records each scenario's step outcomes and available client logs;
-Anthropic SDK scenarios also include selected/deselected pytest cases and
+acceptance records each scenario's step outcome and available client logs.
+Codex and Claude Code scenarios add per-assertion outcomes with client and
+backend provenance under each case's `capabilities`; Anthropic SDK scenarios also include selected/deselected pytest cases and
 reasons. The report qualifies selected text and tool behavior over native and
-translated HTTP/SSE paths, not the complete OpenAI API. Streamed Conversation
-append is tracked by [#410](https://github.com/praxis-proxy/ai/issues/410);
-background, WebSockets, and multimodal models are excluded.
+translated HTTP/SSE paths, not the complete OpenAI API. Background, WebSockets,
+and multimodal models are excluded.
 
 The top-level backend, model, and configuration describe the Responses suite.
 To reproduce a client acceptance case, use the run in `workflow.url` and the
@@ -112,7 +112,8 @@ at the revision in `workflow.run_sha`.
 
 ## Local reproduction
 
-On a GPU host with the workflow's vLLM image, PostgreSQL, OGX, and
+On a GPU host with the workflow's vLLM image, PostgreSQL,
+[OGX][ogx] (the local server providing files and vector search), and
 configuration, build the gateway and run the suite with the reporting plugin:
 
 ```console
@@ -139,8 +140,10 @@ nightly on `main` started within the preceding 48 hours, if its tested commit
 is the release commit or an ancestor of it. Release publication does not
 start or wait for a new GPU run.
 
-All required GPU acceptance, startup, teardown, and summary jobs must succeed,
-and the downloaded report must be complete and passing. The report is verified
+Nightly and exact-commit evidence both require the Responses suite, all four
+client acceptance jobs, runner startup and teardown, and the report summary
+to succeed in the same attempt. Both runners must pass startup and teardown
+in a split run. The downloaded nightly report must be complete and passing. The report is verified
 against its original run ID, attempt, and tested SHA; an unavailable or
 invalid report does not count as qualification. When the search reuses an
 earlier successful nightly, it also reports every newer eligible failed,
@@ -171,7 +174,9 @@ The OpenAI SDK calls `/v1/embeddings` through Praxis and checks batch order
 against individual requests, 768-dimensional finite vectors, token usage, and
 unknown-model handling. The workflow records the image and model revision in
 its summary and publishes JUnit results. Release qualification lists the
-latest eligible run for the release commit.
+latest eligible run for the release commit. The [hosted passthrough
+nightly](hosted-passthrough-nightly.md) checks OpenAI embeddings against the
+official API with `text-embedding-3-small`.
 
 ### Embeddings limits and errors
 
@@ -188,3 +193,5 @@ invalid input, an oversized batch, invalid dimensions, rate limiting, and
 service unavailability. Both route shapes preserve HTTP status and the
 error body, including `Retry-After` on HTTP 429. The test uses synthetic
 errors so it can run without provider quotas or credentials.
+
+[ogx]: https://ogx-ai.github.io/

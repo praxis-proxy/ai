@@ -208,7 +208,7 @@ permission_env = "OPENCODE_PERMISSION"
 # already inside. The lane records the baked image it served in its acceptance
 # results. The cu129 variant resolves a CUDA 13 torchcodec wheel that cannot
 # load without libnvrtc.so.13.
-base_image = "docker.io/vllm/vllm-openai:v0.32.0@sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34"
+base_image = "docker.io/vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1"
 baked_image = "text"
 # The exact alias the baked weights are served under. The alias is slash-free
 # and matches `[opencode.provider] model_id`: the client addresses the model as

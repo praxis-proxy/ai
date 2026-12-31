@@ -122,8 +122,10 @@ pub(crate) struct CredentialRef {
     pub namespace: String,
 }
 
-/// Provider-local reference to credential bytes resolved by
-/// `credential_inject`.
+/// Reference to the credential a provider needs.
+///
+/// Published in the route decision, and copied to the legacy metadata
+/// `credential_inject` reads.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct CandidateCredential {

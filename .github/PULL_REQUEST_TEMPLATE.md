@@ -1,41 +1,28 @@
-## Why are we doing this?
+## What?
 
-<!-- Explain the motivation and user or operational need. -->
+<!-- Summarize what changes and what stays out of scope. -->
 
-## What are we fixing?
+## Why?
 
-<!-- Describe the current problem or gap, including its impact. -->
+<!-- What problem are we solving, and who does it affect? -->
 
-## How are we fixing it?
+## How?
 
-<!-- Summarize the approach and why it is the smallest complete change. -->
-
-<!-- If this adds a filter parameter, explain why the parameter is needed,
-     what behavior it controls, and why existing configuration is insufficient. -->
+<!-- Explain the approach and any trade-offs reviewers should know about. -->
 
 ## Related issue
 
-<!-- Every PR must link the issue it addresses. Use "Closes #123" if this PR
-     completes the issue, or "Refs #123" if the issue remains open. -->
+<!-- Add the issue number. Change "Closes" to "Refs" if the issue should
+     stay open. For a CI fix, you can instead link the failing GitHub Actions
+     job in Markdown. -->
 
 Closes #
 
 ## Validation
 
-<!-- List exact commands and any manual or backend-backed proof. -->
-
-- [ ] Unit tests
-- [ ] Integration or functional tests
-- [ ] `make lint`
-
-## Checklist
-
-- [ ] I reviewed every changed line and can explain the change.
-- [ ] New capabilities include an example config and functional example test.
-- [ ] User-facing behavior and generated documentation are updated.
-- [ ] Performance-sensitive changes include appropriate benchmark or load-test evidence.
-- [ ] Commits are signed and include a `Signed-off-by` trailer.
+<!-- List the commands or manual checks you ran and their results.
+     Mention any checks you skipped and why. -->
 
 ## Breaking changes
 
-<!-- If applicable, describe the impact and migration path. -->
+<!-- Write "None" or describe what breaks and how users can migrate. -->

@@ -89,6 +89,12 @@ const AZURE: &str = "- filter: openai_chat_completions_to_azureai_chat_completio
 const MODEL_REWRITE: &str =
     "- filter: openai_responses_model_rewrite\n  model_aliases:\n    public-model: target-model";
 
+/// Exercise semantic model replacement in the body-contract CI profile as well.
+#[test]
+fn model_selection_changes_only_the_effective_model() {
+    super::examples::model_selection::model_selection_auto_routes_missing_and_explicit_model_in_same_conversation();
+}
+
 /// The loop requires a bounded IRR step even for requests without Responses state.
 #[cfg(feature = "openai-agentic-loop")]
 const AGENTIC_BYPASS: &str = r#"- filter: iterative_request_router
@@ -258,7 +264,7 @@ fn stateful_filters() -> Vec<&'static str> {
     #[cfg(feature = "store")]
     filters.push("openai_responses_rehydrate");
     #[cfg(feature = "openai-file-resolve-filter")]
-    filters.push("openai_file_resolve\n  allow_pre_security_callout: true\n  files_api_url: http://127.0.0.1:9");
+    filters.push("openai_file_resolve\n  allow_pre_security_callout: true\n  cluster: backend");
     #[cfg(feature = "openai-mcp-tools")]
     filters.extend(["openai_mcp_connector\n- filter: openai_responses_proxy"]);
     filters
@@ -483,12 +489,10 @@ fn capture_config(filters: &str, backend_port: u16) -> Config {
     let load_balancer = if terminal {
         String::new()
     } else {
-        format!(
-            "      - filter: load_balancer\n        clusters:\n          - name: backend\n            endpoints: ['127.0.0.1:{backend_port}']\n"
-        )
+        "      - filter: load_balancer\n        clusters:\n          - name: backend\n".to_owned()
     };
     Config::from_yaml(&format!(
-        "listeners:\n  - name: test\n    address: 127.0.0.1:{}\n    filter_chains: [test]\nfilter_chains:\n  - name: test\n    filters:\n{filters}{router}{load_balancer}insecure_options:\n  allow_private_endpoints: true\n  allow_private_upstreams: true\n",
+        "clusters:\n  - name: backend\n    endpoints: ['127.0.0.1:{backend_port}']\nlisteners:\n  - name: test\n    address: 127.0.0.1:{}\n    filter_chains: [test]\nfilter_chains:\n  - name: test\n    filters:\n{filters}{router}{load_balancer}insecure_options:\n  allow_private_endpoints: true\n  allow_private_upstreams: true\n",
         free_port()
     )).expect("body contract pipeline must parse")
 }

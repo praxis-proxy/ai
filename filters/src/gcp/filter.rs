@@ -213,6 +213,10 @@ impl praxis_filter::HttpFilter for GcpAdcFilter {
         "gcp_adc"
     }
 
+    fn injects_upstream_credential(&self) -> bool {
+        true
+    }
+
     fn request_body_access(&self) -> praxis_filter::BodyAccess {
         praxis_filter::BodyAccess::None
     }

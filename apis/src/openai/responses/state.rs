@@ -426,6 +426,10 @@ pub(crate) struct ResponsesState {
     pub(crate) simple_budget: Option<super::agentic_loop::budget::SimpleBudget>,
     /// Maps file IDs to filenames for citation annotation extraction.
     pub citation_files: HashMap<String, String>,
+    /// Message ids whose streamed closeout already applied file citation rewriting.
+    pub(crate) streamed_file_citation_rewrites: HashSet<String>,
+    /// Native closeout projection allowances shared across inference rounds.
+    pub(crate) stream_citation_budgets: super::stream_events::ProjectionBudgets,
     /// File IDs in [`Self::citation_files`] restored from a stored
     /// `previous_response_id` record rather than retrieved by this exchange.
     ///
@@ -473,7 +477,7 @@ pub(crate) struct ResponsesState {
     ///
     /// [`emit_deferred_terminal`] sets this the moment it canonicalizes
     /// [`Self::response_object`] and appends that non-end-of-stream terminal
-    /// frame, so the store persists synchronously BEFORE releasing the chunk
+    /// frame, so the store awaits persistence before releasing the chunk
     /// (failing closed on error) and then skips the redundant end-of-stream
     /// persist. A request-phase local completion uses the separate
     /// `local_stream_terminal_emitted` flag because IRR can deliver its
@@ -1138,6 +1142,8 @@ impl Default for ResponsesState {
         Self {
             simple_budget: None,
             citation_files: HashMap::new(),
+            streamed_file_citation_rewrites: HashSet::new(),
+            stream_citation_budgets: super::stream_events::ProjectionBudgets::default(),
             restored_citation_file_ids: HashSet::new(),
             context_management: None,
             conversation: None,

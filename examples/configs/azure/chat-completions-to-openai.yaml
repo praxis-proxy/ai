@@ -7,7 +7,7 @@
 # normalizes Azure-specific response fields.
 #
 # Credential injection is handled separately by `azure_ad` or
-# `credential_inject` depending on the authentication method.
+# `credential_injection` depending on the authentication method.
 
 listeners:
   - name: azure-gateway

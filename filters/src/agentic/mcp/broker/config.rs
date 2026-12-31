@@ -199,8 +199,8 @@ pub(super) struct DiscoveryConfig {
     /// Maximum tools one server may list.
     #[serde(default = "default_discovery_max_tools")]
     pub max_tools: usize,
-    /// Extra filters run on each discovery subrequest before the broker's
-    /// generated `load_balancer`. Stateless profile only.
+    /// Filters run on each discovery subrequest to the server's cluster. Must
+    /// not contain `load_balancer`. Stateless profile only.
     pub outbound_filters: Option<Vec<FilterEntry>>,
     /// Deadline for one request's discovery of every server it needs, in
     /// milliseconds. Servers are discovered at once.
@@ -281,8 +281,8 @@ pub(super) struct BackendSessionsConfig {
     /// Response body ceiling for each handshake exchange, in bytes.
     #[serde(default = "default_handshake_response_bytes")]
     pub max_response_bytes: usize,
-    /// Extra filters run on each handshake subrequest before the broker's
-    /// generated `load_balancer` (for example credential injection).
+    /// Filters run on each handshake subrequest to the server's cluster (for
+    /// example credential injection). Must not contain `load_balancer`.
     #[serde(default)]
     pub outbound_filters: Vec<FilterEntry>,
 }

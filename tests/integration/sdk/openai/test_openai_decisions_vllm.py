@@ -3,7 +3,11 @@
 # requires-python = ">=3.11"
 # dependencies = ["openai==3.26.0", "httpx>=0.28,<1", "pytest>=8.0"]
 # ///
-"""Exercise both decision APIs through Praxis against live vLLM CPU."""
+"""Exercise both decision APIs through Praxis against live vLLM CPU.
+
+Run with --warmup against the backend before testing the proxy. Cold CPU
+inference gets a bounded startup budget; acceptance requests keep 60 seconds.
+"""
 
 import os
 import sys
@@ -23,8 +27,8 @@ def model():
     return os.environ["VLLM_DECISIONS_MODEL"]
 
 
-def test_decisions_api(endpoint, model):
-    with OpenAI(base_url=f"{endpoint}/v1", api_key="local", timeout=60, max_retries=0) as client:
+def _check_decisions_api(endpoint, model, *, timeout):
+    with OpenAI(base_url=f"{endpoint}/v1", api_key="local", timeout=timeout, max_retries=0) as client:
         decision = client.decisions.create(
             model=model,
             input="My card was charged twice for the same order.",
@@ -53,6 +57,10 @@ def test_decisions_api(endpoint, model):
     assert sum(option.probability for option in choice.probabilities) == pytest.approx(1, abs=1e-4)
     assert decision.usage.input_tokens > 0
     assert decision.usage.output_tokens > 0
+
+
+def test_decisions_api(endpoint, model):
+    _check_decisions_api(endpoint, model, timeout=60)
 
 
 def test_system_one(endpoint, model):
@@ -88,4 +96,12 @@ def test_system_one(endpoint, model):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--warmup"]:
+        _check_decisions_api(
+            os.environ["PRAXIS_DECISIONS_URL"].rstrip("/"),
+            os.environ["VLLM_DECISIONS_MODEL"],
+            timeout=180,
+        )
+        print("Native Decisions inference warmup passed", flush=True)
+        raise SystemExit(0)
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

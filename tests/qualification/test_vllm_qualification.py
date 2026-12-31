@@ -21,6 +21,11 @@ plugin_spec = importlib.util.spec_from_file_location(
 )
 plugin = importlib.util.module_from_spec(plugin_spec)
 plugin_spec.loader.exec_module(plugin)
+support_spec = importlib.util.spec_from_file_location(
+    "support_report", SCRIPT.parent / "support_report.py"
+)
+support = importlib.util.module_from_spec(support_spec)
+support_spec.loader.exec_module(support)
 
 
 def result(cases, exit_code=0):
@@ -63,10 +68,18 @@ class QualificationTest(unittest.TestCase):
     def test_codex_capture_keeps_assertion_results_and_lane_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory, "native.json")
-            evidence.write_text(json.dumps({"outcomes": [["verified file edit", "passed"]]}))
+            evidence.write_text(json.dumps({"example": "client-tool-compat.yaml", "client_version": "0.172.0",
+                                            "client_model": "gpt-5.5", "transport": "HTTP/SSE",
+                                            "sandbox": "danger-full-access", "web_search": "disabled",
+                                            "gateway_filters": ["basic_auth", "iterative_request_router"],
+                                            "outcomes": [["verified file edit", "passed"]]}))
             output = Path(directory, "acceptance.json")
             search = Path(directory, "search.json")
-            search.write_text(json.dumps({"outcomes": [["cited live search source", "passed"]]}))
+            search.write_text(json.dumps({"example": "client-tool-compat.yaml", "client_version": "0.172.0",
+                                          "client_model": "gpt-5.5", "transport": "HTTP",
+                                          "sandbox": "read-only", "web_search": "live",
+                                          "gateway_filters": ["basic_auth", "iterative_request_router"],
+                                          "outcomes": [["cited live search source", "passed"]]}))
             env = {"GITHUB_RUN_ID": "17", "GITHUB_RUN_ATTEMPT": "2", "VLLM_GPU_MODEL": "checkpoint",
                    "CODEX_VLLM_MODEL": "served", "VLLM_GPU_IMAGE": "image", "CODEX_TOOL_CALL_PARSER": "hermes",
                    "CODEX_REASONING_PARSER": "deepseek_r1", "CODEX_NATIVE": "success",
@@ -84,6 +97,7 @@ class QualificationTest(unittest.TestCase):
             self.assertEqual(suite["cases"][0]["capabilities"]["checkpoint"], "checkpoint")
             self.assertNotIn("checkout_sha", native["capabilities"])
             self.assertEqual(native["capabilities"]["outcomes"], [["verified file edit", "passed"]])
+            self.assertEqual(native["capabilities"]["gateway_filters"], ["basic_auth", "iterative_request_router"])
             self.assertEqual(native["capabilities"]["served_model"], "served")
             self.assertIsNone(native["capabilities"]["resolved_revision"])
             self.assertEqual(translated, {"id": "codex_translated", "status": "skipped"})
@@ -103,6 +117,186 @@ class QualificationTest(unittest.TestCase):
             suite = qualification.acceptance(output, "failure", 17, 2, "abcd", "Codex")
             self.assertEqual(suite["cases"][0], {"id": "codex_native", "status": "failure"})
 
+    def test_claude_capture_adds_lane_backend_to_each_scenario(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory, "native.json")
+            evidence.write_text(json.dumps({"client_version": "2.1.332", "client_model": "qwen3-8b",
+                                            "permission_mode": "acceptEdits", "example": "anthropic/messages-native-vllm.yaml",
+                                            "gateway_filters": ["basic_auth"],
+                                            "outcomes": [["verified coding task", "passed"]]}))
+            invalid = Path(directory, "invalid.json")
+            invalid.write_text("[]")
+            image = Path(directory, "image.json")
+            image.write_text(json.dumps({"image_tag": "registry/image:tag", "model": "Qwen/Qwen3-8B",
+                                         "model_revision": None}))
+            output = Path(directory, "acceptance.json")
+            env = {"GITHUB_RUN_ID": "17", "GITHUB_RUN_ATTEMPT": "2", "CLAUDE_IMAGE_RECORD": str(image),
+                   "VLLM_SERVED_MODEL": "qwen3-8b", "RUNNER_TEMP": directory,
+                   "VLLM_FLAGS": "--model /opt/m --tool-call-parser hermes --reasoning-parser qwen3",
+                   "CLAUDE_NATIVE_EDITS": "success", "CLAUDE_NATIVE_EDITS_EVIDENCE": str(evidence),
+                   "CLAUDE_TRANSLATED_EDITS": "failure", "CLAUDE_TRANSLATED_EDITS_EVIDENCE": str(invalid)}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                subprocess, "check_output", return_value="abcd"
+            ):
+                qualification.capture_claude(output)
+            suite = qualification.acceptance(output, "success", 17, 2, "abcd", "Claude")
+            native, translated, *rest = suite["cases"]
+            self.assertEqual(native["capabilities"], {
+                "client_version": "2.1.332", "client_model": "qwen3-8b", "permission_mode": "acceptEdits",
+                "gateway_filters": ["basic_auth"], "example": "anthropic/messages-native-vllm.yaml",
+                "outcomes": [["verified coding task", "passed"]], "checkpoint": "Qwen/Qwen3-8B",
+                "resolved_revision": None, "served_model": "qwen3-8b", "image": "registry/image:tag",
+                "tool_parser": "hermes", "reasoning_parser": "qwen3",
+            })
+            self.assertEqual(translated, {"id": "claude_translated_edits", "status": "failure"})
+            self.assertEqual([case["id"] for case in rest],
+                             ["claude_native_auto", "claude_translated_auto", "claude_planning",
+                              "claude_web_search", "claude_compaction",
+                              "anthropic_messages", "anthropic_stubbed_web_search", "anthropic_mcp_connector",
+                              "anthropic_credentialed_web_search", "selected_anthropic_openai_chat"])
+            self.assertTrue(all(case["status"] == "unexecuted" for case in rest))
+            self.assertEqual(suite["backend"]["image_tag"], "registry/image:tag")
+
+    def test_claude_capture_assembles_sdk_cases_in_one_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pytest_cases = Path(directory, "anthropic-messages-cases.json")
+            pytest_cases.write_text(json.dumps({"selected": [{"id": "messages_basic", "outcome": "passed"}]}))
+            output = Path(directory, "acceptance.json")
+            env = {"GITHUB_RUN_ID": "17", "GITHUB_RUN_ATTEMPT": "2", "RUNNER_TEMP": directory,
+                   "VLLM_SERVED_MODEL": "qwen3-8b", "VLLM_FLAGS": "",
+                   "ANTHROPIC_MESSAGES": "success", "ANTHROPIC_STUBBED_WEB_SEARCH": "failure"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                subprocess, "check_output", return_value="abcd"
+            ):
+                qualification.capture_claude(output)
+            cases = json.loads(output.read_text())["cases"]
+            self.assertEqual(len(cases), 12)
+            messages = next(case for case in cases if case["id"] == "anthropic_messages")
+            self.assertEqual(messages["status"], "success")
+            self.assertEqual(messages["pytest"], {"selected": [{"id": "messages_basic", "outcome": "passed"}]})
+            search = next(case for case in cases if case["id"] == "anthropic_stubbed_web_search")
+            self.assertEqual(search["status"], "failure")
+            self.assertNotIn("pytest", search)
+
+    def test_claude_capture_writes_nothing_when_sdk_cases_are_malformed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pytest_cases = Path(directory, "anthropic-messages-cases.json")
+            pytest_cases.write_text("{not json")
+            output = Path(directory, "acceptance.json")
+            env = {"GITHUB_RUN_ID": "17", "GITHUB_RUN_ATTEMPT": "2", "RUNNER_TEMP": directory,
+                   "ANTHROPIC_MESSAGES": "success"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                subprocess, "check_output", return_value="abcd"
+            ):
+                with self.assertRaises(SystemExit):
+                    qualification.capture_claude(output)
+            self.assertFalse(output.exists())
+
+    def test_claude_capture_reads_the_equals_flag_spelling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory, "native.json")
+            evidence.write_text(json.dumps({"client_version": "2.1.332", "client_model": "qwen3-8b",
+                                            "permission_mode": "acceptEdits", "example": "anthropic/messages-native-vllm.yaml",
+                                            "gateway_filters": ["basic_auth"],
+                                            "outcomes": [["verified coding task", "passed"]]}))
+            image = Path(directory, "image.json")
+            image.write_text(json.dumps({"image_tag": "registry/image:tag", "model": "Qwen/Qwen3-8B",
+                                         "model_revision": None}))
+            output = Path(directory, "acceptance.json")
+            env = {"GITHUB_RUN_ID": "17", "GITHUB_RUN_ATTEMPT": "2", "CLAUDE_IMAGE_RECORD": str(image),
+                   "RUNNER_TEMP": directory,
+                   "VLLM_SERVED_MODEL": "qwen3-8b",
+                   "VLLM_FLAGS": "--model=/opt/m --tool-call-parser=hermes --reasoning-parser=qwen3",
+                   "CLAUDE_NATIVE_EDITS": "success", "CLAUDE_NATIVE_EDITS_EVIDENCE": str(evidence)}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                subprocess, "check_output", return_value="abcd"
+            ):
+                qualification.capture_claude(output)
+            suite = qualification.acceptance(output, "success", 17, 2, "abcd", "Claude")
+            self.assertEqual(suite["cases"][0]["capabilities"]["tool_parser"], "hermes")
+            self.assertEqual(suite["cases"][0]["capabilities"]["reasoning_parser"], "qwen3")
+
+    def test_successful_claude_scenario_with_incomplete_evidence_fails_the_capture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            invalid = Path(directory, "invalid.json")
+            invalid.write_text("[]")
+            output = Path(directory, "acceptance.json")
+            env = {"GITHUB_RUN_ID": "17", "GITHUB_RUN_ATTEMPT": "2", "RUNNER_TEMP": directory,
+                   "VLLM_SERVED_MODEL": "qwen3-8b",
+                   "VLLM_FLAGS": "--tool-call-parser hermes --reasoning-parser qwen3",
+                   "CLAUDE_NATIVE_EDITS": "success", "CLAUDE_NATIVE_EDITS_EVIDENCE": str(invalid),
+                   "CLAUDE_TRANSLATED_EDITS": "success"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                subprocess, "check_output", return_value="abcd"
+            ):
+                with self.assertRaises(SystemExit) as raised:
+                    qualification.capture_claude(output)
+            self.assertIn("claude_native_edits", str(raised.exception))
+            self.assertIn("claude_translated_edits", str(raised.exception))
+            # The artifact preserves what did happen, for diagnosis.
+            self.assertEqual(len(json.loads(output.read_text())["cases"]), 12)
+
+    def test_successful_claude_scenario_without_parser_pins_fails_the_capture(self):
+        # A pin edit that drops the parser flags must not leave the lane green
+        # while every capability row renders as Unverified.
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory, "native.json")
+            evidence.write_text(json.dumps({"client_version": "2.1.332", "client_model": "qwen3-8b",
+                                            "permission_mode": "acceptEdits", "example": "anthropic/messages-native-vllm.yaml",
+                                            "gateway_filters": ["basic_auth"],
+                                            "outcomes": [["verified coding task", "passed"]]}))
+            image = Path(directory, "image.json")
+            image.write_text(json.dumps({"image_tag": "registry/image:tag", "model": "Qwen/Qwen3-8B",
+                                         "model_revision": None}))
+            output = Path(directory, "acceptance.json")
+            env = {"GITHUB_RUN_ID": "17", "GITHUB_RUN_ATTEMPT": "2", "CLAUDE_IMAGE_RECORD": str(image),
+                   "RUNNER_TEMP": directory,
+                   "VLLM_SERVED_MODEL": "qwen3-8b", "VLLM_FLAGS": "--model /opt/m",
+                   "CLAUDE_NATIVE_EDITS": "success", "CLAUDE_NATIVE_EDITS_EVIDENCE": str(evidence)}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                subprocess, "check_output", return_value="abcd"
+            ):
+                with self.assertRaises(SystemExit) as raised:
+                    qualification.capture_claude(output)
+            self.assertIn("claude_native_edits", str(raised.exception))
+            self.assertIn("tool_parser", str(raised.exception))
+            self.assertIn("reasoning_parser", str(raised.exception))
+
+    def test_successful_codex_scenario_without_evidence_fails_the_capture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, "acceptance.json")
+            env = {"GITHUB_RUN_ID": "17", "GITHUB_RUN_ATTEMPT": "2", "CODEX_NATIVE": "success"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                subprocess, "check_output", return_value="abcd"
+            ):
+                with self.assertRaises(SystemExit) as raised:
+                    qualification.capture_codex(output)
+            self.assertIn("codex_native", str(raised.exception))
+
+    def test_flag_value_accepts_both_cli_spellings(self):
+        self.assertEqual(qualification.flag_value("--tool-call-parser hermes", "--tool-call-parser"), "hermes")
+        self.assertEqual(qualification.flag_value("--tool-call-parser=hermes", "--tool-call-parser"), "hermes")
+        self.assertEqual(
+            qualification.flag_value("--model=/opt/m --tool-call-parser=hermes --reasoning-parser qwen3",
+                                     "--reasoning-parser"),
+            "qwen3",
+        )
+        self.assertIsNone(qualification.flag_value("--model /opt/m", "--tool-call-parser"))
+        self.assertIsNone(qualification.flag_value("--tool-call-parser", "--tool-call-parser"))
+        self.assertIsNone(qualification.flag_value("--tool-call-parser=", "--tool-call-parser"))
+        self.assertIsNone(qualification.flag_value("--tool-call-parser --reasoning-parser qwen3",
+                                                   "--tool-call-parser"))
+        self.assertIsNone(qualification.flag_value("--tool-call-parser hermes --tool-call-parser qwen3",
+                                                   "--tool-call-parser"))
+
+    def test_capture_required_fields_match_the_renderer(self):
+        # The capture-time completeness check and the report renderer must agree
+        # on what complete evidence means, or one of them drifts silently.
+        self.assertEqual(qualification.CLAUDE_REQUIRED_SETUP_FIELDS, support.CLAUDE.setup_fields)
+        self.assertEqual(qualification.CLAUDE_REQUIRED_LIST_FIELDS, support.CLAUDE.list_fields)
+        self.assertEqual(qualification.CODEX_REQUIRED_SETUP_FIELDS, support.CODEX.setup_fields)
+        self.assertEqual(qualification.CODEX_REQUIRED_LIST_FIELDS, support.CODEX.list_fields)
+
     def test_release_uses_recent_ancestor_nightly_and_discloses_newer_failure(self):
         timestamp = qualification.now()
         def run(identifier, conclusion="success", sha="a" * 40, created=timestamp):
@@ -110,7 +304,8 @@ class QualificationTest(unittest.TestCase):
                     "status": "completed", "conclusion": conclusion,
                     "created_at": created, "html_url": f"https://example.test/{identifier}"}
 
-        for scenario in ("passed", "expired", "unrelated", "missing_job", "incomplete", "invalid", "missing_artifact"):
+        for scenario in ("passed", "legacy", "expired", "unrelated", "missing_job",
+                         "missing_acceptance_cleanup", "incomplete", "invalid", "missing_artifact"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
                 older = run(17, created="2020-01-01T00:00:00+00:00" if scenario == "expired" else timestamp)
                 newer = run(18, "failure")
@@ -126,9 +321,14 @@ class QualificationTest(unittest.TestCase):
                         return {"workflow_runs": [newer, older]}
                     if "/compare/" in endpoint:
                         return {"status": "diverged" if scenario == "unrelated" else "ahead"}
-                    jobs = [{"name": name, "conclusion": "success"} for name in qualification.GPU_REQUIRED_JOBS]
+                    runner_jobs = (qualification.GPU_SHARED_RUNNER_JOBS if scenario == "legacy"
+                                   else qualification.GPU_SPLIT_RUNNER_JOBS)
+                    jobs = [{"name": name, "conclusion": "success"}
+                            for name in (*qualification.GPU_REQUIRED_JOBS, *runner_jobs)]
                     if scenario == "missing_job":
-                        jobs.pop()
+                        jobs = [job for job in jobs if job["name"] != "pi acceptance on real vLLM (GPU)"]
+                    if scenario == "missing_acceptance_cleanup":
+                        jobs = [job for job in jobs if job["name"] != "Stop ephemeral EC2 GPU acceptance runner"]
                     return {"jobs": jobs, "total_count": len(jobs)}
 
                 def download(argv, **kwargs):
@@ -141,7 +341,7 @@ class QualificationTest(unittest.TestCase):
                      mock.patch.object(qualification.subprocess, "run", side_effect=download):
                     qualification.release_evidence(SimpleNamespace(repo="example/repo", sha="b" * 40, output_dir=directory))
                 selected = json.loads((Path(directory) / "qualification.json").read_text())
-                if scenario == "passed":
+                if scenario in ("passed", "legacy"):
                     self.assertEqual(selected["status"], "passed")
                     self.assertEqual(selected["gateway"]["checkout_sha"], "a" * 40)
                     self.assertEqual(selected["release_context"]["release_sha"], "b" * 40)
@@ -166,6 +366,8 @@ class QualificationTest(unittest.TestCase):
             "other_commit": (run(17, run_sha="c" * 40), report()),
             "unfinished": (run(17, status="in_progress"), report()),
             "verified": (run(17), report()),
+            "failed_client": (run(17), report()),
+            "failed_cleanup": (run(17), report()),
             # An artifact from another run id cannot be attributed to this run.
             "stale_artifact": (run(17), {**report(), "workflow": {"run_id": 99, "attempt": 2}}),
         }
@@ -174,6 +376,15 @@ class QualificationTest(unittest.TestCase):
                 source["gateway"]["checkout_sha"] = sha
 
                 def api(endpoint):
+                    if endpoint.endswith("/attempts/2/jobs?per_page=100"):
+                        failures = {
+                            "failed_client": "Codex acceptance on real vLLM (GPU)",
+                            "failed_cleanup": "Stop ephemeral EC2 GPU Responses suite runner",
+                        }
+                        names = (*qualification.GPU_REQUIRED_JOBS, *qualification.GPU_SPLIT_RUNNER_JOBS)
+                        jobs = [{"name": name, "conclusion": "failure" if failures.get(scenario) == name else "success"}
+                                for name in names]
+                        return {"jobs": jobs, "total_count": len(jobs)}
                     return {"workflow_runs": [selected_run]}
 
                 def download(argv, **kwargs):
@@ -316,6 +527,11 @@ class QualificationTest(unittest.TestCase):
             "backend_error_client": "supporting",
             "ttft_proxy": "supporting",
             "native_guardrails_client": "supporting",
+            # #2423 and #2467 added stub-backend fixtures without profile
+            # registration; their cases showed up unclassified and downgraded
+            # the nightly qualification from passed to incomplete.
+            "cache_breakpoint_capture_client": "supporting",
+            "interrupted_web_search_client": "supporting",
         }
         for fixture, expected in profiles.items():
             with self.subTest(fixture=fixture):
@@ -425,9 +641,13 @@ class QualificationTest(unittest.TestCase):
 
     def test_hosted_summary_handles_runner_and_checkout_failures(self):
         missing = qualification.finish("/no/report.json", True, "failure", "skipped", "skipped", "skipped",
-                                       17, 1, "https://example.test/run", "a" * 40)
+                                       17, 1, "https://example.test/run", "a" * 40,
+                                       acceptance_start_result="success")
         self.assertEqual(missing["status"], "incomplete")
         self.assertEqual(missing["phases"]["provisioning"], "failure")
+        self.assertEqual(missing["phases"]["acceptance_provisioning"], "success")
+        self.assertIn("Client acceptance runner provisioning: success.",
+                      qualification.render(missing, detailed=True))
         mismatch = report()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "raw.json"

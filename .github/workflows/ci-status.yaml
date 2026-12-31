@@ -54,13 +54,31 @@ jobs:
               'action_required', 'startup_failure', 'stale',
             ]);
 
+            const retryDelaysMs = [1000, 2000, 4000];
+            const retryableStatuses = new Set([500, 502, 503, 504]);
+            let fetchRetries = 0;
             while (true) {
-              const checkRuns = await github.paginate(github.rest.checks.listForRef, {
-                owner,
-                repo,
-                ref: sha,
-                per_page: 100,
-              });
+              let checkRuns;
+              try {
+                checkRuns = await github.paginate(github.rest.checks.listForRef, {
+                  owner,
+                  repo,
+                  ref: sha,
+                  per_page: 100,
+                });
+                fetchRetries = 0;
+              } catch (error) {
+                // Discard an incomplete paginated snapshot and retry transient API failures.
+                const socketClosed = error.cause?.code === 'UND_ERR_SOCKET';
+                if ((!socketClosed && !retryableStatuses.has(error.status)) || fetchRetries >= retryDelaysMs.length) {
+                  throw error;
+                }
+                const delayMs = retryDelaysMs[fetchRetries++];
+                const reason = error.cause?.code ?? `HTTP ${error.status}`;
+                core.warning(`Checks API request failed (${reason}). Retrying in ${delayMs / 1000}s.`);
+                await new Promise(resolve => setTimeout(resolve, delayMs));
+                continue;
+              }
 
               // Only include GitHub Actions checks, excluding ourselves
               const filtered = checkRuns.filter(cr => {

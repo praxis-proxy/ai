@@ -213,13 +213,13 @@ impl HttpFilter for ModelToHeaderFilter {
         Ok(action)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
-        self.inner.on_response_body(ctx, body, end_of_stream)
+        self.inner.on_response_body(ctx, body, end_of_stream).await
     }
 }
 
@@ -548,14 +548,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn on_response_body_delegates_to_inner() {
+    #[tokio::test]
+    async fn on_response_body_delegates_to_inner() {
         let filter = ModelToHeaderFilter::from_config(&serde_yaml::Value::Null).unwrap();
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
         let mut ctx = crate::test_utils::make_filter_context(&req);
         let mut body = Some(Bytes::from_static(b"response data"));
 
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         assert!(
             matches!(action, FilterAction::Continue),

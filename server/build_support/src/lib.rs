@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Dependency-graph and marker-scanning logic for `praxis-ai-proxy`'s
-//! external-filter auto-discovery build script.
+//! Dependency discovery and classifier revision lookup for `praxis-ai-proxy`'s
+//! build script.
 //!
 //! Isolated from `server/build.rs` because build scripts are never
 //! compiled as `cargo test` targets, so this logic must live in an
@@ -18,6 +18,11 @@ use std::{
 };
 
 use cargo_metadata::{DependencyKind, Metadata, NodeDep, Package, PackageId, Resolve};
+
+#[cfg(feature = "classifier-revision")]
+mod classifier_revision;
+#[cfg(feature = "classifier-revision")]
+pub use classifier_revision::classifier_revision;
 
 // -----------------------------------------------------------------------------
 // Public Types

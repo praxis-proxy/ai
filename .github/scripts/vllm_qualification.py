@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 
 VERSION = 3
@@ -24,7 +25,6 @@ END = "<!-- praxis:native-vllm-qualification:end -->"
 OUTCOMES = ("passed", "failed", "skipped", "xfailed", "xpassed", "unexecuted")
 LIMITATIONS = [
     {"text": "Selected text and tool behavior over native Responses and Responses-to-Chat HTTP/SSE paths; no complete OpenAI API conformance claim.", "url": None},
-    {"text": "Streamed Conversation append remains outside the supported contract.", "url": "https://github.com/praxis-proxy/ai/issues/410"},
     {"text": "Background, WebSockets, and multimodal models are excluded.", "url": None},
     {"text": "Credentialed provider tests and optional client acceptance are separate evidence.", "url": None},
 ]
@@ -248,6 +248,58 @@ def capture(args):
     write_json(args.output, report)
 
 
+# Evidence a successful scenario must carry for the release report to count it:
+# the renderer's per-harness setup fields, list fields, and a non-empty outcomes
+# list. Keep in sync with CODEX and CLAUDE in support_report.py; the
+# qualification tests assert the two stay identical.
+CODEX_REQUIRED_SETUP_FIELDS = ("client_version", "client_model", "served_model", "checkpoint",
+                               "transport", "sandbox", "web_search", "example")
+CODEX_REQUIRED_LIST_FIELDS = ("gateway_filters",)
+CLAUDE_REQUIRED_SETUP_FIELDS = ("client_version", "client_model", "served_model", "checkpoint",
+                                "tool_parser", "reasoning_parser", "permission_mode", "example")
+CLAUDE_REQUIRED_LIST_FIELDS = ("gateway_filters",)
+
+
+def success_evidence_gaps(cases, setup_fields, list_fields):
+    """Describe each successful case whose capability evidence is incomplete.
+
+    A successful scenario with missing evidence would pass the lane while its
+    report rows render as Unverified, so the capture step fails loudly instead.
+    """
+    gaps = []
+    for case in cases:
+        if case.get("status") != "success":
+            continue
+        evidence = case.get("capabilities")
+        if not isinstance(evidence, dict):
+            gaps.append("%s: no capability evidence" % case.get("id"))
+            continue
+        missing = [key for key in setup_fields
+                   if not (isinstance(evidence.get(key), str) and evidence[key])]
+        for key in list_fields:
+            value = evidence.get(key)
+            if not (isinstance(value, list) and value
+                    and all(isinstance(item, str) and item for item in value)):
+                missing.append(key)
+        outcomes = evidence.get("outcomes")
+        well_formed = (
+            isinstance(outcomes, list) and outcomes
+            and all(isinstance(pair, list) and len(pair) == 2
+                    and all(isinstance(item, str) and item for item in pair) for pair in outcomes)
+        )
+        if not well_formed:
+            missing.append("outcomes")
+        if missing:
+            gaps.append("%s: missing %s" % (case.get("id"), ", ".join(missing)))
+    return gaps
+
+
+def fail_on_success_evidence_gaps(cases, setup_fields, list_fields):
+    gaps = success_evidence_gaps(cases, setup_fields, list_fields)
+    if gaps:
+        sys.exit("Successful scenarios with incomplete capability evidence: " + "; ".join(gaps))
+
+
 def capture_codex(output):
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     cases = []
@@ -265,6 +317,96 @@ def capture_codex(output):
         cases.append(case)
     write_json(output, {"run_id": int(os.environ["GITHUB_RUN_ID"]),
                         "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]), "checkout_sha": sha, "cases": cases})
+    fail_on_success_evidence_gaps(cases, CODEX_REQUIRED_SETUP_FIELDS, CODEX_REQUIRED_LIST_FIELDS)
+
+
+CLAUDE_SCENARIOS = ("CLAUDE_NATIVE_EDITS", "CLAUDE_TRANSLATED_EDITS", "CLAUDE_NATIVE_AUTO",
+                    "CLAUDE_TRANSLATED_AUTO", "CLAUDE_PLANNING", "CLAUDE_WEB_SEARCH", "CLAUDE_COMPACTION")
+
+# The Anthropic SDK scenarios that join the Claude cases in the same artifact. They
+# carry step statuses and pytest selection output, and are not harness-rendered.
+ANTHROPIC_SCENARIOS = ("ANTHROPIC_MESSAGES", "ANTHROPIC_STUBBED_WEB_SEARCH", "ANTHROPIC_MCP_CONNECTOR",
+                       "ANTHROPIC_CREDENTIALED_WEB_SEARCH", "SELECTED_ANTHROPIC_OPENAI_CHAT")
+ANTHROPIC_CASE_FILES = {"anthropic_messages": "anthropic-messages-cases.json",
+                        "anthropic_stubbed_web_search": "anthropic-stubbed-web-search-cases.json",
+                        "anthropic_mcp_connector": "anthropic-mcp-connector-cases.json",
+                        "anthropic_credentialed_web_search": "anthropic-credentialed-web-search-cases.json",
+                        "selected_anthropic_openai_chat": "selected-anthropic-openai-chat-cases.json"}
+
+
+def anthropic_sdk_cases():
+    """The Anthropic SDK cases, with pytest selection output where the steps wrote it.
+
+    Runs inside capture_claude so the artifact is written once: a malformed case
+    file fails the step before anything reaches disk, rather than leaving a
+    seven-case artifact the report would accept at face value.
+    """
+    runner_temp = os.environ.get("RUNNER_TEMP")
+    if not runner_temp:
+        sys.exit("RUNNER_TEMP is not set; the Anthropic SDK case files cannot be located")
+    cases = [{"id": name.lower(), "status": os.environ.get(name) or "unexecuted"}
+             for name in ANTHROPIC_SCENARIOS]
+    by_id = {case["id"]: case for case in cases}
+    for case_id, filename in ANTHROPIC_CASE_FILES.items():
+        path = Path(runner_temp) / filename
+        if not path.exists():
+            continue
+        try:
+            by_id[case_id]["pytest"] = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            sys.exit("%s: not valid pytest case JSON: %s" % (filename, error))
+    return cases
+
+
+def flag_value(flags, name):
+    """The value of a launch option, in either CLI spelling (`--flag value` or
+    `--flag=value`), mirroring the pin validation in xtask/src/pins/manifest.rs.
+
+    Returns None when the option is absent, passed more than once, or missing a
+    non-empty value. A successful scenario whose evidence is incomplete fails the
+    capture step rather than rendering as Unverified.
+    """
+    values = flags.split()
+    matches = []
+    for index, token in enumerate(values):
+        key, separator, inline = token.partition("=")
+        if key == name:
+            matches.append((index, inline if separator else None))
+    if len(matches) != 1:
+        return None
+    index, inline = matches[0]
+    if inline is not None:
+        return inline or None
+    if index + 1 >= len(values):
+        return None
+    value = values[index + 1]
+    return value if value and not value.startswith("--") else None
+
+
+def capture_claude(output):
+    """Write Claude Code step statuses, enriching test evidence with the lane's backend."""
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    image = read_json(os.environ.get("CLAUDE_IMAGE_RECORD"))
+    image = image if isinstance(image, dict) else {}
+    flags = os.environ.get("VLLM_FLAGS") or ""
+    claude_cases = []
+    for name in CLAUDE_SCENARIOS:
+        case = {"id": name.lower(), "status": os.environ.get(name) or "unexecuted"}
+        evidence = read_json(os.environ.get(name + "_EVIDENCE"))
+        if isinstance(evidence, dict):
+            evidence.update(checkpoint=image.get("model"), resolved_revision=image.get("model_revision"),
+                            served_model=os.environ.get("VLLM_SERVED_MODEL"), image=image.get("image_tag"),
+                            tool_parser=flag_value(flags, "--tool-call-parser"),
+                            reasoning_parser=flag_value(flags, "--reasoning-parser"))
+            case["capabilities"] = evidence
+        claude_cases.append(case)
+    cases = claude_cases + anthropic_sdk_cases()
+    data = {"run_id": int(os.environ["GITHUB_RUN_ID"]),
+            "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]), "checkout_sha": sha, "cases": cases}
+    if image:
+        data["backend"] = image
+    write_json(output, data)
+    fail_on_success_evidence_gaps(claude_cases, CLAUDE_REQUIRED_SETUP_FIELDS, CLAUDE_REQUIRED_LIST_FIELDS)
 
 
 def acceptance(path, job_result, run_id, attempt, sha, scope):
@@ -316,7 +458,7 @@ def passing_suite_problem(report):
 
 def finish(raw, requested, start_result, suite_result, claude_result, codex_result, run_id, attempt, url, sha,
            claude_raw=None, codex_raw=None, opencode_result="skipped", opencode_raw=None,
-           pi_result="skipped", pi_raw=None):
+           pi_result="skipped", pi_raw=None, acceptance_start_result=None):
     report = read_json(raw) if raw else None
     raw_valid = (isinstance(report, dict) and report.get("schema_version") == VERSION
                  and report.get("profile") == PROFILE
@@ -337,6 +479,8 @@ def finish(raw, requested, start_result, suite_result, claude_result, codex_resu
     report["phases"] = {"provisioning": start_result,
                         "setup": report.get("phases", {}).get("setup", "unknown"),
                         "test_execution": suite_result}
+    if acceptance_start_result is not None:
+        report["phases"]["acceptance_provisioning"] = acceptance_start_result
     report["suites"]["claude_acceptance"] = acceptance(
         claude_raw, claude_result, run_id, attempt, sha,
         "native Messages, translated Chat, selected-provider OpenAI-chat translation, "
@@ -425,6 +569,9 @@ def render(report, detailed=False):
                          + ", ".join(f"{key} {counts.get(key, 0)}" for key in OUTCOMES) + ".")
         if report.get("suites", {}).get("unclassified", {}).get("selected"):
             lines.append(f"Unclassified selected cases: {len(report['suites']['unclassified']['selected'])} (profile attribution required).")
+    acceptance_start = report.get("phases", {}).get("acceptance_provisioning")
+    if detailed and acceptance_start not in (None, "skipped"):
+        lines.append(f"Client acceptance runner provisioning: {acceptance_start}.")
     client_suites = ("claude_acceptance", "codex_acceptance", "opencode_acceptance", "pi_acceptance")
     if status == "not_requested":
         # A manual dispatch can run individual clients without the full suite.
@@ -475,7 +622,7 @@ def render(report, detailed=False):
                             reason = (str(item.get("reason", "")).splitlines() or [""])[0][:160]
                             lines.append(f"  - `{item['id']}`: {item.get('outcome')} | {reason}")
     else:
-        lines += ["", "Limitations: selected text and tool behavior over native Responses and Responses-to-Chat HTTP/SSE paths only; [streamed Conversation append](https://github.com/praxis-proxy/ai/issues/410) and multimodal/background/WebSocket paths are excluded. See the attached `qualification.json` for case reasons and separate client/tool results."]
+        lines += ["", "Limitations: selected text and tool behavior over native Responses and Responses-to-Chat HTTP/SSE paths only; multimodal/background/WebSocket paths are excluded. See the attached `qualification.json` for case reasons and separate client/tool results."]
     lines += [END, ""]
     return "\n".join(lines)
 
@@ -501,7 +648,8 @@ def choose_run(runs, jobs_by_id):
             continue
         jobs = jobs_by_id.get(run["id"], [])
         native = next((job for job in jobs if job.get("name") == "Run complete live vLLM Responses suite (GPU)"), None)
-        start = next((job for job in jobs if job.get("name") == "Start ephemeral EC2 GPU runner"), None)
+        start = next((job for job in jobs if job.get("name") in (
+            "Start ephemeral EC2 GPU Responses suite runner", "Start ephemeral EC2 GPU runner")), None)
         if native and native.get("conclusion") != "skipped":
             return run
         if start and start.get("conclusion") in ("failure", "cancelled", "timed_out", "action_required"):
@@ -558,15 +706,36 @@ def gh_json(endpoint):
 
 
 GPU_REQUIRED_JOBS = (
-    "Start ephemeral EC2 GPU runner",
     "Run complete live vLLM Responses suite (GPU)",
     "Claude Code and Anthropic SDK acceptance on real vLLM (GPU)",
     "Codex acceptance on real vLLM (GPU)",
     "OpenCode acceptance on real vLLM (GPU)",
     "pi acceptance on real vLLM (GPU)",
-    "Stop ephemeral EC2 GPU runner",
     "Summarize vLLM Responses gateway GPU qualification",
 )
+
+
+GPU_SHARED_RUNNER_JOBS = (
+    "Start ephemeral EC2 GPU runner",
+    "Stop ephemeral EC2 GPU runner",
+)
+GPU_SPLIT_RUNNER_JOBS = (
+    "Start ephemeral EC2 GPU Responses suite runner",
+    "Stop ephemeral EC2 GPU Responses suite runner",
+    "Start ephemeral EC2 GPU acceptance runner",
+    "Stop ephemeral EC2 GPU acceptance runner",
+)
+
+
+def required_gpu_jobs_passed(repo, run):
+    jobs = gh_json(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
+    if (not isinstance(jobs, dict) or not isinstance(jobs.get("jobs"), list)
+            or jobs.get("total_count") != len(jobs["jobs"])):
+        return None
+    outcomes = {job["name"]: job.get("conclusion") for job in jobs["jobs"]}
+    runner_jobs = (GPU_SPLIT_RUNNER_JOBS if any(name in outcomes for name in GPU_SPLIT_RUNNER_JOBS)
+                   else GPU_SHARED_RUNNER_JOBS)
+    return all(outcomes.get(name) == "success" for name in (*GPU_REQUIRED_JOBS, *runner_jobs))
 
 
 def release_evidence(args):
@@ -605,13 +774,12 @@ def release_evidence(args):
             if run["status"] != "completed" or run.get("conclusion") != "success":
                 newer.append(observation)
                 continue
-            jobs = gh_json(f"repos/{args.repo}/actions/runs/{run['id']}/jobs?per_page=100&filter=latest")
-            if not isinstance(jobs, dict) or jobs.get("total_count", 0) > 100:
+            jobs_passed = required_gpu_jobs_passed(args.repo, run)
+            if jobs_passed is None:
                 report = unavailable(args.sha, "nightly jobs lookup failed or incomplete")
                 stop = True
                 break
-            outcomes = {job["name"]: job.get("conclusion") for job in jobs.get("jobs", [])}
-            if any(outcomes.get(name) != "success" for name in GPU_REQUIRED_JOBS):
+            if not jobs_passed:
                 observation["reason"] = "required GPU jobs did not all succeed"
                 newer.append(observation)
                 continue
@@ -673,6 +841,8 @@ def exact_evidence(args):
          if run.get("head_sha") == args.sha and run.get("status") == "completed"),
         key=lambda run: run["created_at"], reverse=True)
     for run in candidates:
+        if not required_gpu_jobs_passed(args.repo, run):
+            continue
         download_dir = destination / "download" / str(run["id"])
         try:
             downloaded = subprocess.run(
@@ -701,9 +871,11 @@ def main():
     cap.add_argument("--setup", choices=("passed", "failed"), required=True)
     cap.add_argument("--output", required=True)
     sub.add_parser("capture-codex").add_argument("--output", required=True)
+    sub.add_parser("capture-claude").add_argument("--output", required=True)
     fin = sub.add_parser("finish")
     fin.add_argument("--raw", required=True)
     fin.add_argument("--requested", choices=("true", "false"), required=True)
+    fin.add_argument("--acceptance-start-result")
     for field in ("start-result", "suite-result", "claude-result", "codex-result", "run-id", "attempt", "url", "sha", "output", "markdown", "claude-raw", "codex-raw"):
         fin.add_argument("--" + field, required=True)
     # Optional so a dispatch that predates the OpenCode lane still parses.
@@ -726,11 +898,13 @@ def main():
         capture(args)
     elif args.command == "capture-codex":
         capture_codex(args.output)
+    elif args.command == "capture-claude":
+        capture_claude(args.output)
     elif args.command == "finish":
         report = finish(args.raw, args.requested == "true", args.start_result, args.suite_result,
                         args.claude_result, args.codex_result, int(args.run_id), int(args.attempt), args.url, args.sha,
                         args.claude_raw, args.codex_raw, args.opencode_result, args.opencode_raw,
-                        args.pi_result, args.pi_raw)
+                        args.pi_result, args.pi_raw, args.acceptance_start_result)
         write_json(args.output, report)
         Path(args.markdown).write_text(render(report, detailed=True), encoding="utf-8")
     elif args.command == "release-evidence":

@@ -678,8 +678,8 @@ async fn initialize_returns_session_and_id() {
             let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap();
             assert_eq!(parsed["result"]["serverInfo"]["name"], "praxis");
             assert!(
-                parsed["result"]["serverInfo"].get("version").is_none(),
-                "current-profile initialize must not include serverInfo.version"
+                parsed["result"]["serverInfo"]["version"].is_string(),
+                "serverInfo is an MCP Implementation, which requires version"
             );
             assert_session_id_format(rejection);
         },
@@ -2936,7 +2936,7 @@ fn build_broker_filter_from_yaml(yaml: &str) -> McpBrokerFilter {
     let cfg: McpBrokerConfig = serde_yaml::from_str(yaml).unwrap();
     let servers = cfg.servers.clone();
     let (validated, catalog) = build_config(cfg).unwrap();
-    McpBrokerFilter::build(&validated, catalog, &servers, None, None)
+    *McpBrokerFilter::build(&validated, catalog, &servers, None, None)
 }
 
 fn make_mcp_request() -> praxis_filter::Request {

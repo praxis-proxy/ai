@@ -25,8 +25,8 @@
 #
 # The metering service then receives both callouts with an
 # `Authorization: Bearer <token>` header read live from the file:
-#   GET  {metering_url}/api/v1/customers/{username}/entitlements/{feature_key}/value?model={model}
-#   POST {metering_url}/api/v1/events  (CloudEvents 1.0 JSON)
+#   GET  /api/v1/customers/{username}/entitlements/{feature_key}/value?model={model}
+#   POST /api/v1/events  (CloudEvents 1.0 JSON)
 
 listeners:
   - name: default
@@ -43,10 +43,7 @@ filter_chains:
             cluster: backend
 
       - filter: external_metering
-        metering_url: "http://127.0.0.1:9090"
-        # The metering service in this example listens on loopback, a
-        # non-public address, so callouts must be explicitly opted in.
-        allow_private_endpoint: true
+        cluster: metering
         timeout_seconds: 5
         feature_key: "inference-tokens"
         source: "ai-gateway"
@@ -65,6 +62,10 @@ filter_chains:
           - name: backend
             endpoints:
               - "127.0.0.1:3000"
+
+clusters:
+  - name: metering
+    endpoints: ["127.0.0.1:9090"]
 
 insecure_options:
   allow_private_endpoints: true # example proxies to local backends

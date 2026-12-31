@@ -26,6 +26,14 @@
 # Credentials: this chain has no gateway authentication and injects no backend
 # token. Add `basic_auth` and `credential_injection` as in
 # `messages-to-openai-vllm.yaml` for a deployment.
+#
+# Images: the cluster declares `input_modalities: [text, image]`, so Anthropic
+# image blocks in message content become Chat Completions `image_url` parts for
+# this image-capable backend. `base64` sources become data URLs; `url` sources
+# are forwarded for the backend to fetch, and Praxis never fetches them. A
+# selected cluster that does not declare `image` rejects image requests with a
+# 400 before any backend call. An image nested in `tool_result` content is
+# rejected with a 400 whatever the cluster declares.
 
 listeners:
   - name: anthropic-gateway
@@ -72,6 +80,9 @@ filter_chains:
       - filter: load_balancer
         clusters:
           - name: "chat-completions-backend"
+            http:
+              # Every endpoint and model behind this cluster accepts images.
+              input_modalities: [text, image]
             endpoints:
               - "127.0.0.1:8000"
 

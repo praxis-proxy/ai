@@ -1,9 +1,10 @@
 name: Build vLLM GPU image
 description: >-
-  Build the model-baked GPU image used by the container and full-suite
+  Build the model-baked vLLM image used by the container and full-suite
   workflows, stamping the build inputs onto the image as OCI labels. The labels
   are what resolve-vllm-gpu-image compares a published image against, so a
-  consumer can tell whether the registry already holds this exact build.
+  consumer can tell whether the registry already holds this exact build. Used
+  by both the GPU and CPU publishers and by the consumer build fallback.
 inputs:
   model:
     description: Hugging Face model ID to bake into the image.
@@ -20,6 +21,10 @@ inputs:
   hugging-face-token:
     description: Optional token for gated models.
     required: false
+  containerfile:
+    description: Containerfile to build from (for example vllm/Containerfile.cpu for the CPU images).
+    required: false
+    default: vllm/Containerfile
 runs:
   using: composite
   steps:
@@ -32,14 +37,15 @@ runs:
         IMAGE: ${{ inputs.image }}
         CONTAINER_RUNTIME: ${{ inputs.runtime }}
         HF_TOKEN: ${{ inputs.hugging-face-token }}
+        CONTAINERFILE: ${{ inputs.containerfile }}
       run: |
         set -euo pipefail
         # Provenance stamped onto the image so a consumer can decide whether the
         # published build already matches its checkout without rebuilding it.
         # The base image is read out of the Containerfile rather than repeated
         # here, so a FROM bump cannot leave the recorded value behind.
-        containerfile_sha256="$(sha256sum vllm/Containerfile | awk '{print $1}')"
-        base_image="$(awk '/^FROM /{print $2; exit}' vllm/Containerfile)"
+        containerfile_sha256="$(sha256sum "$CONTAINERFILE" | awk '{print $1}')"
+        base_image="$(awk '/^FROM /{print $2; exit}' "$CONTAINERFILE")"
         build_args=(
           --build-arg "INFERENCE_MODEL=${INFERENCE_MODEL}"
           --build-arg "INFERENCE_REVISION=${INFERENCE_REVISION}"
@@ -50,7 +56,7 @@ runs:
           --label "praxis.vllm.inference-model=${INFERENCE_MODEL}"
           --label "praxis.vllm.inference-revision=${INFERENCE_REVISION}"
           --tag "$IMAGE"
-          --file vllm/Containerfile
+          --file "$CONTAINERFILE"
         )
         if [ -n "$HF_TOKEN" ]; then
           build_args+=(--secret "id=hf_token,env=HF_TOKEN")

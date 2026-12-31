@@ -84,6 +84,7 @@ fn echo_listener(address: &str) -> Listener {
         downstream_read_timeout_ms: None,
         forward_proxy: None,
         filter_chains: vec!["echo".into()],
+        http1_only: false,
         job_queue: None,
         max_connections: None,
         name: "echo".into(),
@@ -228,6 +229,7 @@ mod tests {
         };
         let config = build_config(&args);
         assert_eq!(config.listeners.len(), 1, "should have exactly one listener");
+        assert!(!config.listeners[0].http1_only);
         assert!(config.listeners[0].job_queue.is_none());
         assert!(config.listeners[0].upgrade_policy.is_none());
         assert_eq!(

@@ -49,6 +49,20 @@ The protocol request filters publish the request's input modality under
 `ai.modality`. The core router does not match request metadata yet, so the
 multimodal routing example selects a route from filter results.
 
+## The route decision
+
+Routing also has one typed output. `intelligent_route` and `provider_route`
+publish a `RouteDecision`: the router, cluster, candidate, overlay revision, and
+whether the provider needs a credential. A credential is named by its Secret
+reference, never by value. Each request has one decision, as does each
+`iterative_request_router` step, and no other filter can write or change it.
+
+The `policy` filter reads it to set the provider's key, and
+`openai_chat_completions_to_anthropic` to check that the provider takes an API
+key. The `intelligent_route.credential.*` metadata repeats the reference for
+`credential_inject` and goes away with that filter. New readers use the
+decision.
+
 ## Rules
 
 - A routing filter reads a fact by its documented carrier and key. It never

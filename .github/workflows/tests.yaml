@@ -47,6 +47,19 @@ jobs:
       - name: Test CI and GPU qualification reporting
         run: python3 -m unittest discover -s tests/qualification
 
+  real-epp-harness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the real-EPP harness
+        run: python3 -B -m unittest discover -s tests/environment/real_epp
+
   # ----------------------------------------------------------------------------
   # Lint (fmt + clippy)
   #
@@ -76,7 +89,7 @@ jobs:
         run: actionlint
 
       - name: Setup Rust (lint)
-        uses: praxis-proxy/conventions/.github/actions/setup-rust-lint@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust-lint@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: lint-clippy-cargo
 
@@ -98,7 +111,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust (lint)
-        uses: praxis-proxy/conventions/.github/actions/setup-rust-lint@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust-lint@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: lint-xtask-cargo
 
@@ -127,7 +140,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: test-unit-apis-cargo
 
@@ -145,7 +158,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: test-unit-filters-cargo
 
@@ -178,7 +191,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: ci-split-registry
           cache-target: "false"
@@ -200,7 +213,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: test-unit-proxy-cargo
 
@@ -220,7 +233,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: store-features-cargo
 
@@ -274,7 +287,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: ci-split-registry
           cache-target: "false"
@@ -296,7 +309,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: ci-split-registry
           cache-target: "false"
@@ -304,3 +317,93 @@ jobs:
       - name: Store API tests
         run: make test-store-features-test
 
+
+  test-embedded-classifier:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Rust
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        with:
+          cache-suffix: embedded-classifier-cargo
+          cache-target: "false"
+      - name: Verify container test fixtures
+        run: bash scripts/check-container-test-fixtures.sh
+      - name: Build native classifier without protoc
+        shell: bash
+        run: |
+          unset PROTOC PROTOC_INCLUDE
+          if command -v protoc || [[ $(dpkg-query -W -f='${Status}' protobuf-compiler 2>/dev/null) == 'install ok installed' ]]; then
+            echo "The native classifier build requires a runner without protoc" >&2
+            exit 1
+          fi
+          target=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/praxis-ai-classifier.XXXXXX")
+          CARGO_BUILD_BUILD_DIR="$target" cargo build --locked -p praxis-ai-proxy --bin praxis-ai --target-dir "$target" \
+            --no-default-features --features llmd-semantic-classifier
+      - name: Verify embedded and feature-off dependency graphs
+        shell: bash
+        run: |
+          cargo tree --locked -p praxis-ai-proxy --no-default-features --features llmd-semantic-classifier \
+            --edges normal,build --no-dedupe --prefix depth --format '{p} [{f}]' --color never |
+            awk '
+              match($1, /^[0-9]+/) {
+                depth = substr($1, 1, RLENGTH) + 0
+                package = substr($1, RLENGTH + 1)
+                if (depth <= classifier_depth) in_classifier = 0
+                if (package == "llm-d-sc") {
+                  found = in_classifier = 1
+                  classifier_depth = depth
+                  print $0
+                  if ($NF != "[]") {
+                    print "Unexpected llm-d-sc features: " $0 > "/dev/stderr"
+                    failed = 1
+                  }
+                }
+                if (in_classifier && package ~ /^(axum|ort|prost|protobuf|protoc|protox|tokio|tonic)(-|$)/) {
+                  print "Unexpected llm-d-sc dependency: " $0 > "/dev/stderr"
+                  failed = 1
+                }
+              }
+              END {
+                if (!found) print "llm-d-sc missing from the enabled gateway graph" > "/dev/stderr"
+                exit (failed || !found)
+              }'
+
+          for features in "" --no-default-features; do
+            graph=$(cargo tree --locked -p praxis-ai-proxy ${features:+"$features"} \
+              --edges normal,build --prefix none --format '{p}' --color never)
+            if grep -q '^llm-d-sc ' <<< "$graph"; then
+              echo "llm-d-sc is enabled in the ${features:-default} gateway graph" >&2
+              exit 1
+            fi
+          done
+      - name: Install native lint component
+        run: rustup component add clippy
+      - name: Controlled-evidence routing trace export
+        run: cargo test --locked -p praxis-tests-integration --no-default-features --features complexity-policy,opentelemetry --test semantic_otel
+      - name: Native producer and scheduler contracts
+        run: make test-embedded-classifier
+      - name: Verify pinned real-model fixture
+        run: python3 scripts/fetch-classifier-model.py target/classifier-model
+      - name: Real filter inference and resident reload
+        env:
+          RAYON_NUM_THREADS: "1"
+          EMBEDDED_CLASSIFIER_MODEL_DIR: ${{ github.workspace }}/target/classifier-model
+        run: cargo test --locked -p praxis-ai-filters --no-default-features --features llmd-semantic-classifier --lib real_model_ -- --ignored --nocapture
+      - name: Lint experimental native integration
+        run: cargo clippy --locked -p praxis-ai-filters --no-default-features --features llmd-semantic-classifier --all-targets -- -D warnings
+      - name: Published example with real native evidence and existing policy
+        env:
+          RAYON_NUM_THREADS: "1"
+          EMBEDDED_CLASSIFIER_MODEL_DIR: ${{ github.workspace }}/target/classifier-model
+        run: cargo test --locked -p praxis-tests-integration --no-default-features --features llmd-semantic-classifier embedded_classifier_example -- --ignored --nocapture
+      - name: Real classifier routing trace and metric export
+        env:
+          RAYON_NUM_THREADS: "1"
+          EMBEDDED_CLASSIFIER_MODEL_DIR: ${{ github.workspace }}/target/classifier-model
+        run: cargo test --locked -p praxis-tests-integration --no-default-features --features llmd-semantic-classifier,opentelemetry --test semantic_otel -- --ignored

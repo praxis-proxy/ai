@@ -49,10 +49,7 @@ filter_chains:
 
       - filter: external_metering
         # Resolved through the proxy's DNS cache, not on every request.
-        metering_url: "http://localhost:9090"
-        # The metering service in this example listens on loopback, a
-        # non-public address, so callouts must be explicitly opted in.
-        allow_private_endpoint: true
+        cluster: metering
         timeout_seconds: 5
         feature_key: "inference-tokens"
         source: "ai-gateway"
@@ -67,5 +64,10 @@ filter_chains:
             # Close pooled upstream connections idle for 30 seconds.
             idle_timeout_ms: 30000
 
+clusters:
+  - name: metering
+    endpoints: ["localhost:9090"]
+
 insecure_options:
+  allow_private_upstreams: true # localhost resolves to loopback
   allow_private_endpoints: true # example proxies to a local backend

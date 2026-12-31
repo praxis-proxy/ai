@@ -1,0 +1,162 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pd-simulator
+data:
+  server.py: |
+    import http.client
+    import json
+    import os
+    import socket
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    MODE = os.environ["ROLE"]
+    PREFILL_DNS = os.environ.get("PREFILL_DNS", "")
+    PREFILL_HEADER = "x-llm-d-prefiller-host-port"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            print(f"{MODE}: {fmt % args}", flush=True)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self.send_response(200)
+                self.end_headers()
+                return
+            if self.path == "/metrics":
+                metrics = b"# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running 0\n# TYPE vllm:gpu_cache_usage_perc gauge\nvllm:gpu_cache_usage_perc 0\n"
+                self.send_response(200)
+                self.send_header("content-type", "text/plain; version=0.0.4")
+                self.send_header("content-length", str(len(metrics)))
+                self.end_headers()
+                self.wfile.write(metrics)
+                return
+            self.send_error(404)
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("content-length", "0")))
+            if MODE == "prefill":
+                print("prefill request received", flush=True)
+                self.reply(200, {"role": "prefill", "kv": "simulated"})
+                return
+
+            supplied = self.headers.get(PREFILL_HEADER)
+            expected = f"{socket.gethostbyname(PREFILL_DNS)}:8000"
+            if supplied != expected:
+                print(f"SSRF protection: prefill target not in allowlist: {supplied}", flush=True)
+                self.reply(403, {"error": "prefill target not in allowlist"})
+                return
+
+            host, port = supplied.rsplit(":", 1)
+            connection = http.client.HTTPConnection(host, int(port), timeout=5)
+            connection.request(
+                "POST", "/v1/completions", body=body,
+                headers={"content-type": "application/json"},
+            )
+            response = connection.getresponse()
+            response.read()
+            connection.close()
+            if response.status != 200:
+                self.reply(502, {"error": "prefill failed"})
+                return
+            print(f"path=prefill-decode prefiller={supplied}", flush=True)
+            self.reply(200, {"path": "prefill-decode", "prefiller": supplied})
+
+        def reply(self, status, payload):
+            encoded = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    HTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pd-prefill
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pd-prefill
+  template:
+    metadata:
+      labels:
+        app: pd-prefill
+        llm-d.ai/pd-contract: "true"
+        llm-d.ai/role: prefill
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: prefill
+          image: docker.io/library/python@sha256:bc21b0346f531d55bcf3759f1f03df668fa0f0ba6bb1f5fa50f395f9dd680ea7
+          command: ["python", "/app/server.py"]
+          env:
+            - name: ROLE
+              value: prefill
+          ports:
+            - name: http
+              containerPort: 8000
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+          volumeMounts:
+            - name: server
+              mountPath: /app
+      volumes:
+        - name: server
+          configMap:
+            name: pd-simulator
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pd-prefill
+spec:
+  clusterIP: None
+  selector:
+    app: pd-prefill
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pd-decode
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pd-decode
+  template:
+    metadata:
+      labels:
+        app: pd-decode
+        llm-d.ai/pd-contract: "true"
+        llm-d.ai/role: decode
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: decode
+          image: docker.io/library/python@sha256:bc21b0346f531d55bcf3759f1f03df668fa0f0ba6bb1f5fa50f395f9dd680ea7
+          command: ["python", "/app/server.py"]
+          env:
+            - name: ROLE
+              value: decode
+            - name: PREFILL_DNS
+              value: pd-prefill
+          ports:
+            - name: http
+              containerPort: 8000
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+          volumeMounts:
+            - name: server
+              mountPath: /app
+      volumes:
+        - name: server
+          configMap:
+            name: pd-simulator

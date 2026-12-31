@@ -15,6 +15,10 @@ Compaction applies in two scenarios:
 
 - **Explicit compact** - `POST /v1/responses/compact` with a required `model` and an optional inline `input` conversation and/or `previous_response_id`. Loads any stored history, appends the inline input, summarizes the combined conversation, and returns a `response.compaction` object (with `output` and `usage`) per the OpenAI contract. A schema-valid empty conversation is not rejected: no callout is made and a no-op compaction is persisted (issue #1139).
 
+Explicit and reactive compaction summarize output text without copying URL citation metadata or token probabilities into the summarizer request or the replacement summary.
+
+Compaction readers built before this support reject non-empty assistant `logprobs` arrays. In mixed-version deployments, upgrade compaction readers before enabling `message.output_text.logprobs` on any writer. Stored responses are not rewritten, so an older reader can still fail to compact histories written by a newer version.
+
 Direct input requests (full conversation in `input` with no stored history) skip reactive compaction because `state.input == state.messages` - there is no separable "current turn" to preserve after summarization. Requests without rehydrated history are released without compaction.
 
 Explicit compact owns its body parse, including the budgeted handoff where `openai_responses_request` releases before its duplicate-model check. A compact body that repeats its top-level `model` is refused with HTTP 400 before any stored history is loaded or summarization call is made.
@@ -28,8 +32,9 @@ Praxis runs `StreamBuffer` body hooks before header-phase request filters. This 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
 | `allow_pre_security_callout` | bool | no | Allow summarization callouts from the `StreamBuffer` pre-read phase, before header-phase security filters execute. This must be explicitly enabled only when an outer trust boundary authenticates and authorizes requests before they reach this listener. |
-| `inference_url` | string | yes | URL of the inference backend for summarization calls. E.g., `"http://localhost:11434/v1/chat/completions"` |
-| `allow_private_inference_url` | bool | no | Allow the inference target to resolve to non-public addresses. Cloud metadata, unspecified, and multicast addresses remain blocked. |
+| `cluster` | string | yes | Top-level cluster serving Chat Completions summarization requests. |
+| `path` | string | no | Absolute request path on the summarization cluster, without a query or fragment. Defaults to `/v1/chat/completions`. |
+| `outbound_chain` | string \| object | no | Inline filter chain or named chain applied to the anonymous summarization request. Use credential injection here for operator authentication. |
 | `default_model` | string | no | Default model for summarization when not overridden in the request's `context_management`. |
 | `tiktoken_encoding` | string | no | Tiktoken encoding name for local token estimation of the conversation text. |
 | `summary_prefix` | string | no | Prefix prepended to the summary when translating compaction items to backend messages. Defaults to `"[Previous conversation summary]\n\n"`. |
@@ -44,8 +49,7 @@ Praxis runs `StreamBuffer` body hooks before header-phase request filters. This 
 ```yaml
 filter: openai_responses_compact
 allow_pre_security_callout: true
-inference_url: "http://localhost:11434/v1/chat/completions"
-allow_private_inference_url: true
+cluster: inference-backend
 default_model: llama3.2:1b
 ```
 
@@ -54,8 +58,8 @@ default_model: llama3.2:1b
 ```yaml
 filter: openai_responses_compact
 allow_pre_security_callout: true
-inference_url: "http://localhost:11434/v1/chat/completions"
-allow_private_inference_url: true
+cluster: inference-backend
+path: /v1/chat/completions
 default_model: gpt-4o-mini
 tiktoken_encoding: cl100k_base
 summary_prefix: "[Previous conversation summary]\n\n"

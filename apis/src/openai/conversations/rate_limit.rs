@@ -5,19 +5,6 @@
 
 
 use praxis_filter::{FilterError, Rejection};
-use utoipa::openapi::{
-    RefOr, Schema,
-    schema::{ObjectBuilder, Type},
-};
-
-/// Describe a computed retry delay in integer seconds.
-pub(super) fn retry_after_schema() -> RefOr<Schema> {
-    ObjectBuilder::new()
-        .schema_type(Type::Integer)
-        .minimum(Some(1_f64))
-        .build()
-        .into()
-}
 
 /// Add the OpenAI envelope while preserving the core limiter's status and headers.
 pub(super) fn format_rejection(rejection: Rejection) -> Result<Rejection, FilterError> {

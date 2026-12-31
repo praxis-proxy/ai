@@ -6,11 +6,14 @@ example_config: openai/responses/responses-to-chat-completions.yaml
 upstream_authority: 127.0.0.1:3001
 features:
   - responses.chat.request
+  - responses.chat.request.include_logprobs
   - responses.chat.response.text
   - responses.chat.continuation
   - responses.chat.auto_tool_choice_without_tools
   - responses.chat.shared_controls
+  - responses.chat.text_format_defaults
   - responses.chat.access_programs
+  - responses.chat.usage.missing_total
 turns:
   - name: initial
     request:
@@ -23,6 +26,8 @@ turns:
         kind: json
         value:
           model: ${MODEL}
+          include:
+            - message.output_text.logprobs
           input:
             - role: user
               content:
@@ -41,8 +46,6 @@ turns:
             ttl: 30m
             mode: explicit
           text:
-            format:
-              type: text
             verbosity: high
     expect:
       client_status: 200

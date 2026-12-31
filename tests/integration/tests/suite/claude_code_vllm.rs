@@ -80,8 +80,8 @@ use serde_json::Value;
 use super::{
     harness::CLAUDE_CODE_PINNED_VERSION,
     live_vllm::{
-        self, BACKEND_TOKEN_ENV, LISTEN_ADDRESS_ENV, VLLM_BASE_URL_ENV, VLLM_MODEL_ENV, authority_of, env_is_truthy,
-        resolve_ip_binary,
+        self, BACKEND_TOKEN_ENV, LISTEN_ADDRESS_ENV, VLLM_BASE_URL_ENV, VLLM_MODEL_ENV, acceptance_filter_chain,
+        authority_of, env_is_truthy, resolve_ip_binary,
     },
 };
 
@@ -102,6 +102,9 @@ const NETNS_ENV: &str = "PRAXIS_TEST_CLAUDE_CODE_NETNS";
 /// variable is a hard failure instead of a skip, so CI cannot pass without
 /// actually exercising the flow.
 const REQUIRE_LIVE_ENV: &str = "PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE";
+/// Optional path where a run writes its capability outcomes and client setup
+/// for the CI qualification artifact.
+const EVIDENCE_ENV: &str = "PRAXIS_TEST_CLAUDE_CODE_EVIDENCE";
 
 /// Environment variable holding the real Tavily API key for the managed
 /// `anthropic_web_search` loop. Shared with the Anthropic SDK web-search suite.
@@ -349,6 +352,96 @@ fn permission_scenarios_keep_auto_mode_unapproved_and_client_classified() {
 }
 
 #[test]
+fn gateway_filters_list_each_tested_route_in_execution_order() {
+    fn filters(example: &str) -> Vec<String> {
+        let path = example_config_path(example);
+        let yaml = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+        acceptance_filter_chain(&Config::from_yaml(&yaml).unwrap_or_else(|error| panic!("parse {example}: {error}")))
+    }
+    assert_eq!(
+        filters(NATIVE_ROUTE.example),
+        [
+            "basic_auth",
+            "ai_operation",
+            "anthropic_messages_request",
+            "headers",
+            "router",
+            "credential_injection",
+            "load_balancer",
+            "anthropic_messages_protocol",
+        ]
+    );
+    assert!(
+        filters(TRANSFORMED_ROUTE.example)
+            .iter()
+            .any(|name| name == "anthropic_messages_to_chat_completions"),
+        "the translated route must record its translation filter"
+    );
+    let web_search = filters(CONFIG_WEB_SEARCH);
+    let router = web_search
+        .iter()
+        .position(|name| name == "iterative_request_router")
+        .expect("the web-search route must record its iterative router");
+    assert_eq!(
+        web_search.get(router + 1).map(String::as_str),
+        Some("anthropic_web_search"),
+        "filters inside the router step must follow the router"
+    );
+}
+
+/// The capability writer is the contract between this harness and the Python
+/// qualification capture, which is hand-fixtured in the Python tests. Pin the
+/// JSON shape here so the two sides cannot drift without a test failing.
+#[test]
+fn capability_writer_persists_the_evidence_contract() {
+    let live = LiveConfig {
+        claude_bin: OsString::from("claude"),
+        vllm_authority: "127.0.0.1:8000".to_owned(),
+        model: "qwen3-8b".to_owned(),
+        listen_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        netns: None,
+    };
+    let filters = vec!["basic_auth".to_owned(), "iterative_request_router".to_owned()];
+    let outcomes = [
+        ("verified coding task", "passed"),
+        ("post-compaction tool call", "unverified"),
+    ];
+    let directory = tempfile::tempdir().expect("temporary evidence directory should be created");
+    let path = directory.path().join("evidence.json");
+
+    write_claude_capabilities(
+        &path,
+        &capability_evidence(
+            &live,
+            "anthropic/messages-native-vllm.yaml",
+            PermissionScenario::AcceptEdits,
+            &filters,
+            &outcomes,
+        ),
+    )
+    .expect("capability evidence should be written");
+
+    let evidence: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("capability evidence should be readable"))
+            .expect("capability evidence should be valid JSON");
+    assert_eq!(evidence["example"], "anthropic/messages-native-vllm.yaml");
+    assert_eq!(evidence["client_version"], CLAUDE_CODE_PINNED_VERSION);
+    assert_eq!(evidence["client_model"], "qwen3-8b");
+    assert_eq!(evidence["permission_mode"], PermissionScenario::AcceptEdits.cli_value());
+    assert_eq!(
+        evidence["gateway_filters"],
+        serde_json::json!(["basic_auth", "iterative_request_router"])
+    );
+    assert_eq!(
+        evidence["outcomes"],
+        serde_json::json!([
+            ["verified coding task", "passed"],
+            ["post-compaction tool call", "unverified"]
+        ])
+    );
+}
+
+#[test]
 fn planning_launch_flags_withhold_every_mutating_tool() {
     let exposed = PLANNING_LAUNCH_FLAGS
         .windows(2)
@@ -377,6 +470,27 @@ const CONFIG_TRANSFORMED: &str = "anthropic/messages-to-openai-vllm.yaml";
 /// loop. It routes the model to the Chat Completions backend and runs a
 /// server-side web search through the configured provider during the IRR loop.
 const CONFIG_WEB_SEARCH: &str = "anthropic/full-flow-agentic.yaml";
+
+/// One tested gateway route: the example config and its live-run builder.
+#[derive(Clone, Copy)]
+struct Route {
+    /// Example config path under `examples/configs/`.
+    example: &'static str,
+    /// Loads the example and patches it for the live run.
+    build: fn(&LiveConfig, u16) -> Config,
+}
+
+/// Native Anthropic Messages passthrough to vLLM.
+const NATIVE_ROUTE: Route = Route {
+    example: CONFIG_NATIVE,
+    build: native_vllm_config,
+};
+
+/// Anthropic Messages translated to vLLM Chat Completions.
+const TRANSFORMED_ROUTE: Route = Route {
+    example: CONFIG_TRANSFORMED,
+    build: transformed_vllm_config,
+};
 
 /// The client's native Anthropic `x-api-key`. Distinct from the gateway
 /// credential; the config's `headers` filter must strip it before vLLM.
@@ -656,7 +770,7 @@ async fn pinned_claude_code_drives_native_vllm_through_full_flow() {
     };
     run_full_flow(
         &live,
-        native_vllm_config,
+        NATIVE_ROUTE,
         PermissionScenario::AcceptEdits,
         Expectation::NativePassthrough,
     )
@@ -673,7 +787,7 @@ async fn pinned_claude_code_drives_transformed_vllm_through_full_flow() {
     };
     run_full_flow(
         &live,
-        transformed_vllm_config,
+        TRANSFORMED_ROUTE,
         PermissionScenario::AcceptEdits,
         Expectation::DegradedTranslation,
     )
@@ -689,7 +803,7 @@ async fn pinned_claude_code_auto_mode_drives_native_vllm_through_full_flow() {
     };
     run_full_flow(
         &live,
-        native_vllm_config,
+        NATIVE_ROUTE,
         PermissionScenario::AutoClientClassifier,
         Expectation::NativePassthrough,
     )
@@ -705,7 +819,7 @@ async fn pinned_claude_code_auto_mode_drives_transformed_vllm_through_full_flow(
     };
     run_full_flow(
         &live,
-        transformed_vllm_config,
+        TRANSFORMED_ROUTE,
         PermissionScenario::AutoClientClassifier,
         Expectation::DegradedTranslation,
     )
@@ -725,7 +839,7 @@ async fn pinned_claude_code_planning_turn_converges_without_reasoning_leakage_on
     let Some(live) = LiveConfig::from_env() else {
         return;
     };
-    run_planning_flow(&live, native_vllm_config).await;
+    run_planning_flow(&live, NATIVE_ROUTE).await;
 }
 
 /// Prove the pinned Claude Code client's built-in `WebSearch` tool is resolved
@@ -820,25 +934,25 @@ async fn pinned_claude_code_compaction_crosses_context_window_on_native_vllm() {
     let Some(live) = LiveConfig::from_env() else {
         return;
     };
-    run_compaction_flow(&live, native_vllm_config).await;
+    run_compaction_flow(&live, NATIVE_ROUTE).await;
 }
 
 /// Drives the pinned client end to end through a Praxis config built by
-/// `build_config`, asserting the task completed against the real backend.
+/// `route`, asserting the task completed against the real backend.
 ///
 /// Both acceptance paths and both permission scenarios share this flow; only
 /// the config filter chain, client permission setup, and post-run expectation
 /// differ.
 async fn run_full_flow(
     live: &LiveConfig,
-    build_config: fn(&LiveConfig, u16) -> Config,
+    route: Route,
     permission_scenario: PermissionScenario,
     expectation: Expectation,
 ) {
     assert_pinned_version(&live.claude_bin).await;
     live.require_egress_isolation_if_demanded();
 
-    let (proxy, admin_address) = start_isolated_proxy(live, build_config);
+    let (proxy, admin_address, filters) = start_isolated_proxy(live, route.build);
     let proxy_base_url = format!("http://{}", proxy.addr());
 
     let workspace = Workspace::create();
@@ -873,6 +987,13 @@ async fn run_full_flow(
             .expect("the transformed config must enable an admin listener for degradation metrics");
         assert_degradation_signaled(admin_address);
     }
+    record_claude_capabilities(
+        live,
+        route.example,
+        permission_scenario,
+        &filters,
+        &[("verified coding task", "passed")],
+    );
 }
 
 /// Prove Praxis emitted its degradation signal while translating the real Claude
@@ -924,11 +1045,11 @@ fn scrape_degraded_count(admin_address: &str, feature: &str) -> u64 {
 }
 
 /// Drives one read-only planning turn and asserts it converged cleanly.
-async fn run_planning_flow(live: &LiveConfig, build_config: fn(&LiveConfig, u16) -> Config) {
+async fn run_planning_flow(live: &LiveConfig, route: Route) {
     assert_pinned_version(&live.claude_bin).await;
     live.require_egress_isolation_if_demanded();
 
-    let (proxy, _admin_address) = start_isolated_proxy(live, build_config);
+    let (proxy, _admin_address, filters) = start_isolated_proxy(live, route.build);
     let proxy_base_url = format!("http://{}", proxy.addr());
 
     let workspace = PlanningWorkspace::create();
@@ -941,6 +1062,13 @@ async fn run_planning_flow(live: &LiveConfig, build_config: fn(&LiveConfig, u16)
     // with 1". The trace assertions name the symptom instead.
     workspace.assert_plan_without_reasoning_leakage(&String::from_utf8_lossy(&output.stdout));
     assert_child_completed(&output, "planning turn");
+    record_claude_capabilities(
+        live,
+        route.example,
+        Turn::PLANNING.permission_scenario,
+        &filters,
+        &[("converged plan without reasoning leakage", "passed")],
+    );
 }
 
 /// Drives one web-search turn and asserts the search was resolved server-side
@@ -956,7 +1084,7 @@ async fn run_web_search_flow(live: &LiveConfig, tavily_key: &str) {
 
     let relay = start_tavily_relay();
     let relay_port = relay.port();
-    let (proxy, _admin_address) = start_isolated_proxy(live, |live, proxy_port| {
+    let (proxy, _admin_address, filters) = start_isolated_proxy(live, |live, proxy_port| {
         web_search_config(live, proxy_port, relay_port, tavily_key)
     });
     let proxy_base_url = format!("http://{}", proxy.addr());
@@ -989,6 +1117,13 @@ async fn run_web_search_flow(live: &LiveConfig, tavily_key: &str) {
             // Skip only the model-dependent completion assertions; the child must
             // still have run to completion cleanly through Praxis.
             assert_child_completed(&output, "web-search turn");
+            record_claude_capabilities(
+                live,
+                CONFIG_WEB_SEARCH,
+                Turn::WEB_SEARCH.permission_scenario,
+                &filters,
+                &[("server-side web search answer", "unverified")],
+            );
             eprintln!(
                 "XFAIL (model `{model}`, documented Qwen3-8B limitation): {reason}. The real Claude \
                  Code client sends tool_choice:null and the 8B model did not complete the server-side \
@@ -1002,6 +1137,13 @@ async fn run_web_search_flow(live: &LiveConfig, tavily_key: &str) {
         Err(failure) => panic!("{reason}\nstdout:\n{stdout}", reason = failure.reason()),
     }
     assert_child_completed(&output, "web-search turn");
+    record_claude_capabilities(
+        live,
+        CONFIG_WEB_SEARCH,
+        Turn::WEB_SEARCH.permission_scenario,
+        &filters,
+        &[("server-side web search answer", "passed")],
+    );
 }
 
 /// Drives the coding task with a lowered context window and ballast reads so the
@@ -1009,13 +1151,13 @@ async fn run_web_search_flow(live: &LiveConfig, tavily_key: &str) {
 /// self-compact and pass the pre-compaction marker read through Praxis; capable
 /// models must also continue and complete the task across the boundary. Qwen3-8B
 /// has a documented XFAIL for its unreliable continuation and completion.
-async fn run_compaction_flow(live: &LiveConfig, build_config: fn(&LiveConfig, u16) -> Config) {
+async fn run_compaction_flow(live: &LiveConfig, route: Route) {
     assert_pinned_version(&live.claude_bin).await;
     live.require_egress_isolation_if_demanded();
 
     let compaction_is_xfail = live.model.to_ascii_lowercase().contains(COMPACTION_XFAIL_MODEL);
 
-    let (proxy, _admin_address) = start_isolated_proxy(live, build_config);
+    let (proxy, _admin_address, filters) = start_isolated_proxy(live, route.build);
     let proxy_base_url = format!("http://{}", proxy.addr());
 
     let workspace = Workspace::create();
@@ -1040,6 +1182,23 @@ async fn run_compaction_flow(live: &LiveConfig, build_config: fn(&LiveConfig, u1
     // make a post-compaction tool call; Qwen3-8B is allowed to stop after its
     // summary, which is reported as an expected model limitation.
     let trace_outcome = workspace.assert_compaction_task_trace(&stdout, compaction_is_xfail);
+    let record = |completion| {
+        let tool_call = match trace_outcome {
+            CompactionTraceOutcome::PostCompactionToolCall => "passed",
+            CompactionTraceOutcome::NoPostCompactionToolCall => "unverified",
+        };
+        record_claude_capabilities(
+            live,
+            route.example,
+            turn.permission_scenario,
+            &filters,
+            &[
+                ("client compaction observed", "passed"),
+                ("post-compaction tool call", tool_call),
+                ("post-compaction task completion", completion),
+            ],
+        );
+    };
 
     // XFAIL on the known-limited model: self-compaction and the pre-compaction
     // marker read are proven above. Record whether Qwen continued through Praxis;
@@ -1048,6 +1207,7 @@ async fn run_compaction_flow(live: &LiveConfig, build_config: fn(&LiveConfig, u1
     // downstream completion assertions rather than failing the GPU job.
     if compaction_is_xfail {
         assert_qwen_compaction_xfail_child_outcome(&output, &stdout);
+        record("unverified");
         match trace_outcome {
             CompactionTraceOutcome::PostCompactionToolCall => eprintln!(
                 "XFAIL (model `{model}`, documented Qwen3-8B limitation): verified the pinned Claude \
@@ -1080,6 +1240,7 @@ async fn run_compaction_flow(live: &LiveConfig, build_config: fn(&LiveConfig, u1
     // marker was used correctly across the boundary.
     assert_child_completed(&output, "compaction task");
     workspace.assert_task_completed(started);
+    record("passed");
 }
 
 /// Starts Praxis for one live run, proving the client cannot bypass it.
@@ -1095,10 +1256,60 @@ async fn run_compaction_flow(live: &LiveConfig, build_config: fn(&LiveConfig, u1
 fn start_isolated_proxy(
     live: &LiveConfig,
     build_config: impl FnOnce(&LiveConfig, u16) -> Config,
-) -> (ProxyGuard, Option<String>) {
+) -> (ProxyGuard, Option<String>, Vec<String>) {
     // The admin listener (set only by the transformed config) is surfaced so
-    // the caller can scrape degradation metrics.
-    live_vllm::start_isolated_proxy(live.netns.as_deref(), |proxy_port| build_config(live, proxy_port))
+    // the caller can scrape degradation metrics. The ordered filter names are
+    // kept for the run's qualification evidence.
+    let mut filters = Vec::new();
+    let (proxy, admin_address) = live_vllm::start_isolated_proxy(live.netns.as_deref(), |proxy_port| {
+        let config = build_config(live, proxy_port);
+        filters = acceptance_filter_chain(&config);
+        config
+    });
+    (proxy, admin_address, filters)
+}
+
+/// Persist only assertions this invocation reached, with its client and gateway
+/// setup, for the CI qualification artifact. The harness adds backend provenance.
+fn record_claude_capabilities(
+    live: &LiveConfig,
+    example: &str,
+    permission_scenario: PermissionScenario,
+    filters: &[String],
+    outcomes: &[(&str, &str)],
+) {
+    let Some(path) = std::env::var_os(EVIDENCE_ENV) else {
+        return;
+    };
+    let evidence = capability_evidence(live, example, permission_scenario, filters, outcomes);
+    if let Err(error) = write_claude_capabilities(Path::new(&path), &evidence) {
+        eprintln!("Could not write Claude Code capability evidence: {error}");
+    }
+}
+
+/// Build the capability evidence. Separated from I/O so a unit test can pin
+/// the JSON contract the qualification capture and report consume.
+fn capability_evidence(
+    live: &LiveConfig,
+    example: &str,
+    permission_scenario: PermissionScenario,
+    filters: &[String],
+    outcomes: &[(&str, &str)],
+) -> Value {
+    serde_json::json!({
+        "example": example,
+        "client_version": CLAUDE_CODE_PINNED_VERSION,
+        "client_model": live.model,
+        "permission_mode": permission_scenario.cli_value(),
+        "gateway_filters": filters,
+        "outcomes": outcomes,
+    })
+}
+
+/// Persist the capability evidence at `path`. Never include filter options:
+/// they carry live credentials.
+fn write_claude_capabilities(path: &Path, evidence: &Value) -> std::io::Result<()> {
+    std::fs::write(path, evidence.to_string())
 }
 
 /// Asserts the pinned client exited on its own rather than being reaped.

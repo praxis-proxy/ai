@@ -50,3 +50,10 @@ Streaming recordings use `response_sse` instead of `response`:
 | `streaming_basic.json` | Basic SSE streaming |
 | `to_openai_non_streaming.json` | Chat Completions response for translation |
 | `to_openai_streaming.json` | Chat Completions SSE for translation |
+| `web_search_nonstreaming.json` | Web-search tool cycle for the scoped-credential web-search tests |
+
+`web_search_nonstreaming.json` is the exception to the format above: it
+holds a full server-side web-search cycle (`initial_request`,
+`first_model_response`, `search_response`, `final_model_response`), and the
+web-search example tests read it with `include_str!` rather than
+`Recording::load`.

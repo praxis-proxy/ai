@@ -36,8 +36,8 @@ use bytes::Bytes;
 use http::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderName, HeaderValue};
 use praxis_core::config::InsecureOptions;
 use praxis_filter::{
-    BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter,
-    HttpFilterContext, IterationState, NextIterationBody, Rejection, SubRequestResponseMode, parse_filter_config,
+    BodyAccess, BodyMode, FilterAction, FilterError, FilterPipeline, HttpFilter, HttpFilterContext, IterationState,
+    NextIterationBody, Rejection, SubRequestResponseMode, parse_filter_config,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -151,9 +151,34 @@ struct StreamEnvelope {
 /// response carries `mcp_tool_use` / `mcp_tool_result` blocks for every call.
 ///
 /// A client server is matched to an operator connector by URL. Unmatched URLs
-/// are rejected unless `allow_client_servers` is set. With `stream: true`, model blocks stream as they arrive.
+/// are rejected unless `allow_client_servers` is set; they then run
+/// `outbound_chain`, which must be configured and hold a `policy` filter with
+/// no conditions and `failure_mode: closed` (checked at config load), carry the URL's host as `Host` before the chain
+/// runs, and receive only the entry's own `authorization_token`. A
+/// `broker_path` connector is matched by name instead: the
+/// `mcp_servers[].name` must equal the connector `id`, and the entry's `url`
+/// is neither matched nor dialed.
+/// With `stream: true`, model blocks stream as they arrive.
 /// Executed calls produce `mcp_tool_result` blocks and the client receives
 /// one message lifecycle with usage summed across inference rounds.
+///
+/// `outbound_chain` (an inline chain or a top-level `filter_chains` name) runs
+/// around every MCP exchange; Praxis binds it to this filter instance. The
+/// transport stages and validates each destination first, except for a
+/// `broker_path` connector, whose destination the chain's `mcp` broker and
+/// `load_balancer` select. Praxis rejects a chain that buffers response
+/// bodies, and, when any connector sets `broker_path`, a chain that can
+/// neither select a destination nor answer locally. A filter with a
+/// `broker_path` connector accepts only `broker_path` connectors and keeps
+/// `allow_client_servers` off, and its calls fail when no `outbound_chain` is
+/// configured. The broker forwards an entry's `authorization_token` to every
+/// server behind it.
+///
+/// Known limitation: one request cannot use a `broker_path` connector and a
+/// server matched by no connector. A filter with a `broker_path` connector
+/// rejects such servers. To offer both, serve them on two routes: one filter
+/// with broker connectors, one with `allow_client_servers: true`. This can be
+/// revisited if the use case comes up.
 ///
 /// # YAML
 ///
@@ -196,37 +221,19 @@ pub struct AnthropicMcpConnectorFilter {
 }
 
 impl AnthropicMcpConnectorFilter {
-    /// Build from YAML as a plain builtin with an empty outbound chain.
+    /// Build from YAML.
+    ///
+    /// Core binds a configured `outbound_chain` to this instance (see
+    /// [`HttpFilter::outbound_http_requirements`]). The selector-only pipeline
+    /// built here serves an instance without one.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError`] for an invalid configuration or a configured
-    /// `outbound_chain`, which needs chain-binding registration.
+    /// Returns [`FilterError`] for an invalid configuration.
     pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
         let raw: AnthropicMcpConnectorConfig = parse_filter_config(FILTER_NAME, config)?;
-        if raw.outbound_chain.is_some() {
-            return Err(FilterError::from(format!(
-                "{FILTER_NAME}: outbound_chain requires chain-binding registration"
-            )));
-        }
         let outbound = mcp_client::build_bare_outbound_pipeline(false)
             .map_err(|error| FilterError::from(format!("{FILTER_NAME}: {error}")))?;
-        Self::assemble(raw, outbound)
-    }
-
-    /// Build from YAML, binding the configured `outbound_chain`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] for an invalid configuration or an outbound
-    /// chain that cannot be bound.
-    pub fn from_config_with_binding(
-        config: &serde_yaml::Value,
-        ctx: &ChainBindingContext<'_>,
-    ) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let mut raw: AnthropicMcpConnectorConfig = parse_filter_config(FILTER_NAME, config)?;
-        let outbound_chain = raw.outbound_chain.take();
-        let outbound = mcp_client::bind_mcp_outbound_chain(outbound_chain, ctx, "anthropic_mcp_connector_outbound")?;
         Self::assemble(raw, outbound)
     }
 
@@ -276,13 +283,15 @@ impl AnthropicMcpConnectorFilter {
 
     /// Acquire the MCP callout or fail closed.
     fn callout(&self, ctx: &HttpFilterContext<'_>) -> Result<mcp_client::McpCallout, Rejection> {
-        mcp_client::McpCallout::from_context(ctx, Arc::clone(&self.outbound)).ok_or_else(|| {
-            wire::error_rejection(
-                500,
-                wire::ErrorType::Api,
-                "no sub-request client is available for MCP callouts",
-            )
-        })
+        mcp_client::McpCallout::from_context(ctx, Arc::clone(&self.outbound))
+            .map(|callout| callout.with_broker_connectors(Arc::clone(&self.config.broker_connectors)))
+            .ok_or_else(|| {
+                wire::error_rejection(
+                    500,
+                    wire::ErrorType::Api,
+                    "no sub-request client is available for MCP callouts",
+                )
+            })
     }
 
     /// Select the operator-allowed headers forwarded to connectors.
@@ -512,7 +521,7 @@ impl AnthropicMcpConnectorFilter {
             context.as_ref(),
             self.config.timeout,
             self.config.max_tools,
-            callout,
+            &callout.for_entry(entry),
         )
         .await;
         match result {
@@ -797,6 +806,17 @@ impl HttpFilter for AnthropicMcpConnectorFilter {
         "anthropic_mcp_connector"
     }
 
+    /// Opt into Core's per-instance `outbound_chain`. A `broker_path`
+    /// connector stages no destination, so a chain serving one must select it
+    /// or answer locally; Core checks that at load. Otherwise every exchange
+    /// stages the server's URL.
+    fn outbound_http_requirements(&self) -> Option<praxis_filter::OutboundHttpRequirements> {
+        Some(praxis_filter::OutboundHttpRequirements {
+            caller_stages_destination: self.config.broker_connectors.is_empty(),
+            requires_streaming: true,
+        })
+    }
+
     fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
         if let Some(pipeline) = Arc::get_mut(&mut self.outbound) {
             visitor(pipeline);
@@ -887,7 +907,7 @@ impl HttpFilter for AnthropicMcpConnectorFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,

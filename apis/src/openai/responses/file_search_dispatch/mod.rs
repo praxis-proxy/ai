@@ -105,6 +105,13 @@ const RETAINED_SEARCH_DECODER_HEADROOM: usize = 65_536;
 /// citation-annotated `file_search` lifecycle frames at EOS. Search queries are
 /// forwarded unchanged; model context and citation marker formatting are
 /// internal.
+///
+/// When marker cleanup removes the entire span of a URL citation, the response
+/// omits that citation. Citations with surviving text have their offsets remapped.
+/// In native Responses streams, citation annotations and cleaned text are
+/// available at message closeout as well as in the terminal response. Citation
+/// rewrite limits apply across all inference rounds. Exceeding a limit ends the
+/// stream with an error. Live text deltas can still carry markers.
 pub struct FileSearchDispatchFilter {
     /// Callout client for the vector store API.
     client: FileSearchClient,
@@ -440,12 +447,7 @@ impl FileSearchDispatchFilter {
         // sub-request, then bind the request-scoped transport to the prebuilt
         // outbound chain. `run` takes `&self`, so one transport drives the whole
         // bounded fan-out.
-        let downstream = SubrequestRuntime::new(
-            ctx.client_addr,
-            ctx.downstream_tls,
-            ctx.peer_identity.clone(),
-            ctx.request_start,
-        );
+        let downstream = SubrequestRuntime::from_context(ctx);
         let transport = CalloutTransport {
             outbound: &self.outbound,
             downstream,
@@ -1287,7 +1289,9 @@ fn extract_file_search_tool_def(tools: &[Value]) -> FileSearchToolDef {
         .map(|store_id| bounded_string_copy(store_id, MAX_VECTOR_STORE_ID_BYTES))
         .collect();
 
-    let filters = tool.and_then(|tool| tool.get("filters"));
+    let filters = tool
+        .and_then(|tool| tool.get("filters"))
+        .filter(|value| !value.is_null());
     let ranking_options = tool.and_then(|tool| tool.get("ranking_options"));
     if bounded_json_size(&(filters, ranking_options), MAX_SEARCH_REQUEST_BYTES)
         .ok()

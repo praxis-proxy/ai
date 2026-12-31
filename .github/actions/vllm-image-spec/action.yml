@@ -1,14 +1,18 @@
-name: Read vLLM GPU image spec
+name: Read vLLM image spec
 description: >-
-  Expose one entry of vllm/images.json as step outputs, so a consuming workflow
+  Expose one entry of the image manifest as step outputs, so a consuming workflow
   never carries its own copy of the image tag, model ID, or pinned model
   revision. Those three are what resolve-vllm-gpu-image compares against the
   published image's provenance labels; a divergent local copy would quietly
   force a from-source rebuild on every run.
 inputs:
   key:
-    description: Key under `images` in vllm/images.json (for example "text" or "vision").
+    description: Key under `images` in the manifest (for example "text" or "chat").
     required: true
+  manifest:
+    description: Path to the image manifest (images.json schema).
+    required: false
+    default: vllm/images.json
 outputs:
   image:
     description: Fully qualified image reference (registry plus tag).
@@ -54,17 +58,19 @@ runs:
       shell: bash
       env:
         SPEC_KEY: ${{ inputs.key }}
+        MANIFEST: ${{ inputs.manifest }}
       run: |
         set -euo pipefail
         python3 - <<'PY' >> "$GITHUB_OUTPUT"
         import json, os, sys
 
         key = os.environ["SPEC_KEY"]
-        manifest = json.load(open("vllm/images.json", encoding="utf-8"))
+        manifest_path = os.environ["MANIFEST"]
+        manifest = json.load(open(manifest_path, encoding="utf-8"))
         try:
             spec = manifest["images"][key]
         except KeyError:
-            sys.exit(f"vllm/images.json has no image '{key}'")
+            sys.exit(f"{manifest_path} has no image '{key}'")
 
         registry = manifest["registry"]
         print(f"image={registry}:{spec['tag']}")

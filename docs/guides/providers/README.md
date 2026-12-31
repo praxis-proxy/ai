@@ -4,7 +4,7 @@ Each guide starts from a complete committed configuration. Copy and adapt that
 file rather than building from an isolated adapter fragment. The
 [path selector](../../getting-started/choose-client-and-provider.md) explains
 native forwarding, protocol translation, and the experimental authentication
-helpers. These guides describe Development, not the published v0.10.0 snapshot.
+helpers. These guides describe Development, not a released snapshot.
 
 ## Provider guides
 

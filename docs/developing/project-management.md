@@ -82,25 +82,17 @@ and status checks.
 
 ## Pull Request Review Assignment
 
-Every pull request must link the issue it addresses: `Closes #123` when
-merging completes the issue, `Refs #123` when the issue stays open.
+If your pull request addresses an issue, link it with `Closes #123` when
+merging completes the issue or `Refs #123` when the issue stays open.
+You can submit a small change without opening an issue just to link it.
 
 Each contributor may have at most three open pull requests ready for review in
 this repository; drafts do not count. If opening a ready PR or marking a draft
-ready takes the author over the limit, the bot comments on the PR, fails its
-limit check, and assigns no reviewer. Once the count is back to three or
-fewer, edit or update the waiting PR to rerun the check and reviewer
-assignment.
+ready takes the author over the limit, the bot comments on the PR and fails
+its limit check. Once the count is back to three or fewer, edit or update
+the waiting PR to rerun the check.
 
-Within the limit, the bot assigns a reviewer from `ai-reviewers` when a PR is
-opened, edited, synchronized, reopened, or marked ready for review. It never
-picks the PR author, chooses whoever is assigned to the fewest open PRs (ties
-broken at random), keeps an already assigned team reviewer, and never removes
-assignees. See [pull-request-assignees.yaml] for details.
-
-The bot does not randomly assign maintainers. A maintainer takes ownership
-deliberately after all required CI checks pass, and that assignment means
-maintainer review has started. Wait for green CI before requesting or
-expecting maintainer review.
-
-[pull-request-assignees.yaml]: ../../.github/workflows/pull-request-assignees.yaml
+Automatic reviewer assignment is paused. A maintainer takes ownership
+after all required CI checks pass, and that assignment means maintainer
+review has started. Wait for green CI before requesting or expecting
+maintainer review.

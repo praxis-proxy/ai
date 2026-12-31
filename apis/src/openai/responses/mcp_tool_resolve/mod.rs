@@ -385,6 +385,7 @@ impl McpConnectorFilter {
     /// callout cannot dial without one).
     fn acquire_callout(&self, ctx: &HttpFilterContext<'_>) -> Result<mcp_client::McpCallout, ResolveError> {
         mcp_client::McpCallout::from_context(ctx, Arc::clone(&self.outbound_pipeline))
+            .map(|callout| callout.with_broker_connectors(Arc::clone(&self.broker_connectors)))
             .ok_or(ResolveError::NoSubrequestClient)
     }
 
@@ -2049,6 +2050,7 @@ async fn fetch_tools(
     let display_url = mcp_client::parse_display_url(server_url);
     debug!(label = server_label(entry), url = %display_url, "calling MCP tools/list");
     let auth = entry.get("authorization").and_then(serde_json::Value::as_str);
+    let callout = options.callout.for_entry(entry);
     mcp_client::list_tools_with_forwarded_headers_budgeted(
         server_url,
         entry.get("headers"),
@@ -2065,7 +2067,7 @@ async fn fetch_tools(
             .as_ref(),
         options.timeout,
         options.max_tools,
-        options.callout,
+        &callout,
         options.budget.map(|slot| (slot.limits, slot.listing_bytes)),
     )
     .await

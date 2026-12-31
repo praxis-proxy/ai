@@ -41,6 +41,7 @@ PROFILE_FIXTURES = {
         "streaming_mcp_failure_client", "witness_backend_tool_client",
         "code_interpreter_capture_client", "backend_error_client",
         "ttft_proxy", "native_guardrails_client",
+        "cache_breakpoint_capture_client", "interrupted_web_search_client",
     },
 }
 

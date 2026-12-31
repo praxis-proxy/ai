@@ -400,6 +400,7 @@
               "error": {
                 "code": "invalid_request",
                 "message": "`temperature` must be a number",
+                "param": null,
                 "type": "invalid_request_error"
               }
             }
@@ -466,6 +467,7 @@
               "error": {
                 "type": "invalid_request_error",
                 "code": "invalid_request",
+                "param": null,
                 "message": "user text content part is missing `text`"
               }
             }
@@ -527,7 +529,7 @@
             "frames": [
               {
                 "event": null,
-                "data": "{\"error\":{\"code\":\"stream_translation_error\",\"message\":\"Invalid Bedrock stream event. Ask your platform administrator to check the upstream event format or route requests to a compatible backend.\",\"type\":\"server_error\"}}",
+                "data": "{\"error\":{\"code\":\"stream_translation_error\",\"message\":\"Invalid Bedrock stream event. Ask your platform administrator to check the upstream event format or route requests to a compatible backend.\",\"param\":null,\"type\":\"server_error\"}}",
                 "id": null,
                 "retry": null
               }
@@ -674,6 +676,145 @@
           "body": {
             "kind": "base64",
             "data": "AAAAdgAAAFKW1freDTptZXNzYWdlLXR5cGUHAAVldmVudAs6ZXZlbnQtdHlwZQcADG1lc3NhZ2VTdGFydA06Y29udGVudC10eXBlBwAQYXBwbGljYXRpb24vanNvbnsicm9sZSI6ImFzc2lzdGFudCJ9HMa+GAAAAK8AAABXYloTeQ06bWVzc2FnZS10eXBlBwAFZXZlbnQLOmV2ZW50LXR5cGUHABFjb250ZW50QmxvY2tEZWx0YQ06Y29udGVudC10eXBlBwAQYXBwbGljYXRpb24vanNvbnsiY29udGVudEJsb2NrSW5kZXgiOjAsImRlbHRhIjp7InJlYXNvbmluZ0NvbnRlbnQiOnsidGV4dCI6IlRoaW5raW5nIn19fZue49cAAACyAAAAV/oqQEoNOm1lc3NhZ2UtdHlwZQcABWV2ZW50CzpldmVudC10eXBlBwARY29udGVudEJsb2NrRGVsdGENOmNvbnRlbnQtdHlwZQcAEGFwcGxpY2F0aW9uL2pzb257ImNvbnRlbnRCbG9ja0luZGV4IjowLCJkZWx0YSI6eyJyZWFzb25pbmdDb250ZW50Ijp7InNpZ25hdHVyZSI6Im9wYXF1ZSJ9fX12OIVbAAAAfQAAAFbmaA/WDTptZXNzYWdlLXR5cGUHAAVldmVudAs6ZXZlbnQtdHlwZQcAEGNvbnRlbnRCbG9ja1N0b3ANOmNvbnRlbnQtdHlwZQcAEGFwcGxpY2F0aW9uL2pzb257ImNvbnRlbnRCbG9ja0luZGV4IjowfVh+qsIAAACxAAAAV72KOpoNOm1lc3NhZ2UtdHlwZQcABWV2ZW50CzpldmVudC10eXBlBwARY29udGVudEJsb2NrRGVsdGENOmNvbnRlbnQtdHlwZQcAEGFwcGxpY2F0aW9uL2pzb257ImNvbnRlbnRCbG9ja0luZGV4IjoxLCJkZWx0YSI6eyJ0ZXh0IjoiUGFyaXMgaXMgdGhlIGNhcGl0YWwgb2YgRnJhbmNlLiJ9fYTQ/FEAAAB9AAAAVuZoD9YNOm1lc3NhZ2UtdHlwZQcABWV2ZW50CzpldmVudC10eXBlBwAQY29udGVudEJsb2NrU3RvcA06Y29udGVudC10eXBlBwAQYXBwbGljYXRpb24vanNvbnsiY29udGVudEJsb2NrSW5kZXgiOjF9QWWbgwAAAHoAAABRyixGZQ06bWVzc2FnZS10eXBlBwAFZXZlbnQLOmV2ZW50LXR5cGUHAAttZXNzYWdlU3RvcA06Y29udGVudC10eXBlBwAQYXBwbGljYXRpb24vanNvbnsic3RvcFJlYXNvbiI6ImVuZF90dXJuIn09wzv6"
+          }
+        }
+      }
+     },
+{
+      "name": "unsupported-message-field",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "model": "synthetic-bedrock-model",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Hello",
+                  "name": "alice"
+                }
+              ]
+            }
+          }
+        },
+        "response": {
+          "status": 400,
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "error": {
+                "type": "invalid_request_error",
+                "code": "invalid_request",
+                "param": null,
+                "message": "`messages[].name` on a `user` message is not supported by the Bedrock Converse translator. Omit it from the request or ask your administrator to enable lossy translation for message metadata."
+              }
+            }
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "",
+          "path": "",
+          "headers": {},
+          "body": {
+            "kind": "empty"
+          }
+        },
+        "response": {
+          "status": 0,
+          "headers": {},
+          "body": {
+            "kind": "empty"
+          }
+        }
+      }
+    },
+{
+      "name": "non-function-tool-call-type",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "model": "synthetic-bedrock-model",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Find a hotel."
+                },
+                {
+                  "role": "assistant",
+                  "content": null,
+                  "tool_calls": [
+                    {
+                      "id": "t1",
+                      "type": "custom",
+                      "function": {
+                        "name": "lookup",
+                        "arguments": "{}"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "response": {
+          "status": 400,
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "error": {
+                "type": "invalid_request_error",
+                "code": "invalid_request",
+                "param": null,
+                "message": "`messages[].tool_calls[].type` must be `function`. Set it to `function` and remove any other tool-call types from the request."
+              }
+            }
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "",
+          "path": "",
+          "headers": {},
+          "body": {
+            "kind": "empty"
+          }
+        },
+        "response": {
+          "status": 0,
+          "headers": {},
+          "body": {
+            "kind": "empty"
           }
         }
       }

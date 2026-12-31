@@ -17,6 +17,7 @@ mod owner;
 mod reaper_config;
 mod registry;
 mod retained_payload;
+mod schema_objects;
 mod size;
 mod traits;
 mod types;
@@ -34,11 +35,14 @@ pub use backend_config::{
 #[cfg(feature = "compression")]
 pub use compression::{CompressionAlgorithm, StoreCompressionConfig};
 pub use factory::{
-    BackendError, BackendNamespaceKey, EffectiveConfigKey, ProvisionedBackend, RetireBackend, StoreBackendFactory,
+    BackendError, BackendHandle, BackendNamespaceKey, EffectiveConfigKey, ProvisionedBackend, RetireBackend,
+    StoreBackendFactory,
 };
+#[cfg(feature = "test-support")]
+pub use files::StubCatalog;
 pub use files::{
     CatalogError, CleanupClaim, CleanupState, FileCatalog, FileCompletion, FileListQuery, FileRecord, FileRecordPage,
-    NewFile, SortDirection, StoredFile,
+    NewFile, POSTGRES_FILE_CATALOG_BACKEND_ID, SortDirection, StoredFile,
 };
 pub use owner::{StateOwner, StateOwnerError, validate_component};
 pub use reaper_config::{DEFAULT_SWEEP_BATCH_SIZE, DEFAULT_SWEEP_INTERVAL_SECS, ReaperConfig, ReaperPolicy};
@@ -46,6 +50,7 @@ pub use registry::{OwnerScopedStore, StoreRegistry};
 pub use retained_payload::{
     RETAINED_JSON_BYTE_MULTIPLIER, RETAINED_JSON_NODE_BYTES, json_payload_charge, json_values_charge, retained_charge,
 };
+pub use schema_objects::{SchemaObject, responses_schema_objects, responses_schema_objects_from_config};
 pub use size::json_values_fit;
 pub use traits::{ConversationItemStore, PersistedStateBackend, ResponseStore};
 pub use types::{

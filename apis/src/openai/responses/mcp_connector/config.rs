@@ -3,7 +3,6 @@
 
 //! Configuration for the `openai_mcp_connector` filter.
 
-use praxis_core::config::ChainRef;
 use praxis_filter::FilterError;
 use serde::Deserialize;
 
@@ -11,7 +10,7 @@ use crate::{
     json_body::MAX_JSON_BODY_BYTES,
     mcp_core::{
         classify::ApprovalFloor,
-        connector::{ConnectorConfig, ToolAdmissionConfig, validate_connectors},
+        connector::{ConnectorConfig, ToolAdmissionConfig, validate_broker_dial_mode, validate_connectors},
         execute::MIN_RETAINED_RESULT_BYTES,
     },
     openai::responses::body_limits::validate_size_limit,
@@ -85,12 +84,13 @@ pub(crate) struct McpConnectorConfig {
     #[serde(default)]
     pub authorization_assertion: Option<String>,
 
-    /// Require MCP tool entries to reference an operator-configured connector.
-    ///
-    /// When false, client-selected direct `server_url` entries remain allowed for
-    /// deployments that intentionally mix public direct servers with scoped
-    /// connector traffic.
-    #[serde(default)]
+    /// Require MCP tool entries to reference an operator-configured connector
+    /// (default: true). Set false to also accept MCP tools that name their own
+    /// `server_url`; their calls then run `outbound_chain`, which must be
+    /// configured and hold a `policy` filter with no conditions and
+    /// `failure_mode: closed`. A filter with a `broker_path`
+    /// connector keeps it true.
+    #[serde(default = "default_require_connector")]
     pub require_connector: bool,
 
     /// Trusted request headers forwarded to connector-backed MCP `initialize`
@@ -124,16 +124,6 @@ pub(crate) struct McpConnectorConfig {
     /// Maximum number of tools returned by a single MCP server.
     #[serde(default = "default_max_tools")]
     pub max_tools: usize,
-
-    /// Outbound filter chain shared by eager discovery, deferred discovery,
-    /// and execution. Accepts an inline chain or a reference to a top-level
-    /// `filter_chains` entry. A named chain must start with an unconditional
-    /// `openai_mcp_streaming_selector`. The connector supplies the selector for
-    /// inline or omitted chains.
-    /// The transport stages and validates the destination before the exchange.
-    /// Private upstreams are governed by the global insecure options.
-    #[serde(default)]
-    pub outbound_chain: Option<ChainRef>,
 
     /// Named connectors mapping connector IDs to server URLs.
     #[serde(default)]
@@ -203,6 +193,11 @@ impl MinimumApproval {
             Self::Always => ApprovalFloor::Always,
         }
     }
+}
+
+/// Default value for `require_connector`: request-named servers are rejected.
+fn default_require_connector() -> bool {
+    true
 }
 
 /// Default value for `timeout_ms`.
@@ -282,6 +277,12 @@ pub(crate) fn build_config(mut cfg: McpConnectorConfig) -> Result<McpConnectorCo
         return Err("openai_mcp_connector: max_tools must be greater than 0".into());
     }
     validate_connectors("openai_mcp_connector", &cfg.connectors)?;
+    validate_broker_dial_mode(
+        "openai_mcp_connector",
+        &cfg.connectors,
+        !cfg.require_connector,
+        "require_connector: true",
+    )?;
     if cfg.call_timeout_ms == 0 {
         return Err("openai_mcp_connector: call_timeout_ms must be greater than 0".into());
     }

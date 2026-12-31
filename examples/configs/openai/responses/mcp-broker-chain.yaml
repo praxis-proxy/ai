@@ -1,0 +1,149 @@
+# MCP Broker in the Connector Chain
+# Requires `--features openai-agentic-loop,openai-mcp-tools` because these filters are opt-in.
+#
+# Serves a Responses `mcp` tool through the `mcp` broker. The `tools`
+# connector has no `server_url`: its `broker_path` names the broker in the
+# connector's `outbound_chain`, and the broker picks the MCP server. Every
+# exchange runs through that chain, so the filter accepts only `broker_path`
+# connectors and `require_connector: true` rejects client `server_url` tools.
+#
+# Both `mcp` entries are the same filter type; the `name` labels tell them
+# apart. Without `servers` it classifies; with `servers` it is the broker.
+# One entry cannot do both jobs because `policy` must run between them: it
+# needs the classified tool name, and a denied call must stop before the
+# broker picks a server or opens a backend session.
+#
+# The outbound chain runs in this order on every MCP exchange:
+#
+# 1. `mcp-classify` classifies the JSON-RPC request and publishes
+#    `mcp.method` and `mcp.name`, which `policy` requires.
+# 2. `policy` allows or denies the call by its broker tool name. A denied
+#    call never reaches the MCP server; the model receives a tool error.
+#    The classifier runs on POST and rejects a body that is not JSON-RPC, so
+#    every POST reaching `policy` is classified. The session's `GET` stream
+#    and `DELETE` carry no JSON-RPC message, so `policy` sets
+#    `require_protocol_metadata: false` to admit them; the broker answers
+#    both itself.
+# 3. `mcp-broker` answers `initialize`, `tools/list`, and session `DELETE`
+#    itself, opens one backend session per server for each connector
+#    session, and routes `tools/call` to the server's cluster.
+# 4. `load_balancer` dials the cluster the broker selected.
+#
+# The model sees the broker's prefixed tool names. The broker forwards the
+# MCP tool entry's `authorization` to the server; the inference backend never
+# receives it.
+#
+# Example request:
+#
+#   curl -X POST http://localhost:8080/v1/responses \
+#     -H "Content-Type: application/json" \
+#     -d '{
+#       "model": "gpt-4.1",
+#       "input": "What is the weather in Paris?",
+#       "tools": [{
+#         "type": "mcp",
+#         "server_label": "tools",
+#         "connector_id": "tools",
+#         "authorization": "weather-token",
+#         "require_approval": "never"
+#       }]
+#     }'
+
+listeners:
+  - name: ai-gateway
+    address: "127.0.0.1:8080"
+    filter_chains: [responses-pipeline]
+
+clusters:
+  - name: weather-mcp
+    endpoints: ["127.0.0.1:8001"]
+
+filter_chains:
+  - name: responses-pipeline
+    filters:
+      - filter: ai_operation
+
+      - filter: openai_responses_request
+        on_invalid: reject
+        headers:
+          format: x-praxis-ai-format
+          model: x-praxis-ai-model
+          stream: x-praxis-ai-stream
+
+      - filter: openai_tool_parse
+
+      - filter: iterative_request_router
+        initial_step: inference
+        max_iterations: 11
+        max_stream_response_bytes: 67108864
+        timeout_ms: 360000
+        steps:
+          - name: inference
+            filters:
+              - filter: openai_stream_events
+
+              - filter: openai_mcp_connector
+                require_connector: true
+                connectors:
+                  - id: tools
+                    broker_path: /mcp
+                outbound_chain:
+                  name: mcp-gateway
+                  filters:
+                    - filter: mcp
+                      name: mcp-classify
+                      conditions:
+                        - when:
+                            methods: ["POST"]
+
+                    - filter: policy
+                      config_path: examples/configs/openai/responses/mcp-broker-chain.ppe.yaml
+                      body_access: read_only
+                      require_protocol_metadata: false
+
+                    - filter: mcp
+                      name: mcp-broker
+                      path: /mcp
+                      backend_sessions:
+                        handshake_timeout_ms: 5000
+                      servers:
+                        - name: weather
+                          cluster: weather-mcp
+                          path: /mcp
+                          tool_prefix: "weather_"
+                          tools:
+                            - name: get_weather
+                              description: Get the weather for a location
+                            - name: delete_forecast
+                              description: Delete a stored forecast
+
+                    - filter: load_balancer
+                      clusters:
+                        - name: weather-mcp
+
+              - filter: openai_agentic_loop
+                max_infer_iters: 10
+
+              - filter: openai_responses_proxy
+
+              - filter: router
+                routes:
+                  - path_prefix: "/"
+                    cluster: "inference-backend"
+
+              - filter: load_balancer
+                clusters:
+                  - name: "inference-backend"
+                    read_timeout_ms: 300000
+                    endpoints:
+                      - "127.0.0.1:3001"
+            on_result:
+              - filter: openai_agentic_loop
+                key: action
+                value: loop
+                next: inference
+              - default: true
+                done: true
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends

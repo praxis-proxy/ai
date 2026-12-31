@@ -27,7 +27,7 @@ import yaml
 
 from test_responses_conformance import (
     REPO_ROOT, SUITE_REPO, SUITE_SHA, _ensure_suite,
-    _find_binary, _free_port, _wait_for_proxy,
+    _find_binary, _free_port, _store_readiness_env, _wait_for_proxy,
 )
 
 
@@ -48,7 +48,7 @@ def configure_gateway(profile: str, upstream_url: str, model: str, port: int, di
 
     def patch(value):
         if isinstance(value, dict):
-            if "endpoints" in value:
+            if "endpoints" in value or value.get("name") == "chat-backend":
                 value["endpoints"] = [upstream.netloc]
                 # A URL without a port still needs an explicit socket port.
                 if upstream.port is None:
@@ -57,8 +57,7 @@ def configure_gateway(profile: str, upstream_url: str, model: str, port: int, di
                 value["http"] = {"authority": upstream.netloc}
                 if upstream.scheme == "https":
                     value["tls"] = {"sni": upstream.hostname}
-            if "inference_url" in value:
-                value["inference_url"] = f"{upstream.scheme}://{upstream.netloc}/v1/chat/completions"
+            if value.get("filter") == "openai_responses_compact":
                 value["default_model"] = model
             if "database_url" in value:
                 value["database_url"] = f"sqlite://{directory}/responses.db?mode=rwc"
@@ -77,6 +76,7 @@ def gateway(profile: str, upstream_url: str, model: str):
     with tempfile.TemporaryDirectory(prefix="praxis-openresponses-") as name:
         directory = Path(name)
         port = _free_port()
+        readiness_port, env = _store_readiness_env(port) if profile == "managed" else (None, None)
         config = configure_gateway(profile, upstream_url, model, port, directory)
         path = directory / "praxis.yaml"
         path.write_text(yaml.safe_dump(config, sort_keys=False))
@@ -85,9 +85,9 @@ def gateway(profile: str, upstream_url: str, model: str):
         with Path(binary).open("rb") as executable:
             binary_digest = hashlib.file_digest(executable, "sha256").hexdigest()
         with log_path.open("w") as log:
-            process = subprocess.Popen([binary, "-c", str(path)], stdout=log, stderr=subprocess.STDOUT)
+            process = subprocess.Popen([binary, "-c", str(path)], stdout=log, stderr=subprocess.STDOUT, env=env)
             try:
-                _wait_for_proxy(port, process, log_path)
+                _wait_for_proxy(port, process, log_path, readiness_port=readiness_port)
                 yield f"http://127.0.0.1:{port}/v1", {
                     "profile": profile, "binary_sha256": binary_digest,
                     "config": redact(config, urlsplit(upstream_url).netloc),

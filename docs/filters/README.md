@@ -13,8 +13,8 @@ marked optional are registered in the default production binary. Check
 | Forward a native API | Core `router`, `headers`, `load_balancer`; provider endpoint, Host, TLS/SNI, credentials | Select a cluster before credential injection. [Quickstart](../getting-started/quickstart.md), [Anthropic recipe](../guides/anthropic.md) |
 | Translate protocols | Direction-specific request/response adapter plus SSE adapter where required | Request owner before translation; select the provider before selected-provider translation. [Compatibility matrix](../conformance/translation-matrix.md), [path table](../getting-started/choose-client-and-provider.md) |
 | Map public model aliases | `model_to_provider`, then `load_balancer` | Do not add a competing router. [Routing recipe](../guides/routing.md), [reference](routing/model_to_provider.md) |
-| Select providers dynamically | `model_to_header`, `intelligent_route`, `credential_inject`, `load_balancer`; trusted candidate catalog and secrets | Selection publishes the profile used by adapters and credentials. [Routing recipe](../guides/routing.md), [reference](routing/intelligent_route.md) |
-| Route within a provider | `peer_identity_trust`, `provider_route`, endpoint selection | Requires authenticated downstream mTLS and trusted routing assertions. [Example](../../examples/configs/provider-route.yaml), [reference](routing/provider_route.md) |
+| Select providers dynamically | `model_to_header`, `intelligent_route`, `policy`, `load_balancer`; trusted candidate catalog and secrets | Selection publishes the profile used by adapters and credentials. [Routing recipe](../guides/routing.md), [reference](routing/intelligent_route.md) |
+| Route within a provider | `peer_identity_trust`, `provider_route`, `policy`, endpoint selection | Requires authenticated downstream mTLS and trusted routing assertions. [Example](../../examples/configs/provider-route.yaml), [reference](routing/provider_route.md) |
 | Change prompt content | `prompt_enrich`; protocol-compatible Chat body | Apply before final token ceilings and inference. [Example](../../examples/configs/prompt-enrichment.yaml), [reference](core/prompt_enrich.md) |
 | Separate identities and secrets | Authentication boundary, `state_owner`, `identity_header_guard`, `project_state_owner_headers`, `callout_credentials` as appropriate | Header capture does not authenticate provenance. Authenticate or delete-then-set assertions at a trusted ingress. [Credential boundaries](../guides/README.md#credentials), [state owner](core/state_owner.md) |
 | Screen content | `ai_operation`, then `ai_guardrails`; NeMo 0.24.0+ and deployed rails | Configure outbound callout policy. Response screening has streaming restrictions. [Recipe](../guides/guardrails.md), [reference](control/ai_guardrails.md) |
@@ -41,10 +41,9 @@ support.
 
 Core routing, load balancing, TLS, authentication, headers, rate limiting,
 CORS, compression, and other base proxy behavior are in the
-[Praxis core reference][praxis-filters]. Provider credentials have two owners
-with different configuration formats: core `credential_injection` uses a
-selected cluster, and AI `credential_inject` uses the selected dynamic
-provider profile.
+[Praxis core reference][praxis-filters]. Core `credential_injection` sets a key
+tied to one cluster; core `policy` sets the key of the provider a router chose.
+See [provider credentials](../guides/routing.md#provider-credentials).
 
 ## Organization
 

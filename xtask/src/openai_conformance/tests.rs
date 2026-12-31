@@ -197,6 +197,17 @@ fn data_driven_scope_matches_only_complete_path_segments() {
 }
 
 #[test]
+fn scope_exclusions_match_only_complete_path_segments() {
+    let scope = super::model::OperationScope::new("vs", "VS", &["/vector_stores"])
+        .excluding(&["/vector_stores/{id}/file_batches"]);
+    assert!(scope.matches("/vector_stores"));
+    assert!(scope.matches("/vector_stores/{id}/files"));
+    assert!(scope.matches("/vector_stores/{id}/file_batches_extra"));
+    assert!(!scope.matches("/vector_stores/{id}/file_batches"));
+    assert!(!scope.matches("/vector_stores/{id}/file_batches/{batch_id}/cancel"));
+}
+
+#[test]
 fn selects_registered_areas_by_stable_id() {
     let mut args = test_args();
     args.areas = vec!["conversations".to_owned()];
@@ -208,6 +219,13 @@ fn selects_registered_areas_by_stable_id() {
     assert_eq!(selected_areas(&args).unwrap().len(), 1, "Files is a registered area");
 
     args.areas = vec!["vector_stores".to_owned()];
+    assert_eq!(
+        selected_areas(&args).unwrap().len(),
+        1,
+        "Vector Stores is a registered area"
+    );
+
+    args.areas = vec!["bogus".to_owned()];
     assert!(selected_areas(&args).is_err(), "unregistered areas should be rejected");
 }
 
@@ -1004,6 +1022,16 @@ fn complete_pinned_spec_projects_conversations_and_future_files_areas() {
 
     assert_eq!(parse_openapi_operations(&conversations).unwrap().len(), 8);
     assert_eq!(parse_openapi_operations(&files).unwrap().len(), 5);
+}
+
+#[test]
+fn complete_pinned_spec_projects_vector_stores_without_file_batches() {
+    let source = read_spec(OPENAI_REFERENCE_SPEC).unwrap();
+    let projection = build_reference_projection(source.as_bytes(), super::area::VECTOR_STORES_SCOPE).unwrap();
+    let operations = parse_openapi_operations(&projection).unwrap();
+
+    assert_eq!(operations.len(), 12);
+    assert!(operations.iter().all(|op| !op.key.path.contains("file_batches")));
 }
 
 // -----------------------------------------------------------------------------

@@ -37,9 +37,9 @@ Keep three boundaries separate:
 2. **Gateway to inference:** native forwarding can pass the caller's provider
    key on purpose ([quickstart](../getting-started/quickstart.md)). For a
    gateway-owned key, use cluster-selected core `credential_injection` as in the
-   [Anthropic guide](../anthropic-messages.md#passthrough-to-anthropic-api), or
-   selected-profile [credential_inject](../filters/providers/credential_inject.md)
-   for dynamic provider routing. Remove both `x-api-key` and caller
+   [Anthropic guide](../anthropic-messages.md#passthrough-to-anthropic-api), or a
+   [policy after the router](routing.md#provider-credentials) for dynamic
+   provider routing. Remove both `x-api-key` and caller
    `authorization` where applicable, because SDK versions use different
    headers. An internal-looking header is not identity.
 3. **Gateway to tools or policy services:** configure a destination-bound

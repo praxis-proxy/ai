@@ -124,6 +124,10 @@ stable ID, target model, path, and `apikey` reference the selection contract
 expects. Its content digest does not authenticate the publisher, so the
 operator must authorize both the overlay publisher and the mounted secrets.
 
+This recipe uses the deprecated `credential_inject`, which can read a Secret
+mounted after startup. When you know the provider Secrets in advance, use a
+`policy` filter instead; see [provider credentials](routing.md#provider-credentials).
+
 ```console
 cargo build -p praxis-ai-proxy
 cp examples/configs/openai-selected-provider-legacy-translation.yaml selected-messages.yaml
@@ -165,10 +169,9 @@ curl --fail-with-body http://127.0.0.1:8080/v1/chat/completions \
 Expect Chat Completions JSON even though the backend receives Messages. Add
 `"stream":true` and `-N` for translated Chat SSE. Missing selected secrets
 fail closed, and a different caller bearer does not change the trusted
-provider profile. The translator ignores `n`, `seed`, `parallel_tool_calls`,
-and `user` after type checks, rejects other unsupported fields, and defaults
-an omitted token limit to 4096; read the compatibility contract before
-relying on scheduling, reproducibility, or multiple completions.
+provider profile. Anthropic returns one choice per request. See the
+[compatibility contract](../developing/openai-anthropic-compatibility.md#request-contract)
+for token limits, sampling options, and requests for multiple choices.
 
 Afterwards, stop the proxy and any test backends you started, delete
 `selected-messages.yaml` and any disposable key copies you made, and leave
@@ -200,7 +203,7 @@ Delete only locally created copies such as `anthropic-hosted.yaml`.
 - [`anthropic_messages_to_chat_completions_stream`](../filters/apis/anthropic_messages_to_chat_completions_stream.md)
 - [`model_to_header`](../filters/routing/model_to_header.md)
 - [`intelligent_route`](../filters/routing/intelligent_route.md)
-- [`credential_inject`](../filters/providers/credential_inject.md)
+- [`credential_inject`](../filters/providers/credential_inject.md) (deprecated)
 - [`openai_chat_completions_to_anthropic`](../filters/apis/openai_chat_completions_to_anthropic.md)
 - [`openai_chat_completions_to_anthropic_stream`](../filters/apis/openai_chat_completions_to_anthropic_stream.md)
 

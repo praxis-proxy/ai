@@ -164,14 +164,8 @@ fn resolve_listener_pipeline(
         .map(|(name, filters)| (name.as_str(), filters.as_slice()))
         .collect();
 
-    let mut pipeline = FilterPipeline::build_with_chains(
-        &mut entries,
-        registry,
-        &chains,
-        &config.insecure_options,
-        &config.clusters,
-    )
-    .unwrap();
+    let mut pipeline = praxis_ai::build_listener_pipeline(&mut entries, registry, &chains, config, &listener.name)
+        .unwrap_or_else(|error| panic!("invalid listener pipeline: {error}"));
     #[cfg(feature = "openai-responses")]
     let request_body_limit = praxis_ai::agentic_request_body_cap(config.body_limits.max_request_bytes, budget_policy);
     #[cfg(not(feature = "openai-responses"))]
@@ -555,6 +549,9 @@ fn build_pingora_server(
 
     if let Some(recorder) = prometheus_recorder {
         health::add_prometheus_upkeep_to_pingora_server(&mut server, recorder);
+        // Mirror boot_server: seed after the recorder is installed so zero
+        // attempt series appear before any NeMo traffic.
+        praxis_ai::seed_guardrail_callout_metrics();
     }
 
     if let Some(metrics_addr) = &config.admin.metrics_address {
@@ -696,8 +693,8 @@ pub struct ReloadableProxyGuard {
     /// Path to the config file (for mutation by tests).
     config_path: PathBuf,
 
-    /// Keeps the temp file alive for the server's lifetime.
-    _temp_file: tempfile::NamedTempFile,
+    /// Gives the config watcher a directory isolated from other test files.
+    _config_dir: tempfile::TempDir,
 }
 
 impl ReloadableProxyGuard {
@@ -724,7 +721,9 @@ impl ReloadableProxyGuard {
         std::fs::write(&self.config_path, yaml.as_ref()).expect("failed to write config file");
     }
 
-    /// Rewrite config and wait for the debounce window.
+    /// Rewrite config and allow a fixed settling interval for the watcher.
+    /// This does not acknowledge a generation swap; callers must wait for their
+    /// expected observable behavior when reload completion matters.
     pub fn reload(&self, yaml: &str) {
         self.write_config(yaml);
         std::thread::sleep(RELOAD_SETTLE);
@@ -732,15 +731,15 @@ impl ReloadableProxyGuard {
 }
 
 /// Time to wait after writing a config file for the watcher
-/// to debounce (500ms) and apply the reload.
+/// to debounce (500ms) and start applying the reload; not a completion signal.
 const RELOAD_SETTLE: Duration = Duration::from_millis(1500);
 
 /// Start a proxy with hot reload enabled by writing config
 /// to a temp file and passing the path to the server.
 ///
 /// Returns a guard with the listen address and config path.
-/// Use [`ReloadableProxyGuard::reload`] to mutate the config
-/// and wait for the change to take effect.
+/// Use [`ReloadableProxyGuard::write_config`] to mutate the config, then wait
+/// for the expected observable behavior. `reload` only adds a fixed settling delay.
 ///
 /// # Panics
 ///
@@ -758,9 +757,9 @@ pub fn start_reloadable_proxy(yaml: &str) -> ReloadableProxyGuard {
         .address
         .clone();
 
-    let mut temp_file = tempfile::NamedTempFile::new().expect("failed to create temp config file");
-    std::io::Write::write_all(&mut temp_file, yaml.as_bytes()).expect("failed to write temp config");
-    let config_path = temp_file.path().to_path_buf();
+    let config_dir = tempfile::tempdir().expect("failed to create temp config directory");
+    let config_path = config_dir.path().join("praxis.yaml");
+    std::fs::write(&config_path, yaml.as_bytes()).expect("failed to write temp config");
 
     let path_for_server = config_path.clone();
     std::thread::spawn(move || {
@@ -772,7 +771,7 @@ pub fn start_reloadable_proxy(yaml: &str) -> ReloadableProxyGuard {
     ReloadableProxyGuard {
         addr,
         config_path,
-        _temp_file: temp_file,
+        _config_dir: config_dir,
     }
 }
 

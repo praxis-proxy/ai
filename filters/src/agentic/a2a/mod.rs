@@ -256,7 +256,7 @@ impl HttpFilter for A2aFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -674,9 +674,8 @@ fn scan_json_balance(state: &mut JsonBalanceState, chunk: &[u8]) {
     }
 }
 
-/// Runs inside the synchronous `on_response_body` hook, so it cannot
-/// await or write to external stores - scanner state persists in
-/// `filter_state` between calls.
+/// Update local task routes as events complete. The scanner lives in
+/// `filter_state` across response chunks.
 fn process_sse_response_chunk(
     scanner: &mut sse::SseScanState,
     cluster: &str,

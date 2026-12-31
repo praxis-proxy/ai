@@ -100,19 +100,21 @@ tracked in [#1717](https://github.com/praxis-proxy/ai/issues/1717).
 | Feature | Filters it adds | Notable dependencies |
 |---------|-----------------|----------------------|
 | `aws-sigv4-filter` (part of `standard`) | `aws_sigv4_sign` | `aws-credential-types`; the signature is computed by the system OpenSSL |
+| `llmd-semantic-classifier` (experimental opt-in) | `semantic_classifier` | `llm-d-sc` with upstream defaults off, Candle, and tokenizers. See [embedded classifier builds](guides/embedded-classifier.md). |
 | `openai-responses` | `openai_responses_request`, `openai_responses_proxy`, `openai_stream_events`, `openai_responses_to_chat_completions`, `openai_doc_extract`, `openai_client_tool_compat`, `openai_file_search_dispatch`, `openai_web_search_dispatch` | none beyond the default build |
 | `openai-agentic-loop` | `openai_agentic_loop` | `openai-responses`; activates `experimental` |
 | `openai-file-resolve-filter` | `openai_file_resolve` | none beyond `openai-responses`; uses the shared subrequest client |
 | `store-postgres`, `store-postgres-cert-auth`, `store-sqlite`, `store-all` | `openai_responses_store`, `openai_responses_rehydrate`, and the SQL backends | `sqlx` (PostgreSQL adds native TLS through the system OpenSSL; the certificate-only profile omits password authentication) |
 | `openai-conversations` | `openai_conversations` | `jsonschema`, `utoipa`, a store backend |
 | `openai-files` | none yet (Files wire contracts, generated OpenAPI, and conformance checks) | `utoipa`; activates `experimental` |
-| `openai-files-s3` | `openai-files`; S3 byte store adapter with OpenSSL signing | `object_store/aws-base` (HTTP transport supplied by caller) |
+| `openai-vector-stores` (API crate only: `-p praxis-ai-apis`) | none yet (Vector Stores wire contracts, generated OpenAPI, and conformance checks) | `utoipa`; activates `experimental` |
+| `openai-files-s3` | `openai-files`; S3 byte store adapter with OpenSSL signing | `object_store/aws-core` (omits MD5 and uses caller-supplied HTTP transport) |
 | `openai-compact` | `openai_responses_compact` | `tiktoken-rs`, a store backend |
-| `openai-mcp-tools` | `openai_mcp_connector`, `openai_mcp_streaming_selector` | `rmcp`, a store backend |
+| `openai-mcp-tools` | `openai_mcp_connector` | `rmcp`, a store backend |
 | `openai-all` | every OpenAI group above, without choosing a store backend | |
 | `full` | every non-experimental filter (currently `standard`) | |
 
-All the OpenAI groups above depend on experimental Responses. The
+All the OpenAI groups above are experimental. The
 store-backed groups need a backend at runtime, so pair them with
 `store-postgres`, `store-postgres-cert-auth`, or `store-sqlite` (for example
 `--features openai-all,store-sqlite`).
@@ -120,9 +122,9 @@ store-backed groups need a backend at runtime, so pair them with
 These features are also experimental and opt-in: `http-callout-filter`,
 `azure-ad-filter`, `gcp-adc-filter`, `token-rate-limit-filter`,
 `token-ceiling-filter`, `inflight-tracker-filter`, `vertex-anthropic-filter`,
-and `basic-auth-filter`. `llmd-ext-proc` and `opentelemetry` are opt-in as
-well. A configuration that names a filter the binary was built without fails
-at startup with an unknown filter type error.
+and `basic-auth-filter`. `llmd-ext-proc`, `opentelemetry`, and `otlp-export` are
+opt-in as well. A configuration that names a filter the binary was built without
+fails at startup with an unknown filter type error.
 
 The S3 byte store (`openai-files-s3`) requires an unversioned bucket. Use a
 bucket that has never had versioning enabled and keep it unversioned. The

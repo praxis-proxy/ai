@@ -9,6 +9,8 @@ Transforms streaming SSE responses between the Chat Completions and Anthropic Me
 
 Arms automatically when an upstream classifier or transform filter sets `anthropic_messages_request.stream` or `anthropic_messages_to_chat_completions.streaming` metadata to `"true"` and the backend response has `Content-Type: text/event-stream` (with or without parameters such as `charset=utf-8`) and does not carry a `Content-Encoding` header. No `response_conditions` configuration is needed.
 
+Accepts one leading UTF-8 byte order mark, including when its bytes span chunks. Later U+FEFF characters are preserved.
+
 ## Configuration
 
 | Field | Type | Required | Description |

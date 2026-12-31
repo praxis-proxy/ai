@@ -4,6 +4,11 @@
 //! Server bootstrap for Praxis AI.
 
 mod fd_limit;
+#[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector-filter"))]
+mod mcp_request_named;
+#[cfg(feature = "complexity-policy")]
+pub mod modelcar;
+mod modelcar_deployment;
 pub(crate) mod pipelines;
 #[cfg(feature = "_store-backend")]
 pub mod readiness;
@@ -15,12 +20,15 @@ mod server;
 pub mod store_provision;
 mod subrequest;
 pub(crate) mod watcher;
-pub use pipelines::resolve_pipelines;
+pub use modelcar_deployment::validate_modelcar_deployment;
+#[cfg(feature = "complexity-policy")]
+pub use pipelines::validate_complexity_policy_pipeline;
 #[cfg(feature = "_store-backend")]
 pub use pipelines::validate_pipelines_with_store_wiring;
 #[cfg(feature = "openai-responses")]
 pub use pipelines::{agentic_request_body_cap, prepare_agentic_budget_entries};
-pub use praxis_ai_filters::{InFlightRegistry, install_pipeline_extensions};
+pub use pipelines::{build_listener_pipeline, resolve_pipelines};
+pub use praxis_ai_filters::{InFlightRegistry, install_pipeline_extensions, seed_guardrail_callout_metrics};
 pub use praxis_core::logging::init_tracing;
 pub use server::{
     check_root_privilege, fatal, fips_blocker, install_crypto_provider, resolve_config_path, run_server,
@@ -116,11 +124,14 @@ pub fn build_full_registry(
 /// protocol, not a general-purpose `ext_proc` extension point.
 /// Native Praxis filters are preferred for general extension work.
 #[cfg(feature = "llmd-ext-proc")]
+#[expect(clippy::panic, reason = "duplicate filter registration is a fatal configuration bug")]
 fn register_llmd_ext_proc(registry: &mut praxis_filter::FilterRegistry) {
-    praxis_filter::register_filters!(
-        @register registry,
-        http "ext_proc" => praxis_ai_llmd_ext_proc::ExtProcFilter::from_config
-    );
+    registry
+        .register_chain_binding(
+            "ext_proc",
+            std::sync::Arc::new(praxis_ai_llmd_ext_proc::ExtProcFilter::from_config),
+        )
+        .unwrap_or_else(|_| panic!("duplicate filter name: ext_proc"));
 }
 
 /// No-op when `llmd-ext-proc` is disabled.
@@ -145,6 +156,17 @@ mod tests {
     use praxis_core::config::Config;
 
     use super::*;
+
+    #[cfg(feature = "llmd-semantic-classifier")]
+    #[test]
+    fn native_classifier_feature_enables_server_policy_validation() {
+        const {
+            assert!(
+                cfg!(feature = "complexity-policy"),
+                "native-only builds must retain pipeline validation"
+            );
+        }
+    }
 
     fn test_subrequest_client() -> praxis_core::subrequest::SubRequestClient {
         praxis_tls::provider::install();

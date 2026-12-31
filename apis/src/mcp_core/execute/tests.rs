@@ -75,3 +75,31 @@ fn results_without_structured_content_keep_their_existing_output() -> Result<(),
     }
     Ok(())
 }
+
+#[test]
+fn empty_text_blocks_still_keep_newline_separators() -> Result<(), Box<dyn std::error::Error>> {
+    for (content, expected) in [
+        (
+            vec![ContentBlock::text(""), ContentBlock::text("ready")],
+            "\nready".to_owned(),
+        ),
+        (
+            vec![
+                ContentBlock::text(""),
+                ContentBlock::text(""),
+                ContentBlock::text("ready"),
+            ],
+            "\n\nready".to_owned(),
+        ),
+        (
+            vec![ContentBlock::text("first"), ContentBlock::text("")],
+            "first\n".to_owned(),
+        ),
+    ] {
+        assert_eq!(
+            call_result_to_output(&CallToolResult::success(content), usize::MAX)?,
+            expected
+        );
+    }
+    Ok(())
+}

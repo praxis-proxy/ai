@@ -175,8 +175,9 @@ struct InputItemPageView<'a> {
 ///
 /// # Errors
 ///
-/// Returns [`StoreError::InvalidInput`] if the cursor is malformed
-/// or overflows while calculating the page window.
+/// Returns [`StoreError::NotFound`] when `after` names an item that is
+/// not present on this response. Returns [`StoreError::InvalidInput`]
+/// if a position cursor is malformed or the page window overflows.
 #[expect(
     clippy::too_many_lines,
     reason = "pagination logic benefits from single-function locality"
@@ -299,6 +300,11 @@ fn scalar_input_item(response_id: &str, text: &str) -> serde_json::Value {
 /// the cursor string, the offset is the position after its final occurrence.
 /// Position-bearing cursors preserve access to each duplicate occurrence;
 /// numeric parsing is a fallback for inputs without item IDs.
+///
+/// An unmatched non-numeric cursor is treated as a missing item id
+/// ([`StoreError::NotFound`]), matching the `OpenAPI` `listInputItems`
+/// 404 for a missing `after` item. Malformed position cursors stay
+/// [`StoreError::InvalidInput`].
 fn cursor_offset(items: &[serde_json::Value], cursor: &str) -> Result<usize, StoreError> {
     if let Some(offset) = cursor_id_offset(items, cursor) {
         return Ok(offset);
@@ -308,9 +314,7 @@ fn cursor_offset(items: &[serde_json::Value], cursor: &str) -> Result<usize, Sto
         return Ok(offset);
     }
 
-    cursor
-        .parse::<usize>()
-        .map_err(|e| StoreError::InvalidInput(format!("invalid input_items cursor: {e}")))
+    cursor.parse::<usize>().map_err(|_e| StoreError::NotFound)
 }
 
 /// Return the offset after the final item whose `id` matches the cursor.

@@ -54,10 +54,15 @@ CI runs some suites from the local aggregate targets separately.
 | --- | --- | --- |
 | `make test-integration` | store-all suite, its experimental filter permutation, and live RustFS S3 FileStore tests | `make test-integration-core`, `make test-integration-experimental`, `make test-s3-file-store` |
 | `make test-inference-fixtures` | inference fixtures and the xtask fixture tests | `make test-inference-fixtures-core`, `make test-inference-xtask` |
-| `make test-environment-suite` | `make test-environment`'s environment tests and the llmd-ext-proc integration suite | |
+| `make test-environment-suite` | `make test-environment`'s environment tests and the llmd-ext-proc integration suite | same target, in the scope-gated `environment-suite` job of `integration.yaml` |
 | `make test-store-features` | feature graph checks, per-group Clippy, and API tests | its `-check`, `-clippy`, and `-test` targets |
 
 The RustFS container requires an available port at `127.0.0.1:9000`.
+
+`make coverage-check` runs `cargo llvm-cov` over the workspace with the
+store-all features and enforces a 95% line-coverage floor; `xtask`, test
+code, and `store-backends/src/postgres.rs` are excluded. The CI Coverage
+workflow runs the same target, so the local and CI floors match.
 
 ### OpenAI SDK Integration Tests (Dual 2.x / 3.x Lanes)
 
@@ -77,7 +82,8 @@ podman run --detach --name inference-sim --network host \
   --model=praxis-test-model --served-model-name=praxis-test-model --mode=echo --max-model-len=8192 --skip-tool-validation --port=8000
 ```
 
-SDK 2.x lane (`-k "not file_search"` skips tests that need local OGX vector search):
+SDK 2.x lane (`-k "not file_search"` skips tests that need local
+[OGX][ogx] vector search):
 
 ```console
 uv run --with "openai<3" tests/integration/sdk/openai/test_openai_conversations.py -v
@@ -256,6 +262,7 @@ every crate, but cache hits finish in milliseconds. Check hit rates with
 [sccache]: https://github.com/mozilla/sccache
 [sccache-install]: https://github.com/mozilla/sccache#installation
 [sccache-usage]: https://github.com/mozilla/sccache#usage
+[ogx]: https://ogx-ai.github.io/
 
 ## Performance & Benchmarking
 
@@ -264,18 +271,18 @@ request processing, storage, streaming, or protocol parsing costs.
 
 Run the model-to-provider request-body benchmark with
 `make bench-model-to-provider`. The Tests workflow runs the same
-command in its filter job. It executes the ignored benchmark in the
-release profile and reports nanoseconds per request over 10,000
-iterations for mapped models with 64-byte, 1 KiB, and 16 KiB prompts,
-plus an unknown model with 1 KiB and 16 KiB prompts.
+command in its `bench-model-to-provider` job. It executes the ignored
+benchmark in the release profile and reports nanoseconds per request
+over 10,000 iterations for mapped models with 64-byte, 1 KiB, and 16 KiB
+prompts, plus an unknown model with 1 KiB and 16 KiB prompts.
 
 Run the model-to-header benchmark with `make bench-model-to-header`.
 It isolates the top-level `model` scan that `model_to_header` runs
 before the core JSON extractor reparses the same body, reporting
 nanoseconds per request for both passes at 64-byte, 1 KiB, 16 KiB,
 256 KiB, and 1 MiB prompt sizes. The Tests workflow runs it in the
-same filter job as the model-to-provider benchmark, reusing that
-job's release build.
+same `bench-model-to-provider` job as the model-to-provider benchmark,
+reusing that job's release build.
 
 These timings include request-context construction, shared body
 ownership, the filter call, and cleanup. They measure local filter

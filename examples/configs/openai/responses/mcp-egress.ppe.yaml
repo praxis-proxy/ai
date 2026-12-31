@@ -1,0 +1,12 @@
+# Policy for MCP calls in the Responses examples that accept request-named
+# servers (`require_connector: false`). It admits every destination so the
+# examples run against local test servers. In production, list the hosts
+# your users may name, for example:
+#   expr: "http.host in ['mcp.example.com', 'tools.example.net']"
+global:
+  authorization:
+    pre_invocation:
+      - cel:
+          expr: "true"
+  pdp:
+    - kind: cel

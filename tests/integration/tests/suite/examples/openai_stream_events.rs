@@ -82,7 +82,8 @@ async fn stream_events_accumulates_state_and_persists_response_to_sqlite() {
         proxy_port,
         &HashMap::from([("127.0.0.1:8000", backend_guard.port())]),
     );
-    let config = praxis_core::config::Config::from_yaml(&patched).expect("patched config should parse");
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("patched config should parse");
     let proxy = start_proxy(&config);
 
     let raw = http_send(
@@ -196,7 +197,8 @@ async fn stream_events_incremental_accumulation_before_terminal() {
         proxy_port,
         &HashMap::from([("127.0.0.1:8000", backend_guard.port())]),
     );
-    let config = praxis_core::config::Config::from_yaml(&patched).expect("patched config should parse");
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("patched config should parse");
     let proxy = start_proxy(&config);
 
     let raw = http_send(
@@ -254,7 +256,8 @@ async fn stream_events_forwards_backend_error_transparently() {
         proxy_port,
         &HashMap::from([("127.0.0.1:8000", backend_guard.port())]),
     );
-    let config = praxis_core::config::Config::from_yaml(&patched).expect("patched config should parse");
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("patched config should parse");
     let proxy = start_proxy(&config);
 
     let raw = http_send(
@@ -310,7 +313,8 @@ async fn stream_events_idle_backend_is_cut_off_by_read_timeout() {
         proxy_port,
         &HashMap::from([("127.0.0.1:8000", backend_guard.port())]),
     );
-    let config = praxis_core::config::Config::from_yaml(&patched).expect("patched config should parse");
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("patched config should parse");
     let proxy = start_proxy(&config);
 
     let started = Instant::now();
@@ -384,7 +388,8 @@ async fn stream_events_fails_closed_when_accumulation_budget_exceeded() {
         proxy_port,
         &HashMap::from([("127.0.0.1:8000", backend_guard.port())]),
     );
-    let config = praxis_core::config::Config::from_yaml(&patched).expect("patched config should parse");
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("patched config should parse");
     let proxy = start_proxy(&config);
 
     let raw = http_send(
@@ -457,7 +462,8 @@ async fn stream_events_replays_stored_event_log() {
         proxy_port,
         &HashMap::from([("127.0.0.1:8000", backend_guard.port())]),
     );
-    let config = praxis_core::config::Config::from_yaml(&patched).expect("patched config should parse");
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("patched config should parse");
     let proxy = start_proxy(&config);
 
     let created_raw = http_send(
@@ -608,7 +614,8 @@ async fn stream_events_replay_streams_under_classifier_only_pipeline() {
         proxy_port,
         &HashMap::from([("127.0.0.1:8000", backend_guard.port())]),
     );
-    let config = praxis_core::config::Config::from_yaml(&patched).expect("patched config should parse");
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("patched config should parse");
     let proxy = start_proxy(&config);
 
     let created_raw = http_send(
@@ -668,7 +675,8 @@ async fn stream_events_replay_rejects_response_without_event_log() {
         proxy_port,
         &HashMap::from([("127.0.0.1:8000", backend_guard.port())]),
     );
-    let config = praxis_core::config::Config::from_yaml(&patched).expect("patched config should parse");
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("patched config should parse");
     let proxy = start_proxy(&config);
 
     let created_raw = http_send(

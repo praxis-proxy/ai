@@ -60,8 +60,7 @@ export OPENAI_MODEL='<model-available-to-your-account>'
 The commands below do not print the key, but the request sends it upstream.
 This example forwards the caller's Authorization header and holds no
 gateway-owned credentials. For upstream secrets chosen by routing, see
-[credential injection](../filters/providers/credential_inject.md) and its
-routing prerequisites.
+[provider credentials](../guides/routing.md#provider-credentials).
 
 Create `praxis-ai.yaml`:
 

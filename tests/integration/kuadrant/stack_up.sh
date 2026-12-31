@@ -131,8 +131,9 @@ kubectl --request-timeout=20s -n default create secret generic wristband-signing
   --from-file=key.pem="$KEYS/priv.pem" --dry-run=client -o yaml | kubectl --request-timeout=20s apply -f - >/dev/null || die "secret"
 kubectl --request-timeout=20s apply -f "$CONF/authconfig-filtered.yaml" >/dev/null || die "authconfig"
 
+# Envoy uses authorino:50051 on the container network; no host gRPC port is needed.
 say "7. authorino"
-"$ENGINE" run -d --name kuadrant-accept-authorino --network "$NET" --network-alias authorino --label "praxis.kuadrant-accept=$BASE" -p 5001:5001 -p 8083:8083 -p 8081:8081 -p 50052:50051 \
+"$ENGINE" run -d --name kuadrant-accept-authorino --network "$NET" --network-alias authorino --label "praxis.kuadrant-accept=$BASE" -p 5001:5001 -p 8083:8083 -p 8081:8081 \
   -e KUBECONFIG=/etc/authorino/kubeconfig -v "$CP/kubeconfig-authorino.yaml:/etc/authorino/kubeconfig:ro" \
   "$IMG_AUTHORINO" --log-level=debug --log-mode=development >/dev/null || die "authorino"
 wait_ok http://127.0.0.1:8081/readyz "authorino /readyz"

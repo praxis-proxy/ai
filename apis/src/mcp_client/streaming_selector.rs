@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Streaming-selection filter for the filtered-subrequest MCP transport.
+//! Streaming-selection filter for MCP callouts without an `outbound_chain`.
 //!
-//! This plain [`HttpFilter`] is auto-injected as the first entry of the bound
-//! MCP `outbound_chain` (see
-//! [`bind_mcp_outbound_chain`](super::subrequest_transport::bind_mcp_outbound_chain)).
-//! It carries no config and never mutates the body: it declares the streaming
-//! subrequest capability and, when the transport armed the callout with
-//! [`McpStreamingRequested`], flips the subrequest response mode to
-//! [`SubRequestResponseMode::Streaming`] so praxis returns a streaming callout
-//! response instead of buffering the SSE body.
+//! Migration debt. Core binds a filter instance's `outbound_chain` and its
+//! client requests streaming per exchange, so a chain needs no selector. A
+//! filter instance without an `outbound_chain` gets no Core client, and Core's
+//! executor streams only when a filter in the pipeline selects it. This filter
+//! is the only entry of that private pipeline
+//! ([`build_bare_outbound_pipeline`](super::subrequest_transport::build_bare_outbound_pipeline));
+//! operators never configure it. Delete it with the chainless connector path
+//! when `server_url` is removed
+//! (<https://github.com/praxis-proxy/ai/issues/2191>, Phase 6).
+//!
+//! It carries no config and never mutates the body. When the transport armed
+//! the callout with [`McpStreamingRequested`], it flips the subrequest
+//! response mode to [`SubRequestResponseMode::Streaming`] so praxis returns a
+//! streaming callout response instead of buffering the SSE body.
 
 use async_trait::async_trait;
 use praxis_filter::{
@@ -20,14 +26,14 @@ use praxis_filter::{
 
 use super::subrequest_transport::McpStreamingRequested;
 
-/// Auto-injected first filter of the MCP outbound chain that selects the
-/// streaming subrequest transport when the callout is armed for streaming.
+/// Only filter of the chainless MCP pipeline; selects the streaming
+/// subrequest transport when the callout is armed for streaming.
 #[derive(Debug, Default)]
-pub struct McpStreamingSelectorFilter;
+pub(crate) struct McpStreamingSelectorFilter;
 
 impl McpStreamingSelectorFilter {
-    /// Registry name; also the entry the auto-injector prepends.
-    pub const NAME: &'static str = "openai_mcp_streaming_selector";
+    /// Name of the filter in its private registry.
+    pub(crate) const NAME: &'static str = "openai_mcp_streaming_selector";
 
     /// Build the filter. Takes no configuration.
     ///
@@ -36,7 +42,7 @@ impl McpStreamingSelectorFilter {
     /// Returns [`FilterError`] if any configuration is supplied. Only a null or
     /// empty mapping is accepted; a non-empty mapping, a scalar, or a sequence
     /// is rejected via [`EmptyFilterConfig`]'s `deny_unknown_fields` contract.
-    pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
+    pub(crate) fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
         let _: EmptyFilterConfig = parse_filter_config(Self::NAME, config)?;
         Ok(Box::new(Self))
     }

@@ -40,7 +40,7 @@ pub(crate) fn check(repo: &Repo, manifests: &Manifests) -> Vec<String> {
     let mut errors = Vec::new();
     check_sites(repo, manifests, &mut errors);
     check_fixtures(repo, manifests, &mut errors);
-    check_vllm_image(manifests, &mut errors);
+    check_vllm(manifests, &mut errors);
     check_claude(manifests, &mut errors);
     check_opencode(manifests, &mut errors);
     check_pi(repo, manifests, &mut errors);
@@ -142,6 +142,48 @@ pub(crate) fn check_checksum_line(line: &str, artifact: &str) -> Result<(), Stri
 /// Whether `value` is 64 lowercase hex characters.
 pub(crate) fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The CPU and GPU vLLM base images track the same upstream release.
+/// `cargo xtask bump-pins` moves them together; a hand-edit that moves one
+/// without the other fails here.
+fn check_vllm_cpu_base(manifests: &Manifests, errors: &mut Vec<String>) {
+    let Some(cpu) = manifests.images_cpu.base_image.as_deref() else {
+        errors.push(format!("{}: must carry `base_image`", manifest::IMAGES_CPU));
+        return;
+    };
+    let digest_form = cpu
+        .split_once("@sha256:")
+        .is_some_and(|(name, digest)| name.contains(':') && is_sha256(digest));
+    if !digest_form {
+        errors.push(format!(
+            "vLLM CPU image `{cpu}` must have the form `<repo>:<tag>@sha256:<digest>`"
+        ));
+    }
+    let Some(gpu) = manifests.opencode.vllm.as_ref().map(|vllm| vllm.base_image.as_str()) else {
+        return;
+    };
+    let tag = |image: &str| {
+        image
+            .split_once('@')
+            .and_then(|(name_tag, _)| name_tag.rsplit_once(':'))
+            .map(|(_, tag)| tag.to_owned())
+    };
+    match (tag(gpu), tag(cpu)) {
+        (Some(gpu_tag), Some(cpu_tag)) if gpu_tag == cpu_tag => {},
+        (gpu_tag, cpu_tag) => errors.push(format!(
+            "vLLM GPU and CPU base images must carry the same upstream release tag: `{}` vs `{}`",
+            gpu_tag.as_deref().unwrap_or("<unparsable>"),
+            cpu_tag.as_deref().unwrap_or("<unparsable>"),
+        )),
+    }
+}
+
+/// Both vLLM invariants: the GPU base image agreement across the client
+/// manifests, and the GPU/CPU release lockstep.
+fn check_vllm(manifests: &Manifests, errors: &mut Vec<String>) {
+    check_vllm_image(manifests, errors);
+    check_vllm_cpu_base(manifests, errors);
 }
 
 /// Every `[vllm]` block pins the same `tag@sha256:<digest>` base image; the

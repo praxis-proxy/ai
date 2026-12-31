@@ -1821,7 +1821,7 @@ async fn response_teardown_drains_the_mcp_session_pool_at_eos() {
     let mut ctx = classified_context(&request).await;
     ctx.extensions.insert(crate::mcp_client::McpSessionPool::new());
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert!(
@@ -1838,7 +1838,7 @@ async fn response_teardown_keeps_the_pool_before_eos() {
     let mut ctx = classified_context(&request).await;
     ctx.extensions.insert(crate::mcp_client::McpSessionPool::new());
 
-    let action = filter.on_response_body(&mut ctx, &mut None, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, false).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert!(

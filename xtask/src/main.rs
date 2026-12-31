@@ -130,7 +130,8 @@ enum Command {
     Debug(debug::Args),
 
     /// Check that workspace dependency versions use
-    /// three-component semver.
+    /// three-component semver and that each external
+    /// Praxis crate resolves to a single copy.
     #[cfg(feature = "dev")]
     LintDeps(lint_deps::Args),
 

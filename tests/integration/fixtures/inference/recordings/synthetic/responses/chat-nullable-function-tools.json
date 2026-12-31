@@ -1,0 +1,376 @@
+{
+  "version": 1,
+  "scenario_id": "responses/chat-nullable-function-tools",
+  "protocol": "openai_responses",
+  "provenance": {
+    "kind": "synthetic",
+    "provider": "synthetic",
+    "model": "synthetic-chat-model",
+    "source_id": "controlled-nullable-responses-function-tools-2482"
+  },
+  "normalization": {
+    "version": 1,
+    "linked_ids": {
+      "chatcmpl-nullable-tools": "chatcmpl-recorded-0003",
+      "msg_resp_62ada2adc18d51cc5730000000000000_chatcmpl-nullable-tools": "msg_recorded_0002",
+      "resp_62ada2adc18d51cc5730000000000000": "resp_recorded_0001"
+    }
+  },
+  "turns": [
+    {
+      "name": "nullable-function-tools",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/responses",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "input": "Hello",
+              "model": "synthetic-chat-model",
+              "store": false,
+              "stream": false,
+              "tool_choice": "auto",
+              "tools": [
+                {
+                  "name": "omitted",
+                  "type": "function"
+                },
+                {
+                  "description": null,
+                  "name": "null_description",
+                  "type": "function"
+                },
+                {
+                  "name": "null_parameters",
+                  "parameters": null,
+                  "type": "function"
+                },
+                {
+                  "description": null,
+                  "name": "both_null",
+                  "parameters": null,
+                  "strict": null,
+                  "type": "function"
+                },
+                {
+                  "description": null,
+                  "name": "keep_parameters",
+                  "parameters": {},
+                  "type": "function"
+                },
+                {
+                  "description": "Look up a value",
+                  "name": "keep_description",
+                  "parameters": null,
+                  "type": "function"
+                },
+                {
+                  "description": "",
+                  "name": "empty_values",
+                  "parameters": {},
+                  "strict": false,
+                  "type": "function"
+                },
+                {
+                  "description": "Look up a value",
+                  "name": "supplied_values",
+                  "parameters": {
+                    "properties": {
+                      "value": {
+                        "default": null,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "strict": true,
+                  "type": "function"
+                }
+              ]
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "access_programs": null,
+              "background": false,
+              "completed_at": 0,
+              "created_at": 0,
+              "error": null,
+              "frequency_penalty": 0.0,
+              "id": "resp_recorded_0001",
+              "incomplete_details": null,
+              "input": "Hello",
+              "instructions": null,
+              "max_output_tokens": null,
+              "max_tool_calls": null,
+              "metadata": {},
+              "model": "synthetic-chat-model",
+              "object": "response",
+              "output": [
+                {
+                  "content": [
+                    {
+                      "annotations": [],
+                      "logprobs": [],
+                      "text": "Hello",
+                      "type": "output_text"
+                    }
+                  ],
+                  "id": "msg_recorded_0002",
+                  "role": "assistant",
+                  "status": "completed",
+                  "type": "message"
+                }
+              ],
+              "parallel_tool_calls": true,
+              "presence_penalty": 0.0,
+              "previous_response_id": null,
+              "prompt_cache_key": null,
+              "reasoning": null,
+              "safety_identifier": null,
+              "service_tier": "default",
+              "status": "completed",
+              "store": false,
+              "temperature": 1.0,
+              "text": {
+                "format": {
+                  "type": "text"
+                }
+              },
+              "tool_choice": "auto",
+              "tools": [
+                {
+                  "description": null,
+                  "name": "omitted",
+                  "parameters": null,
+                  "strict": false,
+                  "type": "function"
+                },
+                {
+                  "description": null,
+                  "name": "null_description",
+                  "parameters": null,
+                  "strict": false,
+                  "type": "function"
+                },
+                {
+                  "description": null,
+                  "name": "null_parameters",
+                  "parameters": null,
+                  "strict": false,
+                  "type": "function"
+                },
+                {
+                  "description": null,
+                  "name": "both_null",
+                  "parameters": null,
+                  "strict": null,
+                  "type": "function"
+                },
+                {
+                  "description": null,
+                  "name": "keep_parameters",
+                  "parameters": {},
+                  "strict": false,
+                  "type": "function"
+                },
+                {
+                  "description": "Look up a value",
+                  "name": "keep_description",
+                  "parameters": null,
+                  "strict": false,
+                  "type": "function"
+                },
+                {
+                  "description": "",
+                  "name": "empty_values",
+                  "parameters": {},
+                  "strict": false,
+                  "type": "function"
+                },
+                {
+                  "description": "Look up a value",
+                  "name": "supplied_values",
+                  "parameters": {
+                    "properties": {
+                      "value": {
+                        "default": null,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "strict": true,
+                  "type": "function"
+                }
+              ],
+              "top_logprobs": 0,
+              "top_p": 1.0,
+              "truncation": "disabled",
+              "usage": {
+                "input_tokens": 1,
+                "input_tokens_details": {
+                  "cache_write_tokens": 0,
+                  "cached_tokens": 0
+                },
+                "output_tokens": 1,
+                "output_tokens_details": {
+                  "reasoning_tokens": 0
+                },
+                "total_tokens": 2
+              }
+            }
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "messages": [
+                {
+                  "content": "Hello",
+                  "role": "user"
+                }
+              ],
+              "model": "synthetic-chat-model",
+              "stream": false,
+              "tool_choice": "auto",
+              "tools": [
+                {
+                  "function": {
+                    "name": "omitted"
+                  },
+                  "type": "function"
+                },
+                {
+                  "function": {
+                    "name": "null_description"
+                  },
+                  "type": "function"
+                },
+                {
+                  "function": {
+                    "name": "null_parameters"
+                  },
+                  "type": "function"
+                },
+                {
+                  "function": {
+                    "name": "both_null",
+                    "strict": null
+                  },
+                  "type": "function"
+                },
+                {
+                  "function": {
+                    "name": "keep_parameters",
+                    "parameters": {}
+                  },
+                  "type": "function"
+                },
+                {
+                  "function": {
+                    "description": "Look up a value",
+                    "name": "keep_description"
+                  },
+                  "type": "function"
+                },
+                {
+                  "function": {
+                    "description": "",
+                    "name": "empty_values",
+                    "parameters": {},
+                    "strict": false
+                  },
+                  "type": "function"
+                },
+                {
+                  "function": {
+                    "description": "Look up a value",
+                    "name": "supplied_values",
+                    "parameters": {
+                      "properties": {
+                        "value": {
+                          "default": null,
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "strict": true
+                  },
+                  "type": "function"
+                }
+              ]
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "choices": [
+                {
+                  "finish_reason": "stop",
+                  "index": 0,
+                  "message": {
+                    "content": "Hello",
+                    "role": "assistant"
+                  }
+                }
+              ],
+              "created": 0,
+              "id": "chatcmpl-recorded-0003",
+              "model": "synthetic-chat-model",
+              "object": "chat.completion",
+              "usage": {
+                "completion_tokens": 1,
+                "prompt_tokens": 1,
+                "total_tokens": 2
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

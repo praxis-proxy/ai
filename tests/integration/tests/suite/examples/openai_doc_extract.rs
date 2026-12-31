@@ -204,6 +204,57 @@ fn resolved_file_id_extracted_to_input_text() {
 }
 
 #[test]
+fn function_output_file_id_missing_or_null_filename_extracted() {
+    let files_api_port = start_files_api_stub();
+    let inference_guard = start_capturing_backend("{}");
+    let default_guard = start_backend_with_shutdown("default-backend");
+    let proxy = setup_proxy(files_api_port, inference_guard.port(), default_guard.port());
+
+    let body = serde_json::json!({
+        "model": "test",
+        "input": [
+            {"type": "function_call", "call_id": "call_file", "name": "retrieve", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "call_file",
+                "output": [
+                    {"type": "input_file", "file_id": "test-file-123"},
+                    {"type": "input_file", "file_id": "test-file-123", "filename": null,
+                        "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"}},
+                    {"type": "input_file", "file_id": "test-file-123", "filename": "custom.txt",
+                        "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "12h"}},
+                    {"type": "input_file", "file_id": "test-file-123", "filename": "custom.pdf",
+                        "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"}}
+                ]
+            }
+        ]
+    });
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &body.to_string()));
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "valid function-result files must reach the backend"
+    );
+
+    let captured: serde_json::Value =
+        serde_json::from_str(&inference_guard.body()).expect("captured body should be valid JSON");
+    let mut expected = body;
+    expected["input"][1]["output"] = serde_json::json!([
+        {"type": "input_text", "text": "[Source: test.txt]\nHello, world!"},
+        {"type": "input_text", "text": "[Source: test.txt]\nHello, world!",
+            "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"}},
+        {"type": "input_text", "text": "[Source: custom.txt]\nHello, world!",
+            "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "12h"}},
+        {"type": "input_file", "filename": "custom.pdf", "file_data": "SGVsbG8sIHdvcmxkIQ==",
+            "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"}}
+    ]);
+    assert_eq!(
+        captured, expected,
+        "null and omitted filenames must extract identically without changing explicit filenames or unsupported files"
+    );
+}
+
+#[test]
 fn resolved_file_url_extracted_to_input_text() {
     let files_api_port = start_files_api_stub();
     let file_url_port = start_file_url_stub();

@@ -8,6 +8,7 @@
 use std::{
     io::{Read as _, Write as _},
     net::{TcpListener, TcpStream},
+    path::Path,
     sync::mpsc,
     thread,
     time::Duration,
@@ -44,8 +45,14 @@ fn openai_primary_failure_fails_over_to_translated_anthropic() {
         .start_with_shutdown();
     let anthropic = StatefulCapturingBackend::new(vec![(200, ANTHROPIC_JSON.to_owned())]).start_with_shutdown();
 
-    let config = Config::from_yaml(&example_yaml(free_port(), openai.port(), anthropic.port()))
-        .expect("example pipeline must parse");
+    let policy_dir = tempfile::tempdir().expect("policy directory");
+    let config = Config::from_yaml(&example_yaml(
+        policy_dir.path(),
+        free_port(),
+        openai.port(),
+        anthropic.port(),
+    ))
+    .expect("example pipeline must parse");
     let proxy = start_proxy(&config);
 
     let raw = http_send(proxy.addr(), &chat_request(false));
@@ -90,7 +97,7 @@ fn openai_primary_failure_fails_over_to_translated_anthropic() {
         fallback
             .headers
             .to_ascii_lowercase()
-            .contains("x-api-key: anthropic-fixture-key"),
+            .contains("x-api-key: fixture-only-dummy-token"),
         "Anthropic upstream must receive the selected API key"
     );
     assert!(
@@ -101,8 +108,8 @@ fn openai_primary_failure_fails_over_to_translated_anthropic() {
         "Anthropic upstream must receive the protocol version header"
     );
     assert!(
-        !fallback.headers.to_ascii_lowercase().contains("authorization: bearer"),
-        "Anthropic upstream must not receive a bearer credential"
+        !fallback.headers.to_ascii_lowercase().contains("authorization:"),
+        "Anthropic upstream must receive neither the caller's nor the primary's credential"
     );
 
     assert_eq!(
@@ -147,8 +154,14 @@ fn openai_primary_failure_fails_over_to_translated_anthropic_stream() {
         .start_with_shutdown();
     let anthropic = StatefulCapturingBackend::new(vec![(200, ANTHROPIC_EVENTS.to_owned())]).start_with_shutdown();
 
-    let config = Config::from_yaml(&example_yaml(free_port(), openai.port(), anthropic.port()))
-        .expect("example pipeline must parse");
+    let policy_dir = tempfile::tempdir().expect("policy directory");
+    let config = Config::from_yaml(&example_yaml(
+        policy_dir.path(),
+        free_port(),
+        openai.port(),
+        anthropic.port(),
+    ))
+    .expect("example pipeline must parse");
     let proxy = start_proxy(&config);
 
     let raw = http_send(proxy.addr(), &chat_request(true));
@@ -207,8 +220,14 @@ fn openai_primary_stream_reaches_client_before_upstream_completes() {
         vec!["data: [DONE]\n\n".to_owned()],
     );
     let anthropic = StatefulCapturingBackend::new(vec![(200, ANTHROPIC_JSON.to_owned())]).start_with_shutdown();
-    let config = Config::from_yaml(&example_yaml(free_port(), openai_port, anthropic.port()))
-        .expect("example pipeline must parse");
+    let policy_dir = tempfile::tempdir().expect("policy directory");
+    let config = Config::from_yaml(&example_yaml(
+        policy_dir.path(),
+        free_port(),
+        openai_port,
+        anthropic.port(),
+    ))
+    .expect("example pipeline must parse");
     let proxy = start_proxy(&config);
 
     let raw = read_stream_before_upstream_fin(
@@ -243,8 +262,14 @@ fn anthropic_fallback_stream_reaches_client_before_upstream_completes() {
     let (first_event, remaining_events) = ANTHROPIC_EVENTS.split_at(first_event_end);
     let (anthropic_port, first_sent, release, backend_thread) =
         start_gated_sse_backend(vec![first_event.to_owned()], vec![remaining_events.to_owned()]);
-    let config = Config::from_yaml(&example_yaml(free_port(), openai.port(), anthropic_port))
-        .expect("example pipeline must parse");
+    let policy_dir = tempfile::tempdir().expect("policy directory");
+    let config = Config::from_yaml(&example_yaml(
+        policy_dir.path(),
+        free_port(),
+        openai.port(),
+        anthropic_port,
+    ))
+    .expect("example pipeline must parse");
     let proxy = start_proxy(&config);
 
     let raw = read_stream_before_upstream_fin(
@@ -273,8 +298,14 @@ fn openai_primary_success_skips_anthropic_fallback() {
     let openai = StatefulCapturingBackend::new(vec![(200, OPENAI_JSON.to_owned())]).start_with_shutdown();
     let anthropic = StatefulCapturingBackend::new(vec![(200, ANTHROPIC_JSON.to_owned())]).start_with_shutdown();
 
-    let config = Config::from_yaml(&example_yaml(free_port(), openai.port(), anthropic.port()))
-        .expect("example pipeline must parse");
+    let policy_dir = tempfile::tempdir().expect("policy directory");
+    let config = Config::from_yaml(&example_yaml(
+        policy_dir.path(),
+        free_port(),
+        openai.port(),
+        anthropic.port(),
+    ))
+    .expect("example pipeline must parse");
     let proxy = start_proxy(&config);
 
     let raw = http_send(proxy.addr(), &chat_request(false));
@@ -294,15 +325,16 @@ fn openai_primary_success_skips_anthropic_fallback() {
 }
 
 /// Render the checked-in example with an isolated listener, an absolute
-/// overlay path, and test backend ports.
-fn example_yaml(listener_port: u16, openai_port: u16, anthropic_port: u16) -> String {
+/// overlay path, a policy copy in `policy_dir`, and test backend ports.
+fn example_yaml(policy_dir: &Path, listener_port: u16, openai_port: u16, anthropic_port: u16) -> String {
     let example = example_config_path(EXAMPLE);
     let yaml = std::fs::read_to_string(&example).unwrap_or_else(|error| panic!("read {example}: {error}"));
     let overlay = format!(
         "{}/fixtures/inference/routing/openai-to-anthropic.json",
         env!("CARGO_MANIFEST_DIR")
     );
-    yaml.replace("127.0.0.1:8080", &format!("127.0.0.1:{listener_port}"))
+    super::with_fixture_credential_policy(&yaml, policy_dir)
+        .replace("127.0.0.1:8080", &format!("127.0.0.1:{listener_port}"))
         .replace(RELATIVE_OVERLAY, &overlay)
         .replace("127.0.0.1:3001", &format!("127.0.0.1:{openai_port}"))
         .replace("127.0.0.1:3002", &format!("127.0.0.1:{anthropic_port}"))

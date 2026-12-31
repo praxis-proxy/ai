@@ -9,10 +9,10 @@
 //! in one execution can therefore never exchange sessions whose outbound
 //! pipeline, timeout, or forwarded-header policy differs.
 //!
-//! A session's response limit remains immutable. The pool is keyed only by
-//! identity, but checkout accepts the required limit and rejects mismatched
-//! sessions for explicit background closure. This preserves the transport's
-//! fixed response bound without retaining one bucket for every per-round limit.
+//! The pool is keyed only by identity. Each call installs its own response
+//! limits on the session it checks out, including a Responses budget's wire
+//! and preparse ceilings, so a session opened under one round's limits never
+//! applies them to a later call.
 //!
 //! Idle sessions are deliberately scarce: one per identity and sixteen per
 //! execution. An idle timer cancels the rmcp worker after one minute, stopping
@@ -34,7 +34,7 @@ use futures::future::join_all;
 use rmcp::{RoleClient, service::RunningService};
 use tokio::sync::oneshot;
 
-use super::subrequest_transport::{TransportSignal, TransportSignalState};
+use super::subrequest_transport::{McpCallLimits, TransportSignal, TransportSignalState};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -108,10 +108,8 @@ struct IdleTimer {
 pub(crate) struct PooledSession {
     /// Initialized rmcp client worker.
     service: RunningService<RoleClient, ()>,
-    /// Replaceable per-call transport classification slot.
+    /// Replaceable per-call transport classification slot and limits.
     signal_state: Arc<TransportSignalState>,
-    /// Immutable result limit baked into this session's transport.
-    payload_limit: usize,
     /// Instant when the session most recently entered the idle pool.
     last_used: Instant,
     /// Guard that disarms the idle cancellation task when taken or closed.
@@ -119,17 +117,11 @@ pub(crate) struct PooledSession {
 }
 
 impl PooledSession {
-    /// Bind a freshly initialized service to its transport state and immutable
-    /// response limit.
-    pub(crate) fn new(
-        service: RunningService<RoleClient, ()>,
-        signal_state: Arc<TransportSignalState>,
-        payload_limit: usize,
-    ) -> Self {
+    /// Bind a freshly initialized service to its transport state.
+    pub(crate) fn new(service: RunningService<RoleClient, ()>, signal_state: Arc<TransportSignalState>) -> Self {
         Self {
             service,
             signal_state,
-            payload_limit,
             last_used: Instant::now(),
             idle_timer: None,
         }
@@ -140,9 +132,11 @@ impl PooledSession {
         &self.service
     }
 
-    /// Start a new call-error generation, isolating this request from any
-    /// signal recorded by an earlier exchange on the same session.
-    pub(crate) fn begin_call(&self) -> Arc<OnceLock<TransportSignal>> {
+    /// Start a call under `limits` with a new call-error generation, isolating
+    /// this request from any signal recorded by an earlier exchange on the
+    /// same session.
+    pub(crate) fn begin_call(&self, limits: McpCallLimits) -> Arc<OnceLock<TransportSignal>> {
+        self.signal_state.install_limits(limits);
         self.signal_state.begin_exchange()
     }
 
@@ -255,7 +249,7 @@ impl PooledSession {
 pub(crate) struct PoolCheckout {
     /// A compatible live session, when one was available.
     pub(crate) session: Option<PooledSession>,
-    /// Stale, closed, or limit-mismatched sessions requiring explicit closure.
+    /// Stale or closed sessions requiring explicit closure.
     pub(crate) rejected: Vec<PooledSession>,
 }
 
@@ -306,7 +300,7 @@ impl McpSessionPool {
 
     /// Take one compatible session and return all unusable entries separately
     /// so the caller can close them outside the synchronous mutex boundary.
-    pub(crate) fn checkout(&self, key: &McpPoolKey, payload_limit: usize) -> PoolCheckout {
+    pub(crate) fn checkout(&self, key: &McpPoolKey) -> PoolCheckout {
         let mut map = self.lock();
         let Some(stack) = map.get_mut(key) else {
             return PoolCheckout {
@@ -320,12 +314,7 @@ impl McpSessionPool {
         let mut rejected = Vec::new();
         for mut candidate in std::mem::take(stack) {
             let idle_timer_disarmed = candidate.unpark();
-            if session.is_none()
-                && idle_timer_disarmed
-                && candidate.payload_limit == payload_limit
-                && !candidate.is_closed()
-                && !candidate.is_expired_at(now)
-            {
+            if session.is_none() && idle_timer_disarmed && !candidate.is_closed() && !candidate.is_expired_at(now) {
                 session = Some(candidate);
             } else {
                 rejected.push(candidate);
@@ -336,24 +325,12 @@ impl McpSessionPool {
         PoolCheckout { session, rejected }
     }
 
-    /// Return a healthy session. Rejected and superseded sessions are returned
+    /// Return a healthy session. A session over the idle limits is returned
     /// for explicit asynchronous closure by the caller.
     pub(crate) fn checkin(&self, key: McpPoolKey, mut session: PooledSession) -> Vec<PooledSession> {
         let mut map = self.lock();
 
         let mut rejected = Vec::new();
-        if let Some(existing) = map.get_mut(&key) {
-            let mut retained = Vec::with_capacity(existing.len());
-            for prior in std::mem::take(existing) {
-                if prior.payload_limit == session.payload_limit {
-                    retained.push(prior);
-                } else {
-                    rejected.push(prior);
-                }
-            }
-            *existing = retained;
-        }
-
         let total: usize = map.values().map(Vec::len).sum();
         let stack = map.entry(key).or_default();
         if stack.len() >= MAX_IDLE_PER_KEY || total >= MAX_TOTAL_IDLE {

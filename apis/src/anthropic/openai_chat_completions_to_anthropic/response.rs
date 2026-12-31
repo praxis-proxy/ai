@@ -5,6 +5,8 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::openai::error_envelope::{build_error_body, error_mapping_for_status};
+
 /// Map Anthropic terminal reasons to the OpenAI Chat Completions finish reason.
 pub(crate) fn map_stop_reason(stop_reason: &str) -> Result<&'static str, String> {
     match stop_reason {
@@ -215,16 +217,9 @@ pub(crate) fn translate_error(bytes: &[u8], status: u16) -> Vec<u8> {
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "Anthropic provider returned an error".to_owned());
-    let error_type = if status == 429 {
-        "rate_limit_error"
-    } else if status >= 500 {
-        "server_error"
-    } else {
-        "invalid_request_error"
-    };
-    serde_json::to_vec(&json!({"error":{"message":message,"type":error_type,"code":status}})).unwrap_or_else(|_| {
-        br#"{"error":{"message":"Anthropic provider returned an error","type":"server_error"}}"#.to_vec()
-    })
+    let status = http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::BAD_GATEWAY);
+    let (error_type, code) = error_mapping_for_status(status);
+    build_error_body(&message, error_type, code)
 }
 
 /// Convert one Anthropic `tool_use` block to an OpenAI function call.

@@ -93,7 +93,8 @@ macro_rules! request_binding {
 #[cfg(any(
     feature = "openai-conversations",
     feature = "openai-files",
-    feature = "openai-responses-openapi"
+    feature = "openai-responses-openapi",
+    feature = "openai-vector-stores"
 ))]
 #[expect(
     unused_macro_rules,
@@ -127,7 +128,7 @@ macro_rules! operation_contract {
                     headers: &[ResponseHeaderSpec {
                         name: "Retry-After",
                         description: "Minimum integer seconds to wait before retrying, when a delay can be computed.",
-                        schema: super::rate_limit::retry_after_schema,
+                        schema: crate::openai::operation::retry_after_schema,
                     }],
                     content: &[MediaTypeSpec::new(JSON_CONTENT_TYPE, schema_binding!(crate::openai::error::ErrorResponse<'static>))],
                 }, $(ResponseSpec {
@@ -276,7 +277,7 @@ macro_rules! conversation_operations {
                             request_body: contract_request_body!($contract_kind $contract),
                         },
                         spec_path: $path,
-                        #[cfg(any(feature = "openai-conversations", feature = "openai-files", feature = "openai-responses-openapi"))]
+                        #[cfg(any(feature = "openai-conversations", feature = "openai-files", feature = "openai-responses-openapi", feature = "openai-vector-stores"))]
                         owned_contract: operation_contract!($contract_kind $contract),
                     },
                 },

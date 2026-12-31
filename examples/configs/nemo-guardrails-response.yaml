@@ -18,9 +18,10 @@
 #     provider HTTP error - response body replaced with a JSON error payload
 #                (same as blocked; headers are already committed)
 #
-# Visible Responses reasoning summaries/content and Anthropic thinking blocks
-# are rejected with an evaluation_failed body until reasoning screening is supported.
-# Opaque Responses reasoning state with no visible text may accompany text output.
+# Each readable Responses reasoning part or Anthropic thinking block gets its own
+# output check, alongside the answer. Use released NeMo 0.24.0 or a compatible
+# server that honors rail_types for mixed-role checks. A reasoning mask rejects
+# the response. A safe answer mask preserves earlier thinking and opaque state.
 
 listeners:
   - name: gateway

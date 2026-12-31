@@ -105,6 +105,8 @@ filter_chains:
             filters:
               - filter: openai_stream_events
               - filter: openai_mcp_connector
+                # Accept MCP tools that name their own `server_url`.
+                require_connector: false
                 # Operator approval floor: force approval for every MCP call in
                 # this pipeline, regardless of the client's per-tool
                 # require_approval. Remove this line to restore client-driven
@@ -114,6 +116,13 @@ filter_chains:
                 max_parallel_calls: 8
                 max_result_bytes: 1048576
                 max_total_result_bytes: 8388608
+                # Request-named servers run this chain; it must hold `policy`.
+                outbound_chain:
+                  name: mcp-egress
+                  filters:
+                    - filter: policy
+                      config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+                      body_access: read_only
               - filter: openai_agentic_loop
                 max_infer_iters: 10
               - filter: openai_responses_proxy

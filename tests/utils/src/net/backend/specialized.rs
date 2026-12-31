@@ -163,7 +163,10 @@ impl Drop for BackendGuard {
 /// Spawn a raw TCP server with a shutdown guard. The
 /// listener loop exits when the returned [`BackendGuard`]
 /// is dropped.
-pub(crate) fn spawn_tcp_server_with_shutdown(handler: impl Fn(TcpStream) + Send + Clone + 'static) -> BackendGuard {
+///
+/// # Panics
+/// Panics if the loopback listener cannot be bound.
+pub fn spawn_tcp_server_with_shutdown(handler: impl Fn(TcpStream) + Send + Clone + 'static) -> BackendGuard {
     let (listener, port) = crate::net::port::bind_unique_port();
     let shutdown = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&shutdown);

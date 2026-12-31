@@ -7,6 +7,7 @@ example_config: openai-selected-provider-version-fixture.yaml
 upstream_authority: 127.0.0.1:8001
 features:
 - external_model.anthropic.request.version_sampling
+- external_model.anthropic.request.multiple_choices
 turns:
 - name: defaults-forwarded
   request:
@@ -23,6 +24,7 @@ turns:
         - content: Say hello.
           role: user
         model: ${MODEL}
+        n: 2
         stream: false
         temperature: 1
         top_p: 1

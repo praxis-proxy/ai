@@ -7,13 +7,33 @@
 use std::collections::HashSet;
 use std::{collections::HashMap, fmt, mem::size_of};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 #[cfg(feature = "store")]
 use super::model_context::is_valid_filename;
 use super::model_context::{MAX_FILE_ID_BYTES, MAX_FILENAME_BYTES, is_valid_file_id};
 #[cfg(feature = "store")]
 use crate::openai::responses::state::MAX_CITATION_FILES;
+
+/// SSE name for a citation added to an output-text part.
+pub(crate) const OUTPUT_TEXT_ANNOTATION_ADDED: &str = "response.output_text.annotation.added";
+
+/// Build the shared native and Chat-backed annotation event payload.
+pub(crate) fn annotation_event_payload(
+    item_id: &str,
+    output_index: usize,
+    content_index: usize,
+    annotation_index: usize,
+    annotation: &Value,
+) -> Map<String, Value> {
+    Map::from_iter([
+        ("item_id".to_owned(), Value::from(item_id)),
+        ("output_index".to_owned(), Value::from(output_index)),
+        ("content_index".to_owned(), Value::from(content_index)),
+        ("annotation_index".to_owned(), Value::from(annotation_index)),
+        ("annotation".to_owned(), annotation.clone()),
+    ])
+}
 
 /// Private `response_object` key carrying the gateway-derived citation map
 /// across stored continuations (#2036).
@@ -94,7 +114,7 @@ pub(crate) fn strip_stored_citation_files(response_object: &mut Value) {
 const MAX_CITATION_MARKERS: usize = 4_096;
 
 /// Maximum existing plus generated annotations processed in one response.
-const MAX_CITATION_ANNOTATIONS: usize = 2_048;
+pub(crate) const MAX_CITATION_ANNOTATIONS: usize = 2_048;
 
 /// Maximum complete citation marker length, including delimiters.
 const MAX_CITATION_MARKER_BYTES: usize = MAX_FILE_ID_BYTES + "<||>".len();
@@ -136,6 +156,26 @@ struct CitationExtraction {
     removals: Vec<RemovedRange>,
 }
 
+/// Offset changes retained for provider annotations if the structured closeout is interrupted.
+pub(crate) struct CitationOffsets {
+    /// Removed ranges in original character coordinates.
+    removals: Vec<RemovedRange>,
+    /// Original text length in characters.
+    original_chars: usize,
+}
+
+impl CitationOffsets {
+    /// Retained range storage after extraction drops its scratch buffers.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.removals.capacity().saturating_mul(size_of::<RemovedRange>())
+    }
+
+    /// Return false only if cleanup removed the entire cited span.
+    pub(crate) fn remap(&self, annotation: &mut Value) -> bool {
+        remap_annotation(annotation, &self.removals, self.original_chars)
+    }
+}
+
 /// Bound both old and replacement buffers at a vector growth boundary.
 fn vec_growth_peak_bytes<T>(len: usize) -> Option<usize> {
     if len == 0 {
@@ -147,13 +187,33 @@ fn vec_growth_peak_bytes<T>(len: usize) -> Option<usize> {
 /// Preflight all citation rewrite allocations while output is still borrowed.
 /// The returned charge covers the replacement text, generated JSON values,
 /// annotation vectors, and offset ranges while the original output is live.
+#[expect(single_use_lifetimes, reason = "iterator item references require named lifetimes")]
+pub(crate) fn annotation_staging_bytes<'a>(
+    output: impl IntoIterator<Item = &'a Value>,
+    citation_files: &HashMap<String, String>,
+) -> Result<usize, CitationRewriteError> {
+    staging_bytes(output.into_iter().map(assistant_content), citation_files, true)
+}
+
+/// Estimate rewrite storage for a single text or content-part projection.
+pub(crate) fn text_staging_bytes(
+    part: &Value,
+    citation_files: &HashMap<String, String>,
+    include_annotations: bool,
+) -> Result<usize, CitationRewriteError> {
+    staging_bytes([std::slice::from_ref(part)], citation_files, include_annotations)
+}
+
+/// Preflight the text parts of one or more projections.
 #[expect(
     clippy::too_many_lines,
     reason = "allocation-free mirror of the bounded citation scanner"
 )]
-pub(crate) fn annotation_staging_bytes(
-    output: &[Value],
+#[expect(single_use_lifetimes, reason = "iterator item references require named lifetimes")]
+fn staging_bytes<'a>(
+    content: impl IntoIterator<Item = &'a [Value]>,
     citation_files: &HashMap<String, String>,
+    include_annotations: bool,
 ) -> Result<usize, CitationRewriteError> {
     if citation_files.is_empty() {
         return Ok(0);
@@ -165,16 +225,8 @@ pub(crate) fn annotation_staging_bytes(
     let mut markers_remaining = MAX_CITATION_MARKERS;
     let mut annotations_remaining = MAX_CITATION_ANNOTATIONS;
     let mut staging = 0_usize;
-    for item in output {
-        if item.get("type").and_then(Value::as_str) != Some("message")
-            || item.get("role").and_then(Value::as_str) != Some("assistant")
-        {
-            continue;
-        }
-        let Some(content) = item.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        for part in content {
+    for parts in content {
+        for part in parts {
             let Some(text) = part
                 .get("text")
                 .and_then(Value::as_str)
@@ -208,23 +260,29 @@ pub(crate) fn annotation_staging_bytes(
                 if let Some(filename) = citation_files.get(file_id)
                     && filename.len() <= MAX_FILENAME_BYTES
                 {
-                    generated_count = generated_count.checked_add(1).ok_or_else(overflow)?;
                     annotations_remaining = annotations_remaining.checked_sub(1).ok_or(CitationRewriteError {
                         budget: "annotation",
                         limit: MAX_CITATION_ANNOTATIONS,
                     })?;
-                    // A serde_json map, keys, strings, and vector slot are all
-                    // retained for the generated annotation.
-                    let annotation_bytes = file_id
-                        .len()
-                        .checked_add(filename.len())
-                        .and_then(|bytes| bytes.checked_add(512))
-                        .ok_or_else(overflow)?;
-                    staging = staging.checked_add(annotation_bytes).ok_or_else(overflow)?;
+                    if include_annotations {
+                        generated_count = generated_count.checked_add(1).ok_or_else(overflow)?;
+                        // A generated annotation retains its map, keys, strings, and vector slot.
+                        let annotation_bytes = file_id
+                            .len()
+                            .checked_add(filename.len())
+                            .and_then(|bytes| bytes.checked_add(512))
+                            .ok_or_else(overflow)?;
+                        staging = staging.checked_add(annotation_bytes).ok_or_else(overflow)?;
+                    }
                 }
                 remaining = after_marker;
             }
-            if modified {
+            if !include_annotations {
+                staging = staging
+                    .checked_add(vec_growth_peak_bytes::<RemovedRange>(removed_count).ok_or_else(overflow)?)
+                    .ok_or_else(overflow)?;
+            }
+            if modified && include_annotations {
                 let existing = part.get("annotations").and_then(Value::as_array).map_or(0, Vec::len);
                 annotations_remaining = annotations_remaining
                     .checked_sub(existing)
@@ -254,12 +312,31 @@ pub(crate) fn annotation_staging_bytes(
     Ok(staging)
 }
 
+/// Borrow the content of an assistant message eligible for citation rewriting.
+pub(in crate::openai::responses) fn assistant_content(item: &Value) -> &[Value] {
+    if item.get("type").and_then(Value::as_str) != Some("message")
+        || item.get("role").and_then(Value::as_str) != Some("assistant")
+    {
+        return &[];
+    }
+    item.get("content").and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
 /// Response-wide allocation and work budget for citation rewriting.
-struct CitationBudget {
+#[derive(Clone, Copy)]
+pub(crate) struct CitationBudget {
     /// Existing and generated annotations still allowed.
     annotations_remaining: usize,
     /// Marker candidates still allowed.
     markers_remaining: usize,
+}
+
+/// Citation allowance consumed by one structured text part.
+pub(crate) struct CitationUsage {
+    /// Existing and generated annotations counted by the rewrite.
+    annotations: usize,
+    /// Marker candidates scanned by the rewrite.
+    markers: usize,
 }
 
 impl Default for CitationBudget {
@@ -272,6 +349,26 @@ impl Default for CitationBudget {
 }
 
 impl CitationBudget {
+    /// Capture how much allowance a successful rewrite used.
+    pub(crate) fn used_since(self, before: Self) -> CitationUsage {
+        CitationUsage {
+            annotations: before.annotations_remaining.saturating_sub(self.annotations_remaining),
+            markers: before.markers_remaining.saturating_sub(self.markers_remaining),
+        }
+    }
+
+    /// Let a terminal snapshot spend the allowance of the live part it replaces.
+    pub(crate) fn reuse(&mut self, usage: &CitationUsage) {
+        self.annotations_remaining = (self.annotations_remaining + usage.annotations).min(MAX_CITATION_ANNOTATIONS);
+        self.markers_remaining = (self.markers_remaining + usage.markers).min(MAX_CITATION_MARKERS);
+    }
+
+    /// Keep the larger usage of the live output and its terminal replacement.
+    pub(crate) fn keep_stricter(&mut self, other: Self) {
+        self.annotations_remaining = self.annotations_remaining.min(other.annotations_remaining);
+        self.markers_remaining = self.markers_remaining.min(other.markers_remaining);
+    }
+
     /// Consume one entry from a named budget.
     fn consume(remaining: &mut usize, budget: &'static str, limit: usize) -> Result<(), CitationRewriteError> {
         *remaining = remaining.checked_sub(1).ok_or(CitationRewriteError { budget, limit })?;
@@ -296,10 +393,29 @@ impl CitationBudget {
 /// valid unknown markers are removed without producing an annotation.
 #[cfg(test)]
 fn extract_citations(text: &str, citation_files: &HashMap<String, String>) -> (String, Vec<Value>) {
-    match extract_citations_bounded(text, citation_files, &mut CitationBudget::default(), false) {
+    match extract_citations_bounded(
+        text,
+        citation_files,
+        &mut CitationBudget::default(),
+        CitationProjection::Annotations {
+            collect_removals: false,
+        },
+    ) {
         Ok(extraction) => (extraction.cleaned, extraction.annotations),
         Err(_error) => (text.to_owned(), Vec::new()),
     }
+}
+
+/// Choose which projection to allocate while applying the same marker and annotation limits.
+#[derive(Clone, Copy)]
+enum CitationProjection {
+    /// Produce finalized text alone.
+    Text,
+    /// Produce structured file citations and, when needed, ranges for remapping.
+    Annotations {
+        /// Existing annotations need the original marker offsets.
+        collect_removals: bool,
+    },
 }
 
 /// Extract citations while enforcing marker and annotation budgets.
@@ -308,7 +424,7 @@ fn extract_citations_bounded(
     text: &str,
     citation_files: &HashMap<String, String>,
     budget: &mut CitationBudget,
-    collect_removals: bool,
+    projection: CitationProjection,
 ) -> Result<CitationExtraction, CitationRewriteError> {
     let mut cleaned = String::with_capacity(text.len());
     let mut annotations = Vec::new();
@@ -360,20 +476,31 @@ fn extract_citations_bounded(
         cleaned.push_str(prefix);
         cleaned_chars = cleaned_chars.saturating_add(prefix_chars);
         let marker_start = original_chars.saturating_add(prefix_chars);
-        let removal_start = if cleaned.ends_with(' ') {
+        let trim_space = cleaned.ends_with(' ');
+        if trim_space {
             cleaned.pop();
             cleaned_chars = cleaned_chars.saturating_sub(1);
-            marker_start.saturating_sub(1)
-        } else {
-            marker_start
-        };
-        if collect_removals {
-            removals.push(RemovedRange {
-                start: removal_start,
-                end: marker_start.saturating_add(marker_chars),
-            });
+            // A later marker can trim text after an earlier citation and shorten its cleaned prefix.
+            for annotation in &mut annotations {
+                let index = annotation
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|index| usize::try_from(index).ok());
+                if index.is_some_and(|index| index > cleaned_chars) {
+                    annotation["index"] = Value::from(cleaned_chars);
+                }
+            }
         }
-        record_valid_marker(file_id, citation_files, cleaned_chars, &mut annotations, budget)?;
+        if !matches!(
+            projection,
+            CitationProjection::Annotations {
+                collect_removals: false
+            }
+        ) {
+            record_removed_range(&mut removals, marker_start, marker_chars, trim_space);
+        }
+        let annotations = matches!(projection, CitationProjection::Annotations { .. }).then_some(&mut annotations);
+        record_valid_marker(file_id, citation_files, cleaned_chars, annotations, budget)?;
         original_chars = original_chars.saturating_add(prefix_chars).saturating_add(marker_chars);
         remaining = after_marker;
     }
@@ -384,6 +511,28 @@ fn extract_citations_bounded(
         cleaned,
         removals,
     })
+}
+
+/// Record a marker and any space that cleanup removed from the preceding text.
+/// Coalesce adjacent ranges so each range represents uninterrupted removal.
+fn record_removed_range(removals: &mut Vec<RemovedRange>, mut start: usize, len: usize, trim_space: bool) {
+    let end = start.saturating_add(len);
+    if let Some(previous) = removals.last()
+        && previous.end == start
+    {
+        // With no original text between markers, the trimmed space precedes
+        // the entire previous removal.
+        start = previous.start;
+        removals.pop();
+    }
+    let start = start.saturating_sub(usize::from(trim_space));
+    if let Some(previous) = removals.last_mut()
+        && previous.end == start
+    {
+        previous.end = end;
+    } else {
+        removals.push(RemovedRange { start, end });
+    }
 }
 
 /// Retain enough of an invalid candidate to resume scanning after its prefix.
@@ -399,7 +548,7 @@ fn record_valid_marker(
     file_id: &str,
     citation_files: &HashMap<String, String>,
     index: usize,
-    annotations: &mut Vec<Value>,
+    annotations: Option<&mut Vec<Value>>,
     budget: &mut CitationBudget,
 ) -> Result<(), CitationRewriteError> {
     if file_id.len() <= MAX_FILE_ID_BYTES
@@ -407,12 +556,14 @@ fn record_valid_marker(
         && filename.len() <= MAX_FILENAME_BYTES
     {
         budget.consume_annotation()?;
-        annotations.push(serde_json::json!({
-            "type": "file_citation",
-            "file_id": file_id,
-            "filename": filename,
-            "index": index,
-        }));
+        if let Some(annotations) = annotations {
+            annotations.push(serde_json::json!({
+                "type": "file_citation",
+                "file_id": file_id,
+                "filename": filename,
+                "index": index,
+            }));
+        }
     }
     Ok(())
 }
@@ -420,7 +571,6 @@ fn record_valid_marker(
 /// Replace citation markers in every assistant output-text part.
 ///
 /// Returns whether the response was modified.
-#[cfg(any(test, feature = "openai-agentic-loop"))]
 pub(crate) fn annotate_response(
     response: &mut Value,
     citation_files: &HashMap<String, String>,
@@ -435,8 +585,9 @@ pub(crate) fn annotate_response(
 }
 
 /// Replace citation markers in response output items.
-pub(crate) fn annotate_output_items(
-    output: &mut [Value],
+#[expect(single_use_lifetimes, reason = "iterator item references require named lifetimes")]
+pub(crate) fn annotate_output_items<'a>(
+    output: impl IntoIterator<Item = &'a mut Value>,
     citation_files: &HashMap<String, String>,
 ) -> Result<bool, CitationRewriteError> {
     if citation_files.is_empty() {
@@ -446,8 +597,9 @@ pub(crate) fn annotate_output_items(
 }
 
 /// Replace markers while sharing one response-wide allocation budget.
-fn annotate_output_items_with_budget(
-    output: &mut [Value],
+#[expect(single_use_lifetimes, reason = "iterator item references require named lifetimes")]
+fn annotate_output_items_with_budget<'a>(
+    output: impl IntoIterator<Item = &'a mut Value>,
     citation_files: &HashMap<String, String>,
     budget: &mut CitationBudget,
 ) -> Result<bool, CitationRewriteError> {
@@ -480,7 +632,7 @@ fn annotate_output_item(
 }
 
 /// Replace citation markers within one output-text part.
-fn annotate_text_part(
+pub(crate) fn annotate_text_part(
     part: &mut Value,
     citation_files: &HashMap<String, String>,
     budget: &mut CitationBudget,
@@ -488,38 +640,80 @@ fn annotate_text_part(
     if part.get("type").and_then(Value::as_str) != Some("output_text") {
         return Ok(false);
     }
-    let Some(text) = part.get("text").and_then(Value::as_str) else {
+    let Some(text) = part
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|text| text.contains("<|file-"))
+    else {
         return Ok(false);
     };
-    if !text.contains("<|file-") {
-        return Ok(false);
-    }
     let collect_removals = part
         .get("annotations")
         .and_then(Value::as_array)
         .is_some_and(|annotations| !annotations.is_empty());
-    let extraction = extract_citations_bounded(text, citation_files, budget, collect_removals)?;
+    let extraction = extract_citations_bounded(
+        text,
+        citation_files,
+        budget,
+        CitationProjection::Annotations { collect_removals },
+    )?;
     if extraction.cleaned == text {
         return Ok(false);
     }
-    let Some(object) = part.as_object_mut() else {
-        return Ok(false);
-    };
-    object.insert("text".to_owned(), Value::String(extraction.cleaned));
-    merge_annotations(object, extraction.annotations, &extraction.removals, budget)?;
-    if object.contains_key("logprobs") {
-        object.insert("logprobs".to_owned(), Value::Array(Vec::new()));
+    let original_chars = if collect_removals { text.chars().count() } else { 0 };
+    if let Some(object) = part.as_object_mut() {
+        apply_citation_extraction(object, extraction, original_chars, budget)?;
     }
     Ok(true)
 }
 
-/// Merge generated annotations after remapping any existing offsets.
-fn merge_annotations(
-    object: &mut serde_json::Map<String, Value>,
-    annotations: Vec<Value>,
-    removals: &[RemovedRange],
+/// Clean early text, keeping only the ranges needed to reconcile provider annotations on error.
+pub(crate) fn annotate_text_done(
+    payload: &mut Value,
+    citation_files: &HashMap<String, String>,
+    budget: &mut CitationBudget,
+) -> Result<Option<CitationOffsets>, CitationRewriteError> {
+    let Some(text) = payload
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|text| text.contains("<|file-"))
+    else {
+        return Ok(None);
+    };
+    let extraction = extract_citations_bounded(text, citation_files, budget, CitationProjection::Text)?;
+    if extraction.cleaned == text {
+        return Ok(None);
+    }
+    let original_chars = text.chars().count();
+    let Some(payload) = payload.as_object_mut() else {
+        return Ok(None);
+    };
+    payload.insert("text".to_owned(), Value::String(extraction.cleaned));
+    clear_rewritten_logprobs(payload);
+    Ok(Some(CitationOffsets {
+        removals: extraction.removals,
+        original_chars,
+    }))
+}
+
+/// Apply the cleaned text and remapped annotations to the output part.
+fn apply_citation_extraction(
+    object: &mut Map<String, Value>,
+    extraction: CitationExtraction,
+    original_chars: usize,
     budget: &mut CitationBudget,
 ) -> Result<(), CitationRewriteError> {
+    let CitationExtraction {
+        cleaned,
+        annotations,
+        removals,
+    } = extraction;
+    if let Some(existing) = object.get("annotations").and_then(Value::as_array) {
+        for _annotation in existing {
+            budget.consume_annotation()?;
+        }
+    }
+    object.insert("text".to_owned(), Value::String(cleaned));
     let existing = object
         .entry("annotations".to_owned())
         .or_insert_with(|| Value::Array(Vec::new()));
@@ -527,34 +721,61 @@ fn merge_annotations(
         *existing = Value::Array(Vec::new());
     }
     if let Value::Array(existing) = existing {
-        for _annotation in existing.iter() {
-            budget.consume_annotation()?;
-        }
-        remap_annotation_offsets(existing, removals);
+        existing.retain_mut(|annotation| remap_annotation(annotation, &removals, original_chars));
         existing.extend(annotations);
     }
+    clear_rewritten_logprobs(object);
     Ok(())
 }
 
-/// Shift existing annotation offsets after marker removal.
-fn remap_annotation_offsets(annotations: &mut [Value], removals: &[RemovedRange]) {
-    for annotation in annotations {
-        let Some(object) = annotation.as_object_mut() else {
+/// Drop token-level scores whose text was changed by marker cleanup.
+fn clear_rewritten_logprobs(object: &mut Map<String, Value>) {
+    if object.contains_key("logprobs") {
+        object.insert("logprobs".to_owned(), Value::Array(Vec::new()));
+    }
+}
+
+/// Shift existing offsets and discard URL citations that have lost their text.
+fn remap_annotation(annotation: &mut Value, removals: &[RemovedRange], original_chars: usize) -> bool {
+    let Some(object) = annotation.as_object_mut() else {
+        return true;
+    };
+    let fields: &[&str] = match object.get("type").and_then(Value::as_str) {
+        Some("file_citation") => &["index"],
+        Some("url_citation") if url_citation_span_removed(object, removals, original_chars) => return false,
+        Some("url_citation" | "container_file_citation") => &["start_index", "end_index"],
+        _ => &[],
+    };
+    for field in fields {
+        let Some(index) = object.get(*field).and_then(Value::as_u64) else {
             continue;
         };
-        let fields: &[&str] = match object.get("type").and_then(Value::as_str) {
-            Some("file_citation") => &["index"],
-            Some("url_citation" | "container_file_citation") => &["start_index", "end_index"],
-            _ => &[],
-        };
-        for field in fields {
-            let Some(index) = object.get(*field).and_then(Value::as_u64) else {
-                continue;
-            };
-            let index = usize::try_from(index).unwrap_or(usize::MAX);
-            object.insert((*field).to_owned(), Value::from(remap_offset(index, removals)));
-        }
+        let index = usize::try_from(index).unwrap_or(usize::MAX);
+        object.insert((*field).to_owned(), Value::from(remap_offset(index, removals)));
     }
+    true
+}
+
+/// Test the largest possible cited span. Interior ends can be inclusive, while
+/// an end at the original text length can only be exclusive.
+fn url_citation_span_removed(citation: &Map<String, Value>, removals: &[RemovedRange], original_chars: usize) -> bool {
+    let offset = |field| {
+        citation
+            .get(field)
+            .and_then(Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok())
+    };
+    let (Some(start), Some(end)) = (offset("start_index"), offset("end_index")) else {
+        return false;
+    };
+    if start > end || start >= original_chars || end > original_chars {
+        return false;
+    }
+    let last_char = end.min(original_chars - 1);
+    let range_index = removals.partition_point(|range| range.end <= start);
+    removals
+        .get(range_index)
+        .is_some_and(|range| range.start <= start && last_char < range.end)
 }
 
 /// Map an original character offset into the cleaned text.
@@ -598,8 +819,15 @@ pub(super) fn stage_citations_owned(
     citation_files: &HashMap<String, String>,
     legacy: bool,
 ) -> (String, Vec<Value>, usize) {
-    let extraction = extract_citations_bounded(text, citation_files, &mut CitationBudget::default(), legacy)
-        .expect("combined-peak fixture citation staging must succeed");
+    let extraction = extract_citations_bounded(
+        text,
+        citation_files,
+        &mut CitationBudget::default(),
+        CitationProjection::Annotations {
+            collect_removals: legacy,
+        },
+    )
+    .expect("combined-peak fixture citation staging must succeed");
     let removal_count = extraction.removals.len();
     (extraction.cleaned, extraction.annotations, removal_count)
 }
@@ -611,6 +839,27 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn text_done_rewrite_keeps_annotation_limit_without_allocating_annotations() {
+        let files = HashMap::from([("file-a".to_owned(), "a".repeat(MAX_FILENAME_BYTES))]);
+        let text = "A <|file-a|>";
+        let mut done = json!({"text":text});
+        let offsets_only = text_staging_bytes(&done, &files, false).unwrap();
+        assert!(offsets_only > text.len());
+        assert!(text_staging_bytes(&done, &files, true).unwrap() > offsets_only);
+
+        let mut budget = CitationBudget {
+            annotations_remaining: 1,
+            ..CitationBudget::default()
+        };
+        let extraction = extract_citations_bounded(text, &files, &mut budget, CitationProjection::Text).unwrap();
+        assert_eq!(extraction.cleaned, "A");
+        assert!(extraction.annotations.is_empty());
+        assert_eq!(budget.annotations_remaining, 0);
+        assert!(annotate_text_done(&mut done, &files, &mut budget).is_err());
+        assert_eq!(done["text"], text);
+    }
 
     #[cfg(feature = "store")]
     #[test]
@@ -663,7 +912,7 @@ mod tests {
     #[cfg(feature = "store")]
     #[test]
     fn restored_citation_files_are_bounded() {
-        let map: serde_json::Map<String, Value> = (0..MAX_CITATION_FILES + 10)
+        let map: Map<String, Value> = (0..MAX_CITATION_FILES + 10)
             .map(|index| (format!("file-{index}"), json!("f.txt")))
             .collect();
         let response = json!({STORED_CITATION_FILES_KEY: map});
@@ -703,20 +952,22 @@ mod tests {
     fn citation_heavy_rewrite_skips_unused_offset_ranges() {
         let text = "source <|file-a|>\n".repeat(MAX_CITATION_ANNOTATIONS);
         let files = HashMap::from([("file-a".to_owned(), "a.txt".to_owned())]);
-        let optimized = || extract_citations_bounded(&text, &files, &mut CitationBudget::default(), false).unwrap();
-        let baseline = || extract_citations_bounded(&text, &files, &mut CitationBudget::default(), true).unwrap();
-        let current = optimized();
-        let previous = baseline();
+        let rewrite = |collect_removals| {
+            let projection = CitationProjection::Annotations { collect_removals };
+            extract_citations_bounded(&text, &files, &mut CitationBudget::default(), projection).unwrap()
+        };
+        let current = rewrite(false);
+        let previous = rewrite(true);
         assert_eq!(current.cleaned, previous.cleaned);
         assert_eq!(current.annotations, previous.annotations);
         assert!(current.removals.is_empty());
         assert_eq!(previous.removals.len(), MAX_CITATION_ANNOTATIONS);
 
         let current_allocations = allocation_counter::measure(|| {
-            std::hint::black_box(optimized());
+            std::hint::black_box(rewrite(false));
         });
         let previous_allocations = allocation_counter::measure(|| {
-            std::hint::black_box(baseline());
+            std::hint::black_box(rewrite(true));
         });
         eprintln!(
             "hosted citation rewrite allocations: optimized={current_allocations:?}, baseline={previous_allocations:?}"
@@ -763,6 +1014,38 @@ mod tests {
         assert_eq!(
             annotations.first().and_then(|value| value.get("index")),
             Some(&json!(4))
+        );
+    }
+
+    #[test]
+    fn adjacent_markers_keep_generated_citation_indices_in_cleaned_text() {
+        let files = HashMap::from([
+            ("file-x".to_owned(), "x.txt".to_owned()),
+            ("file-y".to_owned(), "y.txt".to_owned()),
+        ]);
+        let mut output = [json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{
+                "type": "output_text",
+                "text": "A  <|file-x|><|file-y|>"
+            }]
+        })];
+
+        assert!(
+            annotate_output_items(&mut output, &files).unwrap(),
+            "known adjacent markers should be rewritten"
+        );
+
+        let part = &output[0]["content"][0];
+        assert_eq!(part["text"], "A", "both adjacent marker spaces should be trimmed");
+        assert_eq!(
+            part["annotations"][0]["index"], 1,
+            "the first citation index must fit the final cleaned text"
+        );
+        assert_eq!(
+            part["annotations"][1]["index"], 1,
+            "the second citation index must fit the final cleaned text"
         );
     }
 
@@ -862,6 +1145,54 @@ mod tests {
     }
 
     #[test]
+    fn url_citations_survive_only_when_their_original_span_has_text() {
+        let marker = "<|file-q4|>";
+        let marker_len = marker.chars().count();
+        for (text, start, end, cleaned, expected) in [
+            (marker.to_owned(), 0, marker_len - 1, "", None),
+            (marker.to_owned(), 0, marker_len, "", None),
+            (format!("{marker}éB"), 0, marker_len - 1, "éB", None),
+            (format!("{marker}éB"), 0, marker_len, "éB", Some((0, 0))),
+            (format!("{marker}éB"), marker_len, marker_len, "éB", Some((0, 0))),
+            (format!("{marker}éB"), marker_len, marker_len + 2, "éB", Some((0, 2))),
+            // Removing the last marker trims the second space and joins two
+            // previously separate removal ranges in original coordinates.
+            (format!("é{marker}  {marker}{marker}B"), 1, 1 + marker_len, "éB", None),
+        ] {
+            assert_url_citation_cleanup(&text, start, end, cleaned, expected);
+        }
+    }
+
+    fn assert_url_citation_cleanup(text: &str, start: usize, end: usize, cleaned: &str, expected: Option<(u64, u64)>) {
+        let files = HashMap::from([("file-q4".to_owned(), "q4.txt".to_owned())]);
+        let mut output = [json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{
+                "type": "output_text",
+                "text": text,
+                "annotations": [{
+                    "type": "url_citation", "start_index": start, "end_index": end,
+                    "url": "https://example.test/q4", "title": "Source"
+                }]
+            }]
+        })];
+        assert!(annotate_output_items(&mut output, &files).unwrap());
+        let part = &output[0]["content"][0];
+        assert_eq!(part["text"], cleaned, "{text:?}");
+        let annotations = part["annotations"].as_array().unwrap();
+        let url = annotations.iter().find(|value| value["type"] == "url_citation");
+        let remapped = url.map(|value| {
+            (
+                value["start_index"].as_u64().unwrap(),
+                value["end_index"].as_u64().unwrap(),
+            )
+        });
+        assert_eq!(remapped, expected, "{text:?} at {start}..{end}");
+        assert!(annotations.iter().any(|value| value["type"] == "file_citation"));
+    }
+
+    #[test]
     fn empty_citation_map_leaves_literal_markers_unchanged() {
         let mut output = vec![json!({
             "type": "message",
@@ -901,7 +1232,7 @@ mod tests {
         ];
         let removals = [RemovedRange { start: 2, end: 12 }];
 
-        remap_annotation_offsets(&mut annotations, &removals);
+        annotations.retain_mut(|annotation| remap_annotation(annotation, &removals, 18));
 
         assert_eq!(annotations[0]["index"], 7, "file_path.index is a file-list index");
         assert_eq!(annotations[1]["index"], 5, "file citation text index must shift");

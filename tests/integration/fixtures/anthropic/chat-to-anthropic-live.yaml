@@ -22,9 +22,8 @@ filter_chains:
       - filter: openai_chat_completions_to_anthropic
         max_body_bytes: 1048576
 
-      - filter: credential_inject
-        credentials: []
-        projected_credential_mount_base: /tmp/praxis-hosted-anthropic
+      - filter: policy
+        config_path: tests/integration/fixtures/anthropic/chat-to-anthropic-live.ppe.yaml
 
       - filter: load_balancer
         clusters:

@@ -53,9 +53,12 @@ use self::{
     request::transform_request,
     response::{StreamState, transform_response, transform_stream_event},
 };
-use crate::bedrock::{
-    eventstream::{EventStreamDecoder, EventStreamMessage},
-    wire::{build_openai_error_body, normalize_error_response},
+use crate::{
+    bedrock::{
+        eventstream::{EventStreamDecoder, EventStreamMessage},
+        wire::normalize_error_response,
+    },
+    openai::error_envelope::{build_error_body, error_mapping_for_status},
 };
 
 // -----------------------------------------------------------------------------
@@ -136,6 +139,10 @@ struct BedrockStreamingState {
 /// Translates OpenAI Chat Completions requests to AWS Bedrock Converse
 /// format and translates responses back.
 ///
+/// Per-message Chat Completions fields that Converse cannot represent are
+/// rejected with HTTP 400 unless `allow_lossy_features` includes
+/// `message_metadata`.
+///
 /// # YAML
 ///
 /// ```yaml
@@ -147,6 +154,7 @@ struct BedrockStreamingState {
 /// ```yaml
 /// filter: openai_chat_completions_to_bedrock_converse
 /// max_body_bytes: 4194304
+/// allow_lossy_features: [message_metadata]
 /// ```
 pub struct OpenaiChatCompletionsToBedrockConverseFilter {
     /// Parsed and validated configuration.
@@ -258,7 +266,7 @@ impl HttpFilter for OpenaiChatCompletionsToBedrockConverseFilter {
             _ => return Ok(invalid_request_action("request body is empty")),
         };
 
-        let result = match transform_request(bytes) {
+        let result = match transform_request(bytes, &self.config.allow_lossy_features) {
             Ok(result) => result,
             Err(error) => return Ok(invalid_request_action(&error)),
         };
@@ -327,7 +335,7 @@ impl HttpFilter for OpenaiChatCompletionsToBedrockConverseFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -519,21 +527,18 @@ fn append_translated_stream_events(
 /// Append an OpenAI-shaped streaming error event.
 fn append_sse_error(output: &mut Vec<u8>, message: &str, code: &str) {
     output.extend_from_slice(b"data: ");
-    output.extend_from_slice(&build_openai_error_body(message, "server_error", code));
+    output.extend_from_slice(&build_error_body(message, "server_error", code));
     output.extend_from_slice(b"\n\n");
 }
 
 /// Return an OpenAI-shaped 400 response after the complete request body has
 /// been consumed, so malformed input never becomes an internal 500.
 fn invalid_request_action(message: &str) -> FilterAction {
+    let (error_type, code) = error_mapping_for_status(http::StatusCode::BAD_REQUEST);
     FilterAction::Reject(
         Rejection::status(400)
             .with_header("content-type", "application/json")
-            .with_body(Bytes::from(build_openai_error_body(
-                message,
-                "invalid_request_error",
-                "invalid_request",
-            )))
+            .with_body(Bytes::from(build_error_body(message, error_type, code)))
             .preserving_keepalive(),
     )
 }
@@ -778,13 +783,76 @@ mod tests {
         };
         assert_eq!(rejection.status, 400);
         let error: Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+        // The 400 rejection carries the shared envelope's exact member set.
+        let members = error["error"].as_object().unwrap();
+        let mut keys: Vec<_> = members.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["code", "message", "param", "type"]);
         assert_eq!(error["error"]["type"], "invalid_request_error");
         assert_eq!(error["error"]["code"], "invalid_request");
+        assert!(
+            error["error"]["param"].is_null(),
+            "the 400 rejection must carry the shared envelope's null param"
+        );
         assert!(
             error["error"]["message"]
                 .as_str()
                 .unwrap()
                 .contains("`n` is not supported by the Bedrock Converse translator. Omit it from the request.")
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_message_field_returns_openai_400_by_default() {
+        let filter = make_filter("{}");
+        let req = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = filter_context(&req);
+        let mut body = Some(Bytes::from_static(
+            br#"{"model":"amazon.nova-lite-v1:0","messages":[{"role":"user","content":"hi","name":"alice"}]}"#,
+        ));
+
+        let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+        let FilterAction::Reject(rejection) = action else {
+            panic!("unsupported per-message metadata must be rejected by default");
+        };
+        assert_eq!(rejection.status, 400);
+        assert!(
+            ctx.rewritten_path.is_none(),
+            "a rejected request must not set an upstream path"
+        );
+        let error: Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("ask your administrator to enable lossy translation for message metadata")
+        );
+    }
+
+    #[tokio::test]
+    async fn message_metadata_opt_in_translates_without_rejecting() {
+        let filter = make_filter("allow_lossy_features: [message_metadata]");
+        let req = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = filter_context(&req);
+        let mut body = Some(Bytes::from_static(
+            br#"{"model":"amazon.nova-lite-v1:0","messages":[{"role":"user","content":"hi","name":"alice"}]}"#,
+        ));
+
+        filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+        assert_eq!(
+            ctx.rewritten_path.as_deref(),
+            Some("/model/amazon.nova-lite-v1:0/converse"),
+            "the opted-in request must be translated, not rejected"
+        );
+        let translated: Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            translated["messages"][0]["content"][0]["text"], "hi",
+            "the visible content must survive"
+        );
+        assert!(
+            !translated.to_string().contains("alice"),
+            "the opted-in metadata must be discarded"
         );
     }
 
@@ -828,8 +896,8 @@ mod tests {
 
     // ── on_response_body — error ──────────────────────────────────────────
 
-    #[test]
-    fn on_response_body_error_normalizes_bedrock_error() {
+    #[tokio::test]
+    async fn on_response_body_error_normalizes_bedrock_error() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -841,7 +909,7 @@ mod tests {
 
         let bedrock_err = br#"{"message":"Invalid model identifier"}"#;
         let mut body: Option<Bytes> = Some(Bytes::copy_from_slice(bedrock_err));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let result: Value = serde_json::from_slice(&body.unwrap()).unwrap();
         assert_eq!(result["error"]["type"], "invalid_request_error");
@@ -853,8 +921,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn on_response_body_error_waits_for_end_of_stream() {
+    #[tokio::test]
+    async fn on_response_body_error_waits_for_end_of_stream() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -865,7 +933,7 @@ mod tests {
         );
 
         let mut body: Option<Bytes> = Some(Bytes::from_static(b"partial"));
-        filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
         // Body must be untouched while waiting for the full buffer.
         assert_eq!(body.as_deref(), Some(b"partial".as_ref()));
@@ -873,8 +941,8 @@ mod tests {
 
     // ── on_response_body — non-streaming success ──────────────────────────
 
-    #[test]
-    fn on_response_body_success_translates_full_response() {
+    #[tokio::test]
+    async fn on_response_body_success_translates_full_response() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -891,7 +959,7 @@ mod tests {
             "usage": {"inputTokens": 5, "outputTokens": 2, "totalTokens": 7}
         });
         let mut body = Some(Bytes::from(bedrock_resp.to_string()));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let result: Value = serde_json::from_slice(&body.unwrap()).unwrap();
         assert_eq!(result["id"], "chatcmpl-test");
@@ -900,8 +968,8 @@ mod tests {
         assert_eq!(result["choices"][0]["finish_reason"], "stop");
     }
 
-    #[test]
-    fn malformed_success_response_aborts_body_translation() {
+    #[tokio::test]
+    async fn malformed_success_response_aborts_body_translation() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -915,15 +983,15 @@ mod tests {
         );
 
         let mut body = Some(Bytes::from_static(b"{}"));
-        let error = filter.on_response_body(&mut ctx, &mut body, true).unwrap_err();
+        let error = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap_err();
 
         assert!(error.to_string().contains("response translation failed"));
     }
 
     // ── on_response_body — streaming ──────────────────────────────────────
 
-    #[test]
-    fn on_response_body_stream_emits_sse_events_and_done_sentinel() {
+    #[tokio::test]
+    async fn on_response_body_stream_emits_sse_events_and_done_sentinel() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -951,7 +1019,7 @@ mod tests {
         combined.extend_from_slice(&metadata_frame);
 
         let mut body = Some(Bytes::from(combined));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let output = body.unwrap();
         let text = std::str::from_utf8(&output).unwrap();
@@ -995,7 +1063,7 @@ mod tests {
             br#"{"usage":{"inputTokens":10,"outputTokens":5,"totalTokens":15}}"#,
         ));
         let mut body = Some(Bytes::from(frames));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
         let chunks: Vec<Value> = text
@@ -1020,8 +1088,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn on_response_body_stream_suppresses_usage_without_opt_in() {
+    #[tokio::test]
+    async fn on_response_body_stream_suppresses_usage_without_opt_in() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -1035,7 +1103,7 @@ mod tests {
         ));
 
         let mut body = Some(Bytes::from(combined));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let output = body.unwrap();
         let text = std::str::from_utf8(&output).unwrap();
@@ -1043,8 +1111,8 @@ mod tests {
         assert!(text.ends_with("data: [DONE]\n\n"));
     }
 
-    #[test]
-    fn on_response_body_stream_partial_frame_emits_nothing_until_complete() {
+    #[tokio::test]
+    async fn on_response_body_stream_partial_frame_emits_nothing_until_complete() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -1060,7 +1128,7 @@ mod tests {
 
         // First chunk: partial frame — no SSE output expected.
         let mut body1 = Some(Bytes::copy_from_slice(first_half));
-        filter.on_response_body(&mut ctx, &mut body1, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap();
         let out1 = body1.unwrap();
         assert!(out1.is_empty(), "partial frame must produce no SSE output");
 
@@ -1068,15 +1136,15 @@ mod tests {
         let mut final_chunk = second_half.to_vec();
         final_chunk.extend_from_slice(&event_stream_frame("messageStop", br#"{"stopReason":"end_turn"}"#));
         let mut body2 = Some(Bytes::from(final_chunk));
-        filter.on_response_body(&mut ctx, &mut body2, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap();
         let out2 = body2.unwrap();
         let text2 = std::str::from_utf8(&out2).unwrap();
         assert!(text2.contains("Hello"), "completed frame must appear in second chunk");
         assert!(text2.ends_with("data: [DONE]\n\n"));
     }
 
-    #[test]
-    fn truncated_stream_emits_error_without_done() {
+    #[tokio::test]
+    async fn truncated_stream_emits_error_without_done() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -1088,15 +1156,15 @@ mod tests {
 
         let frame = event_stream_frame("messageStart", br#"{"role":"assistant"}"#);
         let mut body = Some(Bytes::copy_from_slice(&frame[..frame.len() / 2]));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
         assert!(text.contains("incomplete_stream"));
         assert!(!text.contains("[DONE]"));
     }
 
-    #[test]
-    fn corrupt_stream_emits_error_without_done() {
+    #[tokio::test]
+    async fn corrupt_stream_emits_error_without_done() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -1110,15 +1178,15 @@ mod tests {
         let last = frame.len() - 1;
         frame[last] ^= 0xFF;
         let mut body = Some(Bytes::from(frame));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
         assert!(text.contains("stream_decode_error"));
         assert!(!text.contains("[DONE]"));
     }
 
-    #[test]
-    fn malformed_stream_event_emits_error_without_done() {
+    #[tokio::test]
+    async fn malformed_stream_event_emits_error_without_done() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -1129,15 +1197,25 @@ mod tests {
         );
 
         let mut body = Some(Bytes::from(event_stream_frame("messageStop", b"not-json")));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
         assert!(text.contains("stream_translation_error"));
         assert!(!text.contains("[DONE]"));
+
+        // The terminal SSE error frame carries the full shared member set.
+        let payload = text.strip_prefix("data: ").unwrap().trim();
+        let error: Value = serde_json::from_str(payload).unwrap();
+        let members = error["error"].as_object().unwrap();
+        let mut keys: Vec<_> = members.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["code", "message", "param", "type"]);
+        assert!(error["error"]["param"].is_null());
+        assert_eq!(error["error"]["type"], "server_error");
     }
 
-    #[test]
-    fn rejected_stream_delta_suppresses_frames_in_later_chunks() {
+    #[tokio::test]
+    async fn rejected_stream_delta_suppresses_frames_in_later_chunks() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -1153,7 +1231,7 @@ mod tests {
             br#"{"contentBlockIndex":0,"delta":{"citation":{"title":"doc"}}}"#,
         ));
         let mut body = Some(Bytes::from(first));
-        filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
         let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
         assert!(
             text.contains(r#""role":"assistant""#),
@@ -1170,7 +1248,7 @@ mod tests {
         );
         second.extend(event_stream_frame("messageStop", br#"{"stopReason":"end_turn"}"#));
         let mut body = Some(Bytes::from(second));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         assert_eq!(
             body.as_deref(),
             Some(&b""[..]),
@@ -1178,8 +1256,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stream_exception_suppresses_later_events_in_same_chunk() {
+    #[tokio::test]
+    async fn stream_exception_suppresses_later_events_in_same_chunk() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -1198,7 +1276,7 @@ mod tests {
         );
         frames.extend(event_stream_frame("messageStop", br#"{"stopReason":"end_turn"}"#));
         let mut body = Some(Bytes::from(frames));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
         assert!(
@@ -1210,5 +1288,16 @@ mod tests {
             1,
             "nothing may follow the exception frame"
         );
+
+        // The exception frame's error member carries the shared member set.
+        let payload = text.strip_prefix("data: ").unwrap().trim();
+        let chunk: Value = serde_json::from_str(payload).unwrap();
+        let members = chunk["error"].as_object().unwrap();
+        let mut keys: Vec<_> = members.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["code", "message", "param", "type"]);
+        assert!(chunk["error"]["param"].is_null());
+        assert_eq!(chunk["error"]["type"], "server_error");
+        assert_eq!(chunk["error"]["code"], "throttlingException");
     }
 }

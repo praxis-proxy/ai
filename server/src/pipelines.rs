@@ -17,9 +17,38 @@ use praxis_filter::{FilterPipeline, FilterRegistry};
 use praxis_protocol::ListenerPipelines;
 use praxis_tls::ClientCertMode;
 
+#[cfg(feature = "complexity-policy")]
+mod complexity_policy;
+#[cfg(feature = "complexity-policy")]
+pub use complexity_policy::validate_complexity_policy_pipeline;
+mod semantic;
+
 // -----------------------------------------------------------------------------
 // Pipeline Resolution
 // -----------------------------------------------------------------------------
+
+/// Build a Core filter pipeline with the AI model-selection lifecycle checks.
+///
+/// # Errors
+/// Returns a configuration error for invalid filter configuration or ordering.
+pub fn build_listener_pipeline(
+    entries: &mut [FilterEntry],
+    registry: &FilterRegistry,
+    chains: &HashMap<&str, &[FilterEntry]>,
+    config: &Config,
+    listener: &str,
+) -> Result<FilterPipeline, praxis_filter::FilterError> {
+    #[cfg(feature = "complexity-policy")]
+    validate_complexity_policy_pipeline(entries, chains, listener)?;
+    semantic::validate(entries, chains, listener)?;
+    let build = |entries: &mut [FilterEntry]| {
+        FilterPipeline::build_with_chains(entries, registry, chains, &config.insecure_options, &config.clusters)
+    };
+    let pipeline = build(entries)?;
+    semantic::validate_policy_phase(&pipeline, listener)?;
+    semantic::validate_guardrail_writers(entries, &pipeline, listener, build)?;
+    Ok(pipeline)
+}
 
 /// Build a [`FilterPipeline`] for each listener by resolving named chains.
 ///
@@ -182,6 +211,7 @@ fn build_listener_pipelines(
     let chains = expanded_chains.as_slices();
 
     let mut pipelines = HashMap::with_capacity(config.listeners.len());
+    let mut protocols = HashMap::with_capacity(config.listeners.len());
 
     for listener in &config.listeners {
         let mut entries = expanded_chains.for_listener(listener)?;
@@ -222,15 +252,20 @@ fn build_listener_pipelines(
         let request_body_limit = agentic_request_body_cap(config.body_limits.max_request_bytes, budget_policy);
         #[cfg(not(feature = "openai-responses"))]
         let request_body_limit = config.body_limits.max_request_bytes;
+        #[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector-filter"))]
+        crate::mcp_request_named::validate_request_named_mcp_servers(&entries, &chains, &listener.name)?;
         #[cfg(feature = "token-rate-limit-filter")]
         validate_shared_token_quota_pipeline(&entries, &chains, &listener.name)?;
-        let mut pipeline = FilterPipeline::build_with_chains(
-            &mut entries,
+        #[cfg(feature = "llmd-ext-proc")]
+        validate_endpoint_picker_response_order(
+            &entries,
             &registry,
             &chains,
             &config.insecure_options,
             &config.clusters,
+            &listener.name,
         )?;
+        let mut pipeline = build_listener_pipeline(&mut entries, &registry, &chains, config, &listener.name)?;
         configure_pipeline(
             &mut pipeline,
             config,
@@ -249,10 +284,112 @@ fn build_listener_pipelines(
         validate_provider_boundary(listener, &entries, &chains)?;
         validate_pipeline(&pipeline, &entries, &listener.name, &config.insecure_options)?;
 
+        protocols.insert(listener.name.clone(), (listener.protocol, listener.http1_only));
         pipelines.insert(listener.name.clone(), Arc::new(pipeline));
     }
 
-    Ok(ListenerPipelines::new(pipelines))
+    Ok(ListenerPipelines::with_bound_protocols(pipelines, protocols))
+}
+
+/// Require Endpoint Picker Protocol `ext_proc` to observe the worker's response.
+///
+/// Response-body hooks run in reverse declaration order, so a filter listed
+/// after `ext_proc` handles each chunk first. EPP accounts for the bytes the
+/// worker sent; one that can rewrite them, such as a protocol translator, must
+/// be listed before `ext_proc`. This ordering applies to the top-level
+/// listener pipeline; branch filters never run body hooks. EPP response
+/// conditions, however, are also invalid in direct IRR step pipelines because
+/// both their response-header and response-body hooks run there.
+///
+/// Each later top-level entry is built the way the listener builds it, so
+/// filters that bind an outbound chain are checked too.
+#[cfg(feature = "llmd-ext-proc")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "validates ordering against the same dependencies used by listener construction"
+)]
+fn validate_endpoint_picker_response_order(
+    entries: &[FilterEntry],
+    registry: &FilterRegistry,
+    chains: &HashMap<&str, &[FilterEntry]>,
+    insecure_options: &InsecureOptions,
+    clusters: &[praxis_core::config::Cluster],
+    listener_name: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    validate_endpoint_picker_response_conditions(entries, listener_name)?;
+
+    let Some((picker, _)) = entries.iter().enumerate().find(|(_, entry)| is_picker(entry)) else {
+        return Ok(());
+    };
+    for entry in entries.iter().skip(picker + 1) {
+        let mut single = [entry.clone()];
+        let built = FilterPipeline::build_with_chains(&mut single, registry, chains, insecure_options, clusters)?;
+        if built.body_capabilities().any_response_body_writer {
+            return Err(format!(
+                "listener '{listener_name}': filter '{}' rewrites response bodies and must be listed before \
+                 ext_proc with endpoint_picker_protocol, so EPP observes the worker's response",
+                entry.filter_type
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Reject conditional EPP filters in the listener and in direct IRR steps.
+///
+/// Core builds every IRR step as a nested pipeline, so its EPP response hooks
+/// have the same header-before-body lifecycle invariant. Core rejects nested
+/// IRRs and branch chains in a step, so this needs to inspect only the direct
+/// `steps[].filters` entries.
+#[cfg(feature = "llmd-ext-proc")]
+fn validate_endpoint_picker_response_conditions(
+    entries: &[FilterEntry],
+    listener_name: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let conditional_epp = |entry: &FilterEntry| is_picker(entry) && !entry.response_conditions.is_empty();
+    if entries.iter().any(&conditional_epp) || direct_irr_step_contains(entries, &conditional_epp)? {
+        return Err(format!(
+            "listener '{listener_name}': ext_proc with endpoint_picker_protocol requires empty response_conditions"
+        )
+        .into());
+    }
+
+    Ok(())
+}
+
+/// Whether a direct IRR step contains an entry accepted by `matches`.
+///
+/// Core rejects an IRR nested in a step, so its direct step filters are the
+/// only nested pipelines that this listener-level validation must inspect.
+#[cfg(feature = "llmd-ext-proc")]
+fn direct_irr_step_contains(
+    entries: &[FilterEntry],
+    matches: &impl Fn(&FilterEntry) -> bool,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    for entry in entries {
+        if entry.filter_type != "iterative_request_router" {
+            continue;
+        }
+        let Some(steps) = entry.config.get("steps").and_then(serde_yaml::Value::as_sequence) else {
+            continue;
+        };
+        for step in steps {
+            let Some(filters) = step.get("filters").and_then(serde_yaml::Value::as_sequence) else {
+                continue;
+            };
+            let step_entries: Vec<FilterEntry> = filters
+                .iter()
+                .cloned()
+                .map(serde_yaml::from_value)
+                .collect::<Result<_, _>>()?;
+            if step_entries.iter().any(matches) {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 /// Validate the single-source response chain used by shared quota enforcement.
@@ -369,25 +506,19 @@ fn filter_indices(entries: &[FilterEntry], filter_type: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Identify a filter using the llm-d endpoint-picker protocol.
+fn is_picker(entry: &FilterEntry) -> bool {
+    entry.filter_type == "ext_proc" && config_bool(entry, "endpoint_picker_protocol")
+}
+
 /// Read one boolean from a filter's flattened configuration mapping.
-#[cfg(feature = "token-rate-limit-filter")]
 fn config_bool(entry: &FilterEntry, field: &str) -> bool {
-    entry
-        .config
-        .as_mapping()
-        .and_then(|mapping| mapping.get(serde_yaml::Value::String(field.to_owned())))
-        .and_then(serde_yaml::Value::as_bool)
-        .unwrap_or(false)
+    entry.config.get(field).and_then(serde_yaml::Value::as_bool) == Some(true)
 }
 
 /// Read one string from a filter's flattened configuration mapping.
-#[cfg(feature = "token-rate-limit-filter")]
 fn config_str<'a>(entry: &'a FilterEntry, field: &str) -> Option<&'a str> {
-    entry
-        .config
-        .as_mapping()
-        .and_then(|mapping| mapping.get(serde_yaml::Value::String(field.to_owned())))
-        .and_then(serde_yaml::Value::as_str)
+    entry.config.get(field).and_then(serde_yaml::Value::as_str)
 }
 
 /// Clone `registry` and hand it the proxy's shared sub-request `connector` as
@@ -839,12 +970,17 @@ fn required_peer_identity_trust<'a>(
     Ok(peer)
 }
 
+/// Whether the filter always runs and propagates failure.
+fn unconditional_closed(entry: &FilterEntry) -> bool {
+    entry.conditions.is_empty() && entry.failure_mode == FailureMode::Closed
+}
+
 /// Require a security-boundary filter to execute unconditionally and fail closed.
 fn validate_unconditional_closed(
     listener_name: &str,
     entry: &FilterEntry,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if entry.failure_mode != FailureMode::Closed || !entry.conditions.is_empty() {
+    if !unconditional_closed(entry) {
         return Err(format!(
             "listener '{listener_name}': {} must be unconditional and fail-closed for the provider boundary",
             entry.filter_type
@@ -916,6 +1052,354 @@ mod tests {
     use praxis_filter::FilterRegistry;
 
     use super::*;
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
+    fn deferred_guardrails_must_precede_selected_body_writers() {
+        let config = Config::from_yaml(
+            "
+clusters: [{name: picker, endpoints: ['picker.example:50051'], http: {version: h2}}]
+listeners: [{name: inference, address: '127.0.0.1:8080', filter_chains: [main]}]
+filter_chains:
+  - name: main
+    filters:
+      - filter: ext_proc
+        cluster: picker
+        defer_request_processing: true
+        processing_mode: {request_body_mode: full_duplex_streamed}
+      - filter: ai_guardrails
+        defer_request_processing: true
+        provider: {type: nemo, endpoint: 'http://127.0.0.1:3001/v1/checks'}
+",
+        )
+        .unwrap();
+        let registry = crate::build_full_registry(&test_client());
+        let mut entries = config.filter_chains[0].filters.clone();
+        let build = |entries: &mut [FilterEntry]| {
+            build_listener_pipeline(entries, &registry, &HashMap::new(), &config, "inference")
+        };
+        let error = build(&mut entries.clone())
+            .err()
+            .expect("writer before deferred screening must fail at startup");
+        assert!(
+            error
+                .to_string()
+                .contains("selected-upstream body writer 'ext_proc' must follow deferred ai_guardrails"),
+            "{error}"
+        );
+        entries.reverse();
+        build(&mut entries.clone())
+            .expect("a selected-upstream writer may translate the screened body after the guardrail");
+        entries.push(entries[0].clone());
+        let error = build(&mut entries)
+            .err()
+            .expect("a writer between deferred guardrails must fail at startup");
+        assert!(
+            error.to_string().contains("selected-upstream body writer 'ext_proc'"),
+            "{error}"
+        );
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
+    fn resolve_pipelines_accepts_endpoint_picker_without_work_stealing() {
+        let config = Config::from_yaml(
+            r#"
+runtime:
+  work_stealing: false
+clusters: [{name: picker, endpoints: ['picker.example:50051'], http: {version: h2}}]
+listeners:
+  - name: inference
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: ext_proc
+        cluster: picker
+        endpoint_picker_protocol: true
+        processing_mode:
+          request_body_mode: full_duplex_streamed
+          response_header_mode: send
+          response_body_mode: full_duplex_streamed
+"#,
+        )
+        .expect("endpoint picker config should parse");
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+
+        resolve_pipelines(
+            &config,
+            &registry,
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &client,
+        )
+        .expect("async endpoint picker should support a current-thread runtime");
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
+    fn resolve_pipelines_enforces_endpoint_picker_response_conditions() {
+        let config = |response_conditions: &str| {
+            Config::from_yaml(&format!(
+                r#"
+clusters:
+  - name: picker
+    endpoints: ['picker.example:50051']
+    http:
+      version: h2
+listeners:
+  - name: inference
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: ext_proc
+        cluster: picker
+        endpoint_picker_protocol: true
+{response_conditions}        processing_mode:
+          request_body_mode: full_duplex_streamed
+          response_header_mode: send
+          response_body_mode: full_duplex_streamed
+"#
+            ))
+            .expect("endpoint picker config should parse")
+        };
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let conditional = config("        response_conditions:\n          - when:\n              status: [200]\n");
+        let error = resolve_pipelines(
+            &conditional,
+            &registry,
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &client,
+        )
+        .err()
+        .expect("conditional endpoint picker must fail listener construction");
+        assert!(
+            error
+                .to_string()
+                .contains("ext_proc with endpoint_picker_protocol requires empty response_conditions"),
+            "unexpected error: {error}"
+        );
+
+        let unconditional = config("");
+        resolve_pipelines(
+            &unconditional,
+            &registry,
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &client,
+        )
+        .expect("unconditional endpoint picker should build successfully");
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
+    fn resolve_pipelines_enforces_endpoint_picker_response_conditions_in_irr_step() {
+        let config = |response_conditions: &str| {
+            Config::from_yaml(&format!(
+                r#"
+clusters:
+  - name: picker
+    endpoints: ['picker.example:50051']
+    http:
+      version: h2
+listeners:
+  - name: inference
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: iterative_request_router
+        initial_step: call-worker
+        steps:
+          - name: call-worker
+            filters:
+              - filter: ext_proc
+                cluster: picker
+                endpoint_picker_protocol: true
+{response_conditions}                processing_mode:
+                  request_body_mode: full_duplex_streamed
+                  response_header_mode: send
+                  response_body_mode: full_duplex_streamed
+"#
+            ))
+            .expect("IRR endpoint picker config should parse")
+        };
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let conditional = config(
+            "                response_conditions:\n                  - when:\n                      status: [200]\n",
+        );
+        let error = resolve_pipelines(
+            &conditional,
+            &registry,
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &client,
+        )
+        .err()
+        .expect("conditional endpoint picker in an IRR step must fail listener construction");
+        assert!(
+            error
+                .to_string()
+                .contains("ext_proc with endpoint_picker_protocol requires empty response_conditions"),
+            "unexpected error: {error}"
+        );
+
+        let unconditional = config("");
+        resolve_pipelines(
+            &unconditional,
+            &registry,
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &client,
+        )
+        .expect("unconditional endpoint picker in an IRR step should build successfully");
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
+    fn picker_cluster() -> praxis_core::config::Cluster {
+        serde_yaml::from_str("name: picker\nendpoints: ['picker.example:50051']\nhttp: {version: h2}").unwrap()
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
+    fn endpoint_picker_rejects_a_response_rewriter_listed_after_it() {
+        let picker = "
+- filter: ext_proc
+  cluster: picker
+  endpoint_picker_protocol: true
+  processing_mode:
+    request_body_mode: full_duplex_streamed
+    response_header_mode: send
+    response_body_mode: full_duplex_streamed
+";
+        let translator = "
+- filter: anthropic_messages_to_chat_completions_stream
+";
+        let selector = "
+- filter: endpoint_selector
+  source_header: x-gateway-destination-endpoint
+";
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        for (order, rejected) in [
+            ([translator, picker, selector], false),
+            ([picker, selector, translator], true),
+            ([picker, translator, selector], true),
+        ] {
+            let entries: Vec<FilterEntry> = serde_yaml::from_str(&order.concat()).expect("entries should parse");
+            let result = validate_endpoint_picker_response_order(
+                &entries,
+                &registry,
+                &HashMap::new(),
+                &InsecureOptions::default(),
+                &[picker_cluster()],
+                "inference",
+            );
+            assert_eq!(result.is_err(), rejected, "order {order:?}: {result:?}");
+            if let Err(error) = result {
+                assert!(
+                    error.to_string().contains(
+                        "filter 'anthropic_messages_to_chat_completions_stream' rewrites response bodies and must be \
+                         listed before ext_proc"
+                    ),
+                    "unexpected error: {error}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
+    fn endpoint_picker_rejects_response_conditions() {
+        let picker = "
+- filter: ext_proc
+  cluster: picker
+  endpoint_picker_protocol: true
+  processing_mode:
+    request_body_mode: full_duplex_streamed
+    response_header_mode: send
+    response_body_mode: full_duplex_streamed
+";
+        let cases = [
+            (
+                "header condition on the first EPP",
+                format!(
+                    "{picker}\n  response_conditions:\n    - when:\n        headers:\n          content-type: text/event-stream\n"
+                ),
+            ),
+            (
+                "status condition on the first EPP",
+                format!("{picker}\n  response_conditions:\n    - when:\n        status: [200]\n"),
+            ),
+            (
+                "condition on a later EPP",
+                format!("{picker}{picker}\n  response_conditions:\n    - unless:\n        status: [500]\n"),
+            ),
+        ];
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        for (case, yaml) in cases {
+            let entries: Vec<FilterEntry> = serde_yaml::from_str(&yaml).expect("entries should parse");
+            let error = validate_endpoint_picker_response_order(
+                &entries,
+                &registry,
+                &HashMap::new(),
+                &InsecureOptions::default(),
+                &[picker_cluster()],
+                "inference",
+            )
+            .expect_err("endpoint picker response conditions must be rejected");
+            assert!(
+                error
+                    .to_string()
+                    .contains("ext_proc with endpoint_picker_protocol requires empty response_conditions"),
+                "unexpected error for {case}: {error}"
+            );
+        }
+    }
+
+    #[cfg(all(feature = "llmd-ext-proc", feature = "openai-file-resolve-filter"))]
+    #[test]
+    fn endpoint_picker_accepts_a_chain_binding_filter_listed_after_it() {
+        let yaml = r#"
+- filter: ext_proc
+  cluster: picker
+  endpoint_picker_protocol: true
+  processing_mode:
+    request_body_mode: full_duplex_streamed
+    response_header_mode: send
+    response_body_mode: full_duplex_streamed
+- filter: openai_file_resolve
+  cluster: files-api
+  allow_pre_security_callout: true
+"#;
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let entries: Vec<FilterEntry> = serde_yaml::from_str(yaml).expect("entries should parse");
+        let cluster = serde_yaml::from_str("name: files-api\nendpoints: [files-api:8321]").unwrap();
+        validate_endpoint_picker_response_order(
+            &entries,
+            &registry,
+            &HashMap::new(),
+            &InsecureOptions::default(),
+            &[picker_cluster(), cluster],
+            "inference",
+        )
+        .expect("a filter that binds an outbound chain and does not rewrite response bodies must be accepted");
+    }
 
     #[cfg(feature = "token-rate-limit-filter")]
     #[test]
@@ -1258,6 +1742,84 @@ filter_chains:
         assert!(
             pipelines.get("web").is_some(),
             "pipeline should exist for 'web' listener"
+        );
+    }
+
+    #[test]
+    fn mcp_broker_example_validates_without_router() {
+        let config = mcp_broker_config();
+        let pipelines = resolve_mcp_broker(&config).expect("the shipped broker example must pass startup validation");
+        assert!(pipelines.get("default").is_some(), "the MCP listener must be built");
+    }
+
+    #[test]
+    fn mcp_broker_rejects_undefined_clusters() {
+        let mut config = mcp_broker_config();
+        config.filter_chains[0].filters[0].config["servers"][1]["cluster"] = "missing-mcp".into();
+
+        let error = resolve_mcp_broker(&config)
+            .err()
+            .expect("an undefined broker target must fail startup validation");
+        assert!(error.to_string().contains("'missing-mcp'"), "{error}");
+    }
+
+    #[test]
+    fn mcp_broker_rejects_competing_router() {
+        let mut config = mcp_broker_config();
+        let router =
+            serde_yaml::from_str("filter: router\nroutes:\n  - path_prefix: /\n    cluster: weather-mcp\n").unwrap();
+        config.filter_chains[0].filters.insert(1, router);
+
+        let error = resolve_mcp_broker(&config)
+            .err()
+            .expect("a router must not overwrite the broker's cluster selection");
+        assert!(
+            error.to_string().contains("multiple cluster-selecting filters"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn mcp_broker_current_profile_does_not_select_clusters() {
+        let mut config = mcp_broker_config();
+        let broker = &mut config.filter_chains[0].filters[0].config;
+        broker["protocol_profile"] = "current".into();
+        let mapping = broker.as_mapping_mut().unwrap();
+        mapping.remove(serde_yaml::Value::from("cache_scope"));
+        mapping.remove(serde_yaml::Value::from("cache_ttl_ms"));
+
+        let error = resolve_mcp_broker(&config)
+            .err()
+            .expect("the current profile does not route tools/call");
+        assert!(
+            error.to_string().contains("load_balancer without a preceding"),
+            "{error}"
+        );
+
+        let router =
+            serde_yaml::from_str("filter: router\nroutes:\n  - path_prefix: /\n    cluster: weather-mcp\n").unwrap();
+        config.filter_chains[0].filters[1].config["clusters"]
+            .as_sequence_mut()
+            .unwrap()
+            .truncate(1);
+        config.filter_chains[0].filters.insert(1, router);
+
+        let pipelines = resolve_mcp_broker(&config)
+            .expect("the current profile must not require its unused calendar cluster or conflict with the router");
+        assert!(
+            pipelines.get("default").is_some(),
+            "the current-profile listener must be built"
+        );
+    }
+
+    #[test]
+    fn mcp_broker_backend_sessions_validates_without_router() {
+        let config = Config::from_yaml(include_str!("../../examples/configs/mcp-session-broker.yaml")).unwrap();
+        let pipelines = resolve_mcp_broker(&config)
+            .expect("the current-profile broker example with backend sessions must pass startup validation");
+        assert!(
+            pipelines.get("default").is_some(),
+            "the current-profile MCP listener must be built"
         );
     }
 
@@ -1610,6 +2172,9 @@ insecure_options:
   skip_pipeline_validation: true
 body_limits:
   max_request_bytes: 1048576
+clusters:
+  - name: files-api
+    endpoints: [files-api:8321]
 listeners:
   - name: web
     address: "127.0.0.1:8080"
@@ -1618,7 +2183,7 @@ filter_chains:
   - name: main
     filters:
       - filter: openai_file_resolve
-        files_api_url: "http://files-api:8321"
+        cluster: files-api
         allow_pre_security_callout: true
         outbound_chain:
           name: files-api-outbound
@@ -2053,6 +2618,26 @@ filter_chains:
     // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------
+
+    /// Load the shipped stateless broker example without validation skips.
+    fn mcp_broker_config() -> Config {
+        Config::from_yaml(include_str!("../../examples/configs/mcp-stateless-broker.yaml")).unwrap()
+    }
+
+    /// Exercise production startup validation with the real MCP filter registered.
+    fn resolve_mcp_broker(config: &Config) -> Result<ListenerPipelines, Box<dyn std::error::Error + Send + Sync>> {
+        let client = test_client();
+        let mut registry = FilterRegistry::with_builtins();
+        praxis_ai_filters::register_ai_filters(&mut registry, Some(&client));
+        resolve_pipelines(
+            config,
+            &registry,
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &client,
+        )
+    }
 
     /// Empty health registry for tests without health checks.
     fn empty_health_registry() -> HealthRegistry {

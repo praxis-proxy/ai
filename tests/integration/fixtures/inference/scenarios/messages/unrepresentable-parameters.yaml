@@ -56,6 +56,30 @@ turns:
       upstream_body_kind: empty
       client_sse_events: []
       upstream_sse_events: []
+  - name: safeguards
+    request:
+      method: POST
+      path: /v1/messages
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          max_tokens: 64
+          stream: false
+          safeguards: {}
+          messages:
+            - role: user
+              content: What is 2+2? Reply with just the number.
+    expect:
+      client_status: 400
+      client_body_kind: json
+      upstream_path: ""
+      upstream_body_kind: empty
+      client_sse_events: []
+      upstream_sse_events: []
   - name: thinking-control
     request:
       method: POST

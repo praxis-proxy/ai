@@ -39,7 +39,7 @@ pub use postgres::PostgresResponseStore;
 #[cfg(feature = "_postgres")]
 pub use postgres::to_pg_ssl_mode;
 #[cfg(feature = "_postgres")]
-pub use postgres_files::PostgresFileCatalog;
+pub use postgres_files::{PostgresFileCatalog, StoreBindingMismatch};
 #[cfg(feature = "_postgres")]
 pub use postgres_tls::PgTlsConfig;
 #[cfg(any(feature = "sqlite", feature = "_postgres"))]
