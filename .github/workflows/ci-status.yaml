@@ -48,7 +48,7 @@ jobs:
               'ci-status',
             ]);
             // Opt in only workflows whose newer runs replace the whole earlier run.
-            const replaceableWorkflows = new Set(['Tests']);
+            const replaceableWorkflows = new Set(['.github/workflows/tests.yaml']);
 
             const terminalStatuses = new Set(['completed']);
             const successConclusions = new Set(['success', 'skipped', 'neutral']);
@@ -71,33 +71,43 @@ jobs:
                   }
                   const delayMs = retryDelaysMs[attempt];
                   const reason = error.cause?.code ?? `HTTP ${error.status}`;
-                  core.warning(`Checks API request failed (${reason}). Retrying in ${delayMs / 1000}s.`);
+                  core.warning(`GitHub API request failed (${reason}). Retrying in ${delayMs / 1000}s.`);
                   await new Promise(resolve => setTimeout(resolve, delayMs));
                 }
               }
             };
 
             while (true) {
-              const [checkRuns, workflowRuns] = await Promise.all([
-                paginateWithRetries(github.rest.checks.listForRef, {
-                  owner,
-                  repo,
-                  ref: sha,
-                  per_page: 100,
-                }),
-                paginateWithRetries(github.rest.actions.listWorkflowRunsForRepo, {
+              const checkRuns = await paginateWithRetries(github.rest.checks.listForRef, {
+                owner,
+                repo,
+                ref: sha,
+                per_page: 100,
+              });
+              const workflowRuns = await paginateWithRetries(
+                github.rest.actions.listWorkflowRunsForRepo,
+                {
                   owner,
                   repo,
                   head_sha: sha,
                   per_page: 100,
-                }),
-              ]);
+                }
+              );
 
               const latestRunByWorkflowAndEvent = new Map();
               for (const workflowRun of workflowRuns) {
                 const key = `${workflowRun.workflow_id}:${workflowRun.event}`;
                 const latest = latestRunByWorkflowAndEvent.get(key);
-                if (!latest || new Date(workflowRun.created_at) > new Date(latest.created_at)) {
+                const runTime = new Date(
+                  workflowRun.run_started_at ?? workflowRun.created_at
+                ).getTime();
+                const latestTime = latest
+                  ? new Date(latest.run_started_at ?? latest.created_at).getTime()
+                  : -Infinity;
+                if (
+                  !latest || runTime > latestTime
+                  || (runTime === latestTime && workflowRun.id > latest.id)
+                ) {
                   latestRunByWorkflowAndEvent.set(key, workflowRun);
                 }
               }
@@ -108,14 +118,15 @@ jobs:
               const supersededSuites = new Set();
               const replacementRuns = new Set();
               for (const workflowRun of workflowRuns) {
-                if (!replaceableWorkflows.has(workflowRun.name)) continue;
+                if (!replaceableWorkflows.has(workflowRun.path)) continue;
 
                 const key = `${workflowRun.workflow_id}:${workflowRun.event}`;
                 const replacement = latestRunByWorkflowAndEvent.get(key);
                 if (
                   replacement.id !== workflowRun.id &&
                   workflowRun.check_suite_id &&
-                  replacement.check_suite_id
+                  replacement.check_suite_id &&
+                  workflowRun.check_suite_id !== replacement.check_suite_id
                 ) {
                   supersededSuites.add(workflowRun.check_suite_id);
                   replacementRuns.add(replacement);

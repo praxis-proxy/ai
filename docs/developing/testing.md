@@ -30,9 +30,13 @@ its `paths:` filter or its `changes` job.
 
 ### Workflow replacement
 
-`ci-status` opts `Tests` into `replaceableWorkflows` in `ci-status.yaml`.
-For the same SHA, workflow ID and event, a newer run replaces older cancelled
-checks regardless of job names. Its workflow result also gates CI: a pending
+`ci-status` opts the `Tests` workflow file, `.github/workflows/tests.yaml`,
+into `replaceableWorkflows` in `ci-status.yaml`. The path, rather than the
+workflow display name, remains stable when the workflow configures `run-name`.
+For the same SHA, workflow ID and event, the newest execution replaces older
+cancelled checks regardless of job names. `ci-status` uses `run_started_at`
+(falling back to `created_at`) and the run ID to order executions. Its workflow
+result also gates CI: a pending
 replacement keeps CI pending, and a failed or cancelled replacement blocks it.
 Other checks retain the existing exact-name handling.
 
@@ -42,6 +46,10 @@ workflow only when its newer runs replace the whole earlier run, and extend
 concurrency groups change. Do not opt in workflows with independent runs for
 the same SHA/event, such as FIPS label runs, or a workflow that waits on
 `ci-status` itself: gating on its completion would deadlock.
+
+A dynamic matrix alone is not enough to opt in a workflow. For example, a
+manually dispatched vLLM workflow can select only some images, so it does not
+necessarily replace every check from an earlier run.
 
 ## Scoped pull request lanes
 

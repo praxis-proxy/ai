@@ -18,6 +18,7 @@ const input = JSON.parse(process.argv[1]);
 const lines = [];
 const failures = [];
 let timers = 0;
+let checksResolved = false;
 const context = {
   payload: {pull_request: {head: {sha: 'same-sha'}}},
   sha: 'same-sha',
@@ -38,7 +39,15 @@ const github = {
     if ((parameters.ref || parameters.head_sha) !== 'same-sha') {
       throw new Error('unexpected SHA');
     }
-    return endpoint === 'checks' ? input.checkRuns : input.workflowRuns;
+    if (endpoint === 'checks') {
+      if (input.requireChecksBeforeWorkflowRuns) await Promise.resolve();
+      checksResolved = true;
+      return input.checkRuns;
+    }
+    if (input.requireChecksBeforeWorkflowRuns && !checksResolved) {
+      throw new Error('workflow runs fetched before the check snapshot');
+    }
+    return input.workflowRuns;
   },
 };
 const setTimeout = callback => {
@@ -70,6 +79,9 @@ def run(
     *,
     run_id,
     conclusion="success",
+    run_started_at=None,
+    run_attempt=1,
+    path=None,
 ):
     return {
         "id": run_id,
@@ -78,6 +90,9 @@ def run(
         "event": event,
         "check_suite_id": suite_id,
         "created_at": created_at,
+        "run_started_at": run_started_at,
+        "run_attempt": run_attempt,
+        "path": path or f".github/workflows/{name.lower()}.yaml",
         "status": "in_progress" if conclusion is None else "completed",
         "conclusion": conclusion,
     }
@@ -100,7 +115,13 @@ class CiStatusTest(unittest.TestCase):
     old_tests = run("Tests", 100, 10, old_time, run_id=1000, conclusion="cancelled")
     new_tests = run("Tests", 100, 11, new_time, run_id=1001)
 
-    def evaluate(self, check_runs, workflow_runs, event_name="pull_request"):
+    def evaluate(
+        self,
+        check_runs,
+        workflow_runs,
+        event_name="pull_request",
+        require_checks_before_workflow_runs=False,
+    ):
         result = subprocess.run(
             [
                 "node",
@@ -112,6 +133,7 @@ class CiStatusTest(unittest.TestCase):
                         "checkRuns": check_runs,
                         "workflowRuns": workflow_runs,
                         "eventName": event_name,
+                        "requireChecksBeforeWorkflowRuns": require_checks_before_workflow_runs,
                     }
                 ),
             ],
@@ -122,6 +144,8 @@ class CiStatusTest(unittest.TestCase):
         return json.loads(result.stdout)
 
     def test_replacement_matrix_clears_cancelled_pre_expansion_check(self):
+        old_tests = {**self.old_tests, "name": "Tests - 123/merge"}
+        new_tests = {**self.new_tests, "name": "Tests - 123/merge"}
         for old_name, new_name in [
             ("store-features-clippy", "store-features-clippy (store)"),
             ("future-matrix", "Custom child name"),
@@ -134,7 +158,7 @@ class CiStatusTest(unittest.TestCase):
                         check(new_name, 11, "success", self.new_time),
                         check("test-apis", 11, "success", self.new_time),
                     ],
-                    [self.new_tests, self.old_tests],
+                    [new_tests, old_tests],
                 )
 
                 self.assertIn(
@@ -196,6 +220,65 @@ class CiStatusTest(unittest.TestCase):
                                 else "Waiting 30s for pending checks..."
                             )
                             self.assertIn(expected, result["lines"])
+
+    def test_latest_execution_replaces_later_created_cancelled_run(self):
+        rerun = run(
+            "Tests",
+            100,
+            10,
+            self.old_time,
+            run_id=1000,
+            run_started_at="2026-12-30T10:02:00Z",
+            run_attempt=2,
+        )
+        cancelled_newer_run = run(
+            "Tests",
+            100,
+            11,
+            self.new_time,
+            run_id=1001,
+            conclusion="cancelled",
+        )
+        result = self.evaluate(
+            [
+                check("store-features-clippy", 11, "cancelled", self.new_time),
+                check("store-features-clippy", 10, "success", "2026-12-30T10:02:00Z"),
+            ],
+            [cancelled_newer_run, rerun],
+        )
+
+        self.assertIn(
+            "Ignoring cancelled check from superseded workflow run: store-features-clippy",
+            result["lines"],
+        )
+        self.assertIn("All 2 CI results passed.", result["lines"])
+
+    def test_later_id_breaks_same_second_workflow_run_tie(self):
+        result = self.evaluate(
+            [
+                check("store-features-clippy", 10, "cancelled", self.old_time),
+                check("store-features-clippy (store)", 11, "success", self.new_time),
+            ],
+            [
+                run("Tests", 100, 10, self.old_time, run_id=1000, conclusion="cancelled"),
+                run("Tests", 100, 11, self.old_time, run_id=1001),
+            ],
+        )
+
+        self.assertIn(
+            "Ignoring cancelled check from superseded workflow run: store-features-clippy",
+            result["lines"],
+        )
+        self.assertIn("All 2 CI results passed.", result["lines"])
+
+    def test_fetches_workflow_runs_after_the_check_snapshot(self):
+        result = self.evaluate(
+            [check("test-apis", 11, "success", self.new_time)],
+            [self.new_tests],
+            require_checks_before_workflow_runs=True,
+        )
+
+        self.assertIn("All 1 CI results passed.", result["lines"])
 
     def test_label_run_does_not_replace_cancelled_full_fips_run(self):
         result = self.evaluate(
