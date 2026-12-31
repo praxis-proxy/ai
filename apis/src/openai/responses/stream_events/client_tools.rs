@@ -169,11 +169,12 @@ pub(super) struct PlannedRestore {
 /// per-item lifecycle advance in `next_items`. Fail closed (`Err`) on any
 /// lifecycle-order violation, missing artifact, or lossy restore. Native
 /// passthrough (empty `reverse`) returns an empty plan with zero work.
-pub(super) fn plan_client_tool_restore(
+#[expect(single_use_lifetimes, reason = "iterator item references require a named lifetime")]
+pub(super) fn plan_client_tool_restore<'a>(
     reverse: &HashMap<String, LoweredClientTool>,
     echo: Option<&ClientToolEcho>,
     committed: &[ClientToolStreamItem],
-    events: &[ResponsesEvent],
+    events: impl IntoIterator<Item = &'a ResponsesEvent>,
     completions: &[ClientToolCompletion],
 ) -> Result<PlannedRestore, SseParseError> {
     let mut plan = PlannedRestore {

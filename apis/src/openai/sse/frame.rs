@@ -359,6 +359,10 @@ pub(crate) enum SseParseError {
     /// frame assembly or event parsing.
     RetainedPayloadLimitExceeded,
 
+    /// Provider text and content-part closeouts disagree about citation cleanup.
+    #[cfg(feature = "openai-responses")]
+    InconsistentCitationCloseout,
+
     /// A lowered client tool could not be restored to its canonical typed item
     /// on the streaming Responses path (#1159): malformed arguments envelope,
     /// missing completion artifact, out-of-order lifecycle, or a lossy retype.
@@ -428,6 +432,8 @@ impl fmt::Display for SseParseError {
                     "The request exceeds a processing limit set by the platform administrator."
                 )
             },
+            #[cfg(feature = "openai-responses")]
+            Self::InconsistentCitationCloseout => write!(f, "upstream SSE text and content-part closeouts disagree"),
             Self::ClientToolRestore { key, reason } => {
                 write!(f, "client tool restoration failed for {key}: {reason}")
             },
