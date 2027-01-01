@@ -1,0 +1,16 @@
+# Named configuration for the live NeMo lane: a regex rail blocks text that
+# contains `forbidden-token` on both rails. No LLM is configured.
+models: []
+rails:
+  config:
+    regex_detection:
+      input:
+        patterns: ["forbidden-token"]
+      output:
+        patterns: ["forbidden-token"]
+  input:
+    flows:
+      - regex check input
+  output:
+    flows:
+      - regex check output

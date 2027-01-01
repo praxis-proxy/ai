@@ -1,0 +1,171 @@
+name: Tests (NeMo Guardrails Live)
+
+# ------------------------------------------------------------------------------
+# Workflow Settings
+# ------------------------------------------------------------------------------
+#
+# Runs the ai_guardrails /v1/checks contract against a real NeMo Guardrails
+# server (`make test-nemo`). The server's rails need no LLM, API key, or GPU.
+# Pull requests and pushes test the pinned release in
+# tests/integration/fixtures/nemo/run-nemo-guardrails.sh. The weekly run tests
+# the latest release so upstream wire drift surfaces before a pin bump; its
+# failures go to one tracking issue instead of the pinned lane's status.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "filters/src/guardrails/**"
+      - "apis/src/guardrail_messages/**"
+      - "examples/configs/nemo-guardrails*.yaml"
+      - "tests/integration/fixtures/nemo/**"
+      - "tests/integration/tests/suite/examples/guardrails_nemo_live.rs"
+      - "tests/integration/tests/suite/examples/mod.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Makefile"
+      - ".github/workflows/nemo-guardrails.yaml"
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+    paths:
+      - "filters/src/guardrails/**"
+      - "apis/src/guardrail_messages/**"
+      - "examples/configs/nemo-guardrails*.yaml"
+      - "tests/integration/fixtures/nemo/**"
+      - "tests/integration/tests/suite/examples/guardrails_nemo_live.rs"
+      - "tests/integration/tests/suite/examples/mod.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Makefile"
+      - ".github/workflows/nemo-guardrails.yaml"
+  merge_group:
+    branches: [main]
+  schedule:
+    # Mondays: latest NeMo release instead of the pin.
+    - cron: "17 7 * * 1"
+  workflow_dispatch:
+    inputs:
+      nemo_version:
+        description: "NeMo Guardrails release to test (exact version or 'latest'; empty uses the pin)"
+        required: false
+        type: string
+        default: ""
+      debug:
+        description: "Enable verbose test output (V=1)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  V: ${{ inputs.debug && '1' || '' }}
+
+jobs:
+  # merge_group does not support on.paths; match the PR and push path gate.
+  changes:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      relevant: ${{ steps.filter.outputs.relevant }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect relevant path changes
+        id: filter
+        run: |
+          CHANGED=$(git diff --name-only "${{ github.event.merge_group.base_sha }}" \
+                                         "${{ github.event.merge_group.head_sha }}" -- \
+            'filters/src/guardrails/' \
+            'apis/src/guardrail_messages/' \
+            'examples/configs/nemo-guardrails*.yaml' \
+            'tests/integration/fixtures/nemo/' \
+            'tests/integration/tests/suite/examples/guardrails_nemo_live.rs' \
+            'tests/integration/tests/suite/examples/mod.rs' \
+            'Cargo.toml' \
+            'Cargo.lock' \
+            'Makefile' \
+            '.github/workflows/nemo-guardrails.yaml')
+          if [ -n "$CHANGED" ]; then
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "relevant=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  live:
+    needs: [changes]
+    if: |
+      always() &&
+      (github.event_name != 'schedule' || github.repository_owner == 'praxis-proxy') &&
+      (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      NEMO_VERSION: ${{ github.event_name == 'schedule' && 'latest' || inputs.nemo_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        with:
+          cache-suffix: nemo-guardrails-cargo
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: tests/integration/fixtures/nemo/run-nemo-guardrails.sh
+
+      - name: Live NeMo Guardrails contract
+        run: make test-nemo
+
+      - name: Report tested NeMo release
+        if: always()
+        run: |
+          echo "## NeMo Guardrails live contract" >> "$GITHUB_STEP_SUMMARY"
+          echo "Tested release: \`${NEMO_VERSION:-pinned}\` (${{ job.status }})" >> "$GITHUB_STEP_SUMMARY"
+
+  # Keep latest-release failures out of the pinned lane's status: one open
+  # issue, commented on for each failed scheduled run.
+  report-failure:
+    needs: live
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: "ci(nemo-guardrails): latest NeMo Guardrails release is failing"
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -o pipefail
+          body="The scheduled [latest NeMo Guardrails run]($RUN_URL) failed. The pinned lane is unaffected. Open the run to find the failing step and the NeMo release it resolved."
+          issue=$(gh issue list --state open --search "\"$TITLE\" in:title" --json number,title |
+            jq -r --arg title "$TITLE" '.[] | select(.title == $title) | .number' | head -n1)
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "$TITLE" --label triage/needs-triage --body "$body
+
+          Close this issue once a scheduled run succeeds or the pin moves past the failing release."
+          fi
