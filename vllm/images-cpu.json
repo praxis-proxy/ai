@@ -16,7 +16,7 @@
     "the moment the two drifted."
   ],
   "registry": "ghcr.io/praxis-proxy/vllm-cpu",
-  "base_image": "docker.io/vllm/vllm-openai-cpu:v0.34.0@sha256:1640fdc27ae499572f611ffd4dc55e0b07ce97608f33566d5834c98671b115d4",
+  "base_image": "docker.io/vllm/vllm-openai-cpu:v0.36.0@sha256:f68ab4301af46098e1127e47b6d8349eb677b587fc5d9a3f67838d77159f9620",
   "images": {
     "chat": {
       "$comment": [

@@ -4,7 +4,7 @@
 #
 # Reference: https://hub.docker.com/r/vllm/vllm-openai
 
-FROM docker.io/vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+FROM docker.io/vllm/vllm-openai:v0.36.0@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
 
 # Keep the base image's compatible Hub client; installing 1.x downgrades
 # vLLM 0.34's required huggingface_hub>=2.0.0. Verify its CLI is available.
