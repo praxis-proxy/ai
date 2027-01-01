@@ -923,7 +923,11 @@ impl ToolCallNameIndex {
 fn build_generation_config(obj: &mut Map<String, Value>) -> Map<String, Value> {
     let mut config = Map::new();
 
-    if let Some(v) = obj.remove("max_completion_tokens").or_else(|| obj.remove("max_tokens")) {
+    if let Some(v) = obj
+        .remove("max_completion_tokens")
+        .filter(|v| !v.is_null())
+        .or_else(|| obj.remove("max_tokens").filter(|v| !v.is_null()))
+    {
         config.insert("maxOutputTokens".to_owned(), v);
     }
 
@@ -2113,6 +2117,55 @@ mod tests {
         assert_eq!(
             parsed["generationConfig"]["maxOutputTokens"], 1000,
             "max_completion_tokens should take precedence"
+        );
+    }
+
+    #[test]
+    fn null_max_completion_tokens_falls_back_to_max_tokens() {
+        let body = br#"{"model":"gemini-1.5-pro","max_tokens":500,"max_completion_tokens":null,"messages":[{"role":"user","content":"Hi"}]}"#;
+        let result = transform_request(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result.body).unwrap();
+
+        assert_eq!(
+            parsed["generationConfig"]["maxOutputTokens"], 500,
+            "explicit null max_completion_tokens must not mask max_tokens"
+        );
+    }
+
+    #[test]
+    fn both_token_limits_null_omits_generation_config() {
+        let body = br#"{"model":"gemini-1.5-pro","max_tokens":null,"max_completion_tokens":null,"messages":[{"role":"user","content":"Hi"}]}"#;
+        let result = transform_request(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result.body).unwrap();
+
+        assert!(
+            parsed.get("generationConfig").is_none(),
+            "null token limits should be treated as absent, emitting no cap"
+        );
+    }
+
+    #[test]
+    fn null_max_completion_tokens_only_omits_generation_config() {
+        let body =
+            br#"{"model":"gemini-1.5-pro","max_completion_tokens":null,"messages":[{"role":"user","content":"Hi"}]}"#;
+        let result = transform_request(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result.body).unwrap();
+
+        assert!(
+            parsed.get("generationConfig").is_none(),
+            "explicit null max_completion_tokens should be treated as absent"
+        );
+    }
+
+    #[test]
+    fn null_max_tokens_only_omits_generation_config() {
+        let body = br#"{"model":"gemini-1.5-pro","max_tokens":null,"messages":[{"role":"user","content":"Hi"}]}"#;
+        let result = transform_request(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result.body).unwrap();
+
+        assert!(
+            parsed.get("generationConfig").is_none(),
+            "explicit null max_tokens should be treated as absent"
         );
     }
 
