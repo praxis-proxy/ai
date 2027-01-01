@@ -913,12 +913,30 @@ pub(super) struct RuleConfig {
     #[serde(default)]
     pub enforcement: EnforcementMode,
 
+    /// Request headers set when the algorithm admits the reservation.
+    /// `headers` must be nonempty. Names are stripped from the client request
+    /// first, then written by this filter. They must not collide (case
+    /// insensitively) with inject-tier headers, but may also appear in
+    /// [`over_quota`](Self::over_quota) because the outcomes are exclusive.
+    /// A missing block leaves those headers unset.
+    #[serde(default)]
+    pub within_quota: Option<WithinQuotaConfig>,
+
     /// Request-header annotation applied when [`enforcement`](Self::enforcement)
     /// is [`EnforcementMode::Soft`] and the algorithm denies the reservation
     /// for budget exhaustion. Required for `soft` (at least one static header
     /// and/or `include_remaining` / `include_used`). Rejected for `hard`.
     #[serde(default)]
     pub over_quota: Option<OverQuotaConfig>,
+}
+
+/// Annotation surface for an admitted reservation.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WithinQuotaConfig {
+    /// Nonempty static headers set when the reservation is admitted.
+    /// Names are compared case-insensitively when validating collisions.
+    pub headers: BTreeMap<String, String>,
 }
 
 /// Per-rule action when the admission algorithm denies a reservation.
