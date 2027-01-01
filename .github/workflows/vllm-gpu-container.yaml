@@ -245,6 +245,7 @@ jobs:
       label: ${{ steps.start.outputs.label }}
       ec2-instance-id: ${{ steps.start.outputs.ec2-instance-id }}
       ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}
+      run-tag: ${{ steps.start.outputs.run-tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -256,6 +257,13 @@ jobs:
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           instance-type: ${{ inputs.gpu_instance_type || env.GPU_INSTANCE_TYPE }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
+          run-tag: >-
+            ${{ format(
+              '{0}-{1}-{2}-gpu',
+              github.repository_id,
+              github.run_id,
+              github.run_attempt
+            ) }}
 
   build-test:
     name: Build, test and publish ${{ matrix.tag }}
@@ -549,14 +557,11 @@ jobs:
     # MUST depend on every job that runs on the instance; otherwise the runner
     # could be deregistered while a build-test leg is still queued/running.
     needs: [gpu-start-runner, build-test]
-    # Always tear down the instance, even on failure/cancel. A failed launch
-    # with no runner identifiers has nothing to stop; keep partial outputs
-    # visible as cleanup errors.
+    # Start is skipped for untrusted or unrelated runs; otherwise always scan
+    # this lane's tag, even when launch returned no instance outputs.
     if: >-
       always() &&
-      (needs.gpu-start-runner.result == 'success' ||
-       needs.gpu-start-runner.outputs.ec2-instance-id != '' ||
-       needs.gpu-start-runner.outputs.label != '')
+      needs.gpu-start-runner.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -568,7 +573,11 @@ jobs:
       - name: Stop EC2 GPU runner
         uses: ./.github/actions/stop-ec2-runner
         with:
-          aws-region: ${{ needs.gpu-start-runner.outputs.ec2-instance-region }}
+          aws-region: >-
+            ${{ needs.gpu-start-runner.outputs.ec2-instance-region
+              || fromJSON(vars.AWS_GPU_LAUNCH_CONFIG)[0].region }}
+          launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
+          run-tag: ${{ needs.gpu-start-runner.outputs.run-tag }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
           label: ${{ needs.gpu-start-runner.outputs.label }}

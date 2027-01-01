@@ -7,8 +7,14 @@ description: >-
 inputs:
   aws-region:
     description: >-
-      AWS region the runner launched in, from start-ec2-runner's
-      `ec2-instance-region` output.
+      Region for AWS cleanup, or the first launch region if output is missing.
+    required: true
+  launch-config:
+    description: >-
+      Ordered GPU launch config; cleanup checks every configured region.
+    required: true
+  run-tag:
+    description: Exact workflow-attempt and runner-lane tag to terminate.
     required: true
   aws-role-arn:
     description: IAM role ARN assumed via GitHub OIDC to terminate the instance.
@@ -19,11 +25,13 @@ inputs:
       self-hosted runner. NOT the default GITHUB_TOKEN.
     required: true
   label:
-    description: Runner label returned by start-ec2-runner.
-    required: true
+    description: >-
+      Runner label returned by start-ec2-runner; empty if launch failed.
+    required: false
   ec2-instance-id:
-    description: EC2 instance id returned by start-ec2-runner.
-    required: true
+    description: >-
+      EC2 instance id returned by start-ec2-runner; empty if launch failed.
+    required: false
   role-session-name:
     description: STS session name for the assumed role.
     required: false
@@ -31,17 +39,44 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Configure AWS credentials
-      uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.0.2
+    - name: Configure AWS credentials for the published instance
+      # v4.0.2
+      uses: "aws-actions/configure-aws-credentials@\
+        e3dd6a429d7300a6a4c196c26e071d42e0343502"
       with:
         role-to-assume: ${{ inputs.aws-role-arn }}
         aws-region: ${{ inputs.aws-region }}
         role-session-name: ${{ inputs.role-session-name }}
 
     - name: Stop EC2 runner
+      if: ${{ inputs.label != '' && inputs.ec2-instance-id != '' }}
+      # The action is pinned; its distribution remains unchanged.
       uses: machulav/ec2-github-runner@343a1b2ae682e681c3cec9a235d882da17ff04ef # v2.6.1
       with:
         mode: stop
         github-token: ${{ inputs.github-token }}
         label: ${{ inputs.label }}
         ec2-instance-id: ${{ inputs.ec2-instance-id }}
+
+    # Always run tag cleanup: when outputs exist it catches a late-visible
+    # primary that appears after the pre-fallback sweep; when outputs are
+    # missing it is the primary cleanup path. Runs after stop so the
+    # fallback is deregistered before any tag-based termination.
+    - name: Clean up tagged GPU runners
+      id: tag-cleanup
+      if: ${{ always() }}
+      continue-on-error: true
+      uses: ./.github/actions/cleanup-ec2-runner
+      with:
+        launch-config: ${{ inputs.launch-config }}
+        aws-role-arn: ${{ inputs.aws-role-arn }}
+        aws-region: ${{ inputs.aws-region }}
+        run-tag: ${{ inputs.run-tag }}
+        role-session-name: ${{ inputs.role-session-name }}
+
+    - name: Report tagged cleanup failure
+      if: ${{ always() && steps.tag-cleanup.outcome == 'failure' }}
+      shell: bash
+      run: |
+        echo '::error::Tag-scoped EC2 cleanup failed.' >&2
+        exit 1

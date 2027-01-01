@@ -1,0 +1,43 @@
+name: Clean up tagged EC2 GPU runners
+description: >-
+  Terminate EC2 instances tagged for one GPU workflow run, attempt, and runner
+  lane. Requires id-token: write and AWS DescribeInstances/TerminateInstances.
+inputs:
+  launch-config:
+    description: >-
+      Ordered GPU launch config; cleanup checks every configured region.
+    required: true
+  aws-role-arn:
+    description: IAM role ARN assumed via GitHub OIDC for cleanup.
+    required: true
+  aws-region:
+    description: First launch-config region used to assume the AWS role.
+    required: true
+  run-tag:
+    description: >-
+      Exact praxis-gpu-run value for this workflow attempt and runner lane.
+    required: true
+  role-session-name:
+    description: STS session name for the assumed role.
+    required: false
+    default: praxis-gpu-cleanup
+runs:
+  using: composite
+  steps:
+    - name: Configure AWS credentials
+      # v4.0.2
+      uses: "aws-actions/configure-aws-credentials@\
+        e3dd6a429d7300a6a4c196c26e071d42e0343502"
+      with:
+        role-to-assume: ${{ inputs.aws-role-arn }}
+        aws-region: ${{ inputs.aws-region }}
+        role-session-name: ${{ inputs.role-session-name }}
+
+    - name: Terminate tagged GPU runners
+      shell: bash
+      env:
+        LAUNCH_CONFIG: ${{ inputs.launch-config }}
+        RUN_TAG: ${{ inputs.run-tag }}
+      run: >-
+        python3 "$GITHUB_WORKSPACE/.github/scripts/ec2_runner_cleanup.py"
+        cleanup --launch-config "$LAUNCH_CONFIG" --run-tag "$RUN_TAG"
