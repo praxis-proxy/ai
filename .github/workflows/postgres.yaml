@@ -16,6 +16,7 @@ on:
       - "apis/src/openai/responses/store/**"
       - "apis/src/openai/conversations/**"
       - "apis/src/openai/files/**"
+      - "apis/src/openai/vector_stores/**"
       - "examples/configs/openai/responses/response-store.yaml"
       - "examples/configs/openai/responses/response-store-postgres-mtls.yaml"
       - "examples/configs/openai/conversations/conversations-postgres-mtls.yaml"
@@ -44,6 +45,7 @@ on:
       - "apis/src/openai/responses/store/**"
       - "apis/src/openai/conversations/**"
       - "apis/src/openai/files/**"
+      - "apis/src/openai/vector_stores/**"
       - "examples/configs/openai/responses/response-store.yaml"
       - "examples/configs/openai/responses/response-store-postgres-mtls.yaml"
       - "examples/configs/openai/conversations/conversations-postgres-mtls.yaml"
@@ -111,6 +113,7 @@ jobs:
             'apis/src/openai/responses/store/' \
             'apis/src/openai/conversations/' \
             'apis/src/openai/files/' \
+            'apis/src/openai/vector_stores/' \
             'examples/configs/openai/responses/response-store.yaml' \
             'examples/configs/openai/responses/response-store-postgres-mtls.yaml' \
             'examples/configs/openai/conversations/conversations-postgres-mtls.yaml' \
@@ -160,8 +163,23 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      # Exercise the index on a separate instance with no catalog tables.
+      pgvector:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: praxis
+          POSTGRES_PASSWORD: praxis
+          POSTGRES_DB: vector_index
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U praxis -d vector_index"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       DATABASE_URL: postgres://praxis:praxis@127.0.0.1:5432/praxis
+      PGVECTOR_DATABASE_URL: postgres://praxis:praxis@127.0.0.1:5433/vector_index
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
