@@ -34,7 +34,7 @@ pub(crate) mod sse;
     reason = "Responses translation helpers are wired into the HTTP filter in a later stack entry"
 )]
 pub(crate) mod translation;
-pub(crate) mod vector_stores;
+pub mod vector_stores;
 
 pub use chat_completions::{
     OpenaiChatCompletionsStreamingSelectorFilter,

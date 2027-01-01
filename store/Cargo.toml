@@ -28,10 +28,12 @@ compression = ["dep:zstd", "dep:tokio"]
 
 [dependencies]
 async-trait = { workspace = true }
+futures-core = { workspace = true }
 humantime-serde = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 dashmap = { workspace = true }
+thiserror = { workspace = true }
 zstd = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
 
