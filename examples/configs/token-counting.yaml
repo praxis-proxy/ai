@@ -56,7 +56,10 @@
 # other response-phase filters in the same pipeline.
 #
 # Supported provider values:
-#   openai | anthropic | google | bedrock | azure
+#   openai | anthropic | google | bedrock | bedrock_invoke_model | azure
+#
+# "auto" is also supported but requires an ai_operation filter earlier
+# in the same chain. See examples/configs/token-counting-auto.yaml.
 
 # The health and metrics endpoints (/healthy, /ready, /metrics) bind here;
 # scrape the praxis_ai_* token metrics (labeled by model and cluster) from
@@ -92,7 +95,7 @@ filter_chains:
       - filter: token_usage_headers
 
       - filter: token_count
-        provider: openai   # openai | anthropic | google | bedrock | azure
+        provider: openai   # openai | anthropic | google | bedrock | bedrock_invoke_model | azure
 
       - filter: access_log
 
