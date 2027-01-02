@@ -19,7 +19,7 @@ use serde_json::json;
 
 use super::{
     ArmDecision, CompletionState, StreamEventsFilter, StreamEventsState, accumulate_response_object, arm_decision,
-    canonicalize_logical_response, encode_local_completion, encode_local_error,
+    canonicalize_logical_response, collect_pending_local_items, encode_local_completion, encode_local_error,
 };
 use crate::{
     RecordAiMetadata as _,
@@ -27,12 +27,36 @@ use crate::{
         responses::{
             agentic_loop::budget::SimpleBudget,
             openai_client_tool_compat::custom_input::CustomInputFormat,
+            record_local_tool_guardrail_failure,
             state::{ClientToolEcho, ClientToolRestore, LoweredClientTool, ResponsesState, SynthesisKind},
         },
         sse::{SseFrameParser, SseParseError},
     },
     test_utils::{make_filter_context, make_request},
 };
+
+#[test]
+fn guardrail_rejected_results_are_not_flushed_to_a_committed_stream() {
+    let mut state = ResponsesState::default();
+    state.accumulated_output.push(json!({
+        "type": "mcp_call",
+        "id": "call_rejected_1",
+        "status": "completed",
+        "output": "rejected tool result"
+    }));
+    state.locally_executed_output_items.insert("call_rejected_1".to_owned());
+    assert_eq!(
+        collect_pending_local_items(&state).len(),
+        1,
+        "an executed local item normally owes the client its lifecycle"
+    );
+
+    state.suppress_local_tool_output = true;
+    assert!(
+        collect_pending_local_items(&state).is_empty(),
+        "a guardrail-rejected result must not be flushed to a committed stream"
+    );
+}
 
 #[test]
 fn interrupted_search_without_an_action_does_not_wait_for_execution_phases() {
@@ -126,6 +150,42 @@ fn borrowed_terminal_wire_avoids_full_response_clone() {
     assert!(
         borrowed.bytes_max < cloned.bytes_max,
         "borrowed={borrowed:?}, cloned={cloned:?}"
+    );
+}
+
+#[test]
+fn suppressed_local_synthesis_reserves_nothing() {
+    let req = make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = make_filter_context(&req);
+    let mut state = ResponsesState {
+        // Small enough that reserving the rejected item would exhaust it.
+        simple_budget: Some(SimpleBudget::new(1_024, 0).unwrap()),
+        suppress_local_tool_output: true,
+        ..ResponsesState::default()
+    };
+    state.locally_executed_output_items.insert("call_blocked".to_owned());
+    state.accumulated_output.push(json!({
+        "type": "mcp_call",
+        "id": "call_blocked",
+        "status": "completed",
+        "output": "rejected tool result".repeat(256)
+    }));
+    let before = state.simple_budget.unwrap().remaining_bytes();
+    ctx.extensions.insert(state);
+
+    assert!(
+        super::reserve_local_synthesis(&mut ctx),
+        "a rejected round must not fail the synthesis reservation"
+    );
+    assert_eq!(
+        ctx.extensions
+            .get::<ResponsesState>()
+            .unwrap()
+            .simple_budget
+            .unwrap()
+            .remaining_bytes(),
+        before,
+        "a rejected round must not reserve budget for output it never emits"
     );
 }
 
@@ -828,6 +888,47 @@ fn local_error_flushes_file_search_lifecycle_before_terminal() {
             .is_empty(),
         "local error must drain the synthesis queue exactly once"
     );
+}
+
+#[test]
+fn local_tool_guardrail_failure_discards_queued_file_search_without_a_sequence_gap() {
+    let req = make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = make_filter_context(&req);
+    ctx.extensions.insert(ResponsesState {
+        logical_stream_sequence: 7,
+        accumulated_output: vec![json!({
+            "type": "file_search_call",
+            "id": "fs_rejected",
+            "status": "completed",
+            "results": [{"text": "rejected result"}]
+        })],
+        pending_local_tool_synthesis: vec![(0, SynthesisKind::Private)],
+        ..ResponsesState::default()
+    });
+    assert!(record_local_tool_guardrail_failure(
+        &mut ctx.extensions,
+        403,
+        "content_blocked",
+        "blocked".to_owned(),
+    ));
+
+    let encoded = encode_local_error(&mut ctx, "content_blocked", "blocked").expect("local error should encode");
+    assert_eq!(
+        encoded,
+        make_sse_chunk(
+            "error",
+            &json!({
+                "type": "error",
+                "sequence_number": 7,
+                "code": "content_blocked",
+                "message": "blocked",
+                "param": null
+            })
+        )
+    );
+    let state = ctx.extensions.get::<ResponsesState>().unwrap();
+    assert!(state.pending_local_tool_synthesis.is_empty());
+    assert_eq!(state.logical_stream_sequence, 8);
 }
 
 #[test]

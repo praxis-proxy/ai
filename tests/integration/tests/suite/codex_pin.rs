@@ -155,6 +155,8 @@ fn codex_http_lane_runs_the_prebuilt_suite_binary() {
         "suite_bin=\"$6\"",
         r#"\"$suite_bin\" codex_http::"#,
         r#"\"$suite_bin\" codex_faults::"#,
+        r#""$suite_bin" examples::openai_agentic_loop::codex_termination::pinned_codex_guardrail_ --list"#,
+        r#"\"$suite_bin\" examples::openai_agentic_loop::codex_termination::pinned_codex_guardrail_ \"#,
     ] {
         assert!(job.contains(needle), "the codex-http job must contain {needle:?}");
     }

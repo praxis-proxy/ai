@@ -270,6 +270,15 @@ pub(super) fn drain_local_tool_synthesis(ctx: &mut HttpFilterContext<'_>, out: &
     if ctx.filter_metadata.get("responses.stream_error_code").is_some() {
         return;
     }
+    // A guardrail verdict rejected this round's tool results, so the terminal
+    // error frame is the only client-visible payload.
+    if ctx
+        .extensions
+        .get::<ResponsesState>()
+        .is_some_and(|state| state.suppress_local_tool_output)
+    {
+        return;
+    }
     // Phase B — partition the queue into items the dispatcher has already
     // reconciled (ready to synthesize now) and items still pending (re-queued for a
     // later finalize). Holds an immutable state borrow only for this block.
