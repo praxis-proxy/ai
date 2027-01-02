@@ -651,7 +651,7 @@ fn pg_row_to_unique_index(row: &PgRow) -> Result<ActualUniqueIndex, StoreError> 
 /// tenant data and is validated by value in [`check_schema_version`], not here.
 async fn validate_schema(connection: &mut sqlx::PgConnection, tables: &TableNames) -> Result<(), StoreError> {
     validate_expected_tables(connection, &expected_tables(tables)).await?;
-    validate_messages_type(connection, &tables.conversations).await
+    validate_column_type(connection, &tables.conversations, "messages", "TEXT").await
 }
 
 /// Discover each expected table's schema and compare it against its contract
@@ -681,30 +681,31 @@ pub(crate) async fn validate_expected_tables(
     check_schema(&checks)
 }
 
-/// Require the built-in TEXT type used by string decoding and prefix guards.
-async fn validate_messages_type(connection: &mut sqlx::PgConnection, table: &str) -> Result<(), StoreError> {
-    let row = sqlx::query(
-        "SELECT format_type(a.atttypid, a.atttypmod) AS declared_type, \
-                a.atttypid = 'pg_catalog.text'::regtype AS supported \
+/// Require the exact built-in type used by a column's decoders and SQL operators.
+pub(crate) async fn validate_column_type(
+    connection: &mut sqlx::PgConnection,
+    table: &str,
+    column: &str,
+    expected: &str,
+) -> Result<(), StoreError> {
+    let (actual, supported): (String, bool) = sqlx::query_as(
+        "SELECT format_type(a.atttypid, a.atttypmod), \
+                a.atttypid = ('pg_catalog.' || $3)::regtype \
          FROM pg_catalog.pg_attribute a \
          JOIN pg_catalog.pg_class t ON t.oid = a.attrelid \
          JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
          WHERE n.nspname = current_schema() AND t.relname = $1 \
-           AND a.attname = 'messages' AND a.attnum > 0 AND NOT a.attisdropped",
+           AND a.attname = $2 AND a.attnum > 0 AND NOT a.attisdropped",
     )
     .bind(table)
+    .bind(column)
+    .bind(expected)
     .fetch_one(connection)
     .await
     .map_err(|e| StoreError::Database(e.to_string()))?;
-    let supported: bool = row
-        .try_get("supported")
-        .map_err(|e| StoreError::Database(e.to_string()))?;
     if !supported {
-        let actual: String = row
-            .try_get("declared_type")
-            .map_err(|e| StoreError::Database(e.to_string()))?;
         return Err(StoreError::Database(format!(
-            "schema validation failed: {table}.messages has type '{actual}', expected TEXT; explicit schema repair required"
+            "schema validation failed: {table}.{column} has type '{actual}', expected {expected}; explicit schema repair required"
         )));
     }
     Ok(())

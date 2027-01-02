@@ -141,13 +141,21 @@ generated operation identity three ways and runs in `make lint`.
   the comparison. The release support report names the excluded
   `file_batches` path in its scope statement, so the operation count is not
   read as covering them.
-- **Schema deviations from the pin**, recorded as
-  `VECTOR_STORES_CONTRACT_EXCEPTIONS` in
-  `xtask/src/openai_conformance/area.rs`: `UpdateVectorStoreRequest.expires_after`
-  is emitted as `anyOf: [$ref, {type: null}]` because OpenAPI 3.1 has no
-  `nullable`; and the pin's no-op `minItems: 1` on the string items of `query`
-  and `search_query` is reproduced, with utoipa's default `items: {}` beside it.
-  The DTO does not enforce `minItems`.
+- **Schema deviations from the pin** are recorded in
+  [`VECTOR_STORES_CONTRACT_EXCEPTIONS`](../../xtask/src/openai_conformance/area.rs).
+  - The pinned [`VectorStoreObject`](specs/openai-openapi.yaml#L81709) omits
+    `description`, but the [list](specs/openai-openapi.yaml#L26544),
+    [create](specs/openai-openapi.yaml#L26650) and
+    [modify](specs/openai-openapi.yaml#L26828) response examples include it.
+    All four operations that return this object, including
+    [retrieve](specs/openai-openapi.yaml#L26683), share an optional string
+    field. The success response test checks that `description` is the only
+    property added to the pinned object.
+  - `UpdateVectorStoreRequest.expires_after` is emitted as
+    `anyOf: [$ref, {type: null}]` because OpenAPI 3.1 has no `nullable`.
+  - The pin's no-op `minItems: 1` on the string items of `query` and
+    `search_query` is reproduced with utoipa's default `items: {}` beside it.
+    The DTO does not enforce `minItems`.
 - **Serialization choices within the pinned schema** (not exceptions):
   `first_id` and `last_id` are `""` on an empty page; optional non-nullable
   fields are omitted when absent; required nullable fields (`last_active_at`,

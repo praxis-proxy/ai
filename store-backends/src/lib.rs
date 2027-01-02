@@ -22,9 +22,13 @@ mod postgres;
 #[cfg(feature = "_postgres")]
 mod postgres_files;
 #[cfg(feature = "_postgres")]
+mod postgres_retry;
+#[cfg(feature = "_postgres")]
 mod postgres_tls;
 #[cfg(feature = "_postgres")]
 pub mod postgres_url;
+#[cfg(feature = "_postgres")]
+mod postgres_vector_stores;
 #[cfg(any(feature = "sqlite", feature = "_postgres"))]
 mod provisioning;
 #[cfg(any(feature = "sqlite", feature = "_postgres"))]
@@ -42,6 +46,8 @@ pub use postgres::to_pg_ssl_mode;
 pub use postgres_files::{PostgresFileCatalog, StoreBindingMismatch};
 #[cfg(feature = "_postgres")]
 pub use postgres_tls::PgTlsConfig;
+#[cfg(feature = "_postgres")]
+pub use postgres_vector_stores::PostgresVectorStoreCatalog;
 #[cfg(any(feature = "sqlite", feature = "_postgres"))]
 pub(crate) use praxis_ai_store::PoolConfig;
 #[cfg(feature = "_postgres")]

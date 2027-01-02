@@ -21,6 +21,7 @@ mod schema_objects;
 mod size;
 mod traits;
 mod types;
+pub mod vector_stores;
 
 #[cfg(feature = "test-support")]
 pub mod memory;
@@ -57,3 +58,4 @@ pub use types::{
     BudgetedRecord, ConversationItemRecord, ConversationRecord, ConversationSnapshot, EventLogStatus,
     PendingApprovalRecord, ResponseCasOutcome, ResponseEventRecord, ResponseRecord, StoreError, SweepStats,
 };
+pub use vector_stores::{VectorIndex, VectorStoreCatalog};
