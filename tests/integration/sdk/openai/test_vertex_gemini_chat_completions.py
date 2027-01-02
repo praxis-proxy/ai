@@ -816,7 +816,7 @@ class TestVertexGeminiChatCompletions:
         error = exc_info.value
         assert error.status_code == 429, "upstream 429 must surface with its status preserved"
         assert error.body["message"] == "Quota exceeded by fake Vertex backend", "error body must carry the upstream message"
-        assert error.body["type"] == "server_error", "error envelope type must be server_error"
+        assert error.body["type"] == "rate_limit_error", "an upstream 429 must map to rate_limit_error"
         request_body = json.loads(FakeVertexGeminiHandler.last_request_body)
         assert request_body["contents"] == [
             {"role": "user", "parts": [{"text": "Trigger upstream error"}]}
@@ -1150,4 +1150,4 @@ class TestVertexGeminiChatCompletions:
 
 
 if __name__ == "__main__":
-    pytest.main([__file__, *sys.argv[1:]])
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))
