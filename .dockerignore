@@ -99,6 +99,7 @@ examples/configs/inference/*
 !examples/configs/lakera-guard.yaml
 !examples/configs/llmd-ext-proc-routing.yaml
 !examples/configs/llmisvc-model-provider-resolver.yaml
+!examples/configs/mcp-audit.yaml
 !examples/configs/mcp-broker-human-approval.ppe.yaml
 !examples/configs/mcp-broker-human-approval.yaml
 !examples/configs/mcp-classifier-routing.yaml
