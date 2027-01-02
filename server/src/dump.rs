@@ -124,7 +124,8 @@ fn redact_filter_entry(entry: &mut FilterEntry) {
 }
 
 /// Walk the flattened config YAML for a `credential_injection` filter
-/// and replace `value` and `env_var` keys inside `clusters` entries.
+/// and replace `env_var` keys inside `clusters` entries (`value` is
+/// redacted for every filter by [`redact_sensitive_keys`]).
 fn redact_credential_values(config: &mut serde_yaml::Value) {
     let Some(mapping) = config.as_mapping_mut() else {
         return;
@@ -136,44 +137,55 @@ fn redact_credential_values(config: &mut serde_yaml::Value) {
     let Some(seq) = clusters.as_sequence_mut() else {
         return;
     };
-    let value_key = serde_yaml::Value::String("value".to_owned());
     let env_var_key = serde_yaml::Value::String("env_var".to_owned());
     let redacted = serde_yaml::Value::String("[REDACTED]".to_owned());
     for entry in seq {
-        if let Some(m) = entry.as_mapping_mut() {
-            if m.contains_key(&value_key) {
-                m.insert(value_key.clone(), redacted.clone());
-            }
-            if m.contains_key(&env_var_key) {
-                m.insert(env_var_key.clone(), redacted.clone());
-            }
+        if let Some(m) = entry.as_mapping_mut()
+            && m.contains_key(&env_var_key)
+        {
+            m.insert(env_var_key.clone(), redacted.clone());
         }
     }
 }
 
-/// Recursively redact known sensitive field names in any filter config.
+/// Recursively redact known sensitive field names and URL userinfo in any
+/// filter config.
 fn redact_sensitive_keys(value: &mut serde_yaml::Value) {
-    let Some(mapping) = value.as_mapping_mut() else {
+    match value {
+        serde_yaml::Value::Mapping(mapping) => {
+            let redacted = serde_yaml::Value::String("[REDACTED]".to_owned());
+            for key_name in SENSITIVE_FIELD_NAMES {
+                let key = serde_yaml::Value::String((*key_name).to_owned());
+                if mapping.contains_key(&key) {
+                    mapping.insert(key, redacted.clone());
+                }
+            }
+            for (_, v) in mapping.iter_mut() {
+                redact_sensitive_keys(v);
+            }
+        },
+        serde_yaml::Value::Sequence(seq) => {
+            for item in seq {
+                redact_sensitive_keys(item);
+            }
+        },
+        serde_yaml::Value::String(text) => redact_url_userinfo(text),
+        _ => {},
+    }
+}
+
+/// Replace the userinfo of a URL-shaped string (`scheme://user:pass@host`)
+/// with the redaction marker, keeping the scheme, host and path.
+fn redact_url_userinfo(text: &mut String) {
+    let Some((scheme, rest)) = text.split_once("://") else {
         return;
     };
-    let redacted = serde_yaml::Value::String("[REDACTED]".to_owned());
-    for key_name in SENSITIVE_FIELD_NAMES {
-        let key = serde_yaml::Value::String((*key_name).to_owned());
-        if mapping.contains_key(&key) {
-            mapping.insert(key, redacted.clone());
-        }
-    }
-    for (_, v) in mapping.iter_mut() {
-        match v {
-            serde_yaml::Value::Mapping(_) => redact_sensitive_keys(v),
-            serde_yaml::Value::Sequence(seq) => {
-                for item in seq {
-                    redact_sensitive_keys(item);
-                }
-            },
-            _ => {},
-        }
-    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(authority_end);
+    let Some((_, host)) = authority.rsplit_once('@') else {
+        return;
+    };
+    *text = format!("{scheme}://[REDACTED]@{host}{path}");
 }
 
 /// Field names that should be redacted in config dumps.
@@ -184,8 +196,11 @@ const SENSITIVE_FIELD_NAMES: &[&str] = &[
     "internal_auth_token",
     "key_path",
     "password",
+    "redis_password",
     "secret",
+    "sentinel_password",
     "token",
+    "value",
 ];
 
 /// Resolve all listeners into their dump representations.
@@ -701,6 +716,43 @@ filter_chains:
         let output = serde_yaml::to_string(&value).unwrap();
         assert!(!output.contains("metering-secret-test"), "{output}");
         assert!(output.contains("[REDACTED]"), "{output}");
+    }
+
+    #[test]
+    fn redact_sensitive_keys_value_and_redis_passwords() {
+        let mut value: serde_yaml::Value = serde_yaml::from_str(
+            "request_set:\n  - name: x-custom\n    value: header-secret\nsentinel:\n  sentinel_password: s-secret\n  \
+             redis_password: r-secret",
+        )
+        .expect("test YAML must parse");
+        redact_sensitive_keys(&mut value);
+        let output = serde_yaml::to_string(&value).unwrap();
+        for secret in ["header-secret", "s-secret", "r-secret"] {
+            assert!(!output.contains(secret), "{secret} must be redacted: {output}");
+        }
+        assert!(output.contains("x-custom"), "header name must remain: {output}");
+    }
+
+    #[test]
+    fn redact_sensitive_keys_url_userinfo() {
+        let mut value: serde_yaml::Value = serde_yaml::from_str(
+            "url: rediss://user:pass@primary:6379/0\nendpoints: [redis://u:p@sentinel:26379]\nplain: http://host/a@b",
+        )
+        .expect("test YAML must parse");
+        redact_sensitive_keys(&mut value);
+        let output = serde_yaml::to_string(&value).unwrap();
+        assert!(
+            output.contains("url: rediss://[REDACTED]@primary:6379/0"),
+            "mapping URL userinfo must be redacted: {output}"
+        );
+        assert!(
+            output.contains("- redis://[REDACTED]@sentinel:26379"),
+            "sequence URL userinfo must be redacted: {output}"
+        );
+        assert!(
+            output.contains("plain: http://host/a@b"),
+            "an @ outside the authority must remain: {output}"
+        );
     }
 
     #[test]
