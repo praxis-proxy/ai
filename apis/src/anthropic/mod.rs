@@ -8,6 +8,8 @@ pub(crate) const API_VERSION_2023_06_01: &str = "2023-06-01";
 /// Anthropic Messages API version 2026-10-21.
 pub(crate) const API_VERSION_2026_10_21: &str = "2026-10-21";
 
+#[cfg(feature = "anthropic-classifier-review")]
+mod classifier_review;
 pub(crate) mod error_response_formatter;
 #[cfg(feature = "anthropic-mcp-connector")]
 mod mcp_connector;
@@ -23,6 +25,8 @@ mod tool_stream;
 mod web_search;
 mod wire;
 
+#[cfg(feature = "anthropic-classifier-review")]
+pub use classifier_review::AnthropicClassifierReviewFilter;
 #[cfg(feature = "anthropic-mcp-connector")]
 pub use mcp_connector::AnthropicMcpConnectorFilter;
 pub use messages_request::{AnthropicMessagesRequestFilter, AnthropicMessagesState};

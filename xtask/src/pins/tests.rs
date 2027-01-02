@@ -123,7 +123,7 @@ fn duplicated_site_is_reported() {
         manifests.claude.claude_code.version
     );
     let errors = errors(&repo.with_override(path, duplicate));
-    assert_reported(&errors, &["Claude Code pin", "integration.yaml", "found 2"]);
+    assert_reported(&errors, &["Claude Code pin", "integration.yaml", "found 3"]);
 }
 
 #[test]

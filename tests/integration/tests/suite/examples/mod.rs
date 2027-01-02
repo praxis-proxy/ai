@@ -13,6 +13,8 @@ mod test_utils;
 pub use test_utils::load_example_config;
 
 mod agentic_routing;
+#[cfg(feature = "anthropic-classifier-review-filter")]
+mod anthropic_classifier_review;
 mod anthropic_full_flow_agentic;
 mod anthropic_full_flow_agentic_chat;
 #[cfg(all(feature = "anthropic-mcp-connector-filter", feature = "policy-engine"))]

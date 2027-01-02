@@ -397,6 +397,8 @@ fn register_anthropic_filters(registry: &mut FilterRegistry, subrequest_client: 
     register_anthropic_web_search(registry, subrequest_client);
     #[cfg(feature = "anthropic-mcp-connector-filter")]
     register_anthropic_mcp_connector(registry);
+    #[cfg(feature = "anthropic-classifier-review-filter")]
+    register_anthropic_classifier_review(registry, subrequest_client);
 }
 
 /// Register `anthropic_mcp_connector`. Core binds its `outbound_chain`.
@@ -406,6 +408,25 @@ fn register_anthropic_mcp_connector(registry: &mut FilterRegistry) {
         @register registry,
         http "anthropic_mcp_connector" => praxis_ai_apis::anthropic::AnthropicMcpConnectorFilter::from_config
     );
+}
+
+/// Register `anthropic_classifier_review` with the shared client when
+/// available, otherwise fall back to an isolated per-filter connector.
+#[cfg(feature = "anthropic-classifier-review-filter")]
+#[expect(clippy::panic, reason = "matches register_filters! macro convention")]
+fn register_anthropic_classifier_review(registry: &mut FilterRegistry, subrequest_client: Option<&SubRequestClient>) {
+    let shared = subrequest_client.cloned();
+    registry
+        .register_chain_binding(
+            "anthropic_classifier_review",
+            std::sync::Arc::new(move |config, binding| {
+                let client = shared.clone().unwrap_or_else(|| crate::isolated_subrequest_client(4));
+                praxis_ai_apis::anthropic::AnthropicClassifierReviewFilter::from_config_with_binding(
+                    config, binding, client,
+                )
+            }),
+        )
+        .unwrap_or_else(|_| panic!("duplicate filter name: 'anthropic_classifier_review'"));
 }
 
 /// Register Vertex AI translation filters.
@@ -982,6 +1003,10 @@ provider:
         (
             "anthropic_mcp_connector",
             cfg!(feature = "anthropic-mcp-connector-filter"),
+        ),
+        (
+            "anthropic_classifier_review",
+            cfg!(feature = "anthropic-classifier-review-filter"),
         ),
     ];
 

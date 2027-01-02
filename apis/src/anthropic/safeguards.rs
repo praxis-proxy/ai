@@ -43,6 +43,21 @@ const SAFEGUARDS_BETA_CURRENT: &str = "dangerous-tool-use-2026-09-03";
 const ANTHROPIC_BETA_HEADER: &str = "anthropic-beta";
 
 // -----------------------------------------------------------------------------
+// Served Review
+// -----------------------------------------------------------------------------
+
+/// Request extension set when `anthropic_classifier_review` takes the review
+/// off the request and will return `safeguard_results` itself.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReviewServed;
+
+/// Whether a filter in this pipeline serves the review, so the backend's
+/// inability to return `safeguard_results` no longer matters.
+pub(crate) fn review_served(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.extensions.get::<ReviewServed>().is_some()
+}
+
+// -----------------------------------------------------------------------------
 // Detection
 // -----------------------------------------------------------------------------
 
@@ -54,6 +69,11 @@ pub(crate) fn body_requests_review(body: &Map<String, Value>) -> bool {
     body.get(SAFEGUARDS_FIELD).is_some_and(|value| !value.is_null())
 }
 
+/// Whether one `anthropic-beta` token asks for the review.
+pub(crate) fn is_review_beta(token: &str) -> bool {
+    token.starts_with(SAFEGUARDS_BETA_PREFIX)
+}
+
 /// The `dangerous-tool-use-*` value in the request's `anthropic-beta`
 /// headers, if any.
 pub(crate) fn beta_value(headers: &HeaderMap) -> Option<&str> {
@@ -63,7 +83,7 @@ pub(crate) fn beta_value(headers: &HeaderMap) -> Option<&str> {
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .map(str::trim)
-        .find(|token| token.starts_with(SAFEGUARDS_BETA_PREFIX))
+        .find(|token| is_review_beta(token))
 }
 
 /// The `dangerous-tool-use-*` value this request carries, including one an

@@ -617,7 +617,8 @@ still nears the limit, run `/compact`. Qwen3-8B is natively 32,768 tokens, and a
 larger window needs `--rope-scaling` on `vllm serve`.
 
 Set `CLAUDE_CODE_AUTO_MODE_SERVER=0` when using auto mode, because Praxis
-refuses Anthropic's server-side classifier review for vLLM (see
+refuses Anthropic's server-side classifier review for vLLM unless the route
+serves it with `anthropic_classifier_review` (see
 [Server-side classifier review](../anthropic-messages.md#server-side-classifier-review)).
 
 ### Using a Claude Code settings file

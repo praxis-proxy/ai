@@ -85,6 +85,9 @@ vertex-anthropic = []
 # Experimental: anthropic_mcp_connector executes the Anthropic Messages MCP
 # connector (`mcp_servers` + `mcp_toolset`) in Praxis for non-Anthropic backends.
 anthropic-mcp-connector = ["mcp", "experimental"]
+# Experimental: anthropic_classifier_review serves Claude Code's server-side
+# auto-mode classifier review with an operator-configured classifier model.
+anthropic-classifier-review = ["experimental"]
 praxis-main = []
 
 [lints]

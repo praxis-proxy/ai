@@ -191,6 +191,9 @@ fn unsupported_feature_rejection(ctx: &HttpFilterContext<'_>) -> Option<Rejectio
         debug!(provider, "rejecting MCP connector for a non-Anthropic provider");
         return Some(wire::invalid_request_rejection(MCP_CONNECTOR_UNSUPPORTED));
     }
+    if safeguards::review_served(ctx) {
+        return None;
+    }
     let beta = safeguards::requested_beta(ctx);
     let body_requests_review = ctx
         .extensions
