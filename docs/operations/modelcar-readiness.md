@@ -9,8 +9,8 @@ FIPS qualification, and conditional Konflux/RHOAI payload integration in the
 
 ## Prepare the demo inputs
 
-- Select a Grid chart revision that contains
-  [ModelCar support](https://github.com/praxis-proxy/grid/pull/711). Set `CHART`
+- Select a Grid chart revision that sets
+  [Rayon to 8 for ModelCar](https://github.com/praxis-proxy/grid/pull/711). Set `CHART`
   to the `charts/praxis-gateway` directory at that revision.
 - Build the demo Gateway from the compatible Praxis AI revision. For the
   repository Containerfile, use
@@ -80,9 +80,14 @@ and `image.digest` for the Gateway, and `semanticClassifier.modelCar.repository`
 `semanticClassifier.enabled: true`, `service.type: ClusterIP` and the versioned
 ConfigMap names. Set the `praxis-proxy.io/semantic-release` Pod annotation to
 the release record's `sha256:…` hash and its matching Pod label to the first
-32 hex digits. Set `imagePullSecrets` if the registry requires them. Keep
-the loopback probes from the fixture and set CPU and memory requests and limits
-for the demo worker. The chart sets `RAYON_NUM_THREADS=1` when ModelCar is enabled.
+32 hex digits. Set `imagePullSecrets` if the registry requires them and keep
+the fixture's loopback probes.
+
+To reproduce the [measured Developer Preview profile](https://github.com/praxis-proxy/ai/issues/2660#issuecomment-8152287414),
+set both `resources.requests` and `resources.limits` to `{cpu: "8", memory: 8Gi}`
+for the gateway. The chart sets `RAYON_NUM_THREADS=8` when ModelCar is enabled.
+Use `nodeSelector` to place the gateway on a reserved worker. For performance
+runs, place the load generator and synthetic upstream on a different worker.
 
 The chart passes both pins to the gateway when `semanticClassifier.enabled` is true.
 
@@ -98,6 +103,8 @@ configured classifier still checks its `expected_digest` against the mounted
 model files.
 
 Start with the [embedded classifier example](../../examples/configs/embedded-classifier.yaml).
+Keep `workers: 4`, `queue_bound: 4` (four running and queued requests combined),
+and `timeout_ms: 100` on the `semantic_classifier` filter in `praxis.yaml`.
 Bind the inference listener to the Gateway container port, and set
 `admin.metrics_address: 127.0.0.1:9901`. Use `/models/complexity` as
 `model_dir`, the qualified BLAKE3 digest as `expected_digest`, and the same
@@ -153,6 +160,31 @@ oc -n "$NS" exec "$POD" -c praxis -- wget -qO- http://127.0.0.1:9901/ready
 oc -n "$NS" exec "$POD" -c praxis -- wget -qO- http://127.0.0.1:9901/metrics \
   | grep -E '^praxis_ai_(modelcar_info|classifier_outcomes_total|complexity_policy_decisions_total)\{'
 ```
+
+Collect the deployment evidence from that Ready Pod. Use `jq` and `yq` v4
+(mikefarah/yq) on the workstation to print only the fields below.
+
+```sh
+oc -n "$NS" exec "$POD" -c praxis -- sh -ec '
+  printf "RAYON_NUM_THREADS=%s\n" "${RAYON_NUM_THREADS:?}"
+  test "$RAYON_NUM_THREADS" = 8'
+oc -n "$NS" get pod "$POD" -o json | jq -e '{
+  pod: .metadata.name, uid: .metadata.uid, node: .spec.nodeName,
+  release: .metadata.annotations["praxis-proxy.io/semantic-release"],
+  resources: (.spec.containers[] | select(.name == "praxis") | .resources)
+}'
+oc -n "$NS" exec "$POD" -c praxis -- cat /etc/praxis/praxis.yaml |
+  yq -e -o=json '.filter_chains[] | {"chain": .name, "classifier": (
+    .filters[] | select(.filter == "semantic_classifier") |
+    {"workers": .workers, "queue_bound": .queue_bound, "timeout_ms": .timeout_ms})}' -
+```
+
+Match `release` to the release-record hash and `node` to the reserved worker.
+Expect Rayon 8, 8 CPU and 8 GiB in both resource maps, and four workers, four
+total admission slots and a 100 ms budget on each classifier entry. Correct
+any mismatch and repeat the checks before applying the benchmark results.
+Attach these outputs and the Grid chart revision to the
+[deployment issue](https://github.com/praxis-proxy/ai/issues/2567).
 
 For the fixture's HTTP listener on port 8080, forward the demo Service in a
 separate terminal. Use one replica for this check so the request and the Pod
