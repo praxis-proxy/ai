@@ -63,6 +63,7 @@ necessarily replace every check from an earlier run.
 | CLI harnesses on CPU | Codex, OpenCode, and Pi through the proxy | none | `integration.yaml` | PR (scoped), push, merge queue |
 | llm-d environment | ext-proc and environment crates, and the llmd-ext-proc suite | `make test-environment`, `make test-environment-suite` | `integration.yaml` | PR (scoped), push, merge queue |
 | Real EPP | Packaged Praxis against a real llm-d endpoint picker over mutual TLS | `make test-environment-real-epp` | `real-epp.yaml` | PR (scoped) |
+| Semantic routing with real EPP | Embedded classifier and two distinct InferencePools | `make test-environment-real-epp REAL_EPP_PROFILE=semantic` | [QE runbook](llmd-integration-testing.md#qualifying-embedded-semantic-routing) | Manual |
 | OpenAI conformance | Proxy against the OpenAI conformance suite and its reference report | `make openai-conformance` | `openai-conformance.yaml` | PR (scoped), push, merge queue |
 | OpenResponses conformance | Responses translation and acceptance | `make test-responses-conformance` | `openresponses-conformance.yaml` | PR (scoped), push, merge queue |
 | PostgreSQL store | Response and Conversations stores against PostgreSQL containers, including mTLS | `make test-postgres-unit`, `make test-postgres-integration` | `postgres.yaml` | PR (scoped), push, merge queue |

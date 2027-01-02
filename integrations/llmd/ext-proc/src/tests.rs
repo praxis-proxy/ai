@@ -8425,6 +8425,42 @@ fn deferred_reply_header_edits_follow_request_policy() {
 }
 
 #[tokio::test]
+async fn deferred_request_sends_queued_request_id_only_when_it_matches_trace_context() {
+    let praxis_filter::AnyFilter::Http(trace_context) = praxis_filter::FilterRegistry::with_builtins()
+        .create("trace_context", &serde_yaml::Value::Null)
+        .unwrap()
+    else {
+        panic!("trace_context should be an HTTP filter");
+    };
+    for (queued_override, expected) in [(None, vec!["correlation-fixture"]), (Some("other-id"), Vec::new())] {
+        let mut req = make_request(Method::POST, "/v1/chat/completions");
+        req.headers
+            .insert("x-request-id", http::HeaderValue::from_static("correlation-fixture"));
+        let mut ctx = make_ctx(&req);
+        let action = trace_context.on_request(&mut ctx).await.unwrap();
+        assert!(matches!(action, FilterAction::Continue));
+        if let Some(value) = queued_override {
+            for (name, queued) in &mut ctx.extra_request_headers {
+                if name.eq_ignore_ascii_case("x-request-id") {
+                    value.clone_into(queued);
+                }
+            }
+        }
+
+        let picker = mutations::prepare_deferred_request(&mut ctx).headers.unwrap().headers;
+        let picker_ids: Vec<_> = picker
+            .iter()
+            .filter(|header| header.key == "x-request-id")
+            .map(|header| header.value.as_str())
+            .collect();
+        assert_eq!(
+            picker_ids, expected,
+            "queued override {queued_override:?}: picker request IDs"
+        );
+    }
+}
+
+#[tokio::test]
 async fn full_duplex_body_mutation_removes_content_length() {
     let (addr, _guard) = start_duplex_processor(DuplexBehavior::StreamedBodyChunks {
         chunks: vec![b"rewritten".to_vec()],

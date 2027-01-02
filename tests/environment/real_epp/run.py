@@ -124,6 +124,17 @@ def stop_process(process):
         process.wait()
 
 
+def json_log_records(log):
+    """Yield structured records from a log that may also contain plain text."""
+    for line in log.splitlines():
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            yield data
+
+
 def metric_samples(metrics, name):
     pattern = rf"^{re.escape(name)}(?:\{{([^\n]*)\}})?\s+(\S+)"
     return [
@@ -161,6 +172,8 @@ class Response:
     response_id: str | None
     has_completion: bool
     engine_dead: bool = False
+    first_text: float | None = None
+    error_code: str | None = None
 
 
 def is_chat_completion(payload):
@@ -219,11 +232,19 @@ def chat_command(port, request_id, timeout):
 
 
 def chat(
-    port, case, prompt, *, max_tokens=1, ignore_eos=False, timeout=COMPLETION_TIMEOUT
+    port,
+    case,
+    prompt,
+    *,
+    max_tokens=1,
+    ignore_eos=False,
+    timeout=COMPLETION_TIMEOUT,
+    model="test-model",
+    routing_hint=None,
 ):
     request_id = str(uuid.uuid4())
     body = {
-        "model": "test-model",
+        "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "stream": False,
         "temperature": 0,
@@ -234,6 +255,11 @@ def chat(
     try:
         output = run(
             *chat_command(port, request_id, timeout),
+            *(
+                ["--header", f"X-Gateway-Model-Name: {routing_hint}"]
+                if routing_hint is not None
+                else []
+            ),
             "--write-out",
             "\n%{http_code}\n%header{x-llm-d-request-dropped-reason}\n%header{x-request-id}",
             capture=True,
@@ -249,6 +275,12 @@ def chat(
     # curl appends status and headers after the body, which may contain newlines.
     payload, code, drop_reason, response_id = output.rsplit("\n", 3)
     status = int(code)
+    error_code = None
+    if status >= 400:
+        try:
+            error_code = json.loads(payload)["error"]["code"]
+        except (ValueError, KeyError, TypeError):
+            pass
     result = Response(
         request_id,
         status,
@@ -257,6 +289,7 @@ def chat(
         response_id or None,
         status == 200 and is_chat_completion(payload),
         engine_dead=status == 500 and is_engine_dead_error(payload),
+        error_code=error_code,
     )
     print(f"{case}: {result}", flush=True)
     require(
@@ -341,16 +374,16 @@ def read_chat_events(stream, label, start):
     return first_text, text_events
 
 
-def stream_chat(port, case, prompt):
+def stream_chat(port, case, prompt, *, model="test-model", max_tokens=24):
     request_id = str(uuid.uuid4())
     label = f"{case} request {request_id}"
     body = {
-        "model": "test-model",
+        "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "stream": True,
         "n": 1,
         "temperature": 0,
-        "max_tokens": 24,
+        "max_tokens": max_tokens,
         "ignore_eos": True,
         "chat_template_kwargs": {"enable_thinking": False},
     }
@@ -390,11 +423,20 @@ def stream_chat(port, case, prompt):
         f"elapsed={elapsed:.3f}s done=True",
         flush=True,
     )
-    return Response(request_id, 200, elapsed, None, headers.get("x-request-id"), True)
+    return Response(
+        request_id,
+        200,
+        elapsed,
+        None,
+        headers.get("x-request-id"),
+        True,
+        first_text=first_text,
+    )
 
 
 class Cluster:
-    def __init__(self, kubeconfig):
+    def __init__(self, kubeconfig, *, namespace="default"):
+        self.namespace = namespace
         self.kubeconfig = Path(kubeconfig)
         self._diagnostics_attempted = False
         self.kube = (
@@ -402,7 +444,7 @@ class Cluster:
             "--kubeconfig",
             str(self.kubeconfig),
             "--namespace",
-            "default",
+            namespace,
             "--request-timeout=10s",
         )
 
@@ -466,7 +508,7 @@ class Cluster:
         run(*self.kube, "delete", resource)
 
     def metrics(self, pod, port, *, deadline=None):
-        path = f"/api/v1/namespaces/default/pods/{pod}:{port}/proxy/metrics"
+        path = f"/api/v1/namespaces/{self.namespace}/pods/{pod}:{port}/proxy/metrics"
         return run(
             *self.kube,
             "get",
@@ -669,10 +711,11 @@ class Cluster:
             )
 
 
-def worker_counters(cluster, pods, *, deadline=None):
+def worker_counters(cluster, pods, *, ports=None, deadline=None):
     counters = {}
     for pod in pods:
-        metrics = cluster.metrics(pod, 8000, deadline=deadline)
+        port = ports[pod] if ports else 8000
+        metrics = cluster.metrics(pod, port, deadline=deadline)
         counters[pod] = (
             metric_total(metrics, SUCCESS),
             metric_total(metrics, CACHE_HITS),
@@ -1155,7 +1198,7 @@ def check_pd_contract(cluster):
     )
 
 
-def install_picker_certificates(cluster, directory):
+def install_picker_certificates(cluster, directory, *, hosts=(PICKER_HOST,)):
     ca_cert, ca_key = directory / "ca.crt", directory / "ca.key"
     run(
         "openssl",
@@ -1179,8 +1222,9 @@ def install_picker_certificates(cluster, directory):
         "-out",
         str(ca_cert),
     )
+    dns_names = ",".join(f"DNS:{host}" for host in hosts)
     for name, subject, usage, san in (
-        ("picker", PICKER_HOST, "serverAuth", f"subjectAltName=DNS:{PICKER_HOST}\n"),
+        ("picker", hosts[0], "serverAuth", f"subjectAltName={dns_names}\n"),
         ("praxis", "praxis", "clientAuth", ""),
     ):
         cert, key = directory / f"{name}.crt", directory / f"{name}.key"
@@ -1290,7 +1334,7 @@ def check_missing_picker_client_certificate(cluster):
     )
 
 
-def deploy(cluster, image, directory):
+def install_crds(cluster, directory):
     # Retry transient download failures before passing local manifests to kubectl.
     manifests = []
     for crd, url in CRDS.items():
@@ -1332,6 +1376,10 @@ def deploy(cluster, image, directory):
             "--timeout=60s",
             timeout=75,
         )
+
+
+def deploy(cluster, image, directory):
+    install_crds(cluster, directory)
     install_picker_certificates(cluster, directory)
     picker = (FIXTURE / "picker.yaml").read_text()
     cluster.config_map("picker-config", "picker.yaml", picker)
@@ -1398,18 +1446,15 @@ def deploy(cluster, image, directory):
     return picker
 
 
-def main():
-    os.environ["KIND_EXPERIMENTAL_PROVIDER"] = "podman"
-    cluster_name = f"praxis-real-epp-{uuid.uuid4().hex[:8]}"
+def build_gateway(*, features="full,llmd-ext-proc", tag="real-epp"):
     revision = run("git", "rev-parse", "HEAD", capture=True).strip()
-    image = f"localhost/praxis-ai:real-epp-{revision[:8]}"
-    started = time.monotonic()
+    image = f"localhost/praxis-ai:{tag}-{revision[:8]}"
     print(f"Praxis source revision {revision}", flush=True)
     run(
         "podman",
         "build",
         "--build-arg",
-        "PRAXIS_AI_FEATURES=full,llmd-ext-proc",
+        f"PRAXIS_AI_FEATURES={features}",
         "-t",
         image,
         "-f",
@@ -1418,6 +1463,13 @@ def main():
         timeout=5400,
     )
 
+    return image
+
+
+@contextlib.contextmanager
+def kind_cluster(image):
+    os.environ["KIND_EXPERIMENTAL_PROVIDER"] = "podman"
+    cluster_name = f"praxis-real-epp-{uuid.uuid4().hex[:8]}"
     with tempfile.TemporaryDirectory(prefix="praxis-real-epp-") as directory:
         kubeconfig = Path(directory) / "kubeconfig"
         cluster = Cluster(kubeconfig)
@@ -1442,22 +1494,29 @@ def main():
                 timeout=420,
             )
             load_podman_image(cluster_name, image, Path(directory))
-            picker = deploy(cluster, image, Path(directory))
-            with cluster.gateway_port() as port:
-                checked_pick(cluster, port, "authenticated EPP pick", "Say yes.")
-                check_affinity(cluster, port)
-                checked_pick(
-                    cluster,
-                    port,
-                    "streaming pick",
-                    "Count from one to ten.",
-                    request=stream_chat,
-                )
-                check_empty_pool(cluster, port)
-                check_picker_outage(cluster, port)
-                check_queue(cluster, port, picker, full=True)
-                check_queue(cluster, port, picker, full=False)
-            check_pd_contract(cluster)
+            yield cluster, Path(directory)
+
+
+def main():
+    started = time.monotonic()
+    image = build_gateway()
+    with kind_cluster(image) as (cluster, directory):
+        picker = deploy(cluster, image, Path(directory))
+        with cluster.gateway_port() as port:
+            checked_pick(cluster, port, "authenticated EPP pick", "Say yes.")
+            check_affinity(cluster, port)
+            checked_pick(
+                cluster,
+                port,
+                "streaming pick",
+                "Count from one to ten.",
+                request=stream_chat,
+            )
+            check_empty_pool(cluster, port)
+            check_picker_outage(cluster, port)
+            check_queue(cluster, port, picker, full=True)
+            check_queue(cluster, port, picker, full=False)
+        check_pd_contract(cluster)
     print(
         f"PASS: all nine real-EPP cases in {time.monotonic() - started:.1f}s",
         flush=True,

@@ -2030,7 +2030,7 @@ strip_header: true
 }
 
 #[test]
-fn llmd_ext_proc_keeps_worker_credentials_on_the_worker_request() -> Result<(), serde_yaml::Error> {
+fn llmd_ext_proc_correlates_picker_and_worker_without_forwarding_worker_credentials() -> Result<(), serde_yaml::Error> {
     let worker = start_header_echo_backend();
     let processor = start_mock_routing_processor_with_reply_header(
         &format!("127.0.0.1:{}", worker.port()),
@@ -2076,9 +2076,23 @@ request_set:
 ",
         )?,
     );
+    filters.insert(4, serde_yaml::from_str("filter: trace_context")?);
     let proxy = start_proxy(&config);
-    let (status, worker_headers) = http_post(proxy.addr(), "/v1/chat/completions", r#"{"model":"llmd-demo"}"#);
-    assert_eq!(status, 200, "EPP should route the request to the worker echo server");
+    let request = json_post_with_header(CHAT_PATH, CHAT_REQUEST, "X-Request-ID: correlation-fixture");
+    let response = http_send(proxy.addr(), &request);
+    assert_eq!(
+        parse_status(&response),
+        200,
+        "EPP should route the request to the worker echo server"
+    );
+    let worker_headers = parse_body(&response);
+    let worker_ids: Vec<_> = worker_headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("x-request-id"))
+        .map(|(_, value)| value.trim())
+        .collect();
+    assert_eq!(worker_ids, ["correlation-fixture"]);
     let credential_headers: Vec<_> = worker_headers
         .lines()
         .filter(|line| {
@@ -2104,12 +2118,20 @@ request_set:
     );
     let messages = processor.take_request_headers();
     assert_eq!(messages.len(), 1, "the picker should receive one opening message");
-    let picker_headers = messages.first().and_then(|message| message.headers.as_ref());
+    let picker_headers = &messages[0].headers.as_ref().expect("picker request headers").headers;
+    let picker_ids: Vec<_> = picker_headers
+        .iter()
+        .filter(|header| header.key == "x-request-id")
+        .map(|header| header.value.as_str())
+        .collect();
+    assert_eq!(
+        picker_ids, worker_ids,
+        "EPP and the worker must see the same request ID"
+    );
     assert!(
-        picker_headers.is_some_and(|headers| headers
-            .headers
+        picker_headers
             .iter()
-            .all(|header| { !matches!(header.key.as_str(), "x-test-worker-key" | "x-test-policy-worker-key") })),
+            .all(|header| !matches!(header.key.as_str(), "x-test-worker-key" | "x-test-policy-worker-key")),
         "the picker must not receive the worker's credential header"
     );
     Ok(())
