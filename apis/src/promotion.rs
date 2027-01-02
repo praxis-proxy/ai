@@ -97,8 +97,10 @@ fn is_credential_header_lowercase(name: &str) -> bool {
 /// Whether `name` is unsafe as a body-derived promotion-header target.
 ///
 /// Blocks transport-controlled names, request credentials (including
-/// provider API-key headers), and internal `x-praxis-*` headers outside
-/// the AI fact namespaces (`x-praxis-ai-*`, `x-praxis-responses-*`).
+/// provider API-key headers), core reserved prefixes (`x-praxis-*`,
+/// `x-ext-protocol-*`, `x-ext-agent-*`) outside the AI fact namespaces
+/// (`x-praxis-ai-*`, `x-praxis-responses-*`), and AI-specific reserved
+/// prefixes (`x-mcp-*`, `x-a2a-*`).
 pub fn is_unsafe_promotion_header(name: &str) -> bool {
     is_unsafe_promotion_target(name, &[], AI_FACT_PREFIXES)
 }
@@ -114,7 +116,9 @@ pub fn is_unsafe_model_identity_promotion_header(name: &str) -> bool {
 /// Validate syntax and reject unsafe promotion-header targets.
 ///
 /// Allows dedicated AI fact namespaces (`x-praxis-ai-*`,
-/// `x-praxis-responses-*`) and custom non-`x-praxis-*` headers.
+/// `x-praxis-responses-*`) and custom headers outside core reserved
+/// prefixes (`x-praxis-*`, `x-ext-protocol-*`, `x-ext-agent-*`) and
+/// AI-specific reserved prefixes (`x-mcp-*`, `x-a2a-*`).
 ///
 /// # Errors
 ///
@@ -142,8 +146,10 @@ pub fn validate_model_identity_promotion_header(
 
 /// Validate a header that may overwrite only `dedicated` internal names.
 ///
-/// Custom non-`x-praxis-*` names remain allowed. Any other `x-praxis-*`
-/// name, including other AI classification facts, is rejected.
+/// Custom headers outside core reserved prefixes (`x-praxis-*`,
+/// `x-ext-protocol-*`, `x-ext-agent-*`) and AI-specific reserved
+/// prefixes (`x-mcp-*`, `x-a2a-*`) remain allowed. Any reserved name
+/// not in `dedicated` is rejected.
 ///
 /// Pass an empty `dedicated` slice when the filter has no reserved
 /// internal header (for example `model_to_header`'s default `X-Model`).
@@ -229,7 +235,7 @@ fn is_unsafe_promotion_target_lowercase(name: &str, dedicated: &[&str], prefixes
     if prefixes.iter().any(|prefix| name.starts_with(prefix)) {
         return false;
     }
-    name.starts_with("x-praxis-")
+    praxis_core::reserved_headers::is_reserved(name) || name.starts_with("x-mcp-") || name.starts_with("x-a2a-")
 }
 
 /// Reject a promotion target that would overwrite transport or routing state.
@@ -378,6 +384,26 @@ mod tests {
     }
 
     #[test]
+    fn unsafe_promotion_blocks_reserved_protocol_headers() {
+        for name in [
+            "x-mcp-method",
+            "x-mcp-session",
+            "x-mcp-servername",
+            "X-MCP-Method",
+            "x-a2a-family",
+            "x-a2a-task",
+            "X-A2A-Task",
+            "x-ext-protocol-session",
+            "x-ext-agent-task",
+        ] {
+            assert!(
+                is_unsafe_promotion_header(name),
+                "reserved protocol header '{name}' should be blocked"
+            );
+        }
+    }
+
+    #[test]
     fn unsafe_promotion_allows_ai_fact_namespaces() {
         for name in [
             "x-praxis-ai-effective-model",
@@ -438,6 +464,73 @@ mod tests {
         assert!(
             err.to_string().contains("x-api-key"),
             "x-api-key should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_promotion_header_rejects_mcp_prefix() {
+        let err = validate_promotion_header("test", "model", Some("x-mcp-method")).unwrap_err();
+        assert!(
+            err.to_string().contains("x-mcp-method"),
+            "x-mcp-* should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_promotion_header_rejects_a2a_prefix() {
+        let err = validate_promotion_header("test", "format", Some("x-a2a-family")).unwrap_err();
+        assert!(
+            err.to_string().contains("x-a2a-family"),
+            "x-a2a-* should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_dedicated_header_rejects_mcp_target() {
+        let err = validate_dedicated_promotion_header(
+            "anthropic_messages_request",
+            "model",
+            Some("x-mcp-method"),
+            &["x-praxis-ai-model"],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("x-mcp-method"),
+            "x-mcp-* target should be rejected even with an unrelated dedicated header: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_dedicated_header_rejects_a2a_target() {
+        let err = validate_dedicated_promotion_header(
+            "anthropic_messages_request",
+            "format",
+            Some("x-a2a-family"),
+            &["x-praxis-ai-format"],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("x-a2a-family"),
+            "x-a2a-* target should be rejected even with an unrelated dedicated header: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_dedicated_header_rejects_ext_protocol_target() {
+        let err =
+            validate_dedicated_promotion_header("test", "header", Some("x-ext-protocol-route"), &["x-praxis-ai-model"])
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("x-ext-protocol-route"),
+            "x-ext-protocol-* target should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn unreserved_ext_prefix_is_allowed() {
+        assert!(
+            !is_unsafe_promotion_header("x-ext-tenant"),
+            "x-ext-tenant is not under a core reserved prefix and should be allowed"
         );
     }
 

@@ -34,7 +34,7 @@ Supports two protocol profiles: `current` (session-based, default) and `stateles
 | `header_validation` | object | no | Header validation settings. |
 | `header_validation.mismatch` | `reject` \| `ignore` | no | Behavior when header value conflicts with body-derived value. |
 | `header_validation.missing` | `ignore` \| `synthesize` \| `reject` | no | Behavior when expected MCP headers are absent. |
-| `headers` | object | no | Header names for MCP metadata promotion. Must not be hop-by-hop, framing, Host, credential, API-key, or other internal `x-praxis-*` names. Dedicated `x-praxis-mcp-*` defaults remain allowed. |
+| `headers` | object | no | Header names for MCP metadata promotion. Must not be hop-by-hop, framing, Host, credential, API-key, or reserved internal names (`x-praxis-*`, `x-ext-protocol-*`, `x-ext-agent-*`, `x-a2a-*`). Each field's dedicated `x-praxis-mcp-*` default and its legacy `x-mcp-*` name remain allowed. |
 | `headers.kind` | string | no | Header name for the JSON-RPC kind (e.g. `x-praxis-mcp-kind`). |
 | `headers.method` | string | no | Header name for the MCP method (e.g. `x-praxis-mcp-method`). |
 | `headers.name` | string | no | Header name for the tool/resource/prompt name (e.g. `x-praxis-mcp-name`). |

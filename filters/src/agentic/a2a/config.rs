@@ -194,9 +194,11 @@ fn default_max_response_body_bytes() -> usize {
 
 /// Promoted header names for A2A metadata.
 ///
-/// Transport, credential, API-key, and other internal `x-praxis-*` names
-/// are rejected. Each field may use its dedicated `x-praxis-a2a-*` default
-/// or a custom non-`x-praxis-*` header.
+/// Transport, credential, API-key, core reserved (`x-praxis-*`,
+/// `x-ext-protocol-*`, `x-ext-agent-*`), and AI-specific reserved
+/// (`x-mcp-*`) names are rejected. Each field may use its dedicated
+/// `x-praxis-a2a-*` default, its legacy `x-a2a-*` name, or a custom
+/// header outside reserved prefixes.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct A2aHeaders {
@@ -317,8 +319,10 @@ pub(crate) struct A2aConfig {
     /// Header names for A2A metadata promotion.
     ///
     /// Must not be hop-by-hop, framing, Host, credential, API-key, or
-    /// other internal `x-praxis-*` names. Dedicated `x-praxis-a2a-*`
-    /// defaults remain allowed.
+    /// reserved internal names (`x-praxis-*`, `x-ext-protocol-*`,
+    /// `x-ext-agent-*`, `x-mcp-*`). Each field's dedicated
+    /// `x-praxis-a2a-*` default and its legacy `x-a2a-*` name remain
+    /// allowed.
     #[serde(default)]
     pub headers: A2aHeaders,
 
@@ -374,17 +378,7 @@ pub(crate) fn build_config(cfg: A2aConfig) -> Result<A2aConfig, FilterError> {
 
 /// Validate dedicated names and reject collisions across A2A header fields.
 fn validate_a2a_headers(headers: &A2aHeaders) -> Result<(), FilterError> {
-    for (field, name, dedicated) in [
-        ("context_id", headers.context_id.as_deref(), "x-praxis-a2a-context-id"),
-        ("method", headers.method.as_deref(), "x-praxis-a2a-method"),
-        ("family", headers.family.as_deref(), "x-praxis-a2a-family"),
-        ("task_id", headers.task_id.as_deref(), "x-praxis-a2a-task-id"),
-        ("kind", headers.kind.as_deref(), "x-praxis-a2a-kind"),
-        ("streaming", headers.streaming.as_deref(), "x-praxis-a2a-streaming"),
-        ("version", headers.version.as_deref(), "x-praxis-a2a-version"),
-    ] {
-        praxis_ai_apis::promotion::validate_dedicated_promotion_header("a2a", field, name, &[dedicated])?;
-    }
+    validate_a2a_field_headers(headers)?;
     praxis_ai_apis::promotion::reject_duplicate_promotion_fields(
         "a2a",
         &[
@@ -396,6 +390,49 @@ fn validate_a2a_headers(headers: &A2aHeaders) -> Result<(), FilterError> {
             ("streaming", headers.streaming.as_deref()),
             ("version", headers.version.as_deref()),
         ],
+    )
+}
+
+/// Validate each A2A promotion header against its dedicated and legacy names.
+#[expect(clippy::too_many_lines, reason = "flat validation list, one call per field")]
+fn validate_a2a_field_headers(h: &A2aHeaders) -> Result<(), FilterError> {
+    let v = praxis_ai_apis::promotion::validate_dedicated_promotion_header;
+    v(
+        "a2a",
+        "context_id",
+        h.context_id.as_deref(),
+        &["x-praxis-a2a-context-id"],
+    )?;
+    v(
+        "a2a",
+        "method",
+        h.method.as_deref(),
+        &["x-praxis-a2a-method", "x-a2a-method"],
+    )?;
+    v(
+        "a2a",
+        "family",
+        h.family.as_deref(),
+        &["x-praxis-a2a-family", "x-a2a-family"],
+    )?;
+    v(
+        "a2a",
+        "task_id",
+        h.task_id.as_deref(),
+        &["x-praxis-a2a-task-id", "x-a2a-task-id"],
+    )?;
+    v("a2a", "kind", h.kind.as_deref(), &["x-praxis-a2a-kind", "x-a2a-kind"])?;
+    v(
+        "a2a",
+        "streaming",
+        h.streaming.as_deref(),
+        &["x-praxis-a2a-streaming", "x-a2a-streaming"],
+    )?;
+    v(
+        "a2a",
+        "version",
+        h.version.as_deref(),
+        &["x-praxis-a2a-version", "x-a2a-version"],
     )
 }
 
