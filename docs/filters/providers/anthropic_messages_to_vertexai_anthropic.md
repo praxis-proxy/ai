@@ -13,6 +13,8 @@ Responses restore the original client model from `model_to_provider.client_model
 
 Streaming preserves SSE comments, event IDs, and retry fields. Oversized or incomplete frames emit an Anthropic error event after complete events and suppress the remaining stream.
 
+The `anthropic-beta` request header is forwarded verbatim; the deprecated `beta_allowlist` key is ignored.
+
 Experimental: requires the `vertex-anthropic-filter` cargo feature, which is off by default and activates the `experimental` marker. This filter is a work in progress and its configuration surface may change between releases.
 
 ## Configuration
@@ -21,7 +23,7 @@ Experimental: requires the `vertex-anthropic-filter` cargo feature, which is off
 |-------|------|---------|-------------|
 | `project` | string | yes | GCP project the upstream URL is built against. |
 | `location` | string | no | Vertex location; `global` routes through the multi-region endpoint and is the recommended default. |
-| `beta_allowlist` | string[] | no | Allowed `anthropic-beta` flag values. An empty list (the default) forwards the header untouched; a non-empty list keeps only the listed comma-separated flags and drops the header if nothing remains. |
+| `beta_allowlist` | string[] | no | Deprecated, ignored. The `anthropic-beta` header is forwarded verbatim. Kept so existing configs load; a non-empty value logs a deprecation warning at config load. Will be rejected in a future release. |
 | `max_body_bytes` | integer | no | Maximum buffered request or JSON response size, and maximum in-flight SSE frame size, in bytes. |
 
 ## Examples
@@ -39,6 +41,5 @@ project: my-gcp-project
 filter: anthropic_messages_to_vertexai_anthropic
 project: my-gcp-project
 location: global
-beta_allowlist: [context-1m-2025-08-07, interleaved-thinking-2025-05-14]
 max_body_bytes: 33554432
 ```

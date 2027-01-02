@@ -245,25 +245,25 @@ fn split_sse_restores_the_mapped_public_alias() {
     assert!(!body.contains("20250929"));
 }
 
-/// Preserve repeated beta flags per [RFC 9110 Section 5.3].
+/// Forward `anthropic-beta` verbatim, preserving repeated header instances
+/// per [RFC 9110 Section 5.3].
 ///
 /// [RFC 9110 Section 5.3]: https://datatracker.ietf.org/doc/html/rfc9110#section-5.3
 #[test]
-fn beta_allowlist_keeps_allowed_flags_from_later_header_lines() {
+fn beta_header_reaches_upstream_untouched() {
     let backend = start_header_echo_backend();
     let source = std::fs::read_to_string(example_config_path("vertex/messages-to-anthropic.yaml"))
-        .expect("the Vertex example must load")
-        .replace("# beta_allowlist:", "beta_allowlist:");
+        .expect("the Vertex example must load");
     let source = patch_yaml(
         &source,
         free_port(),
         &HashMap::from([("127.0.0.1:3000", backend.port())]),
     );
-    let config = Config::from_yaml(&source).expect("the example with its optional allowlist must parse");
+    let config = Config::from_yaml(&source).expect("the example must parse");
     let proxy = praxis_test_utils::start_proxy(&config);
     let request = anthropic_request(r#"{"model":"public-claude","max_tokens":8,"messages":[]}"#).replace(
         "x-api-key: client-key\r\n",
-        "anthropic-beta: unknown\r\nanthropic-beta: context-1m-2025-08-07\r\n",
+        "x-api-key: client-key\r\nanthropic-beta: context-1m-2025-08-07\r\nanthropic-beta: interleaved-thinking-2025-05-14\r\n",
     );
     let raw = http_send(proxy.addr(), &request);
     assert_eq!(
@@ -274,10 +274,14 @@ fn beta_allowlist_keeps_allowed_flags_from_later_header_lines() {
     let upstream = parse_body(&raw).to_ascii_lowercase();
     assert!(
         upstream.contains("anthropic-beta: context-1m-2025-08-07"),
-        "allowed flags from later lines must reach Vertex: {upstream}"
+        "every beta header instance must reach Vertex: {upstream}"
     );
     assert!(
-        !upstream.contains("unknown"),
-        "disallowed flags from any header instance must be stripped: {upstream}"
+        upstream.contains("anthropic-beta: interleaved-thinking-2025-05-14"),
+        "repeated beta header instances must not be merged or dropped: {upstream}"
+    );
+    assert!(
+        !upstream.contains("x-api-key"),
+        "the client's Anthropic key must not reach the upstream: {upstream}"
     );
 }

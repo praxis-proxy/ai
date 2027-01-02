@@ -55,7 +55,7 @@ Expect Messages output with the public model ID restored. The alias selector
 picks the cluster and target model; the adapter moves the target model into
 the `:rawPredict` or `:streamRawPredict` path and adapts the Vertex dialect
 (it does not translate Messages to Chat). For SSE, add `"stream":true` and
-`-N`. Beta-header handling and frame bounds are in the
+`-N`. The `anthropic-beta` header is forwarded verbatim; frame bounds are in the
 [reference](../../filters/providers/anthropic_messages_to_vertexai_anthropic.md).
 For automatic GCP token acquisition, also build `gcp-adc-filter` and replace
 static injection with the cluster-scoped helper described in

@@ -53,7 +53,6 @@ filter_chains:
       - filter: anthropic_messages_to_vertexai_anthropic
         project: my-gcp-project
         # location: global          # default; use a regional location for data residency
-        # beta_allowlist: [context-1m-2025-08-07]
       - filter: credential_injection
         clusters:
           - name: vertex
