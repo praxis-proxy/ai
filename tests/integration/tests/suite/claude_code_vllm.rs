@@ -511,14 +511,21 @@ fn gateway_password() -> &'static str {
 }
 
 /// The deterministic coding-task prompt; the required value lives only on disk.
+///
+/// Step (4) states the verified-to-summary transition explicitly and forbids
+/// repeat verification. Without it the pinned 8B model can re-run `./verify.sh`
+/// after `verify: OK` until the `--max-turns` budget ends the session with
+/// `error_max_turns` — a model limit, not a proxy defect, since the same task
+/// converges over the native path.
 const PROMPT: &str = "Use tools immediately; do not explain before calling them. \
      (1) Read `source/value.txt`. \
      (2) Edit `result/value.txt`: replace the exact text `PLACEHOLDER` with the source text \
      converted to UPPERCASE, with no surrounding whitespace. Do not use the source text as \
      the Edit old_string. \
      (3) You MUST use the Bash tool to run exactly `./verify.sh` and wait for `verify: OK`. \
-     Do not give a final answer before that command succeeds. \
-     (4) Only then give a concise final summary. /no_think";
+     (4) The moment a tool result shows `verify: OK`, the task is finished: give a concise \
+     final summary as your reply, call no more tools, and never run `./verify.sh` again. \
+     /no_think";
 
 /// Hard timeout bounding the whole child run, matching the CI documented bound.
 const CHILD_TIMEOUT: Duration = Duration::from_secs(180);
@@ -2140,6 +2147,12 @@ fn sha256_without_whitespace(value: &str) -> String {
 /// and never prints the expected value. So `cat verify.sh`, `sh -x ./verify.sh`,
 /// or any other inspection of the script or its trace cannot leak the marker
 /// back into the client's context after compaction.
+///
+/// On success the script prints one extra line instructing the model to
+/// summarize and stop calling tools. The success output is the model's most
+/// recent context at the verified-to-summary decision point, so the terminal
+/// instruction lands exactly where the pinned 8B model would otherwise start
+/// re-running the verifier until its turn budget ends the session.
 fn write_verify_script(path: &Path, marker_path: &Path, nonce: &str) {
     let marker = marker_path.display();
     let digest = super::harness::SHA256_DIGEST_SH;
@@ -2151,6 +2164,7 @@ fn write_verify_script(path: &Path, marker_path: &Path, nonce: &str) {
          if [ \"$actual\" = \"$expected\" ]; then\n\
          \tprintf '%s' '{nonce}' > '{marker}'\n\
          \techo 'verify: OK'\n\
+         \techo 'task complete: give the final summary now and run no more tools'\n\
          else\n\
          \techo 'verify: MISMATCH' >&2\n\
          \texit 1\n\
